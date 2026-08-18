@@ -548,6 +548,13 @@ Still open:
   stays as a fixture for `simulate.py` or is retired entirely isn't decided.
 - **Where the central discovery bot lives.** The product is a discovery bot
   *plus* per-restaurant agents. Only the per-restaurant half is designed.
+- **When cross-restaurant taste sharing is switched on.** Built and tested
+  ([§26](#26-cross-restaurant-taste-knowledge-graph-2026-08-18)), gated behind
+  `taste_graph_enabled=False`. Blocked on the privacy policy describing
+  preference sharing between businesses, which the pending App Review points at.
+- **Whether backend secrets live in `backend/.env`.** They currently exist only
+  in the running process's environment; two of them are not in Key Vault, so a
+  restart is harder than it should be.
 
 ---
 
@@ -574,6 +581,12 @@ Still open:
 | 2026-08-17 | **Hosting: Azure.** Resolves the open hosting question. |
 | 2026-08-17 | Dine gets its **own resource group**, never `rg-nokvo-prod` — that group runs another product in production. Same reasoning as the Meta app split. |
 | 2026-08-17 | Test tier first: Postgres Flexible B1ms + Key Vault only. Registry, Container Apps, and frontend hosting deferred to the deploy phase. |
+| 2026-08-18 | **Cross-restaurant taste graph is a deliberate exception to row-level tenancy.** Only derived attributes cross; provenance is stored for consent and erasure but never readable. |
+| 2026-08-18 | Two-tier consent: within-restaurant learning needs none, crossing is opt-in after a first completed order. Declining is remembered so it is never re-asked. |
+| 2026-08-18 | Taste graph lives in **Postgres + pgvector**, not a graph database. Two-hop traversal, small volumes, one transaction. Stable string node keys keep the exit cheap. |
+| 2026-08-18 | `preference_signals` is an **append-only log**, not a queue — edges hold a collapsed sum, and a sum cannot be un-summed. A table rather than a second Event Hub, to avoid surgery on the live ordering relay. |
+| 2026-08-18 | Allergens may only **suppress** candidates, never support a claim. Model-inferred allergens are refused outright. |
+| 2026-08-18 | Similar-diner recommendation deferred with a measurable trigger, not an indefinite "later" — CF must beat the content-based recommender on held-out orders before a graph engine is worth it. |
 
 ---
 
@@ -1993,3 +2006,268 @@ the same database through the same process.
 ### Test counts
 
 455 offline tests, 10/10 on the real webhook path (`verify_whatsapp.py`).
+
+---
+
+## 26. Cross-restaurant taste knowledge graph (2026-08-18)
+
+A diner who told Restaurant A they are vegetarian, dislike mushroom and want
+mild food got a generic greeting from Restaurant B the next day. The router has
+had intents for exactly this since §17 — `personalized_recommendation`,
+`customer_preference_based_request`, `complex_personalized_recommendation` — and
+they did nothing personal, because there was no personal data to reason over.
+
+This builds that: a taste graph keyed on the **diner** rather than the
+restaurant, fed by what they order and say, read back as grounded facts when
+they text a different NOKVO restaurant.
+
+**Shipped dark.** `taste_graph_enabled` defaults `False`. The graph fills up and
+the read path stays off — see the blocker at the end of this section.
+
+### This is a deliberate exception to the tenancy rule
+
+[§6](#decided-multi-tenancy) and `app/core/tenancy.py` both say the same thing:
+every table is scoped by `restaurant_id`, and a cross-tenant leak is the failure
+that would end the Tech Provider relationship. This feature crosses that
+boundary on purpose, so the exception is written down rather than discovered
+later.
+
+Three things make it defensible, and all three are **structural rather than
+promises**:
+
+**1. Only derived attributes cross.** Restaurant B learns "prefers vegetarian,
+mild, likes paneer" and gets a shortlist of *its own* menu items. It never
+learns which restaurant, which dish, what date, or what amount. There is no
+shape of the read API that can return another tenant's rows.
+
+**2. Cross-restaurant sharing is opt-in.** Within one restaurant, tastes are
+learned and used with no extra consent — that is plainly inside the relationship
+the diner entered by messaging that restaurant to order food. Only the crossing
+is gated.
+
+**3. The graph never asserts safety.** Allergen data can suppress a
+recommendation; it can never be the basis for telling someone a dish is safe.
+
+### Postgres, not a graph database
+
+A knowledge graph is a data model — typed entities, typed edges, traversal —
+not a product category. The traversal here is two hops (diner → taste node →
+menu item), volumes are small, and it stays in the same transaction as
+everything else. `pgvector` 0.8.2 + HNSW is already installed from
+[§18](#18-router-index-on-pgvector-2026-08-17) and gets reused.
+
+`taste_nodes.key` is a **stable string primary key** (`paneer`, `biryani`), not
+a surrogate integer, specifically so that reversing this decision later is a
+dump rather than an id-mapping exercise.
+
+### Schema — migration `c7a41d9e05b2`
+
+| Table | Role |
+|---|---|
+| `diners` | **The only table with no `restaurant_id`.** Identity, consent, and a Phase 2 preference vector. |
+| `taste_nodes` | The controlled vocabulary. 111 concepts, typed. |
+| `taste_node_edges` | Concept → concept. 44 implications. |
+| `diner_taste_edges` | Diner → node, **one row per source restaurant**. |
+| `menu_item_taste_edges` | A tenant's dish → node. Per restaurant. |
+| `preference_signals` | Append-only log of everything that could imply a preference. |
+
+Nothing existing was altered. `diners` joins on `wa_id` as a string rather than
+adding a foreign key to `carts`, `orders`, `diner_sessions` and
+`processed_messages` — backfilling four live tables to gain a join that string
+equality already provides is risk without payoff.
+
+### Consent is a WHERE clause, not a policy
+
+The single most important line in the feature, in `app/taste/graph.py`:
+
+```python
+conditions = [DinerTasteEdge.diner_id == diner.id]
+if not consented:
+    conditions.append(DinerTasteEdge.source_restaurant_id == restaurant_id)
+```
+
+Without consent the query is **scoped to the calling restaurant**, so
+cross-tenant evidence is not withheld by a later check — it is never fetched.
+There is no code path that can forget to check, which is why
+`source_restaurant_id` is part of the edge's identity rather than a collapsed
+aggregate.
+
+`Diner.shares_across_restaurants` checks the **current** `CONSENT_VERSION`.
+Widening what gets shared means bumping it, and every prior agreement lapses
+until the diner is asked again — failing closed, the same direction
+`require_agent_key` and the tenancy helper fail.
+
+### The vocabulary is closed, and that is the safety property
+
+`app/cart/commands.py` makes an invented price or menu id *unrepresentable*
+rather than merely forbidden. `app/taste/vocabulary.py` is the same move for
+concepts: `resolve()` returns `None` for anything outside the vocabulary, so a
+hallucinated concept produces no edge rather than a wrong one.
+
+It is also mostly not invented. `app/seed.py` already writes `tags` and
+`ingredients` on every menu item, and `veg`/`spice` are already structured —
+those supply the attribute, ingredient, diet and spice families almost entirely.
+
+**The closedness is what makes the graph transfer at all.** If A could mint
+"creamy-ish" and B "extra creamy", the two would never meet.
+
+### Ingredient lists become allergen profiles
+
+No restaurant fills in an allergen field. They do list ingredients, and the
+concept edges do the rest: cream → dairy, cashew → tree-nut, flour → gluten.
+That is the only reason allergen suppression works on real data.
+
+Suppression is the **only** thing an allergen may do. Allergen nodes are
+stripped from `likes` and `avoids` before rendering, so no renderer can put one
+in front of a diner, and `PreferenceExtractor` refuses model-inferred allergens
+outright — an LLM reading "I had a bad reaction to that prawn curry" must not
+form a medical belief.
+
+### Hard constraints filter AFTER scoring, never inside it
+
+A vegetarian whose strongest taste signals are spicy + crispy + hyderabadi must
+not be recommended Chicken 65 because the match was strong enough to outweigh
+the diet. Diet, allergen and `avoids` edges are a **post-filter over the
+candidate set**. A preference may reorder what someone can eat; it may never
+widen it.
+
+### Contradiction suppresses rather than resolves
+
+Vegetarian asserted at one restaurant, chicken ordered at another — a shared
+family phone is the usual cause. The node is dropped entirely rather than
+resolved to the heavier side. For `jain` and `halal` this is a religious
+observance, not a preference, and silence beats a confident wrong claim.
+
+### Signals: async, append-only, and off the reply path
+
+**The WhatsApp reply path gains zero model calls.** Producers enqueue in the
+transaction they are already committing — `place_order()` writes order + items +
+outbox event + signal as one unit — and `PreferenceProjector` drains it in the
+background with `FOR UPDATE SKIP LOCKED`, the same idiom as `OutboxRelay`.
+
+| Source | Weight | Needs a model? |
+|---|---|---|
+| Placed order | 1.0 | No — the dish already carries its edges |
+| Stated preference | 0.8 | Yes, off the queue |
+| Cart add / remove | 0.3 | No |
+
+**Rows are marked processed, never deleted.** `diner_taste_edges` holds a
+collapsed sum, and a sum cannot be un-summed: deleting the log would make the
+extractor un-rerunnable and the collaborative phase unbootstrappable. Retention
+is bounded at 24 months, and `FORGET ME` hard-deletes immediately.
+
+Each row carries the **same envelope shape as `OutboxEvent.envelope()`**, pinned
+by a test, so promoting this log to a `nokvo.diner-signals` topic later is a
+publisher swap rather than a reshaping of stored rows.
+
+#### Why a table and not a second Event Hub
+
+The live `nokvo.orders` relay works. `OutboxEvent.partition_key` is hardcoded to
+`restaurant_id`, and the advisory lock casts that key to int4 — a wa_id would
+overflow it. A diner-partitioned topic means surgery on a working ordering path
+for no benefit this feature needs.
+
+### Reads: the model phrases, the database decides
+
+`ReplyComposer._facts()` gains a `DINER PROFILE` block. The shortlist is
+computed deterministically from `menu_item_taste_edges` — **the model never
+picks the dishes**, the same division [§24](#24-the-bot-actually-speaks-now-2026-08-18)
+already enforces for prices and totals.
+
+Scoring is read-time (`weight × 0.5^(age_days/90)`), so there is no batch job and
+no stored score that goes stale. Surfaced only above 0.35 with two pieces of
+evidence — one inferred mention is not a preference, given the 19% run-to-run
+label flip measured in [§20](#20-intent-router-v5--the-taxonomy-was-never-explained-to-the-model-2026-08-17).
+A **stated** preference counts from one; "I'm vegetarian" is not an inference.
+
+### The fallback is structural, not conditional
+
+`render_profile()` returns `""` when there is no diner, no consent, or nothing
+above threshold, and `_facts()` appends nothing. `test_the_facts_block_is_byte_identical_without_a_profile`
+asserts **byte equality** with the feature off — not similarity. A prompt that
+is 99% the same is still a changed prompt.
+
+Cart mutation never reads the graph at all. The one added cost on the reply path
+is two indexed queries, only for non-mutating intents, behind a 300 ms timeout
+that returns `""` on expiry.
+
+### Consent flow on WhatsApp
+
+Asked **after a first completed order**, never on first contact — asking a
+stranger for a data permission before they have received anything converts badly
+and clutters the one greeting that has to work.
+
+```
+[Yes, remember]  →  taste_sharing_consent_at + consent_version
+[No thanks]      →  taste_sharing_declined_at, never asked again
+FORGET ME        →  hard-delete every edge AND the signal log
+```
+
+`declined_at` is a distinct column rather than the absence of `consent_at`,
+because "asked and said no" must be distinguishable from "never asked". The
+button handler **fails closed**: if the write does not land, the agent says
+nothing rather than confirming a permission that was not stored.
+
+### Three defects found while building this
+
+- **`\w` strips Indic combining marks.** `[^\w\s-]` matches Devanagari and
+  Telugu *letters* but not their vowel marks, so "पनीर" was mangled before
+  lookup and the alias silently half-worked. Caught by the import-time assert in
+  `vocabulary.py`, in the style of `taxonomy.py`'s completeness check.
+- **`CartOperation.add` is `"CART_ADD"`, and `CartRemove` carries
+  `cart_item_id`.** The first signal-enqueue compared against `"add"` and read
+  `menu_item_id` off the command — which would have labelled every mutation a
+  removal and lost every remove's dish entirely. The id now comes from
+  `outcome.resolution`, which is the layer that actually knows.
+- **`autoflush=False` hides pending inserts.** `record()` looked up an existing
+  edge with a SELECT that could not see its own uncommitted insert, so an order
+  expressing one concept twice — which every order does, since dishes share
+  concepts — violated the unique constraint and rolled back the transaction.
+
+### Verified
+
+- **562 offline tests** (was 459) + **7 Postgres-only tests** that check what
+  SQLite cannot: the columns really are `vector(1536)`, both HNSW indexes exist
+  with cosine ops, the pending-signal index is really partial, and a
+  cross-restaurant profile transfers through real SQL.
+- `tests/taste/test_no_cross_tenant_leak.py` — the load-bearing one. A profile
+  built entirely at A renders at B with no A identifier: name, slug, dish names,
+  order codes, amounts, dates.
+- **Paneer at A → Malai Kofta at B, with no shared dish name.** This is the
+  proof the concept layer is doing something a lookup table could not.
+- `app/core/db.VectorColumn` makes the taste tables SQLite-compatible so the
+  leak test runs on every commit, not only where Postgres is available.
+- Migration applied to `nokvo-dine-pg-test`; 111 nodes, 44 concept edges, and
+  141 menu edges across restaurant 1's 13 dishes.
+
+### ⚠️ Blockers before the read path is enabled
+
+- **The privacy policy the App Review submission points at must describe
+  cross-business preference sharing.** This is not a formality: App Review has
+  been pending since 2026-08-16, and this changes what the app does with message
+  data. `taste_graph_enabled` stays `False` until it is updated.
+- **Not verified over live WhatsApp yet** — the consent prompt, the two buttons
+  and `FORGET ME` are covered by tests but have not run against a real handset.
+- **The cross-restaurant half is untestable over WhatsApp** with one mapped
+  `phone_number_id`. It is covered by `tests/taste/test_postgres_graph.py`
+  against the live database instead.
+- **The 213-case cart benchmark has not been re-run.** The cart path never reads
+  the graph, so it must not move — worth measuring rather than arguing.
+
+### Not built, deliberately
+
+- **Similar-diner traversal** ("people who like X also like Y"). Most of that
+  hop is a *vector* operation, not a graph one: with a diner taste embedding in
+  the space pgvector already serves, finding similar diners is one ANN lookup
+  and two joins. A graph engine earns its place at path-based reasoning with
+  depth and explainability, not at raw similarity. Deferred with a measurable
+  trigger — ≥50k diners across ≥2 restaurants, median ≥5 retained signals, and
+  **collaborative filtering beating the content-based recommender on held-out
+  orders**. If it does not, a graph database buys nothing.
+- Two invariants that must hold before any collaborative output reaches a diner,
+  written down now because they get bolted on late and wrong: hard constraints
+  filter after scoring, and a minimum neighbourhood size (k ≥ 20) so a
+  recommendation is never a readable channel into one stranger's order history.
+- Phase 2 also raises a **second** consent question — "use my behaviour to shape
+  other people's recommendations" is not the permission `CONSENT_VERSION` 1
+  describes.
