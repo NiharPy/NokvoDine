@@ -587,6 +587,13 @@ Still open:
 | 2026-08-18 | `preference_signals` is an **append-only log**, not a queue — edges hold a collapsed sum, and a sum cannot be un-summed. A table rather than a second Event Hub, to avoid surgery on the live ordering relay. |
 | 2026-08-18 | Allergens may only **suppress** candidates, never support a claim. Model-inferred allergens are refused outright. |
 | 2026-08-18 | Similar-diner recommendation deferred with a measurable trigger, not an indefinite "later" — CF must beat the content-based recommender on held-out orders before a graph engine is worth it. |
+| 2026-08-18 | Order lifecycle gains `preparing` and `out_for_delivery`. Forward skips allowed, backwards forbidden; `_ALLOWED` derived from `LIFECYCLE` so it cannot drift. |
+| 2026-08-18 | **Two distinct cancellation rights**: the system permits `new`+`preparing` (a restaurant may cancel what it cannot cook), a diner only `new`. |
+| 2026-08-18 | Console status changes route through `OrderService.set_status()`. Assigning `order.status` directly skipped every transition check and emitted no event at all. |
+| 2026-08-18 | The composer answers questions; it never paraphrases a decision. Gated on `outcome.message is None`. |
+| 2026-08-19 | **`order_modification` refuses at every status** — cancel-and-replace destroys a real order first, and a diner who goes quiet mid-flow ends up with neither. |
+| 2026-08-19 | Reconcile **Rule E**: `order_modification` → cart update when the dish is in the cart and a quantity is stated. Cart membership is the whole discriminator. |
+| 2026-08-19 | Secrets live in gitignored `backend/.env`, **every value single-quoted** — unquoted values are truncated at the first `;` when sourced. |
 
 ---
 
@@ -2208,7 +2215,31 @@ because "asked and said no" must be distinguishable from "never asked". The
 button handler **fails closed**: if the write does not land, the agent says
 nothing rather than confirming a permission that was not stored.
 
-### Three defects found while building this
+### Two defects the live run found that 562 offline tests did not
+
+Recorded because the lesson is about the tests, not the bugs.
+
+**Signals were never committed.** `_enqueue_taste_signals` called `db.add()`,
+but `get_session` does not commit on exit and the cart pipeline commits
+internally — so the pending row was discarded when the request ended.
+`verify_whatsapp.py` reported **10/10 with zero signals in the database**. Order
+signals were unaffected because theirs rides inside `place_order`'s own
+transaction, which is exactly why the gap was invisible.
+
+The offline suite missed it because every test committed on the production
+code's behalf. `test_the_signal_is_committed_not_left_pending` now commits
+nothing and fails if the code does not.
+
+**The button path fed nothing.** `/cart/items` had no enqueue at all. On the real
+WhatsApp flow most adds arrive through the spice picker and the category list
+rather than as free text, so `/message` alone sees a minority of them — the graph
+would have been nearly empty in production. The evidence was in the run itself:
+three adds, two signals. A tapped button is in fact the *cleanest* signal there
+is, with no classifier or resolver in between.
+
+Both fixed and re-verified: 3/3 adds now signal, 25 edges projected.
+
+### Three defects found while writing it
 
 - **`\w` strips Indic combining marks.** `[^\w\s-]` matches Devanagari and
   Telugu *letters* but not their vowel marks, so "पनीर" was mangled before
@@ -2239,6 +2270,17 @@ nothing rather than confirming a permission that was not stored.
   leak test runs on every commit, not only where Postgres is available.
 - Migration applied to `nokvo-dine-pg-test`; 111 nodes, 44 concept edges, and
   141 menu edges across restaurant 1's 13 dishes.
+- **`verify_whatsapp.py` 10/10 on the real signed webhook path**, twice — see the
+  defects above for why the first pass does not count. Three adds produced three
+  committed signals and 25 projected edges.
+- **The thresholds held on real data, unprompted.** Those three adds were
+  Chicken Biryani (non-veg) plus Garlic Naan and Gulab Jamun (veg), which is a
+  genuine dietary contradiction. `profile_for` returned `diet=None`,
+  `suppressed_conflicts=('non-veg','veg')`, and an **empty** block — nothing
+  else cleared `MIN_EVIDENCE=2`. Three casual cart adds are not a taste profile,
+  and the scoring said so without any synthetic setup.
+- Erasure ran clean against live Postgres via `POST /api/diner/consent`
+  (`decision: "forget"`), twice.
 
 ### ⚠️ Blockers before the read path is enabled
 
@@ -2246,13 +2288,15 @@ nothing rather than confirming a permission that was not stored.
   cross-business preference sharing.** This is not a formality: App Review has
   been pending since 2026-08-16, and this changes what the app does with message
   data. `taste_graph_enabled` stays `False` until it is updated.
-- **Not verified over live WhatsApp yet** — the consent prompt, the two buttons
-  and `FORGET ME` are covered by tests but have not run against a real handset.
+- **The consent prompt, its two buttons and `FORGET ME` have not run against a
+  real handset.** They are covered by tests, and the erasure endpoint is verified
+  against live Postgres, but the WhatsApp leg needs a non-expired token.
 - **The cross-restaurant half is untestable over WhatsApp** with one mapped
   `phone_number_id`. It is covered by `tests/taste/test_postgres_graph.py`
   against the live database instead.
 - **The 213-case cart benchmark has not been re-run.** The cart path never reads
   the graph, so it must not move — worth measuring rather than arguing.
+- **562 → 564 offline tests** after the two live findings above.
 
 ### Not built, deliberately
 
@@ -2271,3 +2315,196 @@ nothing rather than confirming a permission that was not stored.
 - Phase 2 also raises a **second** consent question — "use my behaviour to shape
   other people's recommendations" is not the permission `CONSENT_VERSION` 1
   describes.
+
+---
+
+## 27. Order lifecycle: status, cancellation, reorder (2026-08-18/19)
+
+[§22](#22-orderservice--azure-event-hubs-over-kafka-2026-08-18) made an order
+durable. This makes it *operable*: everything a diner asks about an order after
+placing it. Four intents the router classified correctly and the system then
+dropped on the floor.
+
+| Intent | Before | Now |
+|---|---|---|
+| `order_status` | "I'll check" | answered from Postgres, with the real code and prep estimate |
+| `simple_cancellation_request` | `NOT_SUPPORTED` | confirmed, then cancelled — or refused with a reason |
+| `reorder_request` | `NOT_SUPPORTED` | rebuilds the cart from the last order, straight to checkout |
+| `order_modification` | `NOT_SUPPORTED` | cart edit when it is one; otherwise refused |
+
+`OrderService.set_status()` and `.cancel()` already existed and were tested. Most
+of this was wiring, one migration, and three business rules.
+
+### Kitchen states — migration `d5b83f1c9a47`
+
+`new / completed / cancelled` made the only honest answer to "where's my order"
+*"it has been received"*, right up until it was marked done. Added `preparing`
+and `out_for_delivery`.
+
+```
+new ──→ preparing ──→ out_for_delivery ──→ completed
+ │           │
+ └──── cancelled ─────┘
+```
+
+**Forward skips are allowed; backwards is not.** Any *later* state is reachable,
+not just the next one — a small kitchen that never touches `preparing` must
+still close an order in one tap, and `new → completed` was legal before these
+states existed. `_ALLOWED` is derived from `LIFECYCLE` rather than written out,
+so adding a state cannot leave the table half-updated.
+
+Schema-wise this was only a column widening (`VARCHAR(9)` → `VARCHAR(16)`).
+`Enum(native_enum=False)` creates **no CHECK constraint** — verified against the
+live database, not assumed — so there was nothing to drop and recreate and no
+Postgres enum type to alter.
+
+### Two different cancellation rights
+
+Deliberately two constants, not one:
+
+- `OrderService._CANCELLABLE_FROM` = `{new, preparing}` — what the **system**
+  permits, because a restaurant must be able to cancel an order it cannot fulfil
+  even after starting it.
+- `OrderLifecycle.DINER_CANCELLABLE_FROM` = `{new}` — what a **diner** may do.
+  Once the kitchen has committed food, the restaurant bears that cost and gets
+  to make the call.
+
+A test asserts the subset relation, so the two cannot drift into agreement by
+accident.
+
+### `app/orders/lifecycle.py` — deciding, separately from executing
+
+`OrderService` owns the writes. This owns the question that comes first: which
+order does "my order" mean, may this diner cancel it, what would "the usual"
+contain. Same split as `CartPipeline` / `CartService` — mixing them puts "did
+they mean it?" inside the code that performs the change.
+
+**The rule that matters most: a cancellation request never touches the cart.**
+[§21](#21-the-execution-layer-persistent-cart-resolver-idempotency-2026-08-18)'s
+`intents.py` has always refused to map `simple_cancellation_request` to a cart
+operation; this is the layer that keeps the promise. A diner with no order who
+says "cancel my order" and loses their cart has been failed twice.
+
+Confirmation is required, for the same reason `CART_CLEAR` requires it and more
+so: a wrong cart is noticed and fixed, a wrongly cancelled order is someone's
+dinner.
+
+### `order_modification` refuses, and that is the design
+
+Cancel-and-replace was considered and rejected. It destroys a real order *first*,
+and a diner who stops replying halfway — closes WhatsApp, loses signal — is left
+with no order and a cart. Worse than a phone call. The restaurant can already
+cancel from the console if they agree.
+
+The far commoner case never reaches the order layer at all. **Reconcile Rule E**
+corrects it from cart state: `order_modification` → `update` when the dish named
+is in the cart and a quantity is stated. Cart membership is the whole
+discriminator and it is enough — if the dish is in the cart, that is what they
+mean. No order lookup, so `reconcile.py` stays what it is: cart-only, no model,
+no taxonomy of its own.
+
+Like Rule B, Rule E can create a mutation where the router produced none, so it
+carries the same guards. "Change my order", naming no dish and no number, still
+falls through to a refusal.
+
+### Four defects, all found live, none by 595 offline tests
+
+**The console bypassed `OrderService` entirely.** `PATCH /api/orders/{id}`
+assigned `order.status` directly. Two consequences: no transition was validated
+— which is why the old "Reopen" button appeared to work against a table that has
+always refused `completed → new` — and **no `order.status_changed` event was ever
+emitted**. The console is the only place status changes happen, so the whole
+Event Hubs path existed while nothing travelled it. Found by reading, because
+nothing asserted otherwise.
+
+**Cancellation cancelled the wrong order.** The diner's newest order was
+`preparing` and an older one was still `new`. Asked to "cancel my order", the
+first version scanned for anything cancellable, found the old one, and cancelled
+it — refusing nothing, reporting success, for an order the diner was not
+thinking about. Nobody means "the oldest thing you still have open." Now the most
+recent *live* order decides: if it cannot be cancelled, that is the answer, not a
+search for one that can.
+
+**`.env` values were truncated at the first semicolon.** An unquoted `KEY=a;b` is
+cut at the `;` when the shell sources it — the rest is read as a separate
+command. That reduced the Event Hubs connection string from 151 characters to 55,
+dropping `SharedAccessKey`, and silently did the same to
+`AZURE_STORAGE_CONNECTION_STRING` (434 chars), so image uploads were broken too.
+The relay's `SaslAuthenticationFailed: Value cannot be null` reads as an Azure
+outage rather than a mangled secret. **Every value in `backend/.env` is now
+single-quoted.**
+
+**`. .env` fails silently in zsh** without the `./`, and the backend still
+*starts* — `Settings` reads the file regardless — with a router that cannot reach
+a model, because `AZURE_AI_*` are read from `os.environ` directly. The exact
+invocation is in the file's header comment.
+
+Two smaller ones, both about wording reaching a diner:
+
+- **The composer was paraphrasing decisions.** A diner with no order was told
+  *"I can't cancel your order, contact the restaurant directly"* — the model,
+  knowing nothing about the outcome, inventing a plausible refusal. Composition
+  is now gated on `outcome.message is None`. Every `no_mutation` path in
+  `CartPipeline` leaves it unset, so questions are unaffected. Answers are worth
+  generating; decisions are not.
+- **The agent dropped those decisions on the floor.** With `composed_by` now
+  None, a NO_MUTATION outcome carrying its own wording fell through to the
+  recommendation carousel: asking to cancel a non-existent order returned
+  "Here's what people order most".
+
+### Configuration is now recoverable
+
+`backend/.env` (gitignored) holds all seven secrets plus a durable `SECRET_KEY`,
+so a restart no longer logs every console user out. Before this they existed only
+in the running uvicorn process's environment, and two of them (`AZURE_AI_*`) are
+not in Key Vault at all — a restart meant reconstructing them by hand.
+
+### Verified
+
+- **619 offline tests** (was 595) + `verify_whatsapp.py` 10/10.
+- **213-case cart benchmark: 211/213 = 99.1%**, from 98.1% before this phase.
+
+  | | before | after taste graph | after Rule E |
+  |---|---|---|---|
+  | overall | 98.1% | 98.6% | **99.1%** |
+  | `update` group | 95.5% | 95.5% | **100%** (22/22) |
+  | intent accuracy | — | 89.3% | 90.4% |
+  | missed mutation | — | 2.8% | 1.9% |
+  | **spurious mutation** | 0.0% | 0.0% | **0.0%** |
+  | **ambiguous-op safety** | 100% | 100% | **100%** |
+  | executor correctness | 100% | 100% | **100%** |
+
+  The taste graph moved nothing outside the ±1.9pp noise floor, which is what
+  "the cart path never reads the graph" had to mean in practice. Rule E then
+  took the `update` group to 100% by recovering `update-multi-3` — the case it
+  was written for — with every safety invariant unchanged.
+
+  **The two remaining failures are both Indic-script dish names**: `रेंडु गुलाब
+  जामुन` and `ఒక గులాబ్ జామున్` resolve NOT_FOUND, because `ReferentResolver`
+  matches Devanagari and Telugu against Latin menu names. A real gap, distinct
+  from anything in this phase, and the honest next target for the resolver.
+- **Live, end to end**: place → ask status → cancel unconfirmed (asks) → confirm
+  (cancels) → Postgres `cancelled`, events `order.placed` then `order.cancelled`.
+- **Live, the full loop**: console advances `new → preparing` →
+  `order.status_changed` emitted with `previous=new` → relay publishes → the
+  diner asking "is my food ready yet?" is told *"being cooked now"*. Restaurant
+  action to diner answer, through a pipeline that had never carried a status
+  change before.
+- **Reorder**: "give me the usual" rebuilds the cart from the last order,
+  itemised with totals and a Place order button.
+
+### Left to do
+
+- **Handset testing** — the cancel and reorder buttons, plus the taste consent
+  prompt, `taste:yes` and `FORGET ME` from [§26](#26-cross-restaurant-taste-knowledge-graph-2026-08-18).
+  Blocked on a **System User token**: user tokens last ~2h and have cut short
+  every live test, and the failure is asymmetric — inbound keeps processing while
+  replies stop, which reads as a hang.
+- **Rotate the App Secret.** `bfd281a79312cd9df0eabb4c3c56cc92` was pasted into a
+  transcript. Signature verification fails closed, so rotation breaks inbound
+  until the new value is deployed: reset it, put it in `.env` quoted, restart
+  `webhook.py`, and confirm with `verify_whatsapp.py` — which signs its own
+  payloads — before any handset traffic.
+- **Conversation memory** remains the largest quality ceiling. Every message is
+  still classified in isolation; `DinerSession` holds `last_added` /
+  `last_referenced` / `last_shown`, not a transcript.

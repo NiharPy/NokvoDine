@@ -46,9 +46,8 @@ async def test_an_add_enqueues_a_positive_signal(db, restaurant_a):
         command=CartAdd(menu_item_id=7, quantity=1),
         resolution=Resolution(outcome=Outcome.resolved, menu_item_id=7),
     )
-    _enqueue_taste_signals(db, _Decision(Intent.simple_cart_add), _Body(),
+    await _enqueue_taste_signals(db, _Decision(Intent.simple_cart_add), _Body(),
                            restaurant_a.id, outcome)
-    await db.commit()
 
     rows = await _signals(db)
     assert len(rows) == 1
@@ -67,9 +66,8 @@ async def test_a_remove_enqueues_a_negative_signal(db, restaurant_a):
         command=CartRemove(cart_item_id=3),
         resolution=Resolution(outcome=Outcome.resolved, menu_item_id=7),
     )
-    _enqueue_taste_signals(db, _Decision(Intent.simple_cart_remove), _Body(),
+    await _enqueue_taste_signals(db, _Decision(Intent.simple_cart_remove), _Body(),
                            restaurant_a.id, outcome)
-    await db.commit()
 
     rows = await _signals(db)
     assert len(rows) == 1
@@ -88,9 +86,8 @@ async def test_an_update_enqueues_nothing(db, restaurant_a):
         command=CartUpdate(cart_item_id=3, quantity=3),
         resolution=Resolution(outcome=Outcome.resolved, menu_item_id=7),
     )
-    _enqueue_taste_signals(db, _Decision(Intent.simple_cart_update), _Body(),
+    await _enqueue_taste_signals(db, _Decision(Intent.simple_cart_update), _Body(),
                            restaurant_a.id, outcome)
-    await db.commit()
     assert await _signals(db) == []
 
 
@@ -104,9 +101,8 @@ async def test_an_ordinary_question_enqueues_nothing(db, restaurant_a, intent):
     from app.api.diner import _enqueue_taste_signals
 
     outcome = CartOutcome(effect=Effect.no_mutation, intent=intent)
-    _enqueue_taste_signals(db, _Decision(intent), _Body("how much is the naan"),
+    await _enqueue_taste_signals(db, _Decision(intent), _Body("how much is the naan"),
                            restaurant_a.id, outcome)
-    await db.commit()
     assert await _signals(db) == []
 
 
@@ -118,14 +114,13 @@ async def test_a_preference_statement_enqueues_the_raw_message(db, restaurant_a)
     outcome = CartOutcome(
         effect=Effect.no_mutation, intent=Intent.customer_preference_based_request
     )
-    _enqueue_taste_signals(
+    await _enqueue_taste_signals(
         db,
         _Decision(Intent.customer_preference_based_request, language="hi-en"),
         _Body("main vegetarian hoon, spicy mat banana"),
         restaurant_a.id,
         outcome,
     )
-    await db.commit()
 
     rows = await _signals(db)
     assert len(rows) == 1
@@ -144,9 +139,8 @@ async def test_a_broken_signal_path_never_breaks_the_reply(db, restaurant_a):
         intent=Intent.simple_cart_remove,
         command=CartClear(),
     )
-    _enqueue_taste_signals(db, _Decision(Intent.simple_cart_remove), _Body(),
+    await _enqueue_taste_signals(db, _Decision(Intent.simple_cart_remove), _Body(),
                            restaurant_a.id, outcome)
-    await db.commit()
     assert await _signals(db) == []
 
 
@@ -176,3 +170,72 @@ async def test_placing_an_order_enqueues_a_signal_in_the_same_transaction(
     assert rows[0].event_type == "signal.order_placed"
     assert rows[0].payload["menu_item_ids"] == [item.id]
     assert rows[0].restaurant_id == restaurant_a.id
+
+
+async def test_the_signal_is_committed_not_left_pending(db, restaurant_a):
+    """Regression. `get_session` does not commit on exit and the cart pipeline
+    commits internally, so a row merely `add`ed here is discarded when the
+    request ends.
+
+    This shipped once. `verify_whatsapp.py` reported 10/10 while the graph
+    received nothing, and the earlier version of this suite missed it because
+    every test committed on the production code's behalf. Nothing here commits.
+    """
+    from app.api.diner import _enqueue_taste_signals
+
+    outcome = CartOutcome(
+        effect=Effect.mutated,
+        intent=Intent.simple_cart_add,
+        command=CartAdd(menu_item_id=11, quantity=1),
+        resolution=Resolution(outcome=Outcome.resolved, menu_item_id=11),
+    )
+    await _enqueue_taste_signals(
+        db, _Decision(Intent.simple_cart_add), _Body(), restaurant_a.id, outcome
+    )
+
+    # A brand-new session, so only committed rows are visible.
+    db.expire_all()
+    rows = (await db.execute(select(PreferenceSignal))).scalars().all()
+    assert len(rows) == 1, "the signal was never committed"
+    assert rows[0].payload["menu_item_ids"] == [11]
+
+
+async def test_a_button_add_also_enqueues_a_signal(db, restaurant_a):
+    """`/cart/items` is the button path, and it is the cleanest signal there is:
+    the diner picked this dish from a list, with no classifier or resolver in
+    between.
+
+    It was missed at first. On the real WhatsApp flow most adds arrive through
+    the spice picker and the category list rather than as free text, so
+    `/message` alone sees a minority of them — the live webhook run produced two
+    signals for three adds, which is what surfaced it.
+    """
+    from sqlalchemy import select
+
+    from app.api.diner import AddItemIn, add_item
+    from app.models.menu import MenuItem
+
+    item = (
+        await db.execute(select(MenuItem).where(MenuItem.slug == "pbm"))
+    ).scalar_one()
+    # Read the ids BEFORE expiring. `expire_all()` below makes any later
+    # attribute access lazy IO, which outside a greenlet surfaces as
+    # MissingGreenlet rather than as the assertion you cared about — the same
+    # trap `OrderService.place_order` documents for its rollback path.
+    item_id, item_slug = item.id, item.slug
+
+    await add_item(
+        AddItemIn(
+            restaurant_slug=restaurant_a.slug,
+            diner_wa_id=DINER,
+            item_slug=item_slug,
+            quantity=1,
+        ),
+        db,
+    )
+
+    db.expire_all()
+    rows = (await db.execute(select(PreferenceSignal))).scalars().all()
+    assert len(rows) == 1, "a button add produced no signal"
+    assert rows[0].event_type == "signal.cart_added"
+    assert rows[0].payload["menu_item_ids"] == [item_id]

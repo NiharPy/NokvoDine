@@ -52,7 +52,62 @@ export type MenuCategory = {
   items: MenuItem[];
 };
 
-export type OrderStatus = "new" | "completed" | "cancelled";
+export type OrderStatus =
+  | "new"
+  | "preparing"
+  | "out_for_delivery"
+  | "completed"
+  | "cancelled";
+
+/**
+ * The forward path an order walks, mirroring `LIFECYCLE` in
+ * `backend/app/models/order.py`. `cancelled` is deliberately absent: it is an
+ * exit, not a stage, so "advance this order" can never suggest cancelling it.
+ *
+ * The board drives its single advance button from `nextStatus` below, which is
+ * why the UI can no longer offer a transition the service refuses. The old
+ * two-state toggle had a "Reopen" button sending `completed -> new`, and
+ * `OrderService._ALLOWED` has always rejected that — the button could only ever
+ * have failed.
+ */
+export const ORDER_LIFECYCLE: readonly OrderStatus[] = [
+  "new",
+  "preparing",
+  "out_for_delivery",
+  "completed",
+] as const;
+
+/** What the restaurant reads on the board. */
+export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
+  new: "New",
+  preparing: "In the kitchen",
+  out_for_delivery: "Out for delivery",
+  completed: "Delivered",
+  cancelled: "Cancelled",
+};
+
+/** The wording on the button that moves an order one step forward. */
+export const ORDER_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
+  new: "Start cooking",
+  preparing: "Send out",
+  out_for_delivery: "Mark delivered",
+};
+
+/** One step forward, or null at the end of the line or off it. */
+export function nextStatus(current: OrderStatus): OrderStatus | null {
+  const index = ORDER_LIFECYCLE.indexOf(current);
+  if (index === -1 || index + 1 >= ORDER_LIFECYCLE.length) return null;
+  return ORDER_LIFECYCLE[index + 1];
+}
+
+/**
+ * A restaurant may cancel an order it cannot fulfil, but only before it has
+ * left the shop. Stricter still on the diner's side — see
+ * `DINER_CANCELLABLE_FROM` in `backend/app/orders/lifecycle.py`.
+ */
+export function isCancellable(current: OrderStatus): boolean {
+  return current === "new" || current === "preparing";
+}
 
 export type OrderItem = {
   id: number;

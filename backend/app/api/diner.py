@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cart.errors import CartError
 from app.cart.idempotency import IdempotencyGuard
+from app.cart.intents import ORDER_LEVEL
 from app.cart.pipeline import CartOutcome, CartPipeline, Effect
 from app.cart.service import CartService
 from app.chat.composer import ReplyComposer
@@ -39,6 +40,7 @@ from app.core.db import get_session
 from app.models.menu import MenuCategory, MenuItem
 from app.models.messaging import MessageStatus
 from app.models.restaurant import Restaurant
+from app.orders.lifecycle import CancelDecision, OrderLifecycle
 from app.orders.service import (
     BelowMinimum,
     EmptyCart,
@@ -46,6 +48,7 @@ from app.orders.service import (
     OrderService,
 )
 from app.router.service import IntentRouter, get_router
+from app.router.taxonomy import Intent
 from app.taste import consent, signals
 
 log = logging.getLogger("nokvo.api.diner")
@@ -87,6 +90,10 @@ class MessageIn(BaseModel):
     # possible and the caller is trusted not to retry.
     provider_message_id: str | None = Field(default=None, max_length=200)
     confirmed: bool = False
+    # Which order the diner picked, when they were shown several and tapped one.
+    # Narrows the candidates; it does not bypass any check — a tapped code still
+    # has to be this diner's, at this restaurant, and still cancellable.
+    order_code: str | None = Field(default=None, max_length=16)
 
 
 class LineOut(BaseModel):
@@ -203,13 +210,24 @@ async def handle_message(
 
     outcome: CartOutcome
     try:
-        outcome = await CartPipeline(db).handle(
-            decision,
-            body.message,
-            restaurant.id,
-            body.diner_wa_id,
-            confirmed=body.confirmed,
-        )
+        # Order-level intents are dispatched BEFORE the cart pipeline, not
+        # through it. "Cancel my order" and "the usual" are operations on an
+        # order, and `app/cart/intents.py` has always refused to map them to a
+        # cart operation — routing them through a layer whose entire job is cart
+        # arithmetic is exactly the conflation that docstring warns about.
+        if decision.intent in ORDER_LEVEL:
+            outcome = await _handle_order_intent(
+                db, decision.intent, restaurant.id, body.diner_wa_id,
+                confirmed=body.confirmed, order_code=body.order_code,
+            )
+        else:
+            outcome = await CartPipeline(db).handle(
+                decision,
+                body.message,
+                restaurant.id,
+                body.diner_wa_id,
+                confirmed=body.confirmed,
+            )
     except Exception as exc:  # noqa: BLE001
         if body.provider_message_id:
             await IdempotencyGuard(db).fail(body.provider_message_id, str(exc))
@@ -230,7 +248,7 @@ async def handle_message(
     # able to influence what happens to a cart, and it must not be able to
     # break a reply. `safe_enqueue` adds a row and returns — the extraction
     # happens later, in `PreferenceProjector`, off this request entirely.
-    _enqueue_taste_signals(db, decision, body, restaurant.id, outcome)
+    await _enqueue_taste_signals(db, decision, body, restaurant.id, outcome)
 
     # The router chose a model. Until now nothing called it: every diner-facing
     # sentence was a template, and the capability ladder was decorative on the
@@ -243,7 +261,20 @@ async def handle_message(
     # candidates the resolver found.
     reply = outcome.message
     composed_by: str | None = None
-    if outcome.effect is Effect.no_mutation:
+    # ...and ONLY when the outcome has no wording of its own.
+    #
+    # Every NO_MUTATION path in `CartPipeline` leaves `message` unset, so a
+    # question still reaches the model exactly as before. What this protects is
+    # an outcome that has already been worded deterministically — a cancellation
+    # that found nothing to cancel, or one refused because the kitchen has
+    # started. Those were being composed over, and the model, knowing nothing
+    # about the decision, invented a plausible refusal instead: a diner with no
+    # order was told "I can't cancel your order, contact the restaurant", which
+    # is both wrong and alarming.
+    #
+    # Same rule the cart layer already follows for confirmations: answers are
+    # worth generating, decisions are not.
+    if outcome.effect is Effect.no_mutation and outcome.message is None:
         answer = await ReplyComposer(db).compose(
             decision, body.message, restaurant.id, body.diner_wa_id
         )
@@ -262,6 +293,112 @@ async def handle_message(
     )
 
 
+# Maps a `CancelDecision` onto the `Effect` vocabulary the agent and the
+# benchmark already speak, so adding order operations does not add a second
+# response contract for the agent to learn.
+_CANCEL_EFFECTS = {
+    CancelDecision.cancelled: Effect.mutated,
+    CancelDecision.needs_confirmation: Effect.needs_confirmation,
+    CancelDecision.ambiguous: Effect.needs_clarification,
+    # Both of these are "understood, and correctly did nothing". Reporting them
+    # as rejections would make the benchmark's failure rate include the two
+    # cases where refusing IS the right behaviour.
+    CancelDecision.too_late: Effect.no_mutation,
+    CancelDecision.nothing_to_cancel: Effect.no_mutation,
+}
+
+
+async def _handle_order_intent(
+    db: AsyncSession,
+    intent: Intent,
+    restaurant_id: int,
+    diner_wa_id: str,
+    *,
+    confirmed: bool,
+    order_code: str | None = None,
+) -> CartOutcome:
+    """Cancellation and reorder, returned in the cart layer's outcome shape.
+
+    Reusing `CartOutcome` rather than inventing a parallel type is deliberate:
+    the agent already knows how to render every `Effect`, and the whole point of
+    this dispatch is that an order operation reaches the diner through the same
+    machinery as a cart one.
+    """
+    lifecycle = OrderLifecycle(db)
+
+    if intent is Intent.simple_cancellation_request:
+        result = await lifecycle.plan_cancellation(
+            restaurant_id, diner_wa_id, confirmed=confirmed, code=order_code
+        )
+        return CartOutcome(
+            effect=_CANCEL_EFFECTS[result.decision],
+            intent=intent,
+            message=result.message,
+            candidates=result.candidates,
+        )
+
+    if intent is Intent.order_modification:
+        # Always a refusal or "you have no order". Never an edit — see
+        # `plan_modification` for why cancel-and-replace was rejected.
+        result = await lifecycle.plan_modification(restaurant_id, diner_wa_id)
+        return CartOutcome(
+            effect=_CANCEL_EFFECTS[result.decision],
+            intent=intent,
+            message=result.message,
+        )
+
+    # reorder_request. Resolves to cart ADDS, never to a placed order — the
+    # diner confirms a cart, and placement stays the single path through
+    # `OrderService.place_order()`.
+    plan = await lifecycle.plan_reorder(restaurant_id, diner_wa_id)
+    if plan.is_empty and not plan.unavailable:
+        return CartOutcome(
+            effect=Effect.no_mutation,
+            intent=intent,
+            message=(
+                "I don't have a previous order for you here yet. Tell me what "
+                "you'd like and I'll put it together."
+            ),
+        )
+
+    carts = CartService(db)
+    added: list[str] = []
+    for line in plan.lines:
+        try:
+            await carts.add_item(
+                restaurant_id,
+                diner_wa_id,
+                line.menu_item_id,
+                line.quantity,
+                {"spice": line.spice} if line.spice else {},
+            )
+            added.append(f"{line.quantity} × {line.name}")
+        except CartError as exc:
+            # One unaddable line must not lose the rest of the order.
+            log.warning("reorder could not add %s: %s", line.name, exc)
+            plan.unavailable.append(line.name)
+
+    if not added:
+        return CartOutcome(
+            effect=Effect.no_mutation,
+            intent=intent,
+            message=(
+                "Your usual isn't available right now — "
+                + ", ".join(plan.unavailable)
+                + " can't be ordered today. Shall I suggest something else?"
+            ),
+        )
+
+    message = "Added your usual: " + ", ".join(added) + "."
+    if plan.unavailable:
+        # Named, never silently omitted. Quietly shipping a smaller order than
+        # the diner asked for is the failure mode this guards against.
+        message += (
+            " I left out " + ", ".join(plan.unavailable) + " — not available today."
+        )
+    return CartOutcome(effect=Effect.mutated, intent=intent, message=message)
+
+
 # Intents where the diner is describing their own tastes rather than ordering.
 # Deliberately narrow: a message has to be ABOUT a preference, not merely to
 # contain a dish name, or every order becomes a "statement" and the graph fills
@@ -277,7 +414,7 @@ _PREFERENCE_INTENTS = frozenset(
 )
 
 
-def _enqueue_taste_signals(
+async def _enqueue_taste_signals(
     db: AsyncSession,
     decision,  # noqa: ANN001 — RoutingDecision
     body: MessageIn,
@@ -291,9 +428,21 @@ def _enqueue_taste_signals(
     preference statement is free text and needs one, so it is queued with the
     raw message and extracted later.
 
+    IT HAS TO COMMIT ITSELF. `get_session` does not commit on exit, and the cart
+    pipeline commits internally — so a row merely `add`ed here is pending when
+    the request ends and is discarded with the session. That is not a
+    hypothetical: it shipped, and the live webhook run produced ten passing
+    checks and zero signals. `place_order` was unaffected because its signal
+    rides inside the order's own transaction.
+
+    A separate commit is right rather than unfortunate. The cart mutation has
+    already been durably committed by the time this runs, so this is genuinely a
+    second, later fact — and it must not be able to roll the first one back.
+
     Nothing here can raise. It sits between the cart pipeline and the reply, and
     a personalisation feature must never be the reason either of those fails.
     """
+    queued = False
     try:
         if outcome.effect is Effect.mutated and outcome.command is not None:
             kind = outcome.command.kind
@@ -316,7 +465,7 @@ def _enqueue_taste_signals(
                     else getattr(outcome.command, "menu_item_id", None)
                 )
                 if item_id:
-                    signals.safe_enqueue(
+                    queued = signals.safe_enqueue(
                         db,
                         signals.for_cart_change(
                             diner_wa_id=body.diner_wa_id,
@@ -326,7 +475,7 @@ def _enqueue_taste_signals(
                         ),
                     )
         elif decision.intent.value in _PREFERENCE_INTENTS:
-            signals.safe_enqueue(
+            queued = signals.safe_enqueue(
                 db,
                 signals.for_statement(
                     diner_wa_id=body.diner_wa_id,
@@ -335,8 +484,17 @@ def _enqueue_taste_signals(
                     language=decision.language,
                 ),
             )
+
+        if queued:
+            await db.commit()
     except Exception:  # noqa: BLE001
         log.exception("could not enqueue taste signals; continuing")
+        # Leave the session usable for `_cart_out` below, which still has to
+        # render a reply for a mutation that already succeeded.
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001
+            log.exception("could not roll back after a failed signal enqueue")
 
 
 class ConsentIn(BaseModel):
@@ -508,6 +666,30 @@ async def add_item(body: AddItemIn, db: SessionDep) -> CartOut:
         )
     except CartError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    # A tapped button is the CLEANEST taste signal there is — the diner picked
+    # this dish from a list on purpose, with no classifier or resolver in
+    # between. Missing it would have left the graph nearly empty in practice:
+    # on the real WhatsApp flow most adds arrive through the spice picker and
+    # the category list, not as free text, so `/message` alone sees a minority
+    # of them. The live webhook run is what surfaced this — it produced two
+    # signals for three adds.
+    if signals.safe_enqueue(
+        db,
+        signals.for_cart_change(
+            diner_wa_id=body.diner_wa_id,
+            restaurant_id=restaurant.id,
+            menu_item_ids=[item.id],
+            added=True,
+        ),
+    ):
+        try:
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            # The cart add is already committed and is what the diner is waiting
+            # on. Losing the signal is acceptable; failing the add is not.
+            log.exception("could not commit taste signal for a button add")
+            await db.rollback()
 
     return await _cart_out(db, restaurant.id, body.diner_wa_id)
 

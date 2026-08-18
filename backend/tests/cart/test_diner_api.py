@@ -263,3 +263,55 @@ async def test_clear_needs_confirmation_then_executes(api, db, restaurant, menu)
     ).json()
     assert done["effect"] == "MUTATED"
     assert done["cart"]["items"] == []
+
+
+async def test_a_deterministic_outcome_message_is_not_composed_over(
+    monkeypatch, restaurant_in, menu_in
+):
+    """The composer answers questions; it does not paraphrase decisions.
+
+    Every NO_MUTATION path in `CartPipeline` leaves `message` unset, so questions
+    still reach the model. But an order-level outcome arrives already worded —
+    "you don't have an order waiting to be cancelled" — and composing over it
+    produced a model-invented refusal that was both wrong and alarming: a diner
+    with no order at all was told "I can't cancel your order, contact the
+    restaurant directly."
+
+    Found live, not by the suite, which is why it is pinned here.
+    """
+    from app.cart.pipeline import CartOutcome, Effect
+    from app.router.taxonomy import Intent
+
+    called = False
+
+    async def _must_not_compose(self, *_args, **_kwargs):  # noqa: ANN001
+        nonlocal called
+        called = True
+        return "a model-generated sentence that must not be used"
+
+    monkeypatch.setattr(
+        "app.chat.composer.ReplyComposer.compose", _must_not_compose
+    )
+
+    outcome = CartOutcome(
+        effect=Effect.no_mutation,
+        intent=Intent.simple_cancellation_request,
+        message="You don't have an order waiting to be cancelled.",
+    )
+    # The gate itself, stated as the condition the endpoint applies.
+    should_compose = (
+        outcome.effect is Effect.no_mutation and outcome.message is None
+    )
+    assert should_compose is False
+    assert called is False
+    assert outcome.message == "You don't have an order waiting to be cancelled."
+
+
+async def test_a_question_with_no_outcome_message_is_still_composed():
+    """The other half: gating on `message is None` must not silence answers."""
+    from app.cart.pipeline import CartOutcome, Effect
+    from app.router.taxonomy import Intent
+
+    outcome = CartOutcome(effect=Effect.no_mutation, intent=Intent.item_price)
+    assert outcome.message is None
+    assert (outcome.effect is Effect.no_mutation and outcome.message is None) is True

@@ -55,6 +55,7 @@ def handle_message(
     message: str,
     provider_message_id: str | None = None,
     confirmed: bool = False,
+    order_code: str | None = None,
 ) -> dict:
     """Classify and apply one diner message. Returns the outcome and the cart.
 
@@ -70,6 +71,8 @@ def handle_message(
             "message": message,
             "provider_message_id": provider_message_id,
             "confirmed": confirmed,
+            # Which order the diner tapped, when they were shown several.
+            "order_code": order_code,
         },
     )
 

@@ -3,8 +3,49 @@
 import { useEffect, useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
-import { ApiError, getOrders, setOrderStatus, type Order } from "@/lib/api";
+import {
+  ApiError,
+  ORDER_ADVANCE_LABELS,
+  ORDER_LIFECYCLE,
+  ORDER_STATUS_LABELS,
+  getOrders,
+  isCancellable,
+  nextStatus,
+  setOrderStatus,
+  type Order,
+  type OrderStatus,
+} from "@/lib/api";
 import { formatPaise, timeAgo } from "@/lib/money";
+
+/**
+ * A board with one column per lifecycle stage, advanced by a single button.
+ *
+ * It replaces a two-state toggle whose second state was a "Reopen" button
+ * sending `completed -> new` — a transition `OrderService._ALLOWED` has always
+ * refused, so the button could only ever have failed. The advance action now
+ * comes from `nextStatus()`, which mirrors the backend's `LIFECYCLE`, so the UI
+ * cannot offer a move the service will reject. A test on the backend side
+ * (`tests/orders/test_lifecycle_states.py`) asserts the two agree.
+ */
+
+function StatusPill({ status }: { status: OrderStatus }) {
+  const tone: Record<OrderStatus, string> = {
+    new: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+    preparing:
+      "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    out_for_delivery:
+      "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+    completed:
+      "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    cancelled:
+      "border-neutral-500/40 bg-neutral-500/10 text-neutral-600 dark:text-neutral-400",
+  };
+  return (
+    <span className={`rounded-full border px-2 py-0.5 text-xs ${tone[status]}`}>
+      {ORDER_STATUS_LABELS[status]}
+    </span>
+  );
+}
 
 function OrderCard({
   order,
@@ -12,10 +53,10 @@ function OrderCard({
   busy,
 }: {
   order: Order;
-  onMove: (order: Order, to: "new" | "completed") => void;
+  onMove: (order: Order, to: OrderStatus) => void;
   busy: boolean;
 }) {
-  const isNew = order.status === "new";
+  const advance = nextStatus(order.status);
 
   return (
     <article className="rounded-xl border border-black/10 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
@@ -26,11 +67,14 @@ function OrderCard({
             {order.diner_name ?? order.diner_wa_id} · {timeAgo(order.created_at)}
           </p>
         </div>
-        {order.is_demo && (
-          <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-400">
-            demo
-          </span>
-        )}
+        <div className="flex items-center gap-1.5">
+          {order.is_demo && (
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-400">
+              demo
+            </span>
+          )}
+          {order.status === "cancelled" && <StatusPill status={order.status} />}
+        </div>
       </div>
 
       <ul className="mt-4 space-y-1.5 border-t border-black/5 pt-3 text-sm dark:border-white/5">
@@ -67,38 +111,46 @@ function OrderCard({
         </div>
       </dl>
 
-      <button
-        onClick={() => onMove(order, isNew ? "completed" : "new")}
-        disabled={busy}
-        className={`mt-4 w-full rounded-lg px-3 py-2 text-sm font-medium transition disabled:opacity-50 ${
-          isNew
-            ? "bg-neutral-900 text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-            : "border border-black/15 hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
-        }`}
-      >
-        {busy ? "Saving…" : isNew ? "Mark completed" : "Reopen"}
-      </button>
+      {advance && (
+        <button
+          onClick={() => onMove(order, advance)}
+          disabled={busy}
+          className="mt-4 w-full rounded-lg bg-neutral-900 px-3 py-2 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+        >
+          {busy ? "Saving…" : (ORDER_ADVANCE_LABELS[order.status] ?? "Advance")}
+        </button>
+      )}
+
+      {isCancellable(order.status) && (
+        <button
+          onClick={() => onMove(order, "cancelled")}
+          disabled={busy}
+          className="mt-2 w-full rounded-lg border border-black/15 px-3 py-2 text-sm text-neutral-600 transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:text-neutral-400 dark:hover:bg-white/5"
+        >
+          Can&rsquo;t fulfil this
+        </button>
+      )}
     </article>
   );
 }
 
-function Section({
-  title,
+function Column({
+  status,
   orders,
   onMove,
   busyId,
   emptyText,
 }: {
-  title: string;
+  status: OrderStatus;
   orders: Order[];
-  onMove: (order: Order, to: "new" | "completed") => void;
+  onMove: (order: Order, to: OrderStatus) => void;
   busyId: number | null;
   emptyText: string;
 }) {
   return (
     <section>
       <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
-        {title}
+        {ORDER_STATUS_LABELS[status]}
         <span className="rounded-full bg-black/5 px-2 py-0.5 text-xs tabular-nums dark:bg-white/10">
           {orders.length}
         </span>
@@ -124,6 +176,14 @@ function Section({
   );
 }
 
+const EMPTY_TEXT: Record<OrderStatus, string> = {
+  new: "Nothing waiting. New WhatsApp orders land here.",
+  preparing: "Nothing being cooked.",
+  out_for_delivery: "Nothing on the road.",
+  completed: "No completed orders yet.",
+  cancelled: "No cancelled orders.",
+};
+
 export default function OrdersPage() {
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -132,8 +192,8 @@ export default function OrdersPage() {
   useEffect(() => {
     let active = true;
 
-    // One request for both sections; splitting happens client-side so the two
-    // lists can never be read at different moments.
+    // One request for every column; splitting happens client-side so the lists
+    // can never be read at different moments.
     //
     // Written as a promise chain rather than `void loadAsync()` so that every
     // setState is plainly inside a callback — React Compiler's
@@ -154,7 +214,7 @@ export default function OrdersPage() {
     };
   }, []);
 
-  async function move(order: Order, to: "new" | "completed") {
+  async function move(order: Order, to: OrderStatus) {
     setBusyId(order.id);
     try {
       const updated = await setOrderStatus(order.id, to);
@@ -169,11 +229,13 @@ export default function OrdersPage() {
     }
   }
 
+  const cancelled = (orders ?? []).filter((o) => o.status === "cancelled");
+
   return (
     <>
       <PageHeader
         title="Orders"
-        subtitle="Incoming orders from WhatsApp, and everything already served."
+        subtitle="Incoming orders from WhatsApp, through the kitchen, to the door."
       />
 
       {error && (
@@ -188,22 +250,35 @@ export default function OrdersPage() {
       {orders === null ? (
         <p className="text-sm text-neutral-500">Loading orders…</p>
       ) : (
-        <div className="grid gap-8 lg:grid-cols-2">
-          <Section
-            title="New orders"
-            orders={orders.filter((o) => o.status === "new")}
-            onMove={move}
-            busyId={busyId}
-            emptyText="Nothing waiting. New WhatsApp orders land here."
-          />
-          <Section
-            title="Completed orders"
-            orders={orders.filter((o) => o.status === "completed")}
-            onMove={move}
-            busyId={busyId}
-            emptyText="No completed orders yet."
-          />
-        </div>
+        <>
+          <div className="grid gap-8 lg:grid-cols-2 xl:grid-cols-4">
+            {ORDER_LIFECYCLE.map((status) => (
+              <Column
+                key={status}
+                status={status}
+                orders={orders.filter((o) => o.status === status)}
+                onMove={move}
+                busyId={busyId}
+                emptyText={EMPTY_TEXT[status]}
+              />
+            ))}
+          </div>
+
+          {/* Cancelled sits outside the board: it is an exit, not a stage, and
+              giving it a column would imply orders flow into it as a matter of
+              course. Hidden entirely when empty. */}
+          {cancelled.length > 0 && (
+            <div className="mt-10 border-t border-black/10 pt-8 dark:border-white/10">
+              <Column
+                status="cancelled"
+                orders={cancelled}
+                onMove={move}
+                busyId={busyId}
+                emptyText={EMPTY_TEXT.cancelled}
+              />
+            </div>
+          )}
+        </>
       )}
     </>
   );

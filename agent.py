@@ -725,9 +725,26 @@ def handle(wa_id, text=None, reply_id=None, message_id=None):
     if outcome.get("duplicate"):
         return []
 
-    # The cart layer handled it — it mutated, or it needs an answer before it
-    # can. Either way the wording is already decided.
+    # The cart or order layer handled it — it acted, or it needs an answer
+    # before it can. Either way the wording is already decided; only the buttons
+    # are chosen here.
     if outcome["effect"] == "NEEDS_CONFIRMATION":
+        # Branch on the INTENT. This used to hardcode the cart-clear buttons,
+        # which meant a cancellation confirmation offered "Yes, clear it" —
+        # asking someone to approve one destructive act by describing a
+        # different one. `intent` was already in the response; nothing new is
+        # needed to tell them apart.
+        if outcome["intent"] == "simple_cancellation_request":
+            return [
+                {
+                    "kind": "buttons",
+                    "body": outcome["reply"],
+                    "buttons": [
+                        {"id": "confirm:cancel_order", "title": "Yes, cancel it"},
+                        {"id": "act:cart", "title": "No, keep it"},
+                    ],
+                }
+            ]
         return [
             {
                 "kind": "buttons",
@@ -738,9 +755,57 @@ def handle(wa_id, text=None, reply_id=None, message_id=None):
                 ],
             }
         ]
-    if outcome["effect"] in ("MUTATED", "NEEDS_CLARIFICATION", "REJECTED"):
+
+    if outcome["effect"] == "NEEDS_CLARIFICATION":
+        # Several orders could be cancelled. Offer them as buttons so the diner
+        # taps a code instead of typing one — an ND###### is exactly the kind of
+        # string people mistype. WhatsApp allows at most three.
+        codes = [c for c in outcome.get("candidates") or [] if c.startswith("ND")]
+        if outcome["intent"] == "simple_cancellation_request" and 0 < len(codes) <= 3:
+            return [
+                {
+                    "kind": "buttons",
+                    "body": outcome["reply"],
+                    "buttons": [
+                        {"id": f"cancel:{code}", "title": code} for code in codes
+                    ],
+                }
+            ]
         return [{"kind": "text", "body": outcome["reply"]}]
-    if outcome["effect"] == "NOT_SUPPORTED":
+
+    if outcome["effect"] == "MUTATED":
+        # A reorder has filled the cart, so show what is in it and offer the
+        # checkout button — otherwise the diner is told "added your usual" and
+        # left with nothing to do next.
+        if outcome["intent"] == "reorder_request":
+            refresh_cart(wa_id, sess)
+            sess["stage"] = "await_confirm"
+            return [
+                {"kind": "text", "body": outcome["reply"]},
+                {
+                    "kind": "buttons",
+                    "body": cart_text(sess),
+                    "buttons": [
+                        {"id": "confirm:yes", "title": "Place order"},
+                        {"id": "act:more", "title": "Add something"},
+                    ],
+                },
+            ]
+        return [{"kind": "text", "body": outcome["reply"]}]
+
+    if outcome["effect"] in ("REJECTED", "NOT_SUPPORTED"):
+        return [{"kind": "text", "body": outcome["reply"]}]
+
+    # A NO_MUTATION outcome that arrived with wording of its own is a DECISION,
+    # not an unanswered message: "you don't have an order waiting to be
+    # cancelled", "that order's already placed". `composed_by` is None for these
+    # precisely because the backend refuses to let a model paraphrase a
+    # decision, and without this branch they fell through to the recommendation
+    # carousel — a diner asking to cancel an order they don't have was shown
+    # "Here's what people order most", which answers nothing they asked.
+    if outcome["effect"] == "NO_MUTATION" and outcome.get("reply") and not outcome.get(
+        "composed_by"
+    ):
         return [{"kind": "text", "body": outcome["reply"]}]
 
     # TAXONOMY GAP — checked AFTER routing, never before.
@@ -869,7 +934,31 @@ def handle_reply(wa_id, sess, reply_id):
         if rest == "checkout":
             return checkout(sess)
 
+    if kind == "cancel":
+        # A tapped order code from the ambiguous case. Re-sent through the one
+        # pipeline with the code attached, rather than cancelling here — the
+        # backend still checks it is this diner's order, at this restaurant, and
+        # still cancellable. A button is a convenience, not an authorisation.
+        outcome = _sync(
+            sess,
+            nokvo_client.handle_message(
+                RESTAURANT_SLUG, wa_id, "cancel my order",
+                confirmed=True, order_code=rest,
+            ),
+        )
+        return [{"kind": "text", "body": outcome["reply"]}]
+
     if kind == "confirm":
+        if rest == "cancel_order":
+            # Same idiom as the clear below: re-send the words with
+            # confirmation so the cancellation travels the one pipeline.
+            outcome = _sync(
+                sess,
+                nokvo_client.handle_message(
+                    RESTAURANT_SLUG, wa_id, "cancel my order", confirmed=True
+                ),
+            )
+            return [{"kind": "text", "body": outcome["reply"]}]
         if rest == "clear":
             # Re-send the same words with confirmation, so the clear travels the
             # one pipeline rather than getting a private shortcut here.

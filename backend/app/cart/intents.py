@@ -19,12 +19,19 @@ Three intents are deliberately *not* mapped despite sounding transactional:
                                   would let "cancel my order" silently discard a
                                   cart while the real order stood.
   `reorder_request`             — needs order history, which this layer has no
-                                  access to. It resolves to a proposed set of
-                                  adds elsewhere, once that exists.
+                                  access to.
 
-Each of those needs an order-level service that does not exist yet. Mapping them
-to a cart operation to make the pipeline look complete would produce confidently
-wrong behaviour, so they route to `None` and are reported as unimplemented.
+That reasoning still stands, and none of them is mapped here. What changed on
+2026-08-18 is where the first two go instead: `app/orders/lifecycle.py` now
+handles them, dispatched in `app/api/diner.py` BEFORE this pipeline is reached.
+They are order operations, not cart operations, and routing them through a layer
+whose whole job is cart arithmetic would have been the mistake the paragraph
+above warns about.
+
+`order_modification` joined them on 2026-08-19. Its answer is a refusal rather
+than an edit — see `OrderLifecycle.plan_modification` for why cancel-and-replace
+was rejected — and the far commoner case, a cart edit wearing the wrong label, is
+corrected by `reconcile.py` Rule E before this table is ever consulted.
 """
 
 from __future__ import annotations
@@ -44,11 +51,25 @@ _MUTATIONS: dict[Intent, CartOperation] = {
 # Recognised, but needing a service this layer does not have. Kept separate from
 # "unmapped" so the pipeline can say "not supported yet" instead of answering as
 # though the message were a question.
-UNIMPLEMENTED: frozenset[Intent] = frozenset(
+# Nothing is unimplemented any more. `order_modification` joined ORDER_LEVEL
+# on 2026-08-19: the common case is a cart edit the classifier mislabelled
+# (corrected by `reconcile.py` Rule E before this table is consulted), and
+# the genuine case is a real order the lifecycle layer declines to edit.
+#
+# Kept rather than deleted because the pipeline branch it drives is a real
+# guarantee: an intent that reaches the cart layer with no mapped operation
+# and no other home must SAY so, not fall through to being answered as
+# though it were a question.
+UNIMPLEMENTED: frozenset[Intent] = frozenset()
+
+# Handled by `app/orders/lifecycle.py`, dispatched before this pipeline. Listed
+# here so `test_every_intent_is_accounted_for` style checks can see that these
+# are neither cart mutations nor unimplemented — they are somebody else's job.
+ORDER_LEVEL: frozenset[Intent] = frozenset(
     {
-        Intent.order_modification,
         Intent.simple_cancellation_request,
         Intent.reorder_request,
+        Intent.order_modification,
     }
 )
 

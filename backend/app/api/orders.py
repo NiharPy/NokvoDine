@@ -1,6 +1,19 @@
-"""Order listing and status transitions, scoped to the caller's restaurant."""
+"""Order listing and status transitions, scoped to the caller's restaurant.
 
-from datetime import UTC, datetime
+Status changes go through `OrderService.set_status()`, not through a direct
+assignment here. That was not always true, and the difference mattered twice:
+
+**No event was emitted.** This endpoint is the *only* way a restaurant moves an
+order, and assigning `order.status` directly meant `order.status_changed` never
+reached the outbox. The whole Event Hubs path existed and no status change ever
+travelled it.
+
+**No transition was validated.** `OrderService._ALLOWED` was never consulted, so
+the console could move an order backwards out of a terminal state — which is
+exactly why the old "Reopen" button appeared to work while the service would
+have refused it.
+"""
+
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -11,6 +24,7 @@ from sqlalchemy.orm import selectinload
 from app.core.db import get_session
 from app.core.tenancy import RestaurantId
 from app.models import Order, OrderStatus
+from app.orders.service import InvalidTransition, OrderService
 from app.schemas.order import OrderOut, OrderStatusUpdate
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -60,15 +74,20 @@ async def get_order(order_id: int, db: SessionDep, rid: RestaurantId) -> Order:
 async def update_status(
     order_id: int, body: OrderStatusUpdate, db: SessionDep, rid: RestaurantId
 ) -> Order:
+    # Resolve by id first, because that is what the console holds, and because
+    # this is also the tenant check: a 404 for both "no such order" and "not
+    # yours" is the rule the rest of the tenant-scoped code follows.
     order = await _get_owned_order(db, order_id, rid)
 
-    order.status = body.status
-    # completed_at is set on the way in and cleared on the way out, so
-    # re-opening an order doesn't leave a stale completion timestamp behind.
-    order.completed_at = (
-        datetime.now(UTC) if body.status is OrderStatus.completed else None
-    )
-
-    await db.commit()
-    await db.refresh(order)
-    return order
+    try:
+        # `set_status` owns the transition table, the `completed_at` stamp and
+        # the outbox event, all in one transaction. Reaching around it is what
+        # left the event stream empty.
+        return await OrderService(db).set_status(rid, order.code, body.status)
+    except InvalidTransition as exc:
+        # 409 rather than 400: the request is well-formed and the order exists,
+        # it just cannot go there from where it is. The console is built so this
+        # is unreachable — its advance button comes from `nextStatus()` — but a
+        # stale tab can still send one, and it must be refused rather than
+        # silently applied.
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc

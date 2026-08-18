@@ -26,6 +26,12 @@ each anchored to an observed failure cluster:
                         the words name exactly one available dish.
                         "chicken biryani chahiye" was read as item_availability.
 
+  E  none -> update     the intent is `order_modification`, but the dish named
+                        is sitting in the CART and a quantity is stated.
+                        "change the gulab jamun to 1" was classified as
+                        modifying a placed order and dropped as unsupported,
+                        while the diner plainly meant the cart in front of them.
+
   C  none -> remove     an explicit removal verb and the words name exactly one
                         line in the cart. "butter naan teisey" (Telugu "take the
                         butter naan out") was read as item_availability.
@@ -130,6 +136,11 @@ def may_apply(message: str, intent: Intent, operation: CartOperation | None) -> 
         return True  # Rule A depends on cart contents, so it must look.
     if intent is Intent.simple_cancellation_request:
         return True  # Rule D
+    if intent is Intent.order_modification:
+        # Rule E. Gated on a stated quantity so the common "can I change my
+        # order" — which names no dish and no number — keeps its fast path and
+        # stays unsupported.
+        return bool(_HAS_QUANTITY.search(message))
     if operation is None:
         return bool(_DESIRE.search(message) or _REMOVAL.search(message))  # B, C
     return False
@@ -181,6 +192,29 @@ def reconcile(
         if len(_names_matching(reference or "", cart_names)) == 1:
             return CartOperation.remove
         # "cancel my order" names nothing in the cart — leave it unsupported.
+        return operation
+
+    # --- Rule E: an "order modification" that is really a cart edit ----------
+    #
+    # `order_modification` covers two unrelated things: editing a PLACED order,
+    # and — far more often — editing the cart in front of you, misread. The
+    # discriminator is cart membership, and it is enough: if the dish they named
+    # is in the cart, that is what they mean.
+    #
+    # Like Rule B, this can create a mutation where the router produced none, so
+    # it carries the same kind of guards. A stated quantity is required, and the
+    # dish must resolve to exactly one menu item that is already in the cart —
+    # "change my order" alone still falls through to unsupported, which is the
+    # correct answer for a real order.
+    #
+    # No order lookup, deliberately. This module is cart-only: giving it a
+    # second source of truth would make it something closer to a classifier,
+    # which is precisely what the docstring above rules out.
+    if intent is Intent.order_modification and operation is None:
+        menu_matches = _names_matching(reference or "", menu_names)
+        already_in_cart = len(menu_matches) == 1 and menu_matches[0] in cart_names
+        if already_in_cart and _HAS_QUANTITY.search(message):
+            return CartOperation.update
         return operation
 
     if operation is not None:

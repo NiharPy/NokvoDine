@@ -37,7 +37,13 @@ from app.cart.errors import CartError
 from app.cart.service import CartService
 from app.models.cart import Cart, CartStatus
 from app.models.menu import MenuItem
-from app.models.order import Order, OrderItem, OrderStatus
+from app.models.order import (
+    LIFECYCLE,
+    Order,
+    OrderItem,
+    OrderStatus,
+    next_status,
+)
 from app.models.outbox import OutboxEvent
 from app.orders.events import (
     EVENT_ORDER_CANCELLED,
@@ -77,8 +83,42 @@ class InvalidTransition(OrderError):
 # What may follow what. A completed order cannot be cancelled, and a cancelled
 # order cannot be completed — without this an out-of-order webhook or a
 # double-tap in the console silently rewrites history.
+# Before the kitchen has committed food, a diner may cancel. After, they may
+# not — see `_ALLOWED` and `app/orders/lifecycle.py`.
+_CANCELLABLE_FROM: frozenset[OrderStatus] = frozenset(
+    {OrderStatus.new, OrderStatus.preparing}
+)
+
+# Legal transitions, derived from `LIFECYCLE` rather than written out, so adding
+# a kitchen state cannot leave this table half-updated.
+#
+# Two rules on top of "one step forward":
+#
+# **Cancellation is only reachable from `new` and `preparing`.** Once food has
+# left the shop there is nothing to cancel — that is a delivery problem, and
+# telling a diner their order is cancelled while it is in a bag on a bike is
+# worse than telling them to call. This is the business rule decided
+# 2026-08-18, and it lives here so it cannot be bypassed by a caller.
+#
+# **Forward skips are allowed; going backwards is not.** Any *later* state in
+# `LIFECYCLE` is reachable, not just the next one. A small kitchen that never
+# touches `preparing` must still be able to close an order in one tap, and
+# `new -> completed` was legal before these states existed — narrowing it would
+# have been a console regression for no benefit. What is forbidden is moving
+# backwards, which would publish a `status_changed` no consumer expects.
+#
+# **Nothing leaves a terminal state.** `completed` and `cancelled` are final.
+# The console used to offer a "Reopen" button sending completed -> new, which
+# this table has always refused — the UI was offering an action the service
+# would reject. It is gone; the four-column board advances via
+# `order.next_status()` so the two cannot disagree again.
 _ALLOWED: dict[OrderStatus, set[OrderStatus]] = {
-    OrderStatus.new: {OrderStatus.completed, OrderStatus.cancelled},
+    **{
+        status: set(LIFECYCLE[index + 1:])
+        | ({OrderStatus.cancelled} if status in _CANCELLABLE_FROM else set())
+        for index, status in enumerate(LIFECYCLE)
+        if index + 1 < len(LIFECYCLE)
+    },
     OrderStatus.completed: set(),
     OrderStatus.cancelled: set(),
 }

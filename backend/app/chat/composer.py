@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cart.service import CartService
 from app.chat.dispatcher import DispatchError, Dispatcher
 from app.models.menu import MenuCategory, MenuItem
+from app.models.order import STATUS_LABELS, Order, OrderStatus
 from app.models.restaurant import Restaurant
 from app.core.config import settings
 from app.router.schemas import RoutingDecision
@@ -120,6 +122,34 @@ def _violates_script(text: str, language: str) -> bool:
 def _rupees(paise: int) -> str:
     whole, frac = divmod(int(paise), 100)
     return f"₹{whole:,}" if frac == 0 else f"₹{whole:,}.{frac:02d}"
+
+
+# How many past orders the model is shown. Three: enough for "my last order" and
+# "the one before that" to resolve, few enough that a diner's whole history is
+# not sitting in every prompt.
+_RECENT_ORDERS = 3
+
+
+def _ago(when: datetime) -> str:
+    """Human relative time, because a diner asks "how long" not "since when".
+
+    Coarse on purpose. A model handed `2026-08-18T14:22:03Z` will do arithmetic
+    on it and sometimes get it wrong; handed "18 minutes ago" it has nothing to
+    compute. Same principle as pre-formatting rupees rather than passing paise.
+    """
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    seconds = (datetime.now(UTC) - when).total_seconds()
+    if seconds < 90:
+        return "just now"
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes} minutes ago"
+    hours = int(minutes // 60)
+    if hours < 24:
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    days = int(hours // 24)
+    return "yesterday" if days == 1 else f"{days} days ago"
 
 
 class ReplyComposer:
@@ -219,10 +249,69 @@ class ReplyComposer:
         else:
             lines.append("DINER'S CURRENT CART: empty")
 
+        orders = await self._orders_block(restaurant_id, diner_wa_id, restaurant)
+        if orders:
+            lines.extend(("", orders))
+
         profile = await self._profile_block(restaurant_id, diner_wa_id)
         if profile:
             lines.extend(("", profile))
 
+        return "\n".join(lines)
+
+    async def _orders_block(
+        self, restaurant_id: int, diner_wa_id: str, restaurant: Restaurant
+    ) -> str:
+        """The diner's recent orders here, or "" if they have none.
+
+        `order_status` is a SIMPLE-tier intent — one of the commonest things a
+        diner asks — and until this existed the composer had no order facts at
+        all. "Where's my order ND072622" could only produce "I'll check", because
+        the model genuinely had nothing to answer from. This closes that.
+
+        SCOPED TO THIS RESTAURANT, deliberately. The taste profile crosses
+        tenants because it carries only derived attributes; an order is exactly
+        the tenant-owned transactional detail README §26 keeps out of the shared
+        layer — a code, an amount, a timestamp. Nothing here crosses.
+        """
+        rows = (
+            (
+                await self._db.execute(
+                    select(Order)
+                    .where(
+                        Order.restaurant_id == restaurant_id,
+                        Order.diner_wa_id == diner_wa_id,
+                    )
+                    .order_by(Order.created_at.desc())
+                    .limit(_RECENT_ORDERS)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return ""
+
+        lines = ["DINER'S RECENT ORDERS AT THIS RESTAURANT (newest first):"]
+        for order in rows:
+            lines.append(
+                f"    {order.code} — {STATUS_LABELS[order.status]}"
+                f" — placed {_ago(order.created_at)}"
+                f" — {_rupees(order.total_paise)}"
+            )
+        # The kitchen's own estimate, so "how much longer?" is answerable from a
+        # fact rather than invented. Only while something is actually in flight.
+        if any(
+            o.status in (OrderStatus.new, OrderStatus.preparing) for o in rows
+        ):
+            lines.append(
+                f"    (this kitchen usually takes about "
+                f"{restaurant.prep_time_minutes} minutes from order to ready)"
+            )
+        lines.append(
+            "    Quote the order code when you talk about one. You cannot change "
+            "or cancel an order yourself — the ordering system handles that."
+        )
         return "\n".join(lines)
 
     async def _profile_block(self, restaurant_id: int, diner_wa_id: str) -> str:

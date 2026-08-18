@@ -208,20 +208,44 @@ async def test_non_transactional_intents_never_touch_the_cart(
 
 @pytest.mark.parametrize(
     "intent",
-    [Intent.order_modification, Intent.simple_cancellation_request,
-     Intent.reorder_request],
+    [
+        Intent.simple_cancellation_request,
+        Intent.reorder_request,
+        Intent.order_modification,
+    ],
 )
-async def test_unimplemented_intents_report_rather_than_guess(
+async def test_order_level_intents_never_become_cart_operations_here(
     pipeline, svc, restaurant, menu, intent
 ):
-    """These need an order service. Saying so beats mutating the cart instead."""
-    await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 3)
+    """These moved to `app/orders/lifecycle.py` on 2026-08-18, dispatched in
+    `app/api/diner.py` before this pipeline runs.
 
-    out = await pipeline.handle(decision(intent), "change it", restaurant.id, DINER)
-    assert out.effect is Effect.not_supported
+    The guarantee that has to survive that move is the one `app/cart/intents.py`
+    has always made: even if one of them reaches this layer, it must not mutate
+    the cart. "Cancel my order" silently emptying a cart while the real order
+    stood is the exact failure the separation exists to prevent.
+    """
+    from app.cart.intents import ORDER_LEVEL, operation_for
+
+    assert intent in ORDER_LEVEL
+    assert operation_for(intent) is None, "an order intent gained a cart operation"
+
+    await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 3)
+    before = await _lines(db_of(svc))
+
+    out = await pipeline.handle(
+        decision(intent), "cancel my order", restaurant.id, DINER
+    )
+    assert out.effect is not Effect.mutated
 
     cart = await svc.get_cart(restaurant.id, DINER)
-    assert cart.items[0].quantity == 3
+    assert cart.items[0].quantity == 3, "the cart was changed by an order intent"
+    assert await _lines(db_of(svc)) == before
+
+
+def db_of(service):
+    """The session a CartService is holding, for the line-count helper."""
+    return service._db
 
 
 # ------------------------------------------------------------ session memory
@@ -253,3 +277,72 @@ async def test_memory_is_not_written_when_nothing_happened(
         await db.execute(select(DinerSession).where(DinerSession.diner_wa_id == DINER))
     ).scalar_one_or_none()
     assert session is None or session.last_referenced_menu_item_id is None
+
+
+# ------------------------------------------------------- reconcile Rule E
+#
+# `order_modification` covers two unrelated things. The commoner by far is a
+# CART edit the classifier mislabelled, and Rule E corrects it from cart state
+# before the order layer is ever reached. The two tests that matter are the two
+# directions: it must fire when the dish is in the cart, and must NOT fire when
+# it isn't — otherwise a genuine order edit becomes a silent cart mutation.
+
+
+async def test_rule_e_corrects_a_cart_edit_wearing_the_order_label(
+    pipeline, svc, restaurant, menu
+):
+    """The 213-case benchmark's `update-multi-3`: "change the gulab jamun to 1"
+    was classified `order_modification` and dropped as unsupported, while the
+    diner plainly meant the cart in front of them."""
+    await svc.add_item(restaurant.id, DINER, menu["gulab_jamun"].id, 3)
+
+    out = await pipeline.handle(
+        decision(Intent.order_modification),
+        "change the gulab jamun to 1",
+        restaurant.id,
+        DINER,
+    )
+    assert out.effect is Effect.mutated
+    assert out.corrected_from is Intent.order_modification
+
+    cart = await svc.get_cart(restaurant.id, DINER)
+    assert cart.items[0].quantity == 1
+
+
+async def test_rule_e_does_not_fire_when_the_dish_is_not_in_the_cart(
+    pipeline, svc, restaurant, menu
+):
+    """The safety half, and the more important one.
+
+    Cart membership is the whole discriminator. Without this guard, "change the
+    gulab jamun to 1" about a PLACED order would silently mutate an unrelated
+    cart — turning a refusal into a wrong action.
+    """
+    await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 2)
+
+    out = await pipeline.handle(
+        decision(Intent.order_modification),
+        "change the gulab jamun to 1",
+        restaurant.id,
+        DINER,
+    )
+    assert out.effect is not Effect.mutated
+
+    cart = await svc.get_cart(restaurant.id, DINER)
+    assert [(i.menu_item_id, i.quantity) for i in cart.items] == [
+        (menu["chicken_biryani"].id, 2)
+    ]
+
+
+async def test_rule_e_needs_a_quantity(pipeline, svc, restaurant, menu):
+    """"Can I change my order" names no dish and no number. It is a real
+    question about a real order, and must reach the order layer intact."""
+    await svc.add_item(restaurant.id, DINER, menu["gulab_jamun"].id, 3)
+
+    out = await pipeline.handle(
+        decision(Intent.order_modification), "can I change my order", restaurant.id, DINER
+    )
+    assert out.effect is not Effect.mutated
+
+    cart = await svc.get_cart(restaurant.id, DINER)
+    assert cart.items[0].quantity == 3

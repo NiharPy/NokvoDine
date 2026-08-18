@@ -26,9 +26,63 @@ from app.core.db import Base
 
 
 class OrderStatus(str, enum.Enum):
+    """Where an order is in the kitchen.
+
+    `preparing` and `out_for_delivery` were added 2026-08-18. With only
+    new/completed/cancelled, the honest answer to "where's my order" was "it has
+    been received" right up until it was marked done — which is no answer at all
+    for food, and made `order_status` a question the bot could not usefully
+    handle.
+
+    The order here is load-bearing: `LIFECYCLE` below indexes it to decide what
+    "advance this order" means, and `OrderService._ALLOWED` is derived from it.
+    Inserting a state means inserting it in the right place.
+    """
+
     new = "new"
+    preparing = "preparing"
+    out_for_delivery = "out_for_delivery"
     completed = "completed"
     cancelled = "cancelled"
+
+
+# The forward path a normal order walks. Excludes `cancelled`, which is an exit
+# rather than a step, so "what comes next" never suggests cancelling.
+LIFECYCLE: tuple[OrderStatus, ...] = (
+    OrderStatus.new,
+    OrderStatus.preparing,
+    OrderStatus.out_for_delivery,
+    OrderStatus.completed,
+)
+
+# What a diner is told. The enum values are wire format and appear in events and
+# the console; these are the words that reach a phone.
+STATUS_LABELS: dict[OrderStatus, str] = {
+    OrderStatus.new: "received, waiting for the kitchen to start",
+    OrderStatus.preparing: "being cooked now",
+    OrderStatus.out_for_delivery: "out for delivery",
+    OrderStatus.completed: "delivered",
+    OrderStatus.cancelled: "cancelled",
+}
+
+
+def next_status(current: OrderStatus) -> OrderStatus | None:
+    """The one step forward from here, or None at the end of the line.
+
+    The console drives its single "advance" button from this, so the UI cannot
+    offer a transition `OrderService` will refuse — which is precisely the bug
+    the old two-state toggle had.
+    """
+    if current not in LIFECYCLE:
+        return None
+    index = LIFECYCLE.index(current)
+    return LIFECYCLE[index + 1] if index + 1 < len(LIFECYCLE) else None
+
+
+assert set(STATUS_LABELS) == set(OrderStatus), (
+    "every status needs diner-facing wording: "
+    f"missing {set(OrderStatus) - set(STATUS_LABELS)}"
+)
 
 
 class Order(Base):
