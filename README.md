@@ -1,0 +1,1995 @@
+# NOKVO Dine
+
+WhatsApp AI food concierge: a central discovery bot plus a private AI ordering
+agent per restaurant. Built by **NOKVO AI LLP** (Hyderabad, Telangana).
+
+This file is the project's context document. **Every decision, constraint, and
+piece of state that a future contributor — human or agent — would otherwise have
+to rediscover belongs here.** Update it in the same change that makes the
+decision, not afterwards.
+
+---
+
+## 1. Status
+
+| Thing | Value |
+|---|---|
+| Working directory | `~/Desktop/NokvoDine` |
+| Version control | **Not a git repo yet** — see [§12](#12-open-decisions) |
+| Meta App Review | `PENDING` since **2026-08-16** |
+| Stack | FastAPI (backend) + Next.js / AI SDK (frontend) — see [§3](#3-stack) |
+| Building first | Restaurant / merchant console — see [§7](#7-first-build-restaurant-console) |
+| Runtime present | Python 3.13.5, Node v20.20.2, npm 10.8.2 |
+| Azure | Postgres + Key Vault live in `rg-nokvo-dine-test` — see [§14](#14-azure) |
+
+### Meta platform identifiers
+
+| Item | ID |
+|---|---|
+| NOKVO Dine app (Tech Provider) | `1380264684311808` |
+| Legacy `Nokvo` app (Meta Ads / lead sources for NOKVO One) | `1536096434787558` |
+| Business portfolio | `2294520288050384` |
+| Test WABA | `1883338595976435` |
+| Test phone number ID | `1342343178954784` |
+
+The two apps are **deliberately split** so an ads-side problem on the legacy app
+can never threaten the WhatsApp integration.
+
+Submitted for App Review: `whatsapp_business_messaging` and
+`whatsapp_business_management`, both Advanced. Business verification has already
+passed. `catalog_management` was deliberately dropped — no catalog code exists,
+so its screencast requirement was unsatisfiable.
+
+After approval, **Access Verification** lifts Embedded Signup from 10 to 200 new
+restaurants per rolling 7 days. Past 200/week requires Meta Business Partner
+status.
+
+---
+
+## 2. Two traps that have already cost real hours
+
+Both are recorded here because they cost hours once and will again.
+
+1. **Registering a webhook callback URL and subscribing the WABA are separate
+   steps.** Webhooks silently failed because the WABA was subscribed to Meta's
+   own `WA DevX Webhook Events 1P App` rather than to NOKVO Dine. The fix is
+   `POST /{waba-id}/subscribed_apps`. Saving the callback URL in the dashboard
+   is not enough, and neither is ticking the `messages` field.
+
+2. **The `devtools_app_review` MCP surface is unreliable.** It has reported
+   `api_precheck: false` while the dashboard showed the calls registered fine,
+   and it claims "previous submission in review" on apps with no history.
+   Always verify against the dashboard before concluding something is missing.
+
+---
+
+## 3. Stack
+
+**Backend: FastAPI.** The main framework for this project. All new server-side
+work — HTTP APIs, webhooks, streaming endpoints, background tasks — is FastAPI,
+with Pydantic v2 models at every boundary and Uvicorn as the ASGI server.
+
+**Frontend: Next.js (App Router, TypeScript) + Vercel AI SDK v5 + Tailwind CSS +
+shadcn/ui.** Scaffolded on **Next.js 16.3.1, React 19.2, Tailwind 4**.
+
+⚠️ Next 16 ships an `AGENTS.md` warning that its APIs differ from what a model
+was trained on, and bundles version-matched docs at
+`frontend/node_modules/next/dist/docs/`. **Read those before writing Next code**
+rather than working from memory.
+
+### Why this frontend
+
+The requirement is *generative UI* — the model doesn't just return prose, it
+returns structured tool results that render as real interactive components (a
+menu card, a cart, a live order tracker) instead of a wall of text. That rules
+out Streamlit and Gradio, which can stream tokens but can't map tool calls onto
+a component tree.
+
+Next.js + AI SDK was chosen because:
+
+- **The AI SDK is purpose-built for this.** `useChat` consumes a typed message
+  stream where each tool invocation carries a name and JSON args, so the client
+  can `switch` on the tool name and mount the matching React component while the
+  response is still streaming.
+- **It does not require a JS backend.** The AI SDK UI layer speaks a documented
+  SSE data-stream protocol. FastAPI emits that protocol directly, so the model
+  calls, tool execution, and all business logic stay in Python. Next.js is a
+  rendering client, not a second backend.
+- **The component vocabulary already exists.** shadcn/ui gives accessible
+  primitives to build MenuCard, CartSummary, OrderTracker, SpicePicker against —
+  the same conversational surfaces the WhatsApp agent already produces as
+  interactive lists and reply buttons.
+- **It matches what WhatsApp already forces us to do.** The agent's replies are
+  already structured (`kind: "text" | "list" | "buttons"`). Generative UI on the
+  web is the same discipline with a richer renderer.
+
+Rejected alternatives, so they don't get re-litigated: **Streamlit/Gradio** (no
+real generative UI, weak for a customer-facing product); **plain React + Vite**
+(workable, but we'd rebuild the streaming/routing layer Next gives free);
+**Next.js API routes as the backend** (violates the FastAPI-is-the-backend rule
+and would split business logic across two languages).
+
+### The one rule that keeps this coherent
+
+**Business logic lives in FastAPI. Next.js renders.** No pricing, no cart
+mutation, no order state in the frontend. If the web client and the WhatsApp
+agent ever disagree about a total, the architecture is wrong.
+
+---
+
+## 4. What exists today
+
+A **working** WhatsApp restaurant ordering agent, built 2026-08-16 to produce
+the Meta App Review screencast. It is not a mockup — a reviewer watching the
+recording is watching real software handle real WhatsApp messages.
+
+| File | Role |
+|---|---|
+| `webhook.py` | HTTP server, Meta webhook verification, dispatch to the agent |
+| `agent.py` | Conversation state, cart, deterministic pricing, opt-out |
+| `whatsapp_api.py` | Cloud API client — text, interactive lists, reply buttons |
+| `model_router.py` | `ModelRouter → QwenProvider` seam; optional |
+| `menu.json` | Demo restaurant: Spice Route Kitchen, Banjara Hills |
+| `verify_whatsapp.py` | End-to-end check of the real webhook — signed Meta payloads, asserts Postgres |
+| `send.sh` | Bare cURL send, kept as the minimal fallback demo |
+| `start.sh` | Loads `.env`, runs `webhook.py` |
+| `RUNBOOK.md` | Screencast recording script and Meta setup walkthrough |
+
+**Python standard library only, deliberately.** Nothing can fail to install
+mid-recording. This constraint applies *to this code, during App Review only* —
+it is not the project's direction. See [§6](#6-migration-to-fastapi).
+
+---
+
+## 5. Invariants — do not break these
+
+These are load-bearing. They survive the FastAPI migration unchanged.
+
+**Money is integer paise. Never floats.** Prices, GST, delivery fees, minimum
+order checks, and totals are integer arithmetic in `agent.py`. `rupees()`
+formats for display only.
+
+**The model never touches money.** `model_router.py` classifies intent and
+nothing else. Prices, cart totals, taxes, availability, and order creation are
+deterministic code. This is stated in the App Review submission, so it is a
+compliance commitment, not just a design preference.
+
+**The model is behind a seam and is optional.** Nothing outside
+`model_router.py` imports a model SDK or names a model. `understand()` returns a
+normalized intent dict or `None`; on `None` the agent falls back to deterministic
+keyword matching and keeps taking orders. With `QWEN_API_KEY` unset the whole
+system works offline — **this is the configuration to use on camera.** Qwen is
+reached over an OpenAI-compatible endpoint, so DashScope, OpenRouter, or a
+self-hosted vLLM all work by changing `QWEN_BASE_URL` alone.
+
+**Inbound webhooks are deduplicated by message ID.** Meta retries any delivery
+it doesn't get a fast 200 for. `webhook.py` acks *first*, then processes, and
+drops IDs it has already handled. Without this, one retry means duplicate
+replies and duplicate cart lines.
+
+**Signatures are verified when a secret is set.** With `WHATSAPP_APP_SECRET`
+configured, every payload is checked against `X-Hub-Signature-256`.
+
+**Opt-out is genuinely honoured.** `STOP` adds the sender to `OPTED_OUT` and no
+further messages are sent. This is explicitly demonstrated in the screencast
+because it is what App Review is actually assessing.
+
+---
+
+## 6. Migration to FastAPI
+
+The direction is FastAPI everywhere. The sequencing matters:
+
+**While App Review is `PENDING`, `webhook.py` stays as it is.** It is the exact
+code path a reviewer may re-test, and the stdlib-only property is what makes it
+un-break-able mid-recording. Build the FastAPI service *alongside* it.
+
+Planned shape:
+
+```
+backend/
+  app/
+    main.py              # FastAPI app, lifespan, CORS, router mounting
+    api/
+      webhooks.py        # GET/POST /webhook — Meta verification + inbound
+      chat.py            # POST /chat — SSE stream in AI SDK protocol
+      restaurants.py     # menu CRUD, onboarding
+      orders.py          # order lifecycle
+    core/
+      config.py          # pydantic-settings, replaces raw os.environ reads
+      security.py        # X-Hub-Signature-256 verification
+    domain/
+      money.py           # paise arithmetic, ported from agent.py
+      cart.py
+      agent.py           # conversation state machine
+    integrations/
+      whatsapp.py        # Cloud API client (httpx, async)
+      model_router.py    # unchanged seam
+    schemas/             # Pydantic v2 request/response models
+frontend/
+  app/                   # Next.js App Router
+  components/
+    generative/          # MenuCard, CartSummary, OrderTracker, SpicePicker
+```
+
+Order of work:
+
+1. Stand up `backend/` with FastAPI, port `agent.py` and `whatsapp_api.py`
+   behind the same interfaces. `verify_whatsapp.py` is the regression check.
+2. Add `POST /chat` streaming in the AI SDK protocol; build the Next.js client
+   against it. This is a new surface — it cannot regress WhatsApp.
+3. **Only after App Review is approved**, cut the Meta webhook over from
+   `webhook.py` to the FastAPI route, and verify with a real inbound message
+   before deleting anything.
+
+Dependency management: `pip3` here is Homebrew's, so backend work needs a venv
+(`python3 -m venv .venv`). `uv` is not installed; install it or stick to
+`venv` + `requirements.txt`.
+
+---
+
+## 7. First build: restaurant console
+
+Decided **2026-08-17**. The first frontend surface is the restaurant/merchant
+console — what Tech Provider status actually unlocks. Restaurants onboard
+themselves, manage their own menu, and watch orders arrive live.
+
+### ⚠️ The headline feature is gated on the pending review
+
+**Embedded Signup requires Advanced `whatsapp_business_management`, which is
+exactly what is `PENDING`.** Self-serve onboarding can be built against the test
+WABA but cannot be exercised by real restaurants until approval lands. Plan the
+work so that approval unblocks a switch, not a scramble: menu management, auth,
+orders, and the copilot are all unblocked and are where the time should go now.
+
+### Surfaces
+
+| Surface | What it does | Blocked? |
+|---|---|---|
+| Auth | Merchant login, restaurant scoping | No |
+| Menu management | CRUD over what is currently `menu.json` | No |
+| Agent config | Greeting, hours, delivery area/fee, min order, FAQ answers — per restaurant | No |
+| Live orders | Incoming order feed, status transitions | No |
+| Onboarding | Meta Embedded Signup → token exchange → phone registration → WABA subscribe | **Yes — needs approval** |
+
+### Where the generative UI actually lives
+
+A console is mostly CRUD, and CRUD alone would not justify the AI SDK. The AI
+surface is a **merchant copilot** in the console, where the model's tool calls
+render as real editable components:
+
+- *"add a paneer roll at 240, veg, medium spice"* → a `MenuItemEditor` mounts
+  prefilled, the merchant confirms or edits. The model proposes; it never writes.
+- *"how did we do this week"* → a chart component with real order data.
+- *"what are diners asking for that we don't have"* → a ranked list built from
+  unmatched `dish_query` values the agent logged.
+
+This is the same discipline as the WhatsApp agent: **the model proposes
+structure, deterministic Python commits it.** Prices the copilot suggests are
+draft values in a form until the merchant saves — they never reach the database
+straight from a model.
+
+### Onboarding must not repeat the §2 trap
+
+The Embedded Signup handler has to do all of these, in order, and the third is
+the one that silently gets skipped:
+
+1. Exchange the `code` from `FB.login` for a business access token.
+2. Register the phone number (`POST /{phone-number-id}/register`).
+3. **`POST /{waba-id}/subscribed_apps`** — subscribe the WABA to NOKVO Dine.
+4. Persist `waba_id` + `phone_number_id` so inbound webhooks can resolve a tenant.
+
+Step 3 is the trap from [§2](#2-two-traps-that-have-already-cost-real-hours).
+Write it as an explicit, asserted step with a verification read-back, not a
+fire-and-forget call.
+
+### Decided: persistence
+
+**Postgres 16 + SQLAlchemy 2.0 (async) + Alembic.** Money columns are
+`BigInteger` paise — the invariant from [§5](#5-invariants--do-not-break-these)
+reaches into the schema. SQLite is not enough once concurrent order writes and a
+hosted deploy are involved.
+
+### Decided: multi-tenancy
+
+**Single database, shared schema, row-level `restaurant_id` scoping.** The
+tenant resolves from `phone_number_id` on the WhatsApp side and from the session
+on the console side. Schema-per-tenant is premature at a 200-restaurants-per-week
+ceiling.
+
+Every tenant-scoped query goes through a helper that takes `restaurant_id` — no
+ad-hoc `session.query(MenuItem).all()` anywhere. A cross-tenant menu leak is the
+failure mode that would end the Tech Provider relationship.
+
+### Data model sketch
+
+| Table | Notes |
+|---|---|
+| `restaurants` | name, cuisine, hours, delivery_area, `delivery_fee_paise`, tax_rate, `min_order_paise`, prep_time_minutes |
+| `whatsapp_accounts` | restaurant_id, waba_id, phone_number_id, **access token (encrypted at rest)**, subscribed_at |
+| `menu_categories` | restaurant_id, title, sort_order |
+| `menu_items` | category_id, name, `price_paise`, veg, spice, popular, description, customizable[], available |
+| `diners` | wa_id, name, `opted_out_at` |
+| `sessions` | diner_id, restaurant_id, cart, state — replaces the in-process `SESSIONS` dict |
+| `orders` | restaurant_id, diner_id, item snapshot, subtotal/tax/delivery/total in paise, status, created_at |
+| `users` | console login, restaurant_id, role |
+
+Order rows store an **item snapshot**, not live foreign keys — a menu price
+edited next week must not retroactively change last week's bill.
+
+### Decided: console auth
+
+**Email + password, argon2 hashing, session JWT in an httpOnly cookie.** Not
+Facebook Login — tying console access to it would drag another permission into
+an App Review that is already pending. Revisit after approval.
+
+### Phasing
+
+| Phase | Work | Gated on approval? |
+|---|---|---|
+| P0 | `backend/` scaffold, Postgres, models, Alembic, seed from `menu.json`, port the `agent.py` domain logic. `verify_whatsapp.py` must stay green. | No |
+| P0.5 | **Auth — done, see [§8](#8-auth-built-2026-08-17)** | No |
+| P1 | Next.js shell, auth, menu CRUD, the copilot | No |
+| P2 | Embedded Signup, token exchange, WABA subscribe, per-tenant webhook routing | **Yes** |
+| P3 | Live order feed and lifecycle | No |
+| P4 | Cut the Meta webhook from `webhook.py` to FastAPI | **Yes** |
+
+`verify_whatsapp.py` staying green through P0 is the regression check that the port
+didn't change agent behaviour. Don't skip it.
+
+---
+
+## 8. Auth (built 2026-08-17)
+
+Basic name + password signup and login. Deliberately small — no email, no
+password reset, no roles, no restaurant scoping yet.
+
+### Two deviations from the §7 plan, both intentional
+
+1. **Name, not email.** §7 said email + password; the ask was name + password,
+   so the login identifier is a username. Adding email later is an additive
+   migration.
+2. **SQLite, not Postgres.** Postgres remains the target. `DATABASE_URL` is the
+   only thing that changes — the models are already SQLAlchemy 2.0 async, so
+   the swap is `postgresql+asyncpg://…` plus installing `asyncpg`. Kept SQLite
+   so this runs with nothing else installed.
+
+`create_all()` also stands in for Alembic while the schema is one table. **Put
+Alembic in before the second table**, or the first real migration is a manual
+mess.
+
+### Files
+
+```
+backend/
+  requirements.txt
+  app/
+    main.py                # app, lifespan, CORS, router mounting
+    core/config.py         # pydantic-settings; the only reader of the environment
+    core/db.py             # async engine, session factory, Base, create_all()
+    core/security.py       # argon2 hashing, JWT session tokens
+    models/user.py         # User
+    schemas/auth.py        # SignupRequest, LoginRequest, UserOut
+    api/auth.py            # the four routes + current_user dependency
+frontend/
+  lib/api.ts               # typed client, credentials: "include"
+  components/AuthForm.tsx  # shared login/signup form
+  app/page.tsx             # signed-in / signed-out home
+  app/login/page.tsx
+  app/signup/page.tsx
+```
+
+### Endpoints
+
+| Route | Behaviour |
+|---|---|
+| `POST /api/auth/signup` | 201 + session cookie. 409 if the name is taken, 422 if it fails validation. |
+| `POST /api/auth/login` | 200 + session cookie. 401 on bad credentials. |
+| `POST /api/auth/logout` | 204, clears the cookie. |
+| `GET /api/auth/me` | 200 with the current user, 401 when signed out. |
+
+Rules: names are 3–32 chars matching `^[A-Za-z0-9._-]+$`, passwords at least 8.
+
+### Decisions inside the auth code
+
+**Names are stored lowercase.** Otherwise `Harish` and `harish` become two
+accounts. Signup and login both normalize, so case never matters at the door.
+
+**Wrong password and unknown user return the identical 401**, and login verifies
+against a dummy hash when no user matches so the two paths take about the same
+time. Without that, response latency tells an attacker which names exist.
+
+**The 409 comes from the unique constraint, not a pre-check.** Two concurrent
+signups can both pass a "does this name exist" query; only the database can
+actually decide.
+
+**`needs_rehash` is checked on every successful login**, so raising argon2's
+cost parameters later upgrades existing passwords as people sign in.
+
+**Sessions are a JWT in an httpOnly cookie** — `SameSite=Lax`, `Path=/`, 7-day
+expiry, `Secure` off only because dev is HTTP. **Set `COOKIE_SECURE=true` and a
+real `SECRET_KEY` anywhere else.** With `SECRET_KEY` unset the app generates one
+per process and logs a warning, which means every restart signs everyone out.
+
+**`cookie_secure` and `cors_origins` are the two settings that must change on
+deploy.** CORS runs with `allow_credentials=True` against an explicit origin
+list — a wildcard origin is invalid with credentials and the browser will
+silently drop the cookie.
+
+### Running it
+
+Two terminals. Backend:
+
+```bash
+cd backend && .venv/bin/uvicorn app.main:app --reload --port 8000
+```
+
+Frontend:
+
+```bash
+cd frontend && npm run dev          # http://localhost:3000
+```
+
+Interactive API docs at `http://localhost:8000/docs`.
+
+`localhost:3000` and `localhost:8000` are different *origins* (so CORS applies)
+but the same *site* (ports don't affect SameSite), which is why a `Lax` cookie
+works in dev. Behind one domain in production this gets simpler, not harder.
+
+### Verified
+
+Backend, via curl: signup 201; `/me` 200 with cookie; duplicate name 409;
+wrong password 401; unknown user 401 (identical body); `HARISH` logs into the
+`harish` account; password under 8 chars 422; name with a space 422; `/me`
+without a cookie 401; logout 204; `/me` after logout 401. Cookie flags confirmed
+`HttpOnly; Max-Age=604800; Path=/; SameSite=lax`.
+
+Frontend, in Chrome: signup rejects a taken name with the server's message;
+fresh signup redirects home and shows the session; reload keeps it; sign-out
+clears it; login shows "Incorrect name or password" on a bad password and
+`SPICE-ROUTE` signs into `spice-route`. `tsc --noEmit`, `eslint`, and
+`next build` all clean; no console or hydration errors.
+
+### Not built
+
+Password reset, email, rate limiting on login, account deletion, roles,
+`restaurant_id` scoping, CSRF tokens. **Rate limiting and CSRF should land
+before this is exposed publicly** — a `Lax` cookie blocks cross-site form POSTs
+but is not a substitute for CSRF tokens on a real deployment.
+
+---
+
+## 9. Configuration
+
+Copy `.env.example` to `.env`. `.env` is gitignored and must never be committed.
+
+| Variable | Purpose |
+|---|---|
+| `WHATSAPP_PHONE_NUMBER_ID` | From App Dashboard → WhatsApp → API Setup. The numeric ID, not the phone number. |
+| `WHATSAPP_ACCESS_TOKEN` | Temporary token, **24-hour life**. Regenerate on the day you record. |
+| `WHATSAPP_RECIPIENT` | Your number, international format, digits only, no `+`. Must be confirmed under "To". |
+| `WHATSAPP_VERIFY_TOKEN` | You invent it. Must match Meta's webhook config exactly. Default `nokvo_dine_verify`. |
+| `WHATSAPP_APP_SECRET` | Optional. Enables `X-Hub-Signature-256` verification. |
+| `GRAPH_VERSION` | Match the version in API Setup's sample cURL. Currently `v23.0`. |
+| `QWEN_API_KEY` | Optional. **Leave empty for recordings** — forces the deterministic path. |
+| `QWEN_BASE_URL` | OpenAI-compatible endpoint. Default DashScope International. |
+| `QWEN_MODEL_SMALL` / `QWEN_MODEL_MEDIUM` | `qwen-flash` / `qwen-plus`. Tiered routing: classification on small, conversation on medium. |
+| `DRY_RUN` | `1` prints agent replies without sending them. |
+| `PORT` | Webhook server port. Default `8080`. |
+
+---
+
+## 10. Running it
+
+**Offline rehearsal — no credentials, no network:**
+
+```bash
+python3 verify_whatsapp.py # end-to-end check of the real webhook path
+python3 simulate.py -i     # interactive
+```
+
+Use this to test every change. It costs nothing and doesn't burn a 24-hour token.
+
+**Live:**
+
+```bash
+./start.sh                 # loads .env, runs webhook.py on :8080
+ngrok http 8080            # second terminal
+```
+
+Then in App Dashboard → WhatsApp → Configuration → Edit: set the callback URL to
+`https://<ngrok-url>/webhook` and the verify token to your
+`WHATSAPP_VERIFY_TOKEN`, save, then **Manage → tick `messages`**. That last
+click is separate from saving the URL and is the most common reason nothing
+inbound ever arrives.
+
+**⚠️ Shared tunnel.** The reserved ngrok domain
+`chaps-robotics-census.ngrok-free.dev` is **shared with NOKVO One's Plivo
+webhooks and the Meta Ads OAuth callback**. Pointing it at this demo takes those
+services offline. Use an ephemeral ngrok URL unless you specifically need the
+reserved domain.
+
+`RUNBOOK.md` has the full screencast script and the failure-mode table
+(`131030` = recipient not confirmed, `131047` = outside the 24-hour window, etc.).
+
+---
+
+## 11. Blockers on the App Review submission
+
+Outstanding on app `1380264684311808`:
+
+- [ ] **Privacy policy URL — currently null, this blocks submission**
+- [ ] App icon (1024×1024)
+- [ ] Verified contact email
+- [ ] Category changed from `ALL`
+- [ ] Data deletion URL
+- [ ] Data Use Checkup completed
+
+The privacy-policy and data-deletion URLs need somewhere to live. The console
+build ([§7](#7-first-build-restaurant-console)) doesn't produce them on its own,
+so these two static pages should be shipped alongside P1 rather than waiting —
+the null privacy policy URL blocks the submission outright.
+
+---
+
+## 12. Open decisions
+
+Resolved on 2026-08-17 and moved to [§7](#7-first-build-restaurant-console):
+first frontend surface, persistence, multi-tenancy model, console auth.
+
+Still open:
+
+- **Version control.** This is not a git repo. It should be, **before** the
+  FastAPI work starts, so the working App Review build stays recoverable.
+- **Whether the app deploys to Azure too, or only the database lives there.**
+  Postgres and Key Vault are live ([§14](#14-azure)); Container Apps for the API
+  and hosting for the Next.js frontend are not provisioned.
+- **Menu source of truth during P0.** `menu.json` seeds Postgres, but whether it
+  stays as a fixture for `simulate.py` or is retired entirely isn't decided.
+- **Where the central discovery bot lives.** The product is a discovery bot
+  *plus* per-restaurant agents. Only the per-restaurant half is designed.
+
+---
+
+## 13. Decision log
+
+| Date | Decision |
+|---|---|
+| 2026-08-16 | Split the Meta apps so ads work can't threaten the WhatsApp integration. |
+| 2026-08-16 | Dropped `catalog_management` from App Review — no catalog code, unsatisfiable screencast. |
+| 2026-08-16 | Demo agent built stdlib-only so nothing can fail to install mid-recording. |
+| 2026-08-16 | Money as integer paise; model never touches pricing. |
+| 2026-08-17 | **FastAPI adopted as the project's main backend framework.** |
+| 2026-08-17 | **Next.js 15 + AI SDK v5 + Tailwind + shadcn/ui adopted as the frontend**, for generative UI with a Python backend. |
+| 2026-08-17 | FastAPI service to be built alongside `webhook.py`, cut over only after App Review approval. |
+| 2026-08-17 | **First frontend surface: the restaurant/merchant console.** Its generative UI is a merchant copilot that proposes structure for deterministic code to commit. |
+| 2026-08-17 | Persistence: Postgres 16 + SQLAlchemy 2.0 async + Alembic. Money as `BigInteger` paise. |
+| 2026-08-17 | Multi-tenancy: single DB, shared schema, row-level `restaurant_id` scoping. Tenant resolves from `phone_number_id` inbound. |
+| 2026-08-17 | Console auth: email + password (argon2, httpOnly cookie JWT). Not Facebook Login — avoids adding a permission to a pending review. |
+| 2026-08-17 | Noted that Embedded Signup is gated on the pending `whatsapp_business_management` approval; unblocked work sequenced first. |
+| 2026-08-17 | Auth built: name + password, not email — following the ask over the §7 plan. Email is an additive migration later. |
+| 2026-08-17 | Auth ships on SQLite, not Postgres, to keep it runnable with nothing installed. Models are already async SQLAlchemy, so it's a `DATABASE_URL` change. |
+| 2026-08-17 | `create_all()` stands in for Alembic while the schema is one table. Alembic must land before the second table. |
+| 2026-08-17 | Frontend scaffolded on **Next.js 16.3.1 / React 19 / Tailwind 4** — newer than the §3 note, which said 15. The AI SDK plan is unaffected. |
+| 2026-08-17 | **Hosting: Azure.** Resolves the open hosting question. |
+| 2026-08-17 | Dine gets its **own resource group**, never `rg-nokvo-prod` — that group runs another product in production. Same reasoning as the Meta app split. |
+| 2026-08-17 | Test tier first: Postgres Flexible B1ms + Key Vault only. Registry, Container Apps, and frontend hosting deferred to the deploy phase. |
+
+---
+
+## 14. Azure
+
+Hosting is Azure. Provisioning is scripted in `infra/provision-test.sh`.
+
+### Live test tier — provisioned 2026-08-17
+
+| | |
+|---|---|
+| Account | `Officialnokvo@nokvo.org` |
+| Tenant | `Officialnokvonokvo.onmicrosoft.com` (`86810afb-294f-4d8a-bb9c-ad51b703caea`) |
+| Subscription | `82cdccc8-4766-4436-8162-d67f956fbb25`, Pay-As-You-Go, no spending limit |
+| Resource group | `rg-nokvo-dine-test` (`centralindia`) |
+| Postgres | `nokvo-dine-pg-test.postgres.database.azure.com` — v16.14, `Standard_B1ms`, 32 GB, HA off, 7-day backups |
+| Database | `nokvodine`, admin `nokvoadmin` |
+| Storage | `nokvodine82cdcc`, Standard_LRS Hot — container `menu-images`, **public blob read** |
+| Key Vault | `nokvo-dine-kv-82cdcc` — `database-url`, `session-secret-key`, `storage-connection-string` |
+
+**The blob container is public-read on purpose.** WhatsApp's Cloud API fetches
+media *by URL*; a SAS link would expire and silently break images in diner
+conversations. It needs `--allow-blob-public-access true`, which Azure defaults
+off. Anything written there is world-readable — only processed menu images go in.
+
+**This is a different subscription from the one holding `rg-nokvo-prod`.** That
+stack lives under `niharkumar1407@gmail.com` / tenant `Hydie` and is not
+reachable from this login at all — better isolation than a separate resource
+group would have given.
+
+This subscription's own `NOKVO-prod` group holds only a Cognitive Services
+account (`nokvoprod`) — unrelated, no collision.
+
+**It bills while it exists.** B1ms Burstable runs ~$12–15/mo plus storage. Tear
+it down when it isn't needed:
+
+```bash
+az group delete --name rg-nokvo-dine-test --yes --no-wait
+```
+
+### Verified on the real database
+
+`asyncpg` installed and in `requirements.txt`. Backend booted against Azure
+Postgres, `create_all()` built the `users` table, and the full auth suite
+passed: signup 201, `/me` 200, duplicate 409, wrong password 401, `AZURETEST`
+case-folding into `azuretest`, logout 204, `/me` 401 after. The row is really
+in Postgres with an `$argon2id$v=19$m=65536` hash. No server errors.
+
+One behavioural difference from SQLite: `created_at` now returns **timezone-aware**
+(`…Z`), because `DateTime(timezone=True)` is honoured for real. Anything that
+compares timestamps to a naive `datetime.now()` will break — use
+`datetime.now(UTC)`.
+
+A test user `azuretest` is left in the database. Harmless; delete it whenever.
+
+### ⚠️ `rg-nokvo-prod` is another product's production — stay out
+
+The subscription surveyed on 2026-08-17
+(`fb5a7fe2-3cf7-4305-ab3a-0badf4491c0c`, tenant `Hydie`, signed in as
+`niharkumar1407@gmail.com`) already holds a **live stack that is not NOKVO
+Dine**:
+
+| Resource | Type | Note |
+|---|---|---|
+| `nokvo-api` | Container App | running, `minReplicas: 1` |
+| `nokvo-pg-7x5lva` | Postgres Flexible | v16, `Standard_B2s` Burstable, 32 GB |
+| `nokvo-redis-7x5lva` | Redis Enterprise | the expensive line item |
+| `nokvo-cae` | Container Apps env | `bluemushroom-f459ba21.centralindia.azurecontainerapps.io` |
+| `nokvoacr7x5lvalgoibuo` | Container Registry | |
+| `nokvo-kv-7x5lva` | Key Vault | |
+| `nokvo-portal` | Static Web App | eastasia |
+| `nokvo-law-7x5lva`, `nokvo-ai-7x5lva`, `nokvost7x5lva`, `nokvo-id` | Log Analytics, App Insights, Storage, Managed Identity | |
+| 5 metric alerts + 1 action group | Monitor | pg-cpu-high, pg-memory-high, pg-credits-low, redis-memory-high, app-replicas-near-max |
+
+Other groups: `NiharPOC` (Cognitive Services experiments, plus a stray
+`nokvo-secrets-4305` Key Vault), `NOKVO-test`, and four empty groups (`POC`,
+`POC2`, `rg-nokvo-needles-production`,
+`rg-nokvo1-nihar-neelala-049a7b-staging`).
+
+**Dine never shares a resource group with that stack.** `provision-test.sh`
+hard-refuses `rg-nokvo-prod` as a target. The Meta apps were split so an
+ads-side problem couldn't threaten the WhatsApp integration; the same reasoning
+applies to infrastructure.
+
+### `rg-nokvo-prod` was STOPPED on 2026-08-17
+
+On request, the stack was paused to stop it billing. **Nothing was deleted.**
+`infra/stop-nokvo-prod.sh --restore` reverses all of it.
+
+| Resource | State now |
+|---|---|
+| `nokvo-pg-7x5lva` | **Stopped** |
+| `nokvo-api` | ingress disabled, `minReplicas: 0`, revision `nokvo-api--0000098` deactivated, **0 replicas** |
+| 5 metric alerts | **all disabled** |
+| `nokvo-redis-7x5lva` | **still running — still billing** |
+| `nokvoacr7x5lvalgoibuo` | **still running — still billing** (~$5/mo) |
+| `nokvo-portal` | Free tier, $0 |
+
+Three things that will bite whoever restores this:
+
+**Scaling to zero did not stop it.** `--min-replicas 0` left a replica running
+and rolled a *new* revision (`0000098`, not the `0000097` that had been serving).
+The compute only stopped once that revision was explicitly deactivated. Check
+`az containerapp replica list`, not `runningStatus` — the latter still reads
+`Running` with zero replicas.
+
+**Restore must reactivate the revision.** Every revision is now inactive.
+Re-enabling ingress and replicas alone leaves nothing to serve. The script's
+`--restore` path handles this; a manual restore easily won't.
+
+**Postgres auto-restarts after 7 days.** Azure will bring `nokvo-pg-7x5lva` back
+on its own around **2026-08-24** unless it is stopped again or deleted. This is
+a pause, not an off switch.
+
+**Redis Enterprise and ACR have no stop.** Deleting them is the only way to end
+those meters, and deletion was deliberately not done — "stop for now" is not
+"destroy". Redis Enterprise `Balanced_B0` is likely the largest remaining cost.
+
+### What the script creates
+
+Test tier — cheapest sensible SKUs, no HA, no private networking:
+
+| Resource | Default name | Spec |
+|---|---|---|
+| Resource group | `rg-nokvo-dine-test` | `centralindia`, tagged `project=nokvo-dine env=test` |
+| Postgres Flexible | `nokvo-dine-pg-test` | v16, `Standard_B1ms` Burstable, 32 GB, 7-day backups, HA off |
+| Key Vault | `nokvo-dine-kv-<sub-prefix>` | RBAC auth, 7-day soft delete |
+
+Secrets written: `database-url` (asyncpg, `ssl=require`) and
+`session-secret-key`.
+
+Every default is an environment variable override — `RG`, `LOCATION`,
+`PG_SKU`, `KV_NAME`, and the rest.
+
+### Running it
+
+```bash
+./infra/provision-test.sh            # dry run — prints the plan, creates nothing
+./infra/provision-test.sh --apply    # creates, after an interactive y/N
+```
+
+It is re-runnable: each resource is checked for existence first. Teardown is
+`az group delete --name rg-nokvo-dine-test --yes --no-wait`.
+
+Then point the backend at it:
+
+```bash
+cd backend && .venv/bin/pip install asyncpg
+export DATABASE_URL="$(az keyvault secret show --vault-name <kv> --name database-url --query value -o tsv)"
+export SECRET_KEY="$(az keyvault secret show --vault-name <kv> --name session-secret-key --query value -o tsv)"
+.venv/bin/uvicorn app.main:app --port 8000
+```
+
+That is the whole SQLite → Postgres switch, because the models are already
+async SQLAlchemy. `asyncpg` is not in `requirements.txt` yet.
+
+### Details that will bite otherwise
+
+**The Postgres firewall opens to one IP** — whoever ran the script. Home IPs
+rotate; when connections start timing out, that is why. Add an IP with
+`az postgres flexible-server firewall-rule create`.
+
+**The admin password is generated and written straight to Key Vault.** It is
+never printed and never stored on disk — the dry run redacts it. It is still
+passed as an argv to `az`, so it is briefly visible to `ps` locally. Rotate it
+before anything real depends on it.
+
+**An RBAC Key Vault denies its own subscription owner** until a role is
+assigned, and that assignment takes ~30s to propagate. The script grants
+itself Key Vault Secrets Officer and retries the first secret write six times.
+
+**Provider registration bit us exactly as predicted.** The new subscription had
+`Microsoft.DBforPostgreSQL`, `Microsoft.App`, `Microsoft.ContainerRegistry`, and
+`Microsoft.OperationalInsights` all `NotRegistered`; only `Microsoft.KeyVault`
+was ready. Postgres and Log Analytics are registered now (took ~60s). **The
+remaining two still need `az provider register -n <name>` before the deploy
+phase.** Unregistered providers fail in a way that reads like a permissions
+error, so check first:
+
+```bash
+az provider show -n Microsoft.App --query registrationState -o tsv
+```
+
+### Why Container Apps, when the deploy phase arrives
+
+The existing stack proves the pattern: a Container App gets a stable HTTPS FQDN
+on `*.azurecontainerapps.io`. That is what
+[§10](#10-running-it) needs — it retires the shared
+`chaps-robotics-census.ngrok-free.dev` tunnel and gives Embedded Signup a
+permanent callback URL. Scale-to-zero keeps an idle test service near free,
+which the production app opposite it does not do (`minReplicas: 1`).
+| 2026-08-17 | Azure test tier **provisioned** under `Officialnokvo@nokvo.org` / sub `82cdccc8…` — a different subscription entirely from `rg-nokvo-prod`, so isolation is total rather than group-level. |
+| 2026-08-17 | Backend verified against Azure Postgres 16.14; `asyncpg` added. `created_at` is now tz-aware, unlike on SQLite. |
+| 2026-08-17 | **Alembic replaces `create_all()`.** Schema is owned by migrations; the app no longer creates tables on boot. Old `users` table dropped for one clean initial revision. |
+| 2026-08-17 | **Console built: Orders, Menu, Support, Analytics, Marketing** behind a nav bar. Orders/Menu/Analytics real; Support and Marketing are routed empty states naming their blockers. |
+| 2026-08-17 | `order_items` is a snapshot with `ON DELETE SET NULL` — deleting a menu item must never delete order history. |
+| 2026-08-17 | Cross-tenant fetches return 404, not 403, so a response can't confirm an id exists in another restaurant. |
+| 2026-08-17 | Auth gate is client-side, not `proxy.ts` — a cookie-reading proxy fails open once the API moves to its own domain. |
+| 2026-08-17 | **Menu items gained photo, macros, ingredients and tags.** Azure Blob storage account provisioned; container public-read because WhatsApp fetches media by URL and SAS links expire. |
+| 2026-08-17 | Allergens offered and declined — recorded as a known food-safety gap, not an oversight. |
+| 2026-08-17 | Macros nullable and `Numeric(5,1)`; seeded as null because inventing nutrition data for real dishes is misleading. |
+| 2026-08-17 | Uploads re-encode to WebP to strip EXIF (phone photos carry kitchen GPS) and prove file type by decoding, never by `content-type`. |
+| 2026-08-17 | **Intent router built** at `backend/app/router/` — fastpath → embedding kNN → phi-4-mini, routing to phi-4-mini / mistral-small / deepseek-flash. Config-driven via `routing.json`. |
+| 2026-08-17 | Deployed `text-embedding-3-small` (120 units) for the semantic tier; embedding quota is 1000 units vs 20 for chat models. |
+| 2026-08-17 | Router escalations do not stack, and multi-intent is scored rather than maxed, so breadth alone can't force the priciest model. |
+| 2026-08-17 | Live eval took the router 72% → 94% by fixing `unknown`-overrides-real-answer, routing-vs-intent confidence, and thin Hindi/Telugu exemplars. |
+| 2026-08-17 | **Router index moved to pgvector.** `exemplar_vectors` table + HNSW; kNN runs in Postgres via `<=>`. Ephemeral `.npz` cache deleted. |
+| 2026-08-17 | `azure.extensions` is a *dynamic* parameter — enabling pgvector needed no restart and took no downtime, contrary to the plan's warning. |
+| 2026-08-17 | **`POST /api/chat` built** in `app/chat/` — AI SDK stream protocol, 429 falls back one tier *up*. Router↛chat dependency asserted by test. |
+| 2026-08-17 | **`language_capability` measured**: `phi-4-mini: ["te"]` only. mistral/te-en failure left unacted — n=1 contradicting an explicit spec example. |
+| 2026-08-17 | **phi-4-mini scored 0/5 clean, failing on-topic in English** — a grounding/instruction problem, not language. Blocker on it serving simple intents. |
+| 2026-08-17 | **`rg-nokvo-prod` stopped** (Postgres stopped, container app deactivated, alerts disabled). Nothing deleted; reversible via `infra/stop-nokvo-prod.sh --restore`. Redis Enterprise and ACR keep billing — no stop exists for either. |
+
+---
+
+## 15. The console (built 2026-08-17)
+
+Five pages behind a persistent nav bar: **Orders, Menu, Customer Support,
+Analytics, Marketing.**
+
+Orders and Menu are real — Postgres tables, FastAPI endpoints, working UI.
+Support and Marketing are routed and laid out with empty states that name what
+they need, because neither has a data model yet and Marketing is blocked on App
+Review. Analytics is real, computed from seeded orders.
+
+### Alembic replaced `create_all()`
+
+The debt from §8 came due. The schema is now Alembic's alone; the app never
+creates tables on boot. Two revisions: the console schema, then unique
+`(restaurant_id, slug)` constraints on the menu tables.
+
+```bash
+cd backend
+export DATABASE_URL="$(az keyvault secret show --vault-name nokvo-dine-kv-82cdcc --name database-url --query value -o tsv)"
+.venv/bin/alembic upgrade head
+.venv/bin/python -m app.seed          # idempotent
+```
+
+`alembic/env.py` reads the URL from `app.core.config.settings`, not from
+`alembic.ini`, so migrations and the app can never point at different databases.
+
+**The old `users` table was dropped** to get one clean initial migration rather
+than a fragmented history. It held two test accounts; the demo restaurant, menu,
+and orders are all reseedable.
+
+### Schema
+
+`restaurants` → `menu_categories` → `menu_items`, and `orders` → `order_items`.
+Money is `BigInteger` paise everywhere.
+
+`order_items` is a **snapshot** — name, price, qty and spice copied at order
+time. `menu_item_id` is nullable with `ON DELETE SET NULL`, so deleting a menu
+item can never delete order history, and editing a price never rewrites an old
+bill.
+
+### Endpoints
+
+```
+GET    /api/menu                      categories with nested items
+POST   /api/menu/items                create (slug generated, collisions suffixed)
+PATCH  /api/menu/items/{id}           edit, incl. availability
+DELETE /api/menu/items/{id}
+GET    /api/orders?status=new|completed
+PATCH  /api/orders/{id}               status transition
+GET    /api/analytics/summary         counts, revenue, average, top 5 items
+```
+
+Aggregation runs in SQL, not in Python over a full table scan.
+
+### Tenant scoping
+
+`app/core/tenancy.py` resolves `restaurant_id` from the session and is the only
+way routes get it. A missing link returns **409, not 404** — the account is
+valid, it just isn't attached to a restaurant.
+
+Fetching something that belongs to another tenant returns **404, not 403**: a
+distinct 403 would confirm the id exists somewhere else.
+
+Signup attaches new accounts to the sole restaurant while exactly one exists,
+and to nothing once there are two — guessing between tenants is the one mistake
+this must never make. Embedded Signup replaces that, and is blocked on §7's P2.
+
+### Frontend
+
+Route group `frontend/app/(console)/` — the parentheses keep it out of the URL,
+so the routes are `/orders`, `/menu`, `/support`, `/analytics`, `/marketing`.
+`/` is now a fork: signed in → `/orders`, otherwise → `/login`.
+
+`components/AuthContext.tsx` calls `/api/auth/me` **once** and shares the user
+by context, so five pages don't fire five identical requests.
+
+**The gate is client-side, deliberately not `proxy.ts`.** Next 16 renamed
+`middleware` → `proxy`, and it could read the session cookie today only because
+`localhost:8000` and `localhost:3000` share a cookie host. Once the API has its
+own domain that stops being true and the gate fails *open*. The client guard
+works under any topology, and it is a rendering decision, never a security
+boundary — FastAPI authorises every request regardless.
+
+`lib/money.ts` mirrors `rupees()` in `agent.py`. Paise stay integers in state
+and on the wire; the menu editor takes rupees and converts before sending.
+
+### Two things that broke, and why
+
+**`POST /api/menu/items` 500'd on a NOT NULL `slug`.** Seeded items take a slug
+from `menu.json`; console-created ones had none. Fixed with a generated slug
+plus a unique `(restaurant_id, slug)` constraint — which the seed already
+depended on without it being enforced.
+
+**ESLint rejected `void load()` inside `useEffect`.** Next 16 ships React
+Compiler's `set-state-in-effect` rule, which can't see that the setState happens
+after an `await`. Both data-loading pages use a promise chain instead. Also,
+Next's generated `LayoutProps<T>` takes a single route, so the route-group
+layout is typed plainly.
+
+### Verified
+
+`alembic upgrade head` clean; seed idempotent across two runs (13 items, no
+duplicate orders); `tsc --noEmit`, `eslint`, `next build` all clean with all
+five routes prerendered; every endpoint 401s without a cookie.
+
+Driven in Chrome: signed in → `/orders`; marked an order complete and watched it
+move New 3→2, Completed 5→6; toggled a menu item's availability and confirmed it
+survived a full reload; Analytics reflected the completed order (75%); signed
+out and a direct hit on `/analytics` redirected to `/login`. No console or
+hydration errors, no server tracebacks.
+
+`python3 simulate.py` still prints the ₹420 + ₹21 + ₹39 = ₹480 bill. The
+stdlib App Review artefact is untouched.
+
+### Known rough edge
+
+On a freshly navigated `/login`, the **first** keystrokes can land before React
+hydrates and are dropped — the fields stay empty and it looks broken. Retyping
+works. Reproducible under automation; a human typing at normal speed will rarely
+beat hydration, but it is real.
+
+### Demo data
+
+8 seeded orders, all `is_demo = true`. Remove with
+`DELETE FROM orders WHERE is_demo;`. The menu and restaurant are **not** flagged
+— that is the real menu.
+
+---
+
+## 16. Menu item detail (built 2026-08-17)
+
+Each item now carries a **photo, description, macros, ingredients, price and
+tags**. The Menu page is an image-forward card grid; editing moved into a modal,
+because ten fields do not fit in a table row.
+
+### Deliberate omission: allergens
+
+Offered and declined. Ingredients are listed, but nothing machine-readable flags
+nuts, dairy or gluten, so a diner filtering for allergies gets no help. Recorded
+because it is a food-safety gap rather than an oversight — a `text[]` column and
+a chip input would close it.
+
+### Schema
+
+`menu_items` gained `image_url`, `image_blob`, `calories`, `protein_g`,
+`carbs_g`, `fat_g`, `ingredients`, `tags`.
+
+Nutrition is **nullable throughout** — a `0` would read as "zero calories"
+rather than "unknown" — and `Numeric(5,1)`, not float. Money stays integer
+paise; this is a different quantity and doesn't bend that rule.
+
+`image_blob` stores the object name separately from the URL so replace and
+delete can remove the old blob. Parsing a name back out of a URL is fragile.
+
+**`tags` is not `spice`.** `spice` stays an ordered level (`none|mild|medium|hot`)
+that the WhatsApp agent drives its spice picker from. `tags` are free labels. An
+item can be `spice: "hot"` and tagged `tangy`. Tags are lowercased and
+de-duplicated on write, so `Spicy` and `spicy` can't both exist.
+
+### Upload safety — `POST /api/menu/items/{id}/image`
+
+This is the only endpoint that accepts arbitrary bytes, so `app/core/storage.py`:
+
+- **Reads in 64 KB chunks against a 5 MB cap**, aborting mid-stream. `await
+  file.read()` would pull the whole body into memory before any check could
+  reject it.
+- **Proves the file type by decoding it.** The client's `content-type` is never
+  trusted — a JPEG header on a script is trivial to fake.
+- **Caps `Image.MAX_IMAGE_PIXELS`** at 50M. A 2 KB file can decode to gigabytes.
+- **Re-encodes to WebP rather than storing the original**, which strips EXIF.
+  Phone photos routinely carry the kitchen's GPS coordinates.
+- **Randomises the blob name.** A user-supplied filename is a path-traversal and
+  overwrite vector.
+- Flattens alpha onto white, or a transparent PNG becomes a black box on a card.
+
+Upload happens *before* the DB commit: better to leak one blob than to point a
+row at an image that was never stored. Replace and delete both remove the old
+blob, and deleting an item takes its photo with it.
+
+### Frontend
+
+`components/MenuItemDialog.tsx` (all fields), `ImageUpload.tsx` (click or
+drag-drop, preview, replace, remove), `ChipInput.tsx` (ingredients and tags,
+Enter to commit, Backspace to pop).
+
+Macros cross the wire as **strings**, not numbers: Postgres `NUMERIC` serialises
+as a decimal string, and parsing to float would reintroduce exactly the rounding
+error the column type avoids.
+
+`request()` in `lib/api.ts` now omits `Content-Type` for `FormData` — forcing
+`application/json` strips the multipart boundary and the server can't parse the
+upload at all.
+
+`next.config.ts` allow-lists the blob host for `next/image` from
+`NEXT_PUBLIC_IMAGE_HOST`, since the storage account differs per environment.
+
+### Two things that broke
+
+**`ADD COLUMN ingredients JSONB NOT NULL` failed** against 13 existing rows. The
+model's `default=list` is Python-side and never reaches the ALTER. The migration
+adds a `server_default` then drops it, so the application stays the only thing
+deciding a new row's contents.
+
+**`azure-storage-blob`'s async client needs `aiohttp`**, which is not one of its
+declared dependencies — uploads 500'd with `ImportError` until it was installed.
+
+### Seed
+
+All 13 items get ingredients and tags derived from their existing descriptions.
+**Macros are deliberately left null.** Inventing calorie counts for real dishes
+produces authoritative-looking numbers that are simply made up.
+
+### Verified
+
+Upload of a 2400×1600 JPEG carrying EXIF GPS returned a 1000×667 WebP,
+135 KB → 14 KB, **EXIF and GPS empty**, publicly fetchable with
+`cache-control: immutable`. A text file renamed `.jpg` → 422; a 6 MB file → 413;
+unauthenticated → 401. Replacing an image, deleting an image, and deleting an
+item each left **zero orphaned blobs**.
+
+In Chrome: uploaded a photo, set 312 kcal / P 18.5 / C 9.2 / F 22.4, added a
+tag, saved, and confirmed all of it survived a full reload. `tsc`, `eslint`,
+`next build` clean. `simulate.py` still prints ₹480.
+
+### Left behind
+
+Paneer Tikka has a **red test-fixture image** on it from verification. Remove it
+with the Remove button in its edit dialog.
+
+---
+
+## 17. Intent router (built 2026-08-17)
+
+Decides **which model answers each message**. It never answers one — callers
+take the decision and dispatch themselves. Lives at `backend/app/router/`, with
+its own [README](backend/app/router/README.md).
+
+```python
+from app.router import route
+(await route("rendu chicken biryani add cheyyi")).as_contract()
+# {"intent": "simple_cart_add", "model": "phi-4-mini",
+#  "confidence": 0.99, "complexity": "simple"}
+```
+
+### Models
+
+Three Azure deployments on `nokvoprod`, each at its family's full 20-unit quota:
+
+| Tier | Model | Deployment |
+|---|---|---|
+| simple | phi-4-mini | `Phi-4-mini-1` |
+| normal | mistral-small | `mistral-small` |
+| complex | deepseek-flash | `deepseek-v4-flash` |
+
+Plus `text-embedding-3-small` (120 units) for the semantic tier. **No Qwen, no
+Llama.** The old Qwen-based `model_router.py` at the repo root is untouched —
+it belongs to the stdlib App Review demo (§4) and is a different thing entirely.
+
+### Three tiers, cheapest first
+
+`fastpath` exact-match cache (~32% of traffic, free) → `embedding` kNN over 389
+multilingual exemplars (~64%, ~50ms) → `llm` phi-4-mini structured labelling
+(~4%, ~500ms). The LLM tier runs only when the kNN tier is unsure or the
+message looks multi-ask — kNN returns one intent by construction and
+structurally cannot see a second.
+
+The fast path is a **cache, not a classifier**: it matches whole normalized
+messages against strings a human already labelled, so it can't generalise or
+invent a label. No code path anywhere maps a keyword to an intent.
+
+### Config, not code
+
+`backend/app/router/routing.json` is the single source of truth — 36 intents,
+tier defaults, thresholds, multi-intent weights. Repointing an intent is an edit
+plus a restart. It is **validated at load**: unknown intent, missing intent,
+undeclared model or inverted thresholds all fail startup loudly, because a
+silent fallback routes traffic wrong for weeks before anyone notices.
+
+### Escalation rules do not stack
+
+Low confidence, multi-intent breadth, and language gaps each contribute at most
+one tier, combined by taking the highest — not by summing. Multi-intent is
+*scored* rather than maxed, so "best biryani under ₹500, add two, what did I
+order last time" stays on Mistral instead of defaulting to the priciest model.
+
+**Language never moves the model.** It's detected, recorded, and ignored unless
+`language_capability` declares a model weak — and that list ships **empty**,
+because per-model Telugu/Hindi quality is unmeasured and guessing would
+silently inflate cost.
+
+### Measured, not asserted
+
+| | |
+|---|---|
+| Offline suite | 186 tests, 0.08s, no network — gates every commit |
+| **Live accuracy, unseen phrasings** | **92%** (45/49) |
+| Live accuracy, overall | 94% · intent 99% |
+| Telugu / Tenglish / Hinglish | 100% / 100% / 94% |
+| Latency p50 / p95 | 490ms / 2.9s |
+
+The eval harness separates **seen** (verbatim exemplar) from **unseen** cases,
+because some golden entries are also exemplars and scoring those measures
+recall, not generalisation. Unseen is the number to trust.
+
+The first live run scored **72%**. Three real bugs it surfaced:
+
+1. **phi-4-mini returned `unknown` at confidence 0.95** for plainly
+   classifiable messages, and that shrug then beat a correct embedding answer
+   and routed to deepseek. `unknown` is now capped below the low threshold and
+   can never override a real classification.
+2. **Confidence penalised intent ambiguity instead of routing ambiguity.**
+   Being torn between `ingredient_question` and `dietary_question` is harmless —
+   both are phi-4-mini — but it dragged correct simple intents onto deepseek.
+   The margin penalty now applies only when the runner-up routes *elsewhere*.
+3. **Thin exemplar coverage** in Hindi and Telugu for several simple intents.
+   Fixed by adding phrasings, not by loosening thresholds.
+
+Those three took it 72% → 94%, and cut LLM-tier usage from 28% to 4%.
+
+### Known limits
+
+- Tier 2 is only **best-effort deterministic** (temperature 0, closed schema,
+  but still a model). Tiers 0 and 1 are fully deterministic and handle ~96%.
+- The classifier **shares phi-4-mini's 20K TPM** with traffic routed to it.
+  Fine at current volume; watch for 429s.
+- On **total classifier failure** the router returns `deepseek-flash` — safe for
+  quality, expensive during an outage. `failure.on_classifier_failure` changes it.
+
+---
+
+## 18. Router index on pgvector (2026-08-17)
+
+The router's exemplar index moved from a `.npz` file to Postgres. Container
+Apps replaces its filesystem on every deploy, so the file cache meant
+re-embedding all 389 exemplars on each cold start and holding a duplicate copy
+in every replica's memory.
+
+| | |
+|---|---|
+| Extension | `vector` **0.8.2** on `nokvo-dine-pg-test` |
+| Table | `exemplar_vectors` — fingerprint, intent, text, `vector(1536)` |
+| Index | HNSW, `vector_cosine_ops` |
+| Build | `python -m app.router.build_index [--prune]` |
+
+**No restart, no downtime.** `azure.extensions` is a *dynamic* parameter
+(`isDynamicConfig: true`), so allow-listing `vector,pg_diskann` applied live.
+The earlier plan warned a restart would be needed; that was wrong. Note also
+that `pg_diskann` is allow-listed but not created — only `vector` was. HNSW is
+right at 389 rows; revisit diskann past ~100k.
+
+**The kNN deliberately reproduces the old numpy semantics**: top-k nearest
+*exemplars*, then the best similarity per intent among them. The obvious
+`DISTINCT ON (intent)` across the whole table would give every intent its best
+neighbour and change what "runner-up" means — shifting the confidence
+distribution the thresholds are tuned against.
+
+**`fingerprint` makes a stale index impossible.** It hashes the exemplar set
+plus the embedding deployment, so editing `exemplars.py` orphans the old rows
+rather than silently serving them. Builds are build-then-switch, never
+update-in-place, so a half-finished build cannot serve traffic.
+
+### Two defects in the generated migration
+
+Autogenerate emitted `pgvector.sqlalchemy.vector.VECTOR(...)` **without
+importing pgvector** — a `NameError` on any clean checkout. It also omitted
+`CREATE EXTENSION`, which would fail on a fresh database since the column type
+does not exist until the extension does. Both are patched into the revision, so
+it now runs unattended.
+
+### Verified
+
+Build is idempotent — the second run made **zero** embedding calls. 186 offline
+tests still green (they stub the embedder, so a break would have meant the
+abstraction leaked). Live eval **unseen accuracy 96%**, overall 97%, intent 99%
+— the gate was "must not regress from 92%". Cold process answers correctly with
+no exemplar re-embedding; orphaned `.npz` files deleted.
+
+---
+
+## 19. Chat dispatcher + measured language capability (2026-08-17)
+
+Closes the last two gaps from `NEXT.md`: the router now has a consumer, and
+`language_capability` is populated from measurement instead of assumption.
+
+### C — `POST /api/chat`
+
+`app/chat/` takes a routing decision and calls the chosen deployment. The
+dependency runs **one way** — chat imports router, never the reverse — which is
+what makes "the router must not call the answering model" structurally true
+rather than a convention. A test asserts no router module imports `app.chat`.
+
+Streams the Vercel AI SDK UI message-stream protocol, so the Next.js frontend
+(§3) can consume it with `useChat`. The routing decision is emitted as the
+**first** event, before any token, so the UI can show which model is answering
+while it streams. A `data-served` event at the end reports which deployment
+actually answered — that diverges from the decision whenever a 429 forced a
+fallback, and the divergence is the thing worth alerting on.
+
+**429 escalates one tier up, not down.** Each family has its own quota pool, so
+the tier above is the one with headroom; retrying the same deployment just hits
+the same exhausted bucket. Fallback is bounded to one step — walking the whole
+ladder would turn a quota problem into a bill problem.
+
+⚠️ The wire format is verified server-side (well-formed SSE, correct ordering)
+but **not against a live `useChat` client** — nothing consumes it yet. Check the
+event names against the installed `ai` package when wiring the UI.
+
+### B — what the language measurement actually found
+
+`tests/eval/language_eval.py`, 3 models × 5 languages, three checks: script
+fidelity (objective), invented-prices (objective), fluency/on-topic (judged by
+deepseek-flash).
+
+| Model | Clean |
+|---|---|
+| phi-4-mini | **0/5** |
+| mistral-small | 4/5 |
+| deepseek-flash | 5/5 |
+
+**The headline finding is not a language gap.** phi-4-mini failed on-topic in
+**English** — it answered "what time do you open?" with *"As an AI, I don't have
+a physical presence."* It also invented rupee price ranges in hi-en despite a
+system prompt forbidding it, and answered a cart request with a recipe.
+
+Those reproduce in English, so they are **grounding and instruction-following
+failures, not language failures.** `language_capability` cannot fix them, and
+escalating by language would be the wrong lever and would disable the cheap tier
+entirely. The real fix is restaurant facts in the prompt — the context engine,
+which is out of scope here. **Treat this as a blocker on phi-4-mini serving
+simple intents in production**, independent of language.
+
+### What was written into config, and what wasn't
+
+**Acted on — `phi-4-mini: ["te"]`.** Telugu replies mixed Devanagari, Telugu
+*and Tamil* script in a single sentence. Severe and unambiguous enough to act on
+at n=1.
+
+**Not acted on — `mistral-small` / te-en.** One garbled Tenglish reply with
+invented words. Real, but n=1, and flagging it would contradict an explicit spec
+example (*"naku spicy kakunda something suggest cheyyi"* → MISTRAL) and push all
+Tenglish normal-tier traffic to deepseek. One sample does not justify that cost
+against a documented product decision. Re-measure with more samples.
+
+### The multilingual guarantee, restated
+
+It was "every language routes identically". That is now false by design, so the
+test encodes the precise rule instead: **every language with no measured gap
+routes identically, and a measured gap may only ever escalate, never
+downgrade.** Anything weaker would let language quietly become a routing input;
+anything stricter would forbid acting on evidence.
+
+### Verified
+
+201 offline tests green. Routing eval back to **92% unseen / 94% overall** after
+correcting 5 Telugu golden labels that still encoded the pre-measurement policy
+— the drop to 86% was stale labels, not a router regression. `/api/chat` streams
+correctly in Telugu script, English and Hinglish, routing simple→phi-4-mini and
+complex→deepseek. `simulate.py` still prints ₹480.
+
+---
+
+## 20. Intent router v5 — the taxonomy was never explained to the model (2026-08-17)
+
+### The finding
+
+The prompt listed **36 intent names and defined 4 of them** — the cart intents,
+added during the Phase 2 cart work. The other 32 were bare labels. Nano was
+being asked to pick from a vocabulary it had never been given the meaning of.
+
+That is not a model limitation, and it showed up as a specific, measurable
+shape in the v4 results:
+
+| symptom | v4 measurement |
+|---|---|
+| `general_restaurant_question` false positives | **100**, precision **25.9%** |
+| allergen / dietary / ingredient collapsing together | 35 errors |
+| `simple_confirmation` recall | 44.9% — the worst intent |
+| `reorder_request` misread as `unknown` | 9 |
+
+`general_restaurant_question` had become an **uncertainty sink**. Its real
+meaning is narrow — parking, table booking, catering, payment, offers, combos —
+but with no definition it collected whatever the model could not place, which
+was overwhelmingly short, vague and non-English messages.
+
+Proof that the sink was structural rather than about that one label: when
+`unknown` was first defined permissively, the *same messages* moved from
+`general_restaurant_question` into `unknown` almost intact. The label changed
+and the behaviour did not. An underdefined intent becomes wherever uncertainty
+is permitted to drain.
+
+### What changed — prompt only, no routing logic
+
+- **A definition for every one of the 36 intents**, grouped by topic. Grouping
+  by *complexity tier* was rejected deliberately: it teaches the model to pick a
+  difficulty first and an intent second, which is how `complex_` labels landed on
+  two-constraint requests.
+- **Deciding rules for the seven boundaries that actually generated errors** —
+  allergen vs dietary vs ingredient, comparison, stating-a-preference vs asking,
+  order history, confirmation, ask size, ask count.
+- **Few-shots 13 → 43.**
+
+The definitions are keyed off `Intent` and `assert`ed complete at import, so
+adding an intent to the taxonomy without defining it fails at startup instead of
+shipping another undefined label.
+
+### Results — same 1,500 cases, nothing in the dataset touched
+
+| run | change | overall | **unseen (primary)** |
+|---|---|---|---|
+| v1 | embedding-first | 51.5% | 45.0% |
+| v2 | LLM-first inversion | — | 62.3% |
+| v4 | Phase 1 unknown + Phase 2 cart | 70.7% | 66.8% |
+| **v5** | complete taxonomy + boundary rules | **80.8%** | **78.2%** |
+
+Biggest movers: **complex tier 54.1% → 82.5%** (+28.5), normal 66.7% → 82.8%
+(+16.1), Hinglish 67.3% → 82.9% (+15.6). 302 cases fixed against 151 broken.
+Classifier failure rate 0.0% throughout.
+
+Routing-equivalent accuracy — right *model*, possibly wrong label — is **86.9%**,
+reported separately and deliberately kept out of the headline. It is a
+cost measure, not an understanding measure.
+
+### The v5 regression, and what it actually proves
+
+`unknown` precision **fell to 41.5%** while recall rose to 72.6%, and
+`simple_cart_update` lost 14 net. One cause explains both:
+
+```
+"make it one"        -> unknown      (truly simple_cart_update)
+"full plate kar do"  -> unknown      (truly simple_cart_update)
+"wo wala daal do"    -> unknown      (truly simple_cart_add)
+"isme kya kya hai"   -> unknown      (truly ingredient_question)
+"rate cheppu"        -> unknown      (truly item_price)
+```
+
+Every one leans on a pronoun or an elided object. The v5 rule said `unknown`
+means "points back at something earlier and names nothing identifiable of its
+own" — which describes these **exactly**. The rule was being followed correctly
+and producing wrong answers, because the classifier has no cart to resolve "it"
+against. 15 of 86 false `unknown`s were `simple_cart_update` alone.
+
+The distinction that was missing: **an unresolvable REFERENT is not an
+unidentifiable OPERATION.** "make it one" is a quantity change whatever "it" is.
+v6 labels the operation and lets the assistant resolve the reference afterwards.
+
+This is the strongest available argument for feeding **cart and order state**
+into the classifier. Today's rules asserting that "same as last time" is a
+reorder and "make it 3" is a cart update are assumptions the classifier cannot
+verify — correct on this dataset, unverifiable in production. State would turn
+them into determinations.
+
+### A leakage incident worth recording
+
+Seven few-shots and six prose examples were **benchmark holdout messages**.
+Candidates from the second authoring pass had been split-checked; the first pass
+had not. Nothing at runtime would ever have surfaced this — it would simply have
+inflated the primary metric while looking like generalisation.
+
+`tests/test_prompt.py` now enforces it permanently, for few-shots **and** quoted
+prose, with a one-word allowlist (`hello`, inside the *definition* of `greeting`)
+that has to be justified in writing to exist. Prose is checked against *quoted*
+strings rather than by substring search, because short holdout messages like
+"hai kya" occur inside longer legitimate dev-derived sentences and flagging
+those would make the test noise instead of a guard.
+
+Still missing: **near-duplicate** detection. Exact matching does not catch
+"anna rendu biryani add cheyyi" against "anna two biryanis add cheyyi". The
+existing pgvector exemplar index can do this with a cosine threshold, without a
+new dependency.
+
+### Three infrastructure facts this surfaced
+
+- **Azure's TPM limiter charges `prompt + max_completion_tokens`**, not tokens
+  actually used. Concurrency 8 overran 850K TPM at a 5.2K-token prompt. Nano's
+  capacity cannot be judged from the prompt size alone.
+- **95% of the prompt is served from Azure's automatic prompt cache**
+  (4,864 of 5,134 tokens). The 3× prompt growth costs far less than 3× in money;
+  it costs full price in *throughput*, which is why nano went 200 → 850 units.
+  Quota allocation itself is free on GlobalStandard — billing is per token.
+- **Measured completions are 35 tokens against a 400 budget**, so roughly 7% of
+  the limiter's per-request charge is headroom now known to be unnecessary.
+
+### Open
+
+- Prompt is **6.5K tokens** and 52 few-shots. Definitions earned more than
+  examples did (the four definition fixes recovered more than the eight added
+  few-shots), so the pruning should come out of the few-shot list.
+- The long tail is now dataset *convention* rather than comprehension —
+  single-word price queries, colloquial greetings, genuinely underdetermined
+  messages like "cheppu". Encoding these one at a time is fitting, not
+  understanding, and is the point to stop adding rules.
+- Tenglish (`te-en`) remains the weakest language at 69.0% against Telugu
+  script's 83.1%. Phase 3 — a dedicated Tenglish adversarial set — is still not
+  started.
+
+---
+
+## 21. The execution layer: persistent cart, resolver, idempotency (2026-08-18)
+
+### Why
+
+The router could recognise `simple_cart_remove` at 65.9% and `simple_cart_update`
+at 82.0%. **Neither operation existed.** `add_to_cart()` was the only cart
+mutation in the codebase; there was no remove, no quantity change, no clear, and
+the cart itself was a module-level `SESSIONS` dict in the demo agent — lost on
+restart, invisible to a second replica. 226 of the 1,500 benchmark cases (15%)
+were operations nothing could perform.
+
+The router was the best-measured component of a pipeline whose next two stages
+did not exist.
+
+### What was built
+
+| Layer | Module | Role |
+|---|---|---|
+| Schema | `app/models/cart.py`, `app/models/messaging.py` | `carts`, `cart_items`, `processed_messages`, `diner_sessions` |
+| Service | `app/cart/service.py` | the ONE owner of cart state and cart arithmetic |
+| Commands | `app/cart/commands.py` | proposals (model may produce) vs commands (executor accepts) |
+| Resolution | `app/cart/resolver.py` | "make it one" → a specific line, or a refusal |
+| Reconciliation | `app/cart/reconcile.py` | cart state corrects the classifier, deterministically |
+| Orchestration | `app/cart/pipeline.py` | the single path from message to mutation |
+| Idempotency | `app/cart/idempotency.py` | a DB constraint, not a memory dict |
+| Transport | `app/api/diner.py`, `nokvo_client.py` | how the stdlib agent reaches all of it |
+
+Migration `142ba8a49ebd`, applied. Autogenerate afterwards produced an empty
+revision, confirming no drift.
+
+### The safety properties, and how they are enforced
+
+**The LLM cannot supply a price.** Not "is rejected if it does" — *cannot*. No
+type in `app/cart/commands.py` has a price field, so an invented price is
+unrepresentable. `CartService` reads `menu_items.price_paise` on every write.
+
+**The LLM cannot supply a menu id.** `CartProposal` carries the diner's *words*;
+only `ReferentResolver` produces an id, and only from the real menu.
+
+**Ambiguity never mutates.** The executor is reachable only with a `Resolution`
+whose outcome is `resolved`. Two biryanis and "make it one" produces a question
+naming both, never a guess.
+
+**A duplicate delivery cannot mutate twice.** `processed_messages.provider_message_id`
+is UNIQUE and `claim()` *inserts and lets the database refuse* rather than
+checking first — the check-then-act window is exactly where two replicas both win.
+
+**Destructive operations are gated.** `CART_CLEAR` always requires confirmation,
+even when the reference is unambiguous, because it has no cheap undo.
+
+Constraints verified against real Postgres in `tests/cart/test_postgres_constraints.py`
+(skips without `DATABASE_URL`): partial unique index allows exactly one active
+cart per diner while preserving history, `quantity >= 1`, unique `(cart, item,
+variant)`, `ON DELETE RESTRICT` on a menu item in a live cart.
+
+### Reconciliation — fixing router errors without touching the router
+
+The end-to-end benchmark's 17 failures were **15 classifier errors and 0
+executor errors**. Editing the classifier prompt was the wrong response: it is
+non-deterministic (19% of labels change between identical runs; accuracy spreads
+3pp per 100 cases), so any edit needs a full 1,500-case re-benchmark and still
+only shifts probabilities.
+
+All 15 were correctable from **cart state**, which the classifier cannot see.
+`app/cart/reconcile.py` applies four rules *after* routing:
+
+```
+A  add → update    named item already in cart + quantity + no add verb
+B  none → add      desire verb + no question + no negation + one menu match
+C  none → remove   removal verb + names exactly one cart line
+D  cancel → remove a cancellation naming a CART LINE (not the order)
+```
+
+Nothing under `app/router/` changed — enforced by `tests/test_router_isolation.py`,
+which forbids the router importing `app.cart`. That is why the 1,500-case router
+benchmark cannot move: the dependency only points one way.
+
+### Results
+
+201-case end-to-end benchmark, real router, real Postgres, nothing mocked:
+
+| Metric | pre-reconcile | **after** |
+|---|---:|---:|
+| **Final cart-state accuracy** | 91.5% | **98.1%** |
+| Executor correctness | 94.7% | **100.0%** |
+| Referent resolution | 98.3% | 98.4% |
+| Command extraction | 88.3% | 96.4% |
+| Missed mutation | 11.3% | **3.8%** |
+| **Spurious mutation** | 0.0% | **0.0%** |
+| **Ambiguous-op safety** | 100% | **100%** |
+| Non-mutating (74 cases) | 100% | **100%** |
+| p50 / p95 latency | 2569 / 3485ms | 2712 / 3923ms |
+
+On the identical 201 cases: **91.5% → 98.0%**. The set later grew to 213 with 12
+adversarial twins for Rule B (`"chicken biryani hai kya"`, `"i dont want chicken
+biryani"`) which must never mutate — all 12 pass, and the 74-case `non_mutating`
+group holding at 100% is the release gate for Rule B.
+
+### Five bugs the end-to-end run caught that unit tests did not
+
+Each is now a regression test.
+
+1. **Dish substitution.** Any-word-overlap matching made "add 2 mutton biryani"
+   add *Chicken Biryani*. Removed the overlap pass: every word the diner says
+   must appear in the item's name, or we refuse.
+2. **`"dal"` was both a stopword and a dish** (Dal Makhani), so "remove the dal"
+   resolved to nothing. `test_no_stopword_is_a_dish_word` asserts against the
+   real menu.
+3. **Digit stripping broke "Chicken 65"** → "chicken", matching Butter Chicken too.
+4. **A dish with a number hijacked a cart line.** "chicken 65 chahiye" set
+   *Chicken Biryani* to 65, because Rule A matched against cart names alone and
+   the numeric rule dropped the disambiguating "65".
+5. **An empty token set matched everything.** "reduce it to 1" reduced to `{"1"}`,
+   then to `{}`, and `set() <= anything` is True — so it matched every line and
+   deleted the only one.
+
+Note what (4) and (5) have in common: both produced a *wrong mutation*, and
+neither shows up in the spurious-mutation metric, which only counts cases
+expected not to mutate. Final cart-state accuracy is the metric that catches
+them, which is why it is the headline.
+
+### One source of truth
+
+`agent.py`'s `add_to_cart()` and `cart_totals()` no longer compute anything.
+Cart state is Postgres; the session holds a cache refreshed from every API
+response. The agent stays stdlib-only via `nokvo_client.py` (`urllib.request`),
+and has **no local fallback** — an unreachable backend raises, because a local
+cart is the bug being removed and it would fail silently, taking an order the
+kitchen never sees. `simulate.py` still prints **₹480**, now sourced from the
+database.
+
+The keyword router in `agent.py` is gone. `IntentRouter` is authoritative;
+`classify()` became `extract_recommendation_filters()`, which extracts veg/spice/
+party-size and decides nothing. Only `opt_out` stays local — it is a legal
+obligation that must work when the backend is down.
+
+### Known limitations
+
+- **Indic-script dish names do not resolve.** "रेंडु गुलाब जामुन" cannot
+  token-match "Gulab Jamun". These are the only 2 non-router failures left, and
+  the fix is a `menu_item_aliases` table, not fuzzier matching.
+- **`order_modification`, `simple_cancellation_request`, `reorder_request` return
+  `NOT_SUPPORTED`.** They need an OrderService that does not exist. Mapping them
+  to a cart operation to look complete would be confidently wrong.
+- **The router prompt in production is v7**, whose full 1,500-case score is
+  unmeasured — v6 scored 83.6% unseen and v7 changed only multi-intent counting.
+- **`/api/diner/*` fails closed**: unset `DINER_API_KEY` returns 503, never open.
+- p95 latency is ~3.9s, dominated by the nano classification call. Unoptimised on
+  purpose — the fast path was not restored, because safety came first.
+
+### Verified
+
+**~400 offline tests green** (236 pre-existing + ~165 new), 7 Postgres tests
+green against Azure and skipping cleanly offline. End-to-end safety checks over
+real HTTP: unavailable dish refused not substituted, ambiguity refused with both
+candidates named, clear gated then executed, 5 identical deliveries → 1 mutation,
+an injected price ignored in favour of the menu's, a question leaving the cart
+untouched.
+
+---
+
+## 22. OrderService + Azure Event Hubs over Kafka (2026-08-18)
+
+### Why
+
+**Orders were vanishing.** `agent.py:place_order` minted an `ND######` code and
+stored the order in a module-level `ORDERS = {}` dict. A diner was told "Order
+confirmed" and shown a total; the order then existed only in one process's
+memory — gone on restart, invisible to a second replica, and never in the
+console the restaurant actually watches. The `orders` table held nothing but 8
+seeded demo rows. Same class of bug as the in-memory cart, worse consequences: a
+lost cart is an annoyance, a lost order is food nobody cooks.
+
+Second, event-driven was chosen deliberately and up front, so kitchen displays,
+analytics, notifications and delivery tracking can attach later without touching
+the ordering code.
+
+### Architecture decision: transactional outbox, not dual-write
+
+**An order is placed by writing Postgres. Publishing is a consequence, never a
+precondition.**
+
+Publishing inline is broken in both orderings — crash after the INSERT and the
+event is lost; publish first and you announce an order that does not exist. It
+also makes order placement fail whenever the broker is unreachable, and no
+messaging feature is worth that.
+
+So the order rows and the outbox row are written in **one transaction**, and a
+relay publishes afterwards. Event Hubs can be down for an hour with zero
+customer impact and zero data loss. The cost is exactly-once: delivery is
+**at-least-once**, and consumers dedupe on `event_id` — the same discipline
+`processed_messages.provider_message_id` already applies to inbound WhatsApp
+deliveries, now at both edges of the system.
+
+```
+place_order()                    relay                    consumer
+  BEGIN                            │                          │
+  INSERT orders + order_items      │                          │
+  INSERT outbox_events         ────┤                          │
+  cart -> status=ordered           │                          │
+  COMMIT  ◄── one atomic unit      │                          │
+                                   ├─ FOR UPDATE SKIP LOCKED  │
+                                   ├─ produce key=restaurant ─►│
+                                   └─ mark published          └─ dedupe, project
+```
+
+### Infrastructure (provisioned)
+
+| | |
+|---|---|
+| Namespace | `nokvo-dine-events`, **Standard**, Kafka enabled, `centralindia` |
+| Hub | `nokvo.orders`, 4 partitions, 24h retention |
+| Auth | `nokvo-producer` (Send only), `nokvo-consumer` (Listen only) |
+| Secrets | `event-hubs-send-connection-string`, `event-hubs-listen-connection-string` in `nokvo-dine-kv-82cdcc` |
+
+Co-located with Postgres rather than with the AI services in southindia, because
+the relay reads the outbox. **Standard tier is required** — Basic has no Kafka
+surface. Least-privilege rules rather than `RootManageSharedAccessKey`, which
+could delete the hub if leaked.
+
+`aiokafka`, not `confluent-kafka`: the app is asyncio throughout and
+`confluent-kafka` is a synchronous C client needing thread-pool bridging.
+`azure-eventhub` was rejected because it speaks AMQP, and Kafka was the
+requirement.
+
+### Event contract
+
+One hub. Fragmenting early is how you get topics nobody consumes.
+
+```json
+{"event_id": "uuid", "event_type": "order.placed", "schema_version": 1,
+ "occurred_at": "...", "restaurant_id": 1, "aggregate_type": "order",
+ "aggregate_id": "ND549054", "payload": {...}}
+```
+
+`order.placed`, `order.status_changed`, `order.cancelled`. **Partition key is
+`restaurant_id`** — Event Hubs preserves order within a partition, and
+per-restaurant ordering is what a kitchen display needs. Money stays integer
+paise onto the wire.
+
+### Fail-safes
+
+- **Unset connection string selects `LogPublisher`**, not an error. A missing
+  secret must never stop a restaurant taking orders.
+- **A relay that cannot start does not stop the API booting** — that would take
+  ordering down to protect a downstream feature.
+- **A publish failure stops the batch**, so later events never overtake earlier
+  ones and defeat the partition key.
+- **A permanently unpublishable event becomes `failed`, never deleted.** A gap
+  in the stream should be findable.
+- **Order status transitions are a table**: a completed order cannot be
+  cancelled, and setting the same status twice emits nothing.
+
+### Verified end to end
+
+| Check | Result |
+|---|---|
+| Real Kafka publish to Event Hubs | ✅ SASL_SSL/PLAIN on :9093 |
+| Order via `POST /api/diner/order` | `ND789127`, ₹606, in Postgres |
+| Consumer projection matches writer | totals and status identical |
+| At-least-once dedup | re-read 2 events → **0 new rows, 2 duplicates** |
+| Broker down | order succeeds, event queues, publishes on recovery |
+| Failed outbox write | **no order row, no items, no event** — cart survives |
+| `simulate.py` | **₹480**, order `ND549054` now durable in Postgres |
+| Relay tick failures after pre-ping | 0 |
+
+### Two bugs found by running it, not by testing it
+
+1. **`aiokafka` requires an explicit `ssl_context` for SASL_SSL** — it will not
+   build a default. Only surfaced on the first real connection attempt.
+2. **Azure Postgres closes idle connections**, so the relay's polling loop got a
+   dead pooled connection and logged `connection is closed`. Fixed with
+   `pool_pre_ping=True` and `pool_recycle=1800` in `app/core/db.py` — a
+   whole-application fix, not a relay one.
+
+Also fixed durably: Alembic autogenerate renders a custom type as
+`app.models.outbox.GUID()` **without importing it**, so the migration died with
+`NameError`. The same defect the pgvector `VECTOR` type caused earlier.
+`alembic/env.py` now has a `render_item` hook that adds the import for any
+project-defined type, so it cannot recur.
+
+### Concurrency across restaurants — measured, and one bug fixed
+
+Verified on the live hub with 8 restaurants x 3 events:
+
+| property | result |
+|---|---|
+| One restaurant's events always share a partition | **8/8 stable** — ordering guaranteed |
+| Different restaurants spread across partitions | **4 of 4 partitions used** — consumers parallelise |
+| One restaurant failing blocks another | **fixed** (see below) |
+
+The relay originally stopped the entire batch on the first publish failure,
+justified in a comment as preserving ordering. It preserved *global* ordering,
+which was never required, and the real cost was that **one restaurant's broker
+problem stalled every other restaurant on the platform** — a tenant isolation
+failure. A probe with restaurant A failing showed B's event never even attempted
+(`attempts=0`).
+
+The relay now blocks only the failing **partition key**: that restaurant's later
+events wait so its ordering survives, and every other restaurant keeps flowing.
+Re-probed with A down: B and C published, A pending.
+
+### Multi-relay ordering: a per-restaurant advisory lock
+
+`FOR UPDATE SKIP LOCKED` stops two relays taking the same **row**. It does not
+stop them taking **different rows of the same restaurant** — relay A publishing
+event 1 while relay B publishes event 2 reorders that restaurant's stream, which
+is exactly what the partition key exists to prevent.
+
+`OutboxRelay._owns` takes `pg_try_advisory_xact_lock(namespace, restaurant_id)`
+before draining a restaurant, making the unit of concurrency the restaurant
+rather than the row. Relays parallelise across restaurants and serialise within
+one.
+
+Three deliberate choices:
+
+- **`try` rather than the blocking form** — a relay that cannot get a lock moves
+  on to other restaurants instead of waiting on one.
+- **`_xact_`, transaction-scoped** — released on commit *or* rollback, so there
+  is no unlock path to forget and a crashed relay frees its locks when its
+  connection drops.
+- **Two-argument, namespaced** (`0x4E4B564F`) — a different keyspace from the
+  one-argument form, so an unrelated component locking on a bare restaurant id
+  cannot block the relay. Tested.
+
+Proven against real Postgres with genuinely separate sessions
+(`tests/orders/test_relay_postgres.py`, skips without `DATABASE_URL`): two
+relays racing one restaurant → exactly one drains it, in order; three relays over
+six events → six distinct publishes, none duplicated; a held lock refuses the
+same restaurant and grants a different one; locks release on both commit and
+rollback.
+
+One test in that file initially passed for the wrong reason: it seeded events
+with `restaurant_id = NULL`, which collapses every partition key to `"none"`, so
+the "parallelise across restaurants" case was silently a same-restaurant case.
+It now creates two real restaurant rows, and a separate test exercises the lock
+semantics directly rather than inferring them from relay throughput.
+
+### Known limitations
+
+- ~~Per-restaurant ordering holds for one relay instance.~~ **Fixed** — see
+  "Multi-relay ordering" below.
+- Event Hubs Standard bills ~1 TU hourly whether or not anything flows.
+- 24h retention. Long-term replay needs Capture to Blob.
+- `order_modification` and `reorder_request` still return `NOT_SUPPORTED`. This
+  covers placement, status and cancellation only — modification needs its own
+  rules about what may change once the kitchen has started.
+- The relay lives in the API process. It shares nothing with the request path
+  except the database, so moving it out is a deployment change.
+
+### Deployment
+
+```
+alembic upgrade head                          # f98ee6edd5e6
+EVENT_HUBS_CONNECTION_STRING=<send key>       # unset ⇒ log-only, orders still work
+DINER_API_KEY=<shared secret>                 # unset ⇒ /api/diner/* returns 503
+python -m app.events.consumer                 # optional projection consumer
+```
+
+---
+
+## 23. Live WhatsApp path; demo scaffolding removed (2026-08-18)
+
+### What was removed
+
+`simulate.py` and `model_router.py` — the demo runner written to rehearse the
+App Review screencast, and the local keyword/Qwen classifier it drove. Both were
+already bypassed: routing moved to the backend's `IntentRouter`, and the
+`ORDERS` dict `simulate.py` exercised no longer exists.
+
+**No Meta configuration was touched.** The `NOKVO Dine` App Review submission
+(app `1380264684311808`, submitted 2026-08-16) is still PENDING and untouched,
+as is the separate `Nokvo` app. Withdrawing a submission loses its queue
+position, so that stays an explicit decision.
+
+### What replaced it
+
+`verify_whatsapp.py` drives the **real endpoint** instead of calling
+`agent.handle()` directly. It starts `webhook.py` in DRY_RUN, signs each request
+with HMAC-SHA256 exactly as Meta does, POSTs genuine
+`whatsapp_business_account` envelopes, then reads Postgres to confirm state
+actually changed.
+
+```
+GET verification returns the challenge / rejects a wrong token
+unsigned POST rejected / wrongly signed POST rejected
+add -> Postgres     "make it one" -> referent resolution
+interactive list reply adds the selected dish
+duplicate wamid does not double the cart
+a question leaves the cart alone
+                                                   10 passed, 0 failed
+```
+
+### Two live-path bugs this found
+
+**1. Signature verification failed OPEN.** `verify_signature` returned `True`
+whenever `WHATSAPP_APP_SECRET` was unset — and it *was* unset, on an endpoint
+already subscribed in Meta and exposed through a public tunnel. Anyone who
+learned the URL could forge a `messages` payload and place orders or empty
+carts. It now **fails closed**; `ALLOW_UNSIGNED_WEBHOOKS=1` is an explicit,
+loudly-logged local-only escape hatch.
+
+**2. `offer_item(sess, item)` called `add_to_cart(wa_id, ...)`** without ever
+receiving `wa_id` — a `NameError` on every non-customizable dish added by
+tapping a list item, live since the cart rewiring. `simulate.py` walked straight
+past it: its script taps `paneer_butter_masala`, which *is* customizable, so it
+took the spice-picker branch where `wa_id` happens to be in scope. The
+real-payload verifier caught it on the first run. An AST scan now confirms no
+other call has the same shape.
+
+Also fixed: the webhook only caught JSON errors around `handle_payload`. Since
+Meta already has its 200 by then, any other exception meant the diner got
+**silence** and no retry. It now catches `CartAPIError` and everything else, and
+replies "couldn't reach the kitchen system — nothing changed in your cart".
+
+### Hard constraint
+
+With App Review **PENDING**, the Cloud API only delivers to test recipients and
+people holding a role on the app. Real diners are gated on Meta, not on this
+code. Everything below the API is ready; the queue is what is not.
+
+### To take a real message today
+
+```
+WHATSAPP_APP_SECRET=<Meta App Dashboard > Settings > Basic>   # required now
+NOKVO_DINER_KEY / DINER_API_KEY=<shared secret>
+uvicorn app.main:app                  # backend, from backend/
+python3 webhook.py                    # port 8080
+ngrok http 8080                       # then set the URL in the Meta webhook config
+```
+
+The startup banner now reports which of these are missing instead of implying a
+local model still does the routing.
+
+---
+
+## 24. The bot actually speaks now (2026-08-18)
+
+### The gap
+
+Everything under the API was dynamic and the words were not. `Dispatcher` — the
+capability ladder that picks mistral-small, deepseek-flash or nano by complexity
+— was imported by exactly one module, `app/chat/api.py`, the **console**
+endpoint. The diner path never touched it.
+
+So on WhatsApp the only LLM call was the *classifier*: it labelled the message
+and never wrote a word anyone read. Replies were templates —
+`f"Added {qty} × {name}."`, a fixed `welcome()`, a fixed `faq_answer()`, a
+deterministic menu filter. **We routed to a model and then never called it.**
+`/api/diner/message` even returned `model` and `confidence`; nothing consumed
+them.
+
+### What changed
+
+`app/chat/composer.py` — for every non-mutating intent, the router's chosen
+model writes the answer, grounded in a facts block built from Postgres
+immediately before the call: the live menu with prices, ingredients,
+availability and spice levels; the restaurant's hours, fees, minimum and prep
+time; and this diner's current cart with totals.
+
+**The model phrases. The database decides every fact.** Same principle the cart
+layer enforces structurally (no command type has a price field); here it is
+grounding plus a narrow prompt, because natural language cannot be type-checked.
+
+Two things deliberately stay templated:
+
+- **Cart confirmations.** "Added 2 × Chicken Biryani" is a receipt generated
+  from the row that was written. A model rephrasing a receipt can tell someone
+  a thing happened that did not.
+- **Clarifying questions.** They name the exact candidates the resolver found.
+
+And the WhatsApp affordances stay: the composed text leads, the tappable list or
+buttons follow. A list reply resolves to a menu item with no ambiguity at all —
+the one path in this system that never needs the resolver.
+
+### Three bugs this surfaced
+
+**1. Nano could not answer at all.** The Dispatcher sent `max_tokens` and
+`temperature`; the gpt-5 family rejects both with HTTP 400. The classifier knew
+this (`uses_max_completion_tokens`) and the Dispatcher did not — so the
+**complex tier had no voice**, and being top of the capability ladder there was
+no rung to fall back to. Broken since the tier reassignment. Now per-model in
+`routing.json` (`uses_max_completion_tokens`, `supports_temperature`) with tests
+asserting any gpt-5 deployment is flagged.
+
+**2. Replies came back in the wrong language.** The router detects the language
+and it was going unused — nano answered an English question in Telugu. Now
+`decision.language` is passed explicitly.
+
+**3. Romanised registers drifted into Indic script.** Naming the register was
+not enough: "biryani entha anna" came back in Telugu script. Constraining the
+**character set** works, and a cheap regex verifies it with one bounded retry —
+because this is the same run-to-run variance measured on the classifier, and a
+prompt cannot make it deterministic. Measured 8/8 after the retry.
+
+### What it sounds like now
+
+```
+whats good for two people, something vegetarian?   -> nano
+  For two people with something vegetarian, our popular picks are Paneer
+  Butter Masala (₹340) and Dal Makhani (₹260) for main...
+
+मुझे कुछ तीखा चाहिए                                 -> nano
+  तीखा पसंद है तो आप हमारी Chilli Mushroom (₹240) या Veg Kolhapuri (₹290)...
+
+biryani entha anna                                 -> deepseek-flash
+  Chicken Biryani ₹380, anna. Dum-cooked basmati, raita kuda vastundi.
+
+whats my total                                     -> nano
+  మీ కార్ట్ టోటల్ ₹837 (GST ₹38, delivery ₹39 కలిపి).
+```
+
+Every price matches Postgres; ₹837 is 2×380 + 38 + 39.
+
+### Cost
+
+p50 rises from ~2.6s to **~4s** on answered questions: one classifier call plus
+one generation. Cart mutations are unchanged — still templated, still fast.
+
+### Still open
+
+- **No conversation transcript.** Each message is classified and answered in
+  isolation; the composer sees the cart, not what was said two turns ago. This
+  is the context work already identified as the next architectural step.
+- Script compliance relies on a retry, not a guarantee.
+
+---
+
+## 25. Live WhatsApp test — what a real conversation found (2026-08-18)
+
+A real diner (`917569672503`) messaged the test number and drove the full flow.
+Everything from Meta's delivery to the restaurant's Orders page worked, and
+three defects surfaced that no offline test had caught.
+
+### The order that proved it
+
+```
+ND072622   new   917569672503   ₹380 + ₹19 GST + ₹39 delivery = ₹438
+  line     Chicken Biryani ×1, spice=hot
+  event    order.placed -> PUBLISHED to Event Hubs, 0 retries
+  cart     closed (status=ordered)
+  console  visible in NEW ORDERS, no demo badge, Mark completed live
+```
+
+Round trip on the first message was 9 seconds, SENT → DELIVERED → READ.
+
+### Three bugs only real traffic found
+
+**1. A keyword pre-check hijacked a Telugu add.**
+`"oka chicken biriyani cart ki add cheyandi"` was answered with *"Your cart is
+empty."* The view-cart shortcut matched the bare word `cart` **before** the
+router ran, so an ADD became a VIEW. Precisely the second-classifier failure
+documented in §21 — and self-inflicted. Those two UI words are now matched only
+*after* the router declines the message.
+
+**2. WhatsApp is not markdown.** The composer emitted `**Paneer Butter Masala**`,
+which reaches the phone as literal asterisks. Fixed in the prompt and, because a
+prompt is not a guarantee, normalised deterministically (`**x**` → `*x*`,
+`- ` → `• `).
+
+**3. Transliteration.** `"chicken biriyani"` did not match `Chicken Biryani` —
+one letter. For Indic-language diners this spelling variance is the norm.
+
+### The transliteration fix, and why the threshold is 0.70
+
+Fuzzy matching was previously removed for a good reason: any-word-overlap
+silently turned "mutton biryani" into Chicken Biryani. So the new pass keeps the
+completeness rule — **every** reference token must still find a match — and
+relaxes only exact equality. It runs third, after exact and subset, so nothing
+that already worked changed.
+
+The threshold was measured against the real menu, not chosen:
+
+| | |
+|---|---|
+| Lowest true variant (jamun/jamoon) | **0.727** |
+| Highest different-word pair (biryani/phirni) | **0.615** |
+| Threshold | **0.70** |
+
+`test_the_similarity_threshold_separates_this_menu` re-derives that gap from
+`menu.json` and fails loudly if a new dish narrows it — the safety property is a
+property of the words, so it is asserted against them rather than assumed.
+
+Verified live: `chicken biriyani …` and `oka gulab jamoon …` both add;
+`prawn biryani` still refuses.
+
+### Ports: one backend, one default
+
+The Orders page showed only seeded demo rows while the API was returning all 13
+orders. Cause: `frontend/.env.local` targets `localhost:8000`, and the backend
+had been running on 8010 all session because a stale server was squatting on
+8000. Everything is now on **8000** — the console and the WhatsApp agent read
+the same database through the same process.
+
+### Operational notes
+
+- **Restarting the backend logs everyone out of the console.** `SECRET_KEY` is
+  unset, so it is regenerated per process and every session cookie dies. Set it
+  before anything real; `config.py` already warns at startup.
+- A console account `consolecheck` exists for testing, linked to restaurant 1.
+- User access tokens last ~2 hours. Every expiry stops *replies* while inbound
+  keeps processing, which looks like a hang. A System User token (never expires)
+  is the fix and is still outstanding.
+
+### Test counts
+
+455 offline tests, 10/10 on the real webhook path (`verify_whatsapp.py`).

@@ -1,0 +1,593 @@
+"""`/api/diner/*` — the server-to-server surface the WhatsApp agent calls.
+
+This is what makes there be exactly one cart implementation. The demo agent is
+stdlib-only by deliberate decision (README: it survives until App Review
+clears), so it cannot import SQLAlchemy and call `CartService` directly. Rather
+than let it keep a second, divergent cart in process memory, it calls this over
+HTTP with `urllib.request` and stays dependency-free.
+
+Not authenticated as a *diner*. The caller is our own agent process, holding a
+shared secret; the diner's identity is the WhatsApp id in the payload, which
+Meta authenticated before the webhook fired and `webhook.py` verified by
+signature. Adding a second notion of diner login here would be inventing an
+authentication problem nobody has.
+
+`POST /message` runs the whole pipeline — idempotency claim, routing,
+extraction, resolution, validation, execution — and returns what happened. The
+agent decides how to word it; this decides what is true.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.cart.errors import CartError
+from app.cart.idempotency import IdempotencyGuard
+from app.cart.pipeline import CartOutcome, CartPipeline, Effect
+from app.cart.service import CartService
+from app.chat.composer import ReplyComposer
+from app.core.config import settings
+from app.core.db import get_session
+from app.models.menu import MenuCategory, MenuItem
+from app.models.messaging import MessageStatus
+from app.models.restaurant import Restaurant
+from app.orders.service import (
+    BelowMinimum,
+    EmptyCart,
+    OrderError,
+    OrderService,
+)
+from app.router.service import IntentRouter, get_router
+from app.taste import consent, signals
+
+log = logging.getLogger("nokvo.api.diner")
+
+router = APIRouter(prefix="/api/diner", tags=["diner"])
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+RouterDep = Annotated[IntentRouter, Depends(get_router)]
+
+
+async def require_agent_key(
+    x_nokvo_diner_key: Annotated[str | None, Header()] = None,
+) -> None:
+    """Fail closed. An unset secret refuses everything rather than allowing it."""
+    if not settings.diner_api_key:
+        log.error("diner_api_key is unset; refusing /api/diner request")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Diner API is not configured."
+        )
+    # Constant-time: this guards cart mutation, and a timing oracle on a shared
+    # secret is cheap to avoid.
+    if not x_nokvo_diner_key or not secrets.compare_digest(
+        x_nokvo_diner_key, settings.diner_api_key
+    ):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid agent key.")
+
+
+AgentAuth = Depends(require_agent_key)
+
+
+class MessageIn(BaseModel):
+    # The tenant is addressed by slug because that is what `menu.json` carries
+    # (`restaurant_id: "rest_demo_001"`), so the agent needs no id mapping.
+    restaurant_slug: str = Field(min_length=1, max_length=64)
+    diner_wa_id: str = Field(min_length=1, max_length=32)
+    message: str = Field(min_length=1, max_length=4000)
+    # WhatsApp's `messages[].id`. Optional so a caller without one — a console
+    # test, a replay — can still drive the pipeline; when absent no dedupe is
+    # possible and the caller is trusted not to retry.
+    provider_message_id: str | None = Field(default=None, max_length=200)
+    confirmed: bool = False
+
+
+class LineOut(BaseModel):
+    cart_item_id: int
+    menu_item_id: int
+    name: str
+    quantity: int
+    unit_price_paise: int
+    line_total_paise: int
+    customizations: dict[str, str] = Field(default_factory=dict)
+
+
+class TotalsOut(BaseModel):
+    subtotal_paise: int
+    tax_paise: int
+    delivery_paise: int
+    total_paise: int
+    item_count: int
+    meets_minimum: bool
+    minimum_paise: int
+
+
+class CartOut(BaseModel):
+    items: list[LineOut]
+    totals: TotalsOut
+
+
+class MessageOut(BaseModel):
+    effect: Effect
+    intent: str
+    # What the router decided, surfaced so the agent can log routing alongside
+    # its own behaviour without a second classification.
+    model: str
+    confidence: float
+    duplicate: bool = False
+    reply: str | None = None
+    # Which model wrote `reply`, or None when it is a deterministic template.
+    # Surfaced so the agent can log it and the benchmark can tell a generated
+    # answer from a canned one.
+    composed_by: str | None = None
+    candidates: list[str] = Field(default_factory=list)
+    cart: CartOut | None = None
+
+
+async def _restaurant(db: AsyncSession, slug: str) -> Restaurant:
+    found = (
+        await db.execute(select(Restaurant).where(Restaurant.slug == slug))
+    ).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown restaurant.")
+    return found
+
+
+async def _cart_out(db: AsyncSession, restaurant_id: int, diner_wa_id: str) -> CartOut:
+    service = CartService(db)
+    cart = await service.get_cart(restaurant_id, diner_wa_id)
+    totals = await service.calculate_totals(cart, restaurant_id)
+
+    lines: list[LineOut] = []
+    if cart is not None and cart.items:
+        names = {
+            item.id: item.name
+            for item in (
+                await db.execute(
+                    select(MenuItem).where(
+                        MenuItem.id.in_([i.menu_item_id for i in cart.items])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        }
+        lines = [
+            LineOut(
+                cart_item_id=line.id,
+                menu_item_id=line.menu_item_id,
+                name=names.get(line.menu_item_id, "item"),
+                quantity=line.quantity,
+                unit_price_paise=line.unit_price_paise,
+                line_total_paise=line.line_total_paise,
+                customizations=line.customizations or {},
+            )
+            for line in cart.items
+        ]
+
+    return CartOut(items=lines, totals=TotalsOut(**totals.__dict__))
+
+
+@router.post("/message", response_model=MessageOut, dependencies=[AgentAuth])
+async def handle_message(
+    body: MessageIn, db: SessionDep, engine: RouterDep
+) -> MessageOut:
+    """Classify one diner message and apply its cart effect, exactly once."""
+    restaurant = await _restaurant(db, body.restaurant_slug)
+
+    if body.provider_message_id:
+        guard = IdempotencyGuard(db)
+        claimed = await guard.claim(
+            body.provider_message_id, restaurant.id, body.diner_wa_id
+        )
+        if not claimed:
+            # A retry. Report the current cart without touching it — the agent
+            # may legitimately want to re-send its reply.
+            return MessageOut(
+                effect=Effect.no_mutation,
+                intent="duplicate",
+                model="none",
+                confidence=1.0,
+                duplicate=True,
+                cart=await _cart_out(db, restaurant.id, body.diner_wa_id),
+            )
+
+    decision = await engine.route(body.message)
+
+    outcome: CartOutcome
+    try:
+        outcome = await CartPipeline(db).handle(
+            decision,
+            body.message,
+            restaurant.id,
+            body.diner_wa_id,
+            confirmed=body.confirmed,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if body.provider_message_id:
+            await IdempotencyGuard(db).fail(body.provider_message_id, str(exc))
+        log.exception("diner pipeline failed")
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Could not handle that message."
+        ) from exc
+
+    if body.provider_message_id:
+        await IdempotencyGuard(db).complete(
+            body.provider_message_id,
+            MessageStatus.processed
+            if outcome.effect is not Effect.rejected
+            else MessageStatus.failed,
+        )
+
+    # Feed the taste graph. AFTER the pipeline, never before: this must not be
+    # able to influence what happens to a cart, and it must not be able to
+    # break a reply. `safe_enqueue` adds a row and returns — the extraction
+    # happens later, in `PreferenceProjector`, off this request entirely.
+    _enqueue_taste_signals(db, decision, body, restaurant.id, outcome)
+
+    # The router chose a model. Until now nothing called it: every diner-facing
+    # sentence was a template, and the capability ladder was decorative on the
+    # path that actually serves customers.
+    #
+    # Only for NO_MUTATION. A cart confirmation stays generated from the row that
+    # was written — "Added 2 × Chicken Biryani" is a receipt, and a model
+    # rephrasing a receipt can tell someone a thing happened that did not. A
+    # clarifying question stays deterministic too, because it names the exact
+    # candidates the resolver found.
+    reply = outcome.message
+    composed_by: str | None = None
+    if outcome.effect is Effect.no_mutation:
+        answer = await ReplyComposer(db).compose(
+            decision, body.message, restaurant.id, body.diner_wa_id
+        )
+        if answer:
+            reply, composed_by = answer, decision.model
+
+    return MessageOut(
+        effect=outcome.effect,
+        intent=outcome.intent.value,
+        model=decision.model,
+        confidence=decision.confidence,
+        reply=reply,
+        composed_by=composed_by,
+        candidates=outcome.candidates,
+        cart=await _cart_out(db, restaurant.id, body.diner_wa_id),
+    )
+
+
+# Intents where the diner is describing their own tastes rather than ordering.
+# Deliberately narrow: a message has to be ABOUT a preference, not merely to
+# contain a dish name, or every order becomes a "statement" and the graph fills
+# with restated orders.
+_PREFERENCE_INTENTS = frozenset(
+    {
+        "customer_preference_based_request",
+        "dietary_question",
+        "personalized_recommendation",
+        "complex_personalized_recommendation",
+        "multi_constraint_recommendation",
+    }
+)
+
+
+def _enqueue_taste_signals(
+    db: AsyncSession,
+    decision,  # noqa: ANN001 — RoutingDecision
+    body: MessageIn,
+    restaurant_id: int,
+    outcome: CartOutcome,
+) -> None:
+    """Queue whatever this message implies about the diner's tastes.
+
+    Two kinds, and the asymmetry is the point. A cart mutation is *behaviour*
+    and needs no model — the dishes already carry their taste edges. A
+    preference statement is free text and needs one, so it is queued with the
+    raw message and extracted later.
+
+    Nothing here can raise. It sits between the cart pipeline and the reply, and
+    a personalisation feature must never be the reason either of those fails.
+    """
+    try:
+        if outcome.effect is Effect.mutated and outcome.command is not None:
+            kind = outcome.command.kind
+            # Only CART_ADD and CART_REMOVE. An update is ambiguous — raising a
+            # quantity is a positive signal and lowering it is a negative one,
+            # and the delta is not available here — and a clear is about the
+            # cart rather than about any dish. Guessing either would write a
+            # belief about a person from something that does not mean what it
+            # looks like.
+            #
+            # The id comes from the RESOLUTION, not the command. `CartAdd`
+            # carries a menu_item_id but `CartRemove` carries a cart_item_id,
+            # and by the time this runs that cart line has been deleted — so the
+            # command alone cannot say which dish it was. The resolver knows,
+            # and recorded it.
+            if kind in ("CART_ADD", "CART_REMOVE"):
+                item_id = (
+                    outcome.resolution.menu_item_id
+                    if outcome.resolution is not None
+                    else getattr(outcome.command, "menu_item_id", None)
+                )
+                if item_id:
+                    signals.safe_enqueue(
+                        db,
+                        signals.for_cart_change(
+                            diner_wa_id=body.diner_wa_id,
+                            restaurant_id=restaurant_id,
+                            menu_item_ids=[item_id],
+                            added=kind == "CART_ADD",
+                        ),
+                    )
+        elif decision.intent.value in _PREFERENCE_INTENTS:
+            signals.safe_enqueue(
+                db,
+                signals.for_statement(
+                    diner_wa_id=body.diner_wa_id,
+                    restaurant_id=restaurant_id,
+                    message=body.message,
+                    language=decision.language,
+                ),
+            )
+    except Exception:  # noqa: BLE001
+        log.exception("could not enqueue taste signals; continuing")
+
+
+class ConsentIn(BaseModel):
+    diner_wa_id: str = Field(min_length=1, max_length=32)
+    # "grant" | "decline" | "forget". Three verbs rather than a boolean:
+    # declining and erasing are different acts with different consequences, and
+    # collapsing them would make a diner who said "no" indistinguishable from
+    # one who was never asked.
+    decision: str = Field(pattern="^(grant|decline|forget)$")
+
+
+class ConsentOut(BaseModel):
+    known: bool
+    shares: bool
+    may_ask: bool
+    version: int | None = None
+    erased: int | None = None
+
+
+@router.post("/consent", response_model=ConsentOut, dependencies=[AgentAuth])
+async def set_consent(body: ConsentIn, db: SessionDep) -> ConsentOut:
+    """Record a diner's decision about cross-restaurant taste sharing.
+
+    Not scoped to a restaurant, and that is deliberate: the decision is about
+    the diner's relationship with the platform, not with whichever tenant they
+    happened to be talking to when they made it. It is the one endpoint here
+    with no `restaurant_slug`.
+    """
+    erased = None
+    if body.decision == "grant":
+        await consent.grant(db, body.diner_wa_id)
+    elif body.decision == "decline":
+        await consent.decline(db, body.diner_wa_id)
+    else:
+        erased = await consent.forget(db, body.diner_wa_id)
+
+    return ConsentOut(**await consent.status(db, body.diner_wa_id), erased=erased)
+
+
+@router.get("/consent", response_model=ConsentOut, dependencies=[AgentAuth])
+async def read_consent(diner_wa_id: str, db: SessionDep) -> ConsentOut:
+    """Consent state, and whether now is the moment to ask.
+
+    `may_ask` already accounts for the "only after a first completed order"
+    timing rule, so the agent does not re-implement it per surface.
+    """
+    state = await consent.status(db, diner_wa_id)
+    if state["may_ask"]:
+        state["may_ask"] = await consent.should_ask(db, diner_wa_id)
+    return ConsentOut(**state)
+
+
+class MenuItemOut(BaseModel):
+    slug: str
+    name: str
+    price_paise: int
+    description: str | None = None
+    veg: bool = True
+    spice: str | None = None
+    popular: bool = False
+    available: bool = True
+    # The two the agent could not previously see: they live in Postgres and the
+    # agent was reading a static `menu.json`, so a photo uploaded in the console
+    # and a tag edited there never reached a diner.
+    tags: list[str] = Field(default_factory=list)
+    image_url: str | None = None
+    customizable: list[str] = Field(default_factory=list)
+
+
+class MenuCategoryOut(BaseModel):
+    slug: str
+    title: str
+    items: list[MenuItemOut]
+
+
+class MenuOut(BaseModel):
+    restaurant_slug: str
+    categories: list[MenuCategoryOut]
+
+
+@router.get("/menu", response_model=MenuOut, dependencies=[AgentAuth])
+async def read_menu(restaurant_slug: str, db: SessionDep) -> MenuOut:
+    """The live menu, as the console has it.
+
+    `agent.py` renders from `menu.json`, which is only the seed. Anything a
+    restaurant changes afterwards — a price, a photo, a tag, marking a dish
+    unavailable — existed in Postgres and never reached WhatsApp. This is the
+    read side of that, so the conversation shows what the restaurant actually
+    published.
+    """
+    restaurant = await _restaurant(db, restaurant_slug)
+    rows = (
+        await db.execute(
+            select(MenuCategory)
+            .where(MenuCategory.restaurant_id == restaurant.id)
+            .options(selectinload(MenuCategory.items))
+            .order_by(MenuCategory.sort_order)
+        )
+    ).scalars().all()
+
+    return MenuOut(
+        restaurant_slug=restaurant.slug,
+        categories=[
+            MenuCategoryOut(
+                slug=c.slug,
+                title=c.title,
+                items=[
+                    MenuItemOut(
+                        slug=i.slug,
+                        name=i.name,
+                        price_paise=i.price_paise,
+                        description=i.description,
+                        veg=i.veg,
+                        spice=i.spice,
+                        popular=i.popular,
+                        available=i.available,
+                        tags=list(i.tags or []),
+                        image_url=i.image_url,
+                        customizable=list(i.customizable or []),
+                    )
+                    for i in sorted(c.items, key=lambda x: x.sort_order)
+                ],
+            )
+            for c in rows
+        ],
+    )
+
+
+class AddItemIn(BaseModel):
+    restaurant_slug: str = Field(min_length=1, max_length=64)
+    diner_wa_id: str = Field(min_length=1, max_length=32)
+    # A slug, never a numeric id. The agent builds button payloads from
+    # `menu.json`, whose item ids are exactly `menu_items.slug`, so this is a
+    # reference it already holds rather than one it could invent. Prices are
+    # still read from the database — nothing here carries money.
+    item_slug: str = Field(min_length=1, max_length=64)
+    quantity: int = Field(default=1, ge=1, le=99)
+    customizations: dict[str, str] = Field(default_factory=dict)
+
+
+@router.post("/cart/items", response_model=CartOut, dependencies=[AgentAuth])
+async def add_item(body: AddItemIn, db: SessionDep) -> CartOut:
+    """Add from a resolved UI action — a button or list selection.
+
+    Separate from `/message` on purpose. A tapped button is not natural
+    language: the item is already unambiguous, so putting it through the router
+    and the referent resolver would add a model call, latency and a chance of
+    error to a path that has none of the uncertainty those layers exist for.
+    """
+    restaurant = await _restaurant(db, body.restaurant_slug)
+    item = (
+        await db.execute(
+            select(MenuItem).where(
+                MenuItem.restaurant_id == restaurant.id,
+                MenuItem.slug == body.item_slug,
+            )
+        )
+    ).scalar_one_or_none()
+    if item is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown menu item.")
+
+    try:
+        await CartService(db).add_item(
+            restaurant.id,
+            body.diner_wa_id,
+            item.id,
+            body.quantity,
+            body.customizations,
+        )
+    except CartError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    return await _cart_out(db, restaurant.id, body.diner_wa_id)
+
+
+@router.get("/cart", response_model=CartOut, dependencies=[AgentAuth])
+async def read_cart(
+    restaurant_slug: str, diner_wa_id: str, db: SessionDep
+) -> CartOut:
+    restaurant = await _restaurant(db, restaurant_slug)
+    return await _cart_out(db, restaurant.id, diner_wa_id)
+
+
+class OrderIn(BaseModel):
+    restaurant_slug: str = Field(min_length=1, max_length=64)
+    diner_wa_id: str = Field(min_length=1, max_length=32)
+
+
+class OrderOut(BaseModel):
+    code: str
+    status: str
+    subtotal_paise: int
+    tax_paise: int
+    delivery_paise: int
+    total_paise: int
+    items: list[LineOut]
+
+
+@router.post("/order", response_model=OrderOut, dependencies=[AgentAuth])
+async def place_order(body: OrderIn, db: SessionDep) -> OrderOut:
+    """Turn the active cart into a durable order.
+
+    Replaces `agent.py`'s in-memory `ORDERS` dict, where a confirmed order
+    existed only in one process and vanished on restart. The order row, its
+    lines, the cart closure and the `order.placed` outbox event are one
+    transaction — see `app/models/outbox.py` for why publishing is a
+    consequence of that write rather than part of it.
+    """
+    restaurant = await _restaurant(db, body.restaurant_slug)
+    try:
+        order = await OrderService(db).place_order(restaurant.id, body.diner_wa_id)
+    except EmptyCart as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except BelowMinimum as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except OrderError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    return OrderOut(
+        code=order.code,
+        status=order.status.value,
+        subtotal_paise=order.subtotal_paise,
+        tax_paise=order.tax_paise,
+        delivery_paise=order.delivery_paise,
+        total_paise=order.total_paise,
+        items=[
+            LineOut(
+                cart_item_id=0,  # an order line is not a cart line
+                menu_item_id=i.menu_item_id or 0,
+                name=i.name,
+                quantity=i.qty,
+                unit_price_paise=i.price_paise,
+                line_total_paise=i.line_total_paise,
+                customizations={"spice": i.spice} if i.spice else {},
+            )
+            for i in order.items
+        ],
+    )
+
+
+@router.post("/cart/checkout", response_model=CartOut, dependencies=[AgentAuth])
+async def close_cart(
+    restaurant_slug: str, diner_wa_id: str, db: SessionDep
+) -> CartOut:
+    """Mark the cart ordered, freeing the active slot.
+
+    Order creation still belongs to the agent (`agent.py:place_order`) until an
+    OrderService exists; this only closes the cart so the next conversation
+    starts clean.
+    """
+    restaurant = await _restaurant(db, restaurant_slug)
+    snapshot = await _cart_out(db, restaurant.id, diner_wa_id)
+    await CartService(db).mark_ordered(restaurant.id, diner_wa_id)
+    return snapshot

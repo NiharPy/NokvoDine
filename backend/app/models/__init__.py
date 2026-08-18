@@ -1,0 +1,57 @@
+"""Importing this package registers every mapper with `Base.metadata`.
+
+Alembic's autogenerate and `create_all` both depend on that, so any new model
+module must be imported here.
+"""
+
+from app.models.cart import Cart, CartItem, CartStatus
+from app.models.diner import CONSENT_VERSION, Diner
+from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
+from app.models.menu import MenuCategory, MenuItem
+from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
+from app.models.order import Order, OrderItem, OrderStatus
+from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
+from app.models.restaurant import Restaurant
+from app.models.taste import (
+    DinerTasteEdge,
+    MenuItemTasteEdge,
+    NodeType,
+    Polarity,
+    PreferenceSignal,
+    SignalStatus,
+    TasteNode,
+    TasteNodeEdge,
+)
+from app.models.user import User, normalize_name
+
+__all__ = [
+    "CONSENT_VERSION",
+    "EMBEDDING_DIM",
+    "Cart",
+    "CartItem",
+    "CartStatus",
+    "Diner",
+    "DinerSession",
+    "DinerTasteEdge",
+    "ExemplarVector",
+    "MenuCategory",
+    "MenuItem",
+    "MenuItemTasteEdge",
+    "MessageStatus",
+    "NodeType",
+    "Order",
+    "OrderItem",
+    "OrderEventLog",
+    "OrderStatus",
+    "OutboxEvent",
+    "OutboxStatus",
+    "Polarity",
+    "PreferenceSignal",
+    "ProcessedMessage",
+    "Restaurant",
+    "SignalStatus",
+    "TasteNode",
+    "TasteNodeEdge",
+    "User",
+    "normalize_name",
+]

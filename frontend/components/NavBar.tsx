@@ -1,0 +1,63 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+
+import { useAuth } from "@/components/AuthContext";
+
+const LINKS = [
+  { href: "/orders", label: "Orders" },
+  { href: "/menu", label: "Menu" },
+  { href: "/support", label: "Customer Support" },
+  { href: "/analytics", label: "Analytics" },
+  { href: "/marketing", label: "Marketing" },
+] as const;
+
+export default function NavBar() {
+  const pathname = usePathname();
+  const { user, signOut } = useAuth();
+
+  return (
+    <header className="sticky top-0 z-10 border-b border-black/10 bg-white/90 backdrop-blur dark:border-white/10 dark:bg-neutral-950/90">
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-3 px-4 py-3">
+        <Link
+          href="/orders"
+          className="text-xs font-semibold uppercase tracking-[0.2em] text-neutral-500 transition hover:text-neutral-900 dark:hover:text-neutral-100"
+        >
+          NOKVO Dine
+        </Link>
+
+        <nav className="flex flex-1 flex-wrap items-center gap-1">
+          {LINKS.map(({ href, label }) => {
+            // startsWith so nested routes keep their parent tab lit.
+            const active = pathname === href || pathname.startsWith(`${href}/`);
+            return (
+              <Link
+                key={href}
+                href={href}
+                aria-current={active ? "page" : undefined}
+                className={`rounded-lg px-3 py-1.5 text-sm transition ${
+                  active
+                    ? "bg-neutral-900 font-medium text-white dark:bg-white dark:text-neutral-900"
+                    : "text-neutral-600 hover:bg-black/5 dark:text-neutral-400 dark:hover:bg-white/5"
+                }`}
+              >
+                {label}
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="flex items-center gap-3">
+          <span className="text-sm text-neutral-500">{user.name}</span>
+          <button
+            onClick={signOut}
+            className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
+          >
+            Sign out
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}

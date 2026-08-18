@@ -1,0 +1,252 @@
+{
+  "version": 1,
+  "_comment": [
+    "Single source of truth for routing. Changing which model serves an intent",
+    "is an edit here plus a restart \u2014 never a code change.",
+    "Validated against the taxonomy at import time; an unknown or missing intent",
+    "fails loudly rather than silently falling through to a default."
+  ],
+  "_architecture_comment": [
+    "TWO SEPARATE CONCEPTS. Do not conflate them again.",
+    "",
+    "1. `tiers`           intent complexity -> which model normally serves it.",
+    "                     A product/cost decision. Any assignment is legal.",
+    "2. `capability_rank` model -> how capable it is. Defines the ESCALATION",
+    "                     LADDER, and only that. Must be ordered weakest to",
+    "                     strongest, independent of which tier a model serves.",
+    "",
+    "Escalation always walks capability_rank upward, so 'we are unsure' always",
+    "means 'use a stronger model' \u2014 regardless of how tiers are assigned.",
+    "Before this split, escalation followed the tier ordering, which meant an",
+    "uncertain message could be 'escalated' onto a WEAKER model."
+  ],
+  "models": {
+    "mistral-small": {
+      "deployment": "mistral-small",
+      "capability_rank": 0,
+      "uses_max_completion_tokens": false,
+      "supports_temperature": true
+    },
+    "deepseek-flash": {
+      "deployment": "deepseek-v4-flash",
+      "capability_rank": 1,
+      "uses_max_completion_tokens": false,
+      "supports_temperature": true
+    },
+    "nano": {
+      "deployment": "gpt-5-4-nano",
+      "capability_rank": 2,
+      "uses_max_completion_tokens": true,
+      "supports_temperature": false
+    }
+  },
+  "tiers": {
+    "_comment": "intent complexity -> serving model. Independent of capability_rank.",
+    "simple": "mistral-small",
+    "normal": "deepseek-flash",
+    "complex": "nano"
+  },
+  "thresholds": {
+    "_comment": [
+      "confidence > high            -> the tier's model, unchanged",
+      "low <= confidence <= high    -> +mid_band_capability_steps up the ladder",
+      "confidence < low             -> below_low (max_capability, or a model name)",
+      "",
+      "Worked example with the current ladder (mistral < deepseek < nano):",
+      "  simple @ 0.95 -> mistral-small",
+      "  simple @ 0.72 -> deepseek-flash   (one step up)",
+      "  simple @ 0.42 -> nano             (strongest available)"
+    ],
+    "high": 0.85,
+    "low": 0.6,
+    "mid_band_capability_steps": 1,
+    "below_low": "max_capability"
+  },
+  "failure": {
+    "_comment": "Every classifier tier errored \u2014 distinct from low confidence. 'max_capability' sends it to the strongest model; name a model instead if an outage cost spike matters more than answer quality.",
+    "on_classifier_failure": "max_capability",
+    "confidence": 0.0
+  },
+  "multi_intent": {
+    "_comment": [
+      "A message carrying several intents is not automatically complex.",
+      "score = rank of the hardest intent + per-extra-intent weight + per-constraint weight.",
+      "Escalate one tier only once score crosses escalate_at. This is what stops",
+      "'best biryani under 500, add two, what did I order last time' from",
+      "defaulting to the most expensive model when Mistral can handle it."
+    ],
+    "extra_intent_weight": 0.34,
+    "constraint_weight": 0.17,
+    "escalate_at": 1.0,
+    "max_escalation_steps": 1
+  },
+  "language_capability": {
+    "_comment": [
+      "Listing a language under a model forces an escalation when that language",
+      "is detected. Populated ONLY from measured results.",
+      "",
+      "Measured 2026-08-17 by tests/eval/language_eval.py (n=1 per cell, judge",
+      "= deepseek-flash). Re-measure before trusting these further; one sample",
+      "per cell is thin, and only the severe failures below are acted on.",
+      "",
+      "ACTED ON \u2014 phi-4-mini / te: CATASTROPHIC. Replies mix Devanagari,",
+      "  Telugu and Tamil script in one sentence and are not Telugu. Severe",
+      "  and unambiguous enough to act on at n=1.",
+      "",
+      "NOT acted on, deliberately:",
+      "",
+      "mistral-small / te-en \u2014 one garbled Tenglish reply with invented words",
+      "  ('Spicy kakunda annam choosi undali'). Real, but n=1, and flagging it",
+      "  contradicts an explicit spec example ('naku spicy kakunda something",
+      "  suggest cheyyi' -> MISTRAL) and would push ALL Tenglish normal-tier",
+      "  traffic to deepseek. Needs more samples before it justifies that cost.",
+      "",
+      "phi-4-mini en/hi/hi-en/te-en failures \u2014 NOT language failures. It gave",
+      "  'as an AI I have no physical presence' in ENGLISH, invented prices in",
+      "  hi-en, and answered a cart request with a recipe. These reproduce in",
+      "  English, so they are grounding and instruction-following problems.",
+      "  language_capability is the wrong lever and would disable the cheap",
+      "  tier entirely. See README \u00a719 \u2014 this is the more serious finding."
+    ],
+    "mistral-small": [],
+    "deepseek-flash": [],
+    "nano": []
+  },
+  "classifier": {
+    "_comment": [
+      "ROLES INVERTED 2026-08-17 after the 1500-case benchmark.",
+      "",
+      "Before: embeddings were the primary classifier and the LLM was a backstop.",
+      "The benchmark showed embeddings answered 85.2% of traffic at 45% unseen",
+      "accuracy \u2014 it was doing exemplar retrieval, not intent understanding.",
+      "",
+      "Now: the LLM is the intent authority. Embeddings are a CACHE that may only",
+      "answer when it is near-certain and the intent is low-risk. Similarity is",
+      "not intent.",
+      "",
+      "The cache gate is deliberately strict; loosening it re-creates the",
+      "memorisation engine the benchmark exposed."
+    ],
+    "order": [
+      "fastpath",
+      "embedding_cache",
+      "llm"
+    ],
+    "fastpath_enabled": true,
+    "embedding_enabled": true,
+    "llm_enabled": true,
+    "embedding_cache": {
+      "_comment": [
+        "ALL of these must hold for the cache to decide. Any failure defers to",
+        "the LLM. `high_risk_intents` never use the cache at all, however",
+        "similar the phrasing: a wrong cart or price call is a transaction",
+        "error, not an annoyance (benchmark: cart 48%, price 47%)."
+      ],
+      "min_similarity": 0.95,
+      "min_margin": 0.08,
+      "require_language_match": true,
+      "high_risk_intents": [
+        "simple_cart_add",
+        "simple_cart_remove",
+        "simple_cart_update",
+        "item_price",
+        "item_availability",
+        "simple_cancellation_request",
+        "order_modification",
+        "multi_item_order"
+      ]
+    },
+    "abstain": {
+      "_comment": [
+        "D1 fix. Below this similarity the embedding tier returns NOTHING rather",
+        "than its nearest neighbour. Previously it always found something, which",
+        "made `unknown` unreachable: 0 of 1500 predictions. Abstention is what",
+        "makes rejection possible at all."
+      ],
+      "embedding_similarity_floor": 0.8
+    },
+    "embedding": {
+      "deployment": "text-embedding-3-small",
+      "api_version": "2024-10-21",
+      "top_k": 5,
+      "margin_weight": 0.5
+    },
+    "llm": {
+      "_comment": [
+        "gpt-5.4-nano, not phi-4-mini. Measured 0/5 clean on persona and",
+        "instruction-following, emitted malformed JSON under load, and answered",
+        "only 2.7% of benchmark traffic. nano has 5000 units of quota vs 20, so",
+        "it can carry every message.",
+        "",
+        "`allow_unknown` lets a genuine rejection stand instead of being",
+        "overridden by a plausible-looking neighbour."
+      ],
+      "deployment": "gpt-5-4-nano",
+      "api_version": "2024-12-01-preview",
+      "temperature": 0.0,
+      "max_tokens": 400,
+      "timeout_seconds": 20.0,
+      "allow_unknown": true,
+      "uses_max_completion_tokens": true
+    }
+  },
+  "intent_policy": {
+    "_comment": [
+      "Per-intent overrides. Not every intent deserves the same confidence",
+      "policy: a wrong 'what time do you close' is annoying, a wrong 'add two",
+      "biryanis' is a transaction error. Benchmark accuracy by group:",
+      "hours 81%, cart 48%, price 47%, availability 40%, multi-intent 17%.",
+      "",
+      "`llm_required` intents bypass the embedding cache entirely."
+    ],
+    "llm_required": [
+      "simple_cart_add",
+      "simple_cart_remove",
+      "simple_cart_update",
+      "item_price",
+      "item_availability",
+      "simple_cancellation_request",
+      "order_modification",
+      "multi_item_order",
+      "ambiguous_multi_intent_request"
+    ]
+  },
+  "intent_routing": {
+    "greeting": "mistral-small",
+    "restaurant_hours": "mistral-small",
+    "restaurant_location": "mistral-small",
+    "menu_lookup": "mistral-small",
+    "item_price": "mistral-small",
+    "item_availability": "mistral-small",
+    "ingredient_question": "mistral-small",
+    "allergen_question": "mistral-small",
+    "dietary_question": "mistral-small",
+    "order_status": "mistral-small",
+    "simple_cart_add": "mistral-small",
+    "simple_cart_remove": "mistral-small",
+    "simple_cart_update": "mistral-small",
+    "simple_confirmation": "mistral-small",
+    "simple_cancellation_request": "mistral-small",
+    "general_food_recommendation": "deepseek-flash",
+    "dish_recommendation": "deepseek-flash",
+    "cuisine_recommendation": "deepseek-flash",
+    "personalized_recommendation": "deepseek-flash",
+    "reorder_request": "deepseek-flash",
+    "multi_item_order": "deepseek-flash",
+    "multi_constraint_recommendation": "deepseek-flash",
+    "restaurant_comparison": "deepseek-flash",
+    "menu_comparison": "deepseek-flash",
+    "previous_order_reference": "deepseek-flash",
+    "order_modification": "deepseek-flash",
+    "general_restaurant_question": "deepseek-flash",
+    "customer_preference_based_request": "deepseek-flash",
+    "complex_personalized_recommendation": "nano",
+    "multi_restaurant_discovery": "nano",
+    "complex_multi_constraint_search": "nano",
+    "complex_previous_order_analysis": "nano",
+    "ambiguous_multi_intent_request": "nano",
+    "complex_reasoning_request": "nano",
+    "complex_planning_request": "nano",
+    "unknown": "nano"
+  }
+}

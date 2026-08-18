@@ -1,0 +1,72 @@
+{"text": "hi", "intent": "greeting", "model": "mistral-small", "lang": "en"}
+{"text": "namaste", "intent": "greeting", "model": "mistral-small", "lang": "hi-en"}
+{"text": "హాయ్ అన్నా", "intent": "greeting", "model": "mistral-small", "lang": "te"}
+{"text": "what time do you close today?", "intent": "restaurant_hours", "model": "mistral-small", "lang": "en"}
+{"text": "kitne baje tak khula hai", "intent": "restaurant_hours", "model": "mistral-small", "lang": "hi-en"}
+{"text": "ఎన్ని గంటల వరకు ఓపెన్", "intent": "restaurant_hours", "model": "mistral-small", "lang": "te"}
+{"text": "where is your outlet", "intent": "restaurant_location", "model": "mistral-small", "lang": "en"}
+{"text": "aapka address bhejiye", "intent": "restaurant_location", "model": "mistral-small", "lang": "hi-en"}
+{"text": "send me the menu", "intent": "menu_lookup", "model": "mistral-small", "lang": "en"}
+{"text": "मेन्यू भेजो", "intent": "menu_lookup", "model": "mistral-small", "lang": "hi"}
+{"text": "menu chupinchu", "intent": "menu_lookup", "model": "mistral-small", "lang": "te-en"}
+{"text": "biryani ka price kya hai?", "intent": "item_price", "model": "mistral-small", "lang": "hi-en"}
+{"text": "how much for a butter naan", "intent": "item_price", "model": "mistral-small", "lang": "en"}
+{"text": "పనీర్ టిక్కా ధర ఎంత", "intent": "item_price", "model": "mistral-small", "lang": "te"}
+{"text": "hw much is the biriyani", "intent": "item_price", "model": "mistral-small", "lang": "en", "note": "misspelling"}
+{"text": "do you have any desserts right now", "intent": "item_availability", "model": "mistral-small", "lang": "en"}
+{"text": "gulab jamun undha", "intent": "item_availability", "model": "mistral-small", "lang": "te-en"}
+{"text": "what goes into the dal makhani", "intent": "ingredient_question", "model": "mistral-small", "lang": "en"}
+{"text": "isme pyaaz hai kya", "intent": "ingredient_question", "model": "mistral-small", "lang": "hi-en"}
+{"text": "does this have peanuts, I'm allergic", "intent": "allergen_question", "model": "mistral-small", "lang": "en"}
+{"text": "నాకు నట్స్ అలర్జీ, ఇది సేఫ్ నా", "intent": "allergen_question", "model": "mistral-small", "lang": "te"}
+{"text": "is this pure veg", "intent": "dietary_question", "model": "mistral-small", "lang": "en"}
+{"text": "ye veg hai na", "intent": "dietary_question", "model": "mistral-small", "lang": "hi-en"}
+{"text": "where has my order reached", "intent": "order_status", "model": "mistral-small", "lang": "en"}
+{"text": "na order ekkada undi", "intent": "order_status", "model": "mistral-small", "lang": "te-en"}
+{"text": "मेरा खाना कब आएगा", "intent": "order_status", "model": "mistral-small", "lang": "hi"}
+{"text": "Add two chicken biryanis.", "intent": "simple_cart_add", "model": "mistral-small", "lang": "en"}
+{"text": "rendu chicken biryani add cheyyi", "intent": "simple_cart_add", "model": "mistral-small", "lang": "te-en"}
+{"text": "do biryani daal do", "intent": "simple_cart_add", "model": "mistral-small", "lang": "hi-en"}
+{"text": "एक नान जोड़ दो", "intent": "simple_cart_add", "model": "mistral-small", "lang": "hi"}
+{"text": "add 2 biriyani", "intent": "simple_cart_add", "model": "mistral-small", "lang": "en", "note": "misspelling"}
+{"text": "take the naan off my order", "intent": "simple_cart_remove", "model": "mistral-small", "lang": "en"}
+{"text": "biryani remove cheyyi", "intent": "simple_cart_remove", "model": "mistral-small", "lang": "te-en"}
+{"text": "make it 3 instead", "intent": "simple_cart_update", "model": "mistral-small", "lang": "en"}
+{"text": "yes go ahead", "intent": "simple_confirmation", "model": "mistral-small", "lang": "en"}
+{"text": "haan theek hai", "intent": "simple_confirmation", "model": "mistral-small", "lang": "hi-en"}
+{"text": "సరే ఓకే", "intent": "simple_confirmation", "model": "mistral-small", "lang": "te"}
+{"text": "cancel my order please", "intent": "simple_cancellation_request", "model": "mistral-small", "lang": "en"}
+{"text": "order cancel kar do", "intent": "simple_cancellation_request", "model": "mistral-small", "lang": "hi-en"}
+{"text": "What should I eat?", "intent": "general_food_recommendation", "model": "deepseek-flash", "lang": "en"}
+{"text": "kuch acha batao khane ko", "intent": "general_food_recommendation", "model": "deepseek-flash", "lang": "hi-en"}
+{"text": "naku spicy kakunda something suggest cheyyi", "intent": "general_food_recommendation", "model": "deepseek-flash", "lang": "te-en"}
+{"text": "ఏమి తినాలో చెప్పండి", "intent": "general_food_recommendation", "model": "deepseek-flash", "lang": "te"}
+{"text": "which biryani here is the best one", "intent": "dish_recommendation", "model": "deepseek-flash", "lang": "en"}
+{"text": "sabse acchi biryani konsi hai", "intent": "dish_recommendation", "model": "deepseek-flash", "lang": "hi-en"}
+{"text": "I'm in the mood for something south indian", "intent": "cuisine_recommendation", "model": "deepseek-flash", "lang": "en"}
+{"text": "aaj chinese khane ka mann hai", "intent": "cuisine_recommendation", "model": "deepseek-flash", "lang": "hi-en"}
+{"text": "pick something you think I'd like", "intent": "personalized_recommendation", "model": "deepseek-flash", "lang": "en"}
+{"text": "order what I had last time", "intent": "reorder_request", "model": "deepseek-flash", "lang": "en"}
+{"text": "gatha sari laage order cheyyandi", "intent": "reorder_request", "model": "deepseek-flash", "lang": "te-en"}
+{"text": "two biryanis, a garlic naan and one gulab jamun", "intent": "multi_item_order", "model": "deepseek-flash", "lang": "en"}
+{"text": "Find me something for 4 people, one vegetarian, one doesn't eat spicy food, and keep it below ₹1,500.", "intent": "multi_constraint_recommendation", "model": "deepseek-flash", "lang": "en"}
+{"text": "4 logon ke liye kuch chahiye, ek veg, teekha nahi, 1500 ke andar", "intent": "multi_constraint_recommendation", "model": "deepseek-flash", "lang": "hi-en"}
+{"text": "naluguriki kavali, okaru veg, karam vaddu, 1500 lopu", "intent": "multi_constraint_recommendation", "model": "deepseek-flash", "lang": "te-en"}
+{"text": "which of these two restaurants is better", "intent": "restaurant_comparison", "model": "deepseek-flash", "lang": "en"}
+{"text": "what's the difference between these two biryanis", "intent": "menu_comparison", "model": "deepseek-flash", "lang": "en"}
+{"text": "what did I order last week", "intent": "previous_order_reference", "model": "deepseek-flash", "lang": "en"}
+{"text": "pichli baar kya mangaya tha", "intent": "previous_order_reference", "model": "deepseek-flash", "lang": "hi-en"}
+{"text": "please make the curry less spicy", "intent": "order_modification", "model": "deepseek-flash", "lang": "en"}
+{"text": "biryani takkuva karam ga cheyyandi", "intent": "order_modification", "model": "deepseek-flash", "lang": "te-en"}
+{"text": "do you accept cash on delivery", "intent": "general_restaurant_question", "model": "deepseek-flash", "lang": "en"}
+{"text": "remember that I never eat spicy food", "intent": "customer_preference_based_request", "model": "deepseek-flash", "lang": "en"}
+{"text": "I'm bored of everything I've ordered before. Look at my previous orders and suggest something completely different that I'd probably enjoy.", "intent": "complex_personalized_recommendation", "model": "nano", "lang": "en"}
+{"text": "ab tak jo bhi khaya usse bilkul alag kuch dhoondo jo mujhe pasand aaye", "intent": "complex_personalized_recommendation", "model": "nano", "lang": "hi-en"}
+{"text": "Find the best shawarma around me, compare the top options, consider my previous orders and recommend the one I'd most likely enjoy.", "intent": "multi_restaurant_discovery", "model": "nano", "lang": "en"}
+{"text": "aas paas ke best biryani wale dhoondh ke compare karke ek batao", "intent": "multi_restaurant_discovery", "model": "nano", "lang": "hi-en"}
+{"text": "dinner for 6, two vegans, one nut allergy, nothing spicy, under 3000, before 9pm", "intent": "complex_multi_constraint_search", "model": "nano", "lang": "en"}
+{"text": "how much have I spent this month and what do I order most", "intent": "complex_previous_order_analysis", "model": "nano", "lang": "en"}
+{"text": "Show me the best biryani under ₹500, add two to my cart and tell me which one I ordered last time.", "intent": "ambiguous_multi_intent_request", "model": "nano", "lang": "en", "note": "multi-intent; mistral-small also acceptable"}
+{"text": "is the thali cheaper than buying the items separately", "intent": "complex_reasoning_request", "model": "nano", "lang": "en"}
+{"text": "plan a week of dinners under 5000 without repeating anything", "intent": "complex_planning_request", "model": "nano", "lang": "en"}
+{"text": "వారం మొత్తానికి డిన్నర్ ప్లాన్ చెయ్యండి 5000 లోపు", "intent": "complex_planning_request", "model": "nano", "lang": "te"}

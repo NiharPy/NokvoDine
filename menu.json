@@ -1,0 +1,174 @@
+{
+  "restaurant_id": "rest_demo_001",
+  "name": "Spice Route Kitchen",
+  "cuisine": "North Indian",
+  "hours": "11:00 - 23:00",
+  "delivery_area": "Within 6 km of Banjara Hills, Hyderabad",
+  "delivery_fee_paise": 3900,
+  "tax_rate": 0.05,
+  "min_order_paise": 20000,
+  "prep_time_minutes": 25,
+  "categories": [
+    {
+      "id": "starters",
+      "title": "Starters",
+      "items": [
+        {
+          "id": "paneer_tikka",
+          "name": "Paneer Tikka",
+          "price_paise": 28000,
+          "veg": true,
+          "spice": "medium",
+          "popular": true,
+          "description": "Char-grilled cottage cheese, mint chutney",
+          "customizable": ["spice"]
+        },
+        {
+          "id": "chilli_mushroom",
+          "name": "Chilli Mushroom",
+          "price_paise": 24000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Wok-tossed with peppers and garlic",
+          "customizable": ["spice"]
+        },
+        {
+          "id": "chicken_65",
+          "name": "Chicken 65",
+          "price_paise": 32000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Hyderabad classic, curry leaf tempering",
+          "customizable": ["spice"]
+        }
+      ]
+    },
+    {
+      "id": "mains",
+      "title": "Main Course",
+      "items": [
+        {
+          "id": "paneer_butter_masala",
+          "name": "Paneer Butter Masala",
+          "price_paise": 34000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Creamy tomato gravy, cashew base",
+          "customizable": ["spice"]
+        },
+        {
+          "id": "dal_makhani",
+          "name": "Dal Makhani",
+          "price_paise": 26000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Black lentils simmered overnight",
+          "customizable": ["spice"]
+        },
+        {
+          "id": "veg_kolhapuri",
+          "name": "Veg Kolhapuri",
+          "price_paise": 29000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Fiery Maharashtrian mixed vegetables",
+          "customizable": ["spice"]
+        },
+        {
+          "id": "butter_chicken",
+          "name": "Butter Chicken",
+          "price_paise": 42000,
+          "veg": false,
+          "spice": "mild",
+          "popular": true,
+          "description": "Tandoori chicken in makhani gravy",
+          "customizable": ["spice"]
+        },
+        {
+          "id": "chicken_biryani",
+          "name": "Chicken Biryani",
+          "price_paise": 38000,
+          "veg": false,
+          "spice": "medium",
+          "popular": true,
+          "description": "Dum-cooked basmati, served with raita",
+          "customizable": ["spice"]
+        }
+      ]
+    },
+    {
+      "id": "breads",
+      "title": "Breads",
+      "items": [
+        {
+          "id": "butter_naan",
+          "name": "Butter Naan",
+          "price_paise": 7000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Tandoor-baked, brushed with butter",
+          "customizable": []
+        },
+        {
+          "id": "garlic_naan",
+          "name": "Garlic Naan",
+          "price_paise": 8000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Fresh garlic and coriander",
+          "customizable": []
+        },
+        {
+          "id": "tandoori_roti",
+          "name": "Tandoori Roti",
+          "price_paise": 4500,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Whole wheat, clay oven",
+          "customizable": []
+        }
+      ]
+    },
+    {
+      "id": "desserts",
+      "title": "Desserts",
+      "items": [
+        {
+          "id": "gulab_jamun",
+          "name": "Gulab Jamun",
+          "price_paise": 12000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Two pieces, warm sugar syrup",
+          "customizable": []
+        },
+        {
+          "id": "phirni",
+          "name": "Phirni",
+          "price_paise": 14000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Ground rice pudding, cardamom",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "hours": "We're open every day from 11:00 AM to 11:00 PM.",
+    "delivery": "We deliver within 6 km of Banjara Hills. Delivery is Rs 39.",
+    "veg": "Yes, we have a full vegetarian menu including a separate veg kitchen.",
+    "time": "Orders are usually ready in about 25 minutes.",
+    "payment": "You can pay online or with cash on delivery."
+  }
+}

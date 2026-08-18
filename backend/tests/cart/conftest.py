@@ -1,0 +1,252 @@
+"""Database fixtures for the cart suite.
+
+The rest of the test suite is deliberately offline with no database at all
+(see `tests/conftest.py`). Cart logic cannot be tested honestly that way — the
+whole point of the layer is that Postgres, not application memory, is
+authoritative — so these tests get a real database engine, just a local one.
+
+SQLite in memory, not Postgres, for the unit and resolver suites: the offline
+property is worth keeping, and every construct the cart models use compiles on
+both. What SQLite cannot do is checked against the real thing separately —
+`tests/cart/test_postgres_constraints.py` runs the same invariants against Azure
+Postgres and skips without `DATABASE_URL`.
+
+`exemplar_vectors` is excluded from `create_all` because pgvector's `VECTOR` has
+no SQLite compilation. That is the only table left out, and nothing here touches
+it.
+"""
+
+from __future__ import annotations
+
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.core.db import Base
+from app.models.cart import Cart, CartItem  # noqa: F401  (register mappers)
+from app.models.diner import Diner  # noqa: F401
+from app.models.menu import MenuCategory, MenuItem
+from app.models.messaging import DinerSession, ProcessedMessage  # noqa: F401
+from app.models.order import Order, OrderItem  # noqa: F401
+from app.models.outbox import OrderEventLog, OutboxEvent  # noqa: F401
+from app.models.restaurant import Restaurant
+from app.models.taste import PreferenceSignal  # noqa: F401
+
+_TABLES = [
+    Base.metadata.tables[name]
+    for name in (
+        "restaurants",
+        "menu_categories",
+        "menu_items",
+        "carts",
+        "cart_items",
+        "processed_messages",
+        "diner_sessions",
+        "orders",
+        "order_items",
+        "outbox_events",
+        "order_event_log",
+        # `place_order` now enqueues a taste signal in the SAME transaction as
+        # the order and its outbox row. That is deliberate — a signal must be
+        # durable exactly when the order it describes is — so the order path
+        # genuinely depends on this table and the fixture has to create it.
+        # Leaving it out would make every order test fail on a missing table
+        # rather than on anything it was written to check.
+        "preference_signals",
+    )
+]
+
+
+@pytest_asyncio.fixture
+async def db() -> AsyncSession:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    # SQLite does not enforce foreign keys, or therefore ON DELETE RESTRICT,
+    # unless asked per connection. Without this the ownership tests would pass
+    # for the wrong reason.
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _fk_on(dbapi_connection, _record):  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
+
+    session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    async with session_factory() as session:
+        yield session
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def restaurant(db: AsyncSession) -> Restaurant:
+    """A tenant with the demo's real economics, so totals tests mean something.
+
+    Values mirror `menu.json`: 5% tax, ₹39 delivery, ₹200 minimum.
+    """
+    r = Restaurant(
+        slug="rest_test_001",
+        name="Test Kitchen",
+        delivery_fee_paise=3900,
+        min_order_paise=20000,
+        tax_rate=0.05,
+        prep_time_minutes=25,
+    )
+    db.add(r)
+    await db.commit()
+    await db.refresh(r)
+    return r
+
+
+@pytest_asyncio.fixture
+async def other_restaurant(db: AsyncSession) -> Restaurant:
+    """A second tenant. Every ownership test needs somewhere to leak *to*."""
+    r = Restaurant(slug="rest_test_002", name="Other Kitchen", tax_rate=0.05)
+    db.add(r)
+    await db.commit()
+    await db.refresh(r)
+    return r
+
+
+@pytest_asyncio.fixture
+async def menu(db: AsyncSession, restaurant: Restaurant) -> dict[str, MenuItem]:
+    """A small menu chosen for the resolver tests.
+
+    Two biryanis on purpose: "remove biryani" must be ambiguous, and that is
+    only testable if more than one item matches the word.
+    """
+    category = MenuCategory(restaurant_id=restaurant.id, slug="mains", title="Mains")
+    db.add(category)
+    await db.commit()
+    await db.refresh(category)
+
+    spec = [
+        ("chicken_biryani", "Chicken Biryani", 32000, ["spice"]),
+        ("mutton_biryani", "Mutton Biryani", 38000, ["spice"]),
+        ("paneer_tikka", "Paneer Tikka", 28000, ["spice"]),
+        ("butter_naan", "Butter Naan", 6000, []),
+        ("gulab_jamun", "Gulab Jamun", 9000, []),
+        ("coke", "Coke", 4000, []),
+    ]
+    items: dict[str, MenuItem] = {}
+    for slug, name, price, customizable in spec:
+        item = MenuItem(
+            category_id=category.id,
+            restaurant_id=restaurant.id,
+            slug=slug,
+            name=name,
+            price_paise=price,
+            customizable=customizable,
+            available=True,
+        )
+        db.add(item)
+        items[slug] = item
+    await db.commit()
+    for item in items.values():
+        await db.refresh(item)
+    return items
+
+
+@pytest_asyncio.fixture
+async def other_menu(
+    db: AsyncSession, other_restaurant: Restaurant
+) -> dict[str, MenuItem]:
+    category = MenuCategory(
+        restaurant_id=other_restaurant.id, slug="mains", title="Mains"
+    )
+    db.add(category)
+    await db.commit()
+    await db.refresh(category)
+    item = MenuItem(
+        category_id=category.id,
+        restaurant_id=other_restaurant.id,
+        slug="chicken_biryani",
+        name="Chicken Biryani",
+        price_paise=99900,
+        available=True,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return {"chicken_biryani": item}
+
+
+DINER = "919876543210"
+OTHER_DINER = "919000000001"
+
+
+# ------------------------------------------------------------ two "replicas"
+# The in-memory fixture above gives each connection its own private database,
+# which cannot express "two containers, one Postgres". These give a real shared
+# database file so two independent sessions contend for the same rows — the
+# property the idempotency guard exists to provide.
+
+
+@pytest_asyncio.fixture
+async def sqlite_file_db(tmp_path):
+    from sqlalchemy import event
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path/'replicas.db'}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _fk_on(dbapi_connection, _record):  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        # Without WAL, two concurrent writers on one file deadlock rather than
+        # serialise, and the race test would fail for the wrong reason.
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
+
+    factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    yield engine, factory
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def restaurant_in(sqlite_file_db) -> int:
+    _, factory = sqlite_file_db
+    async with factory() as session:
+        r = Restaurant(
+            slug="rest_replica_001",
+            name="Replica Kitchen",
+            delivery_fee_paise=3900,
+            min_order_paise=20000,
+            tax_rate=0.05,
+        )
+        session.add(r)
+        await session.commit()
+        await session.refresh(r)
+        return r.id
+
+
+@pytest_asyncio.fixture
+async def menu_in(sqlite_file_db, restaurant_in) -> dict[str, int]:
+    _, factory = sqlite_file_db
+    async with factory() as session:
+        category = MenuCategory(
+            restaurant_id=restaurant_in, slug="mains", title="Mains"
+        )
+        session.add(category)
+        await session.commit()
+        await session.refresh(category)
+
+        item = MenuItem(
+            category_id=category.id,
+            restaurant_id=restaurant_in,
+            slug="chicken_biryani",
+            name="Chicken Biryani",
+            price_paise=32000,
+            available=True,
+        )
+        session.add(item)
+        await session.commit()
+        await session.refresh(item)
+        return {"chicken_biryani": item.id}

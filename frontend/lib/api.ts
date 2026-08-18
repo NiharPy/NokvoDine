@@ -1,0 +1,255 @@
+/**
+ * Client for the FastAPI backend.
+ *
+ * Every call sends `credentials: "include"` because the session lives in an
+ * httpOnly cookie the browser will not attach on a cross-origin request
+ * otherwise. The backend must allow this exact origin — see `cors_origins`
+ * in backend/app/core/config.py.
+ */
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+export type User = {
+  id: number;
+  name: string;
+  restaurant_id: number | null;
+  created_at: string;
+};
+
+// All *_paise fields are integer paise. Format with lib/money.ts at the point
+// of display only — never round-trip a formatted string back into a number.
+
+export type MenuItem = {
+  id: number;
+  category_id: number;
+  name: string;
+  price_paise: number;
+  description: string | null;
+  veg: boolean;
+  spice: string | null;
+  popular: boolean;
+  available: boolean;
+  customizable: string[];
+  sort_order: number;
+
+  image_url: string | null;
+  // Macros are strings, not numbers: Postgres NUMERIC serialises as a decimal
+  // string, and parsing it to a float here would reintroduce the rounding this
+  // deliberately avoids. Null means "not known", never zero.
+  calories: number | null;
+  protein_g: string | null;
+  carbs_g: string | null;
+  fat_g: string | null;
+  ingredients: string[];
+  tags: string[];
+};
+
+export type MenuCategory = {
+  id: number;
+  slug: string;
+  title: string;
+  sort_order: number;
+  items: MenuItem[];
+};
+
+export type OrderStatus = "new" | "completed" | "cancelled";
+
+export type OrderItem = {
+  id: number;
+  name: string;
+  price_paise: number;
+  qty: number;
+  spice: string | null;
+  line_total_paise: number;
+};
+
+export type Order = {
+  id: number;
+  code: string;
+  diner_wa_id: string;
+  diner_name: string | null;
+  status: OrderStatus;
+  subtotal_paise: number;
+  tax_paise: number;
+  delivery_paise: number;
+  total_paise: number;
+  is_demo: boolean;
+  created_at: string;
+  completed_at: string | null;
+  items: OrderItem[];
+};
+
+export type TopItem = { name: string; qty: number; revenue_paise: number };
+
+export type AnalyticsSummary = {
+  orders_total: number;
+  orders_new: number;
+  orders_completed: number;
+  revenue_paise: number;
+  average_order_paise: number;
+  top_items: TopItem[];
+};
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+type FastApiDetail = { msg?: string; loc?: (string | number)[] };
+
+/** FastAPI returns `detail` as a string for HTTPException and an array for 422. */
+function messageFrom(body: unknown, status: number): string {
+  const detail = (body as { detail?: unknown } | null)?.detail;
+
+  if (typeof detail === "string") return detail;
+
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0] as FastApiDetail;
+    const field = first.loc?.at(-1);
+    const msg = first.msg?.replace(/^Value error, /, "") ?? "Invalid input";
+    return field && field !== "body" ? `${String(field)}: ${msg}` : msg;
+  }
+
+  return `Something went wrong (${status})`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+
+  // FormData must set its own Content-Type: the header carries a generated
+  // multipart boundary, and forcing application/json here makes the server
+  // unable to parse the upload at all.
+  const isFormData = init?.body instanceof FormData;
+
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      ...init,
+      credentials: "include",
+      headers: {
+        ...(isFormData ? {} : { "Content-Type": "application/json" }),
+        ...init?.headers,
+      },
+    });
+  } catch {
+    throw new ApiError(
+      "Can't reach the server. Is the backend running on port 8000?",
+      0,
+    );
+  }
+
+  if (response.status === 204) return undefined as T;
+
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw new ApiError(messageFrom(body, response.status), response.status);
+
+  return body as T;
+}
+
+export const signup = (name: string, password: string) =>
+  request<User>("/api/auth/signup", {
+    method: "POST",
+    body: JSON.stringify({ name, password }),
+  });
+
+export const login = (name: string, password: string) =>
+  request<User>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ name, password }),
+  });
+
+export const logout = () => request<void>("/api/auth/logout", { method: "POST" });
+
+export const me = () => request<User>("/api/auth/me");
+
+// ---------------------------------------------------------------- menu
+
+export const getMenu = () => request<MenuCategory[]>("/api/menu");
+
+export const createCategory = (title: string) =>
+  request<MenuCategory>("/api/menu/categories", {
+    method: "POST",
+    body: JSON.stringify({ title }),
+  });
+
+export const updateCategory = (id: number, title: string) =>
+  request<MenuCategory>(`/api/menu/categories/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ title }),
+  });
+
+export const deleteCategory = (id: number) =>
+  request<void>(`/api/menu/categories/${id}`, { method: "DELETE" });
+
+/** Returns the whole reordered list — a move renumbers every sibling. */
+export const moveCategory = (id: number, direction: "up" | "down") =>
+  request<MenuCategory[]>(`/api/menu/categories/${id}/move`, {
+    method: "POST",
+    body: JSON.stringify({ direction }),
+  });
+
+export type MenuItemInput = {
+  /** Set to move the item into another section. */
+  category_id?: number;
+  name: string;
+  price_paise: number;
+  description?: string | null;
+  veg?: boolean;
+  spice?: string | null;
+  popular?: boolean;
+  available?: boolean;
+  calories?: number | null;
+  protein_g?: string | null;
+  carbs_g?: string | null;
+  fat_g?: string | null;
+  ingredients?: string[];
+  tags?: string[];
+};
+
+export const createMenuItem = (body: MenuItemInput & { category_id: number }) =>
+  request<MenuItem>("/api/menu/items", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const updateMenuItem = (id: number, body: Partial<MenuItemInput>) =>
+  request<MenuItem>(`/api/menu/items/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+export const deleteMenuItem = (id: number) =>
+  request<void>(`/api/menu/items/${id}`, { method: "DELETE" });
+
+export const uploadMenuItemImage = (id: number, file: File) => {
+  const form = new FormData();
+  form.append("file", file);
+  // request() detects FormData and leaves Content-Type to the browser.
+  return request<MenuItem>(`/api/menu/items/${id}/image`, {
+    method: "POST",
+    body: form,
+  });
+};
+
+export const deleteMenuItemImage = (id: number) =>
+  request<MenuItem>(`/api/menu/items/${id}/image`, { method: "DELETE" });
+
+// ---------------------------------------------------------------- orders
+
+export const getOrders = (status?: OrderStatus) =>
+  request<Order[]>(`/api/orders${status ? `?status=${status}` : ""}`);
+
+export const setOrderStatus = (id: number, status: OrderStatus) =>
+  request<Order>(`/api/orders/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status }),
+  });
+
+// ---------------------------------------------------------------- analytics
+
+export const getAnalytics = () =>
+  request<AnalyticsSummary>("/api/analytics/summary");

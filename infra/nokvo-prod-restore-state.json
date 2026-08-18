@@ -1,0 +1,25 @@
+{
+  "ingress": {
+    "additionalPortMappings": null,
+    "allowInsecure": false,
+    "clientCertificateMode": null,
+    "corsPolicy": null,
+    "customDomains": null,
+    "exposedPort": 0,
+    "external": true,
+    "fqdn": "nokvo-api.bluemushroom-f459ba21.centralindia.azurecontainerapps.io",
+    "ipSecurityRestrictions": null,
+    "stickySessions": null,
+    "targetPort": 8000,
+    "targetPortHttpScheme": null,
+    "traffic": [
+      {
+        "revisionName": "nokvo-api--0000097",
+        "weight": 100
+      }
+    ],
+    "transport": "Auto"
+  },
+  "maxReplicas": 2,
+  "minReplicas": 1
+}

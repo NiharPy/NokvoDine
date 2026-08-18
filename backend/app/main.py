@@ -1,0 +1,98 @@
+"""NOKVO Dine — FastAPI backend.
+
+Run from backend/:
+    .venv/bin/uvicorn app.main:app --reload --port 8000
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api import analytics, auth, diner, menu, orders
+from app.core.config import settings
+from app.core.db import SessionLocal
+from app.events.publisher import build_publisher
+from app.events.relay import OutboxRelay
+from app.taste.extract import PreferenceExtractor
+from app.taste.projector import PreferenceProjector
+from app.chat.api import router as chat_api
+from app.router.api import router as router_api
+
+log = logging.getLogger("nokvo")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    if settings.secret_key_is_ephemeral:
+        log.warning(
+            "SECRET_KEY is unset — using a per-process key. Sessions will not "
+            "survive a restart. Set SECRET_KEY outside local development."
+        )
+    # Schema is Alembic's job: `alembic upgrade head`. The app never creates
+    # tables on boot.
+
+    # The outbox relay drains order events to Event Hubs. It lives in this
+    # process for now because it shares nothing with the request path except
+    # the database, so moving it to its own deployment later is a config change.
+    #
+    # With no connection string configured this is a LogPublisher: events are
+    # logged, orders still work. Publishing is a consequence of the database
+    # write, never a precondition for it, so it must degrade on its own.
+    publisher = build_publisher(settings.event_hubs_connection_string)
+    relay = OutboxRelay(SessionLocal, publisher, topic=settings.event_hubs_topic)
+    app.state.relay = relay
+    try:
+        await relay.start()
+    except Exception:  # noqa: BLE001
+        # A broker that will not connect must not stop the API from booting —
+        # that would take ordering down to protect a downstream feature.
+        log.exception("outbox relay failed to start; events will queue in Postgres")
+
+    # The preference projector folds taste signals into the graph. Same shape
+    # as the relay and for the same reason: a signal is a consequence of a
+    # state change, not a precondition for it, so it drains off the request
+    # path where nobody is waiting for it.
+    #
+    # Started even when `taste_graph_enabled` is False. The flag governs
+    # READING — whether a diner ever sees a personalised reply — and the graph
+    # is meant to fill up behind it, so that switching the feature on later
+    # finds real data rather than an empty table.
+    projector = PreferenceProjector(SessionLocal, PreferenceExtractor())
+    app.state.taste_projector = projector
+    try:
+        await projector.start()
+    except Exception:  # noqa: BLE001
+        log.exception("preference projector failed to start; signals will queue")
+
+    try:
+        yield
+    finally:
+        await projector.stop()
+        await relay.stop()
+
+
+app = FastAPI(title="NOKVO Dine", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,  # required for the session cookie
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router)
+app.include_router(menu.router)
+app.include_router(orders.router)
+app.include_router(analytics.router)
+app.include_router(diner.router)
+app.include_router(router_api)
+app.include_router(chat_api)
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}

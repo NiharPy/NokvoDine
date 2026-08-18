@@ -1,0 +1,353 @@
+"""Writes what the diner actually reads — grounded in Postgres, phrased by the model.
+
+Until now the WhatsApp replies were entirely templates. The router classified
+the message with gpt-5.4-nano, the cart pipeline executed it, and then
+`agent.py` returned a hardcoded string: a fixed welcome, a fixed FAQ answer, a
+deterministic menu filter. The `Dispatcher` — the capability ladder that picks
+mistral-small, deepseek-flash or nano by complexity — was imported by exactly
+one module, the *console* chat endpoint. On the path that serves real diners we
+routed to a model and then never called it.
+
+This closes that. For every non-mutating intent the router hands us a model, and
+this composes the answer with it.
+
+THE GROUNDING RULE, which is the whole reason this is safe:
+
+    The model phrases. The database decides every fact.
+
+Prices, totals, availability, hours — all of it arrives in a facts block built
+from Postgres immediately before the call, and the prompt forbids inventing
+anything outside it. That is the same principle the cart layer enforces
+structurally (no command type has a price field); here it is enforced by
+grounding plus a narrow prompt, because natural language cannot be type-checked.
+
+Cart CONFIRMATIONS deliberately stay templated. "Added 2 × Chicken Biryani" is
+generated from the row that was actually written, and a model rephrasing it
+introduces a chance — however small — of telling a diner something happened that
+did not. Answers are worth generating; receipts are not.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.cart.service import CartService
+from app.chat.dispatcher import DispatchError, Dispatcher
+from app.models.menu import MenuCategory, MenuItem
+from app.models.restaurant import Restaurant
+from app.core.config import settings
+from app.router.schemas import RoutingDecision
+from app.taste.graph import profile_for
+from app.taste.render import PROFILE_RULES, render_profile
+
+log = logging.getLogger("nokvo.chat.composer")
+
+SYSTEM_PROMPT = """You are the ordering assistant for an Indian restaurant on
+WhatsApp. You are talking to a diner.
+
+ANSWER ONLY FROM THE FACTS BELOW. They come from the restaurant's live database.
+If something is not in the facts, say you will check rather than guessing. Never
+invent a price, a dish, an ingredient, a timing or an offer. A wrong number here
+is a real customer dispute.
+
+Write like a person on WhatsApp:
+- Short. Two or three sentences. This is a chat, not a page.
+- LANGUAGE IS NOT OPTIONAL. Reply in exactly the language and script named in
+  the LANGUAGE line below. Do not drift into another Indian language because
+  the restaurant is Indian — an English question gets an English answer. Never
+  announce which language you are using.
+- Prices as ₹340, never 34000 paise and never decimals.
+- WhatsApp is NOT markdown. Bold is *single asterisks*; **double asterisks**
+  render as literal characters on the diner's phone. Prefer plain prose with no
+  formatting at all. No headings, no numbered lists, at most four short lines,
+  no emoji spam.
+
+You cannot change the cart. If the diner is asking you to add, remove or change
+something, do not claim you did it — the ordering system handles that
+separately. Just answer what they asked."""
+
+
+# The router already detected this and it was going unused. Nano in particular
+# drifts to Telugu for an English question when left to infer it from the text,
+# which is the kind of thing that reads as a broken product rather than a
+# translation quirk.
+_LANGUAGES = {
+    "en": "English",
+    "hi": "Hindi, in Devanagari script",
+    "te": "Telugu, in Telugu script",
+    # Naming the register was not enough: deepseek-flash answered "biryani entha
+    # anna" in Telugu script. Constraining the CHARACTER SET is much harder to
+    # ignore than the word "romanised".
+    "hi-en": (
+        "romanised Hinglish — Hindi words spelled in LATIN CHARACTERS ONLY, "
+        "the way the diner typed them. Do not use Devanagari."
+    ),
+    "te-en": (
+        "romanised Tenglish — Telugu words spelled in LATIN CHARACTERS ONLY, "
+        "the way the diner typed them. Do not use Telugu script."
+    ),
+    "mx": "the same mix of languages and scripts the diner used",
+    "mixed": "the same mix of languages and scripts the diner used",
+    "und": "the same language and script the diner used",
+}
+
+
+# Registers that must come back in Latin characters, and what must not appear.
+_ROMANISED = {"hi-en", "te-en"}
+_NON_LATIN = re.compile(r"[\u0900-\u097F\u0C00-\u0C7F]")  # Devanagari, Telugu
+
+
+_MARKDOWN_BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_MARKDOWN_BULLET = re.compile(r"^[ \t]*[-*][ \t]+", re.MULTILINE)
+
+
+def _violates_script(text: str, language: str) -> bool:
+    """Did a romanised register come back in Indic script?
+
+    Cheap to check and worth checking: the models comply most of the time and
+    not always — the same run-to-run variance measured on the classifier (19% of
+    labels change between identical runs). A prompt cannot make this
+    deterministic, so it is verified rather than trusted.
+    """
+    return language in _ROMANISED and bool(_NON_LATIN.search(text))
+
+
+def _rupees(paise: int) -> str:
+    whole, frac = divmod(int(paise), 100)
+    return f"₹{whole:,}" if frac == 0 else f"₹{whole:,}.{frac:02d}"
+
+
+class ReplyComposer:
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+        self._carts = CartService(db)
+        self._dispatcher = Dispatcher()
+
+    async def _facts(self, restaurant_id: int, diner_wa_id: str) -> str:
+        """Everything the model is allowed to know, straight from the database."""
+        restaurant = await self._db.get(Restaurant, restaurant_id)
+        if restaurant is None:
+            return ""
+
+        rows = (
+            (
+                await self._db.execute(
+                    select(MenuItem, MenuCategory.title)
+                    .join(MenuCategory, MenuItem.category_id == MenuCategory.id)
+                    .where(MenuItem.restaurant_id == restaurant_id)
+                    .order_by(MenuCategory.sort_order, MenuItem.sort_order)
+                )
+            )
+            .all()
+        )
+
+        lines = [
+            f"RESTAURANT: {restaurant.name}"
+            + (f" ({restaurant.cuisine})" if restaurant.cuisine else ""),
+            f"HOURS: {restaurant.hours or 'not published'}",
+            f"DELIVERY AREA: {restaurant.delivery_area or 'not published'}",
+            f"DELIVERY FEE: {_rupees(restaurant.delivery_fee_paise or 0)}"
+            f"   MINIMUM ORDER: {_rupees(restaurant.min_order_paise or 0)}"
+            f"   GST: {float(restaurant.tax_rate or 0) * 100:g}%",
+            f"TYPICAL PREP TIME: {restaurant.prep_time_minutes} minutes",
+            "",
+            "MENU (this is the complete menu; nothing else exists):",
+        ]
+
+        current = None
+        for item, category in rows:
+            if category != current:
+                lines.append(f"  {category}:")
+                current = category
+            tags = []
+            if not item.available:
+                tags.append("UNAVAILABLE TODAY")
+            tags.append("veg" if item.veg else "non-veg")
+            if item.spice:
+                tags.append(f"spice: {item.spice}")
+            if item.popular:
+                tags.append("popular")
+            detail = f" — {item.description}" if item.description else ""
+            lines.append(
+                f"    {item.name} {_rupees(item.price_paise)} "
+                f"[{', '.join(tags)}]{detail}"
+            )
+            # The restaurant's own descriptive tags — spicy, tangy, crispy,
+            # hyderabadi. They are how a diner asks for food ("something tangy")
+            # and were sitting in the database unused.
+            if item.tags:
+                lines.append(f"      tags: {', '.join(item.tags)}")
+            if item.ingredients:
+                lines.append(f"      ingredients: {', '.join(item.ingredients)}")
+
+        cart = await self._carts.get_cart(restaurant_id, diner_wa_id)
+        totals = await self._carts.calculate_totals(cart, restaurant_id)
+        lines.append("")
+        if cart is not None and cart.items:
+            names = {
+                m.id: m.name
+                for m in (
+                    await self._db.execute(
+                        select(MenuItem).where(
+                            MenuItem.id.in_([i.menu_item_id for i in cart.items])
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            }
+            lines.append("DINER'S CURRENT CART:")
+            for line in cart.items:
+                lines.append(
+                    f"    {names.get(line.menu_item_id, 'item')} x{line.quantity}"
+                    f" = {_rupees(line.line_total_paise)}"
+                )
+            lines.append(
+                f"    subtotal {_rupees(totals.subtotal_paise)}, "
+                f"GST {_rupees(totals.tax_paise)}, "
+                f"delivery {_rupees(totals.delivery_paise)}, "
+                f"TOTAL {_rupees(totals.total_paise)}"
+            )
+            if not totals.meets_minimum:
+                short = totals.minimum_paise - totals.subtotal_paise
+                lines.append(f"    NOT YET AT THE MINIMUM — {_rupees(short)} short")
+        else:
+            lines.append("DINER'S CURRENT CART: empty")
+
+        profile = await self._profile_block(restaurant_id, diner_wa_id)
+        if profile:
+            lines.extend(("", profile))
+
+        return "\n".join(lines)
+
+    async def _profile_block(self, restaurant_id: int, diner_wa_id: str) -> str:
+        """The diner's cross-restaurant tastes, or "" — which is the common case.
+
+        Three ways this returns "", and all of them are the same outcome for the
+        diner: the feature is switched off, nothing is known about them, or the
+        lookup was slow. In every one the facts block is byte-identical to what
+        it was before this feature existed, which is what makes the fallback a
+        property of the code rather than a promise about it.
+
+        The timeout matters more than it looks. This runs inside a diner's
+        WhatsApp turn, behind a classifier call that already costs ~1.9s p50,
+        and a personalisation nicety must never be the reason a reply is late.
+        Two indexed queries should take single-digit milliseconds; if they do
+        not, something is wrong and the right answer is to send the normal reply.
+        """
+        if not settings.taste_graph_enabled:
+            return ""
+        try:
+            profile = await asyncio.wait_for(
+                profile_for(
+                    self._db, diner_wa_id=diner_wa_id, restaurant_id=restaurant_id
+                ),
+                timeout=settings.taste_profile_timeout_ms / 1000.0,
+            )
+        except TimeoutError:
+            log.warning("taste profile lookup timed out; answering without it")
+            return ""
+        except Exception:  # noqa: BLE001 — never break a reply for a nicety
+            log.exception("taste profile lookup failed")
+            return ""
+        return render_profile(profile)
+
+    async def compose(
+        self,
+        decision: RoutingDecision,
+        message: str,
+        restaurant_id: int,
+        diner_wa_id: str,
+    ) -> str | None:
+        """Answer a non-transactional message. None means fall back to a template.
+
+        Returning None rather than raising is deliberate: a model outage should
+        degrade the wording, never the service. The caller keeps its static
+        reply for that case.
+        """
+        facts = await self._facts(restaurant_id, diner_wa_id)
+        if not facts:
+            return None
+
+        # The profile rules ride along ONLY when a profile is actually present.
+        # Appending them unconditionally would change the prompt for every diner
+        # who has no profile, and the requirement is that those diners get
+        # exactly today's behaviour — not a near-identical version of it.
+        system = SYSTEM_PROMPT
+        if "DINER PROFILE" in facts:
+            system += PROFILE_RULES
+
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "system", "content": f"FACTS\n{facts}"},
+            # The intent is passed as a hint, not an instruction. The router is
+            # ~90% accurate end to end, so a wrong label must not force a wrong
+            # answer to a plainly-worded question.
+            {
+                "role": "system",
+                "content": (
+                    f"LANGUAGE: reply in "
+                    f"{_LANGUAGES.get(decision.language, _LANGUAGES['und'])}.\n"
+                    f"The classifier labelled this message "
+                    f"'{decision.intent.value}' (confidence "
+                    f"{decision.confidence:.2f}). Treat that as a hint; answer "
+                    f"what the diner actually asked."
+                ),
+            },
+            {"role": "user", "content": message},
+        ]
+
+        try:
+            text, attempts = await self._dispatcher.complete(decision, messages)
+        except DispatchError as exc:
+            log.warning("composer could not reach a model: %s", exc)
+            return None
+        except Exception:  # noqa: BLE001 — never break ordering for a phrasing
+            log.exception("composer failed")
+            return None
+
+        if not text:
+            return None
+
+        if _violates_script(text, decision.language):
+            # One retry, not a loop. A diner waiting on WhatsApp is better served
+            # by a reply in the wrong script than by a third round-trip, so this
+            # is bounded and the original answer is kept if the retry also fails.
+            log.info("script violation for %s, retrying once", decision.language)
+            retry = messages + [
+                {"role": "assistant", "content": text},
+                {
+                    "role": "user",
+                    "content": (
+                        "Rewrite that using ONLY the Latin alphabet (a-z). "
+                        "No Devanagari, no Telugu script. Same meaning, same "
+                        "prices, same length."
+                    ),
+                },
+            ]
+            try:
+                second, _ = await self._dispatcher.complete(decision, retry)
+                if second and not _violates_script(second, decision.language):
+                    text = second
+                else:
+                    log.warning("retry still violated script for %s", decision.language)
+            except Exception:  # noqa: BLE001
+                log.exception("script retry failed; sending the original")
+        if attempts and attempts[-1].model != decision.model:
+            log.info(
+                "composed by %s after falling back from %s",
+                attempts[-1].model, decision.model,
+            )
+        # Belt and braces on formatting. The prompt asks for WhatsApp syntax and
+        # models still emit markdown, and `**bold**` reaches the diner as literal
+        # asterisks — a visible defect in every message it appears in. Cheap to
+        # normalise deterministically rather than hope.
+        text = _MARKDOWN_BOLD.sub(r"*\1*", text)
+        text = _MARKDOWN_BULLET.sub("• ", text)
+        # WhatsApp hard-limits a text body at 4096; stay well inside it.
+        return text[:1500]
