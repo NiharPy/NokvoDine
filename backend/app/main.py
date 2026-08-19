@@ -16,6 +16,8 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
+from app.messaging.notifier import Notifier
+from app.orders.sla import SLASweeper
 from app.taste.extract import PreferenceExtractor
 from app.taste.projector import PreferenceProjector
 from app.chat.api import router as chat_api
@@ -67,9 +69,35 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("preference projector failed to start; signals will queue")
 
+    # The diner's messages. Driven from Postgres rather than from the event
+    # stream on purpose — see `app/models/notification.py`: a customer-facing
+    # message must not stop flowing because a broker is unreachable, and on
+    # 2026-08-19 exactly that happened for hours.
+    notifier = Notifier(SessionLocal)
+    app.state.notifier = notifier
+    try:
+        await notifier.start()
+    except Exception:  # noqa: BLE001
+        log.exception("notifier failed to start; messages will queue in Postgres")
+
+    # Nothing rots silently. Warns at SLA half-time and auto-cancels orders the
+    # restaurant never acknowledged — see `app/orders/sla.py` for the four
+    # guards that make a destructive timer safe enough to run unattended.
+    sweeper = SLASweeper(SessionLocal)
+    app.state.sla_sweeper = sweeper
+    try:
+        await sweeper.start()
+    except Exception:  # noqa: BLE001
+        log.exception("SLA sweeper failed to start; orders will not be swept")
+
     try:
         yield
     finally:
+        # Reverse start order, and the sweeper first: it is the only loop that
+        # WRITES orders, so stopping it before the notifier means no message is
+        # queued with nothing left running to send it.
+        await sweeper.stop()
+        await notifier.stop()
         await projector.stop()
         await relay.stop()
 

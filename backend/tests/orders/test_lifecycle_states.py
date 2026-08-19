@@ -205,3 +205,130 @@ async def test_the_console_path_refuses_an_illegal_transition(db, restaurant, me
 
     await db.refresh(order)
     assert order.status is OrderStatus.completed, "the order moved anyway"
+
+
+# ------------------------------------------------------ rejection provenance
+async def test_rejecting_without_a_reason_is_refused(db, restaurant, menu):
+    """A rejection with no reason is the message that generates a phone call.
+    Required at the API boundary so the console cannot quietly send one."""
+    from fastapi import HTTPException
+
+    from app.api.orders import update_status
+    from app.models.order import Order, OrderItem, OrderStatus
+    from app.schemas.order import OrderStatusUpdate
+
+    order = Order(
+        restaurant_id=restaurant.id, code="ND910001", diner_wa_id="919000000099",
+        status=OrderStatus.new, subtotal_paise=34000, tax_paise=1700,
+        delivery_paise=3900, total_paise=39600, is_demo=False,
+    )
+    order.items = [
+        OrderItem(menu_item_id=menu["chicken_biryani"].id, name="Chicken Biryani",
+                  price_paise=34000, qty=1)
+    ]
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+
+    with pytest.raises(HTTPException) as caught:
+        await update_status(
+            order.id, OrderStatusUpdate(status=OrderStatus.cancelled), db,
+            restaurant.id,
+        )
+    assert caught.value.status_code == 422
+
+    await db.refresh(order)
+    assert order.status is OrderStatus.new
+
+
+async def test_a_rejection_records_who_and_why_and_tells_the_diner(
+    db, restaurant, menu
+):
+    from sqlalchemy import select
+
+    from app.api.orders import update_status
+    from app.models.notification import Notification, NotificationKind
+    from app.models.order import (
+        CancelledBy, Order, OrderItem, OrderStatus, RejectionReason,
+    )
+    from app.schemas.order import OrderStatusUpdate
+
+    order = Order(
+        restaurant_id=restaurant.id, code="ND910002", diner_wa_id="919000000099",
+        status=OrderStatus.new, subtotal_paise=34000, tax_paise=1700,
+        delivery_paise=3900, total_paise=39600, is_demo=False,
+    )
+    order.items = [
+        OrderItem(menu_item_id=menu["chicken_biryani"].id, name="Chicken Biryani",
+                  price_paise=34000, qty=1)
+    ]
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+
+    await update_status(
+        order.id,
+        OrderStatusUpdate(
+            status=OrderStatus.cancelled, reason=RejectionReason.out_of_stock
+        ),
+        db,
+        restaurant.id,
+    )
+
+    await db.refresh(order)
+    assert order.status is OrderStatus.cancelled
+    assert order.cancelled_by is CancelledBy.restaurant
+    assert order.cancellation_reason == "out_of_stock"
+
+    message = (
+        await db.execute(
+            select(Notification).where(
+                Notification.order_code == "ND910002",
+                Notification.kind == NotificationKind.order_cancelled,
+            )
+        )
+    ).scalar_one()
+    # The REASON has to reach the diner — that is the entire point of requiring
+    # one. "Cancelled" on its own is what generates the phone call.
+    assert "run out" in message.body
+    assert "haven't been charged" in message.body
+
+
+async def test_accepting_stamps_accepted_at_and_notifies(db, restaurant, menu):
+    """`accepted_at` is what puts an order permanently out of the SLA sweeper's
+    reach, so it must be set the moment the restaurant commits."""
+    from sqlalchemy import select
+
+    from app.api.orders import update_status
+    from app.models.notification import Notification, NotificationKind
+    from app.models.order import Order, OrderItem, OrderStatus
+    from app.schemas.order import OrderStatusUpdate
+
+    order = Order(
+        restaurant_id=restaurant.id, code="ND910003", diner_wa_id="919000000099",
+        status=OrderStatus.new, subtotal_paise=34000, tax_paise=1700,
+        delivery_paise=3900, total_paise=39600, is_demo=False,
+    )
+    order.items = [
+        OrderItem(menu_item_id=menu["chicken_biryani"].id, name="Chicken Biryani",
+                  price_paise=34000, qty=1)
+    ]
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+    assert order.accepted_at is None
+
+    await update_status(
+        order.id, OrderStatusUpdate(status=OrderStatus.preparing), db, restaurant.id
+    )
+
+    await db.refresh(order)
+    assert order.accepted_at is not None
+
+    message = (
+        await db.execute(
+            select(Notification).where(Notification.order_code == "ND910003")
+        )
+    ).scalar_one()
+    assert message.kind is NotificationKind.order_preparing
+    assert "cooking" in message.body

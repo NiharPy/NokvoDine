@@ -9,7 +9,20 @@ from app.models.diner import CONSENT_VERSION, Diner
 from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
 from app.models.menu import MenuCategory, MenuItem
 from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
-from app.models.order import Order, OrderItem, OrderStatus
+from app.models.notification import (
+    Notification,
+    NotificationKind,
+    NotificationStatus,
+)
+from app.models.order import (
+    LIFECYCLE,
+    STATUS_LABELS,
+    CancelledBy,
+    Order,
+    OrderItem,
+    OrderStatus,
+    RejectionReason,
+)
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
 from app.models.restaurant import Restaurant
 from app.models.taste import (
@@ -25,6 +38,13 @@ from app.models.taste import (
 from app.models.user import User, normalize_name
 
 __all__ = [
+    "STATUS_LABELS",
+    "RejectionReason",
+    "NotificationStatus",
+    "NotificationKind",
+    "Notification",
+    "LIFECYCLE",
+    "CancelledBy",
     "CONSENT_VERSION",
     "EMBEDDING_DIM",
     "Cart",

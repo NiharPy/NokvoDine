@@ -1,0 +1,155 @@
+"""Whether an order may be placed at all — checked before anything is written.
+
+Refusing well is a feature. An order accepted at 3am for a dish that sold out at
+9pm is not a sale, it is a phone call the restaurant has to make and a diner who
+waits for food that is not coming. Until now nothing checked either: an order
+could be placed at any hour, because `restaurants.hours` is a human-readable
+string that no code reads.
+
+Every refusal carries a **specific, actionable sentence**. "We're closed right
+now — we open at 11am" tells a diner what to do. "Could not place order" does
+not, and it is the kind of message that ends a customer relationship over a
+solvable problem.
+
+`is_open_at()` and `check()` are pure functions of their arguments. Opening hours
+are the sort of logic that looks obvious and is not — see the overnight case
+below — so they are testable without a database or a clock.
+"""
+
+from __future__ import annotations
+
+import enum
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger("nokvo.orders.admission")
+
+
+class Refusal(str, enum.Enum):
+    closed = "CLOSED"
+    paused = "PAUSED"
+    at_capacity = "AT_CAPACITY"
+    unavailable_items = "UNAVAILABLE_ITEMS"
+
+
+@dataclass(frozen=True, slots=True)
+class Admission:
+    allowed: bool
+    refusal: Refusal | None = None
+    message: str = ""
+
+    @staticmethod
+    def ok() -> "Admission":
+        return Admission(True)
+
+
+def _local_now(timezone: str) -> datetime:
+    """Now, in the restaurant's own timezone.
+
+    "Is it open" is a question about local time, and the server's clock is not
+    evidence — a container in another region would close a Hyderabad kitchen at
+    the wrong hour. An unknown timezone name falls back to UTC rather than
+    raising: a misconfigured timezone must not be able to stop a restaurant
+    taking orders.
+    """
+    try:
+        return datetime.now(ZoneInfo(timezone or "UTC"))
+    except (ZoneInfoNotFoundError, ValueError):
+        log.warning("unknown timezone %r; falling back to UTC", timezone)
+        return datetime.now(UTC)
+
+
+def is_open_at(
+    now: time, opens_at: time | None, closes_at: time | None
+) -> bool:
+    """Is the kitchen open at this local time?
+
+    **Overnight hours are the whole reason this is a function.** A kitchen open
+    18:00–02:00 is entirely normal, and the obvious `opens <= now <= closes` says
+    it is *never* open — 23:00 is not between 18:00 and 02:00 by that test, and
+    neither is 01:00. When `closes_at` is earlier than `opens_at` the window
+    wraps midnight and the test inverts to an OR.
+
+    Unconfigured hours mean always open. Every restaurant row that exists today
+    has NULLs here, and this feature must not retroactively close any of them.
+    """
+    if opens_at is None or closes_at is None:
+        return True
+    if opens_at == closes_at:
+        return True  # a 24-hour kitchen, expressed the way people expect
+    if opens_at < closes_at:
+        return opens_at <= now < closes_at
+    # Wraps midnight: open from `opens_at` to the end of the day, and from the
+    # start of the day to `closes_at`.
+    return now >= opens_at or now < closes_at
+
+
+def _friendly(t: time) -> str:
+    """"11am", "6:30pm" — how a person says a time, not how a database stores it."""
+    hour = t.hour % 12 or 12
+    suffix = "am" if t.hour < 12 else "pm"
+    return f"{hour}:{t.minute:02d}{suffix}" if t.minute else f"{hour}{suffix}"
+
+
+def check(
+    *,
+    restaurant_name: str,
+    opens_at: time | None,
+    closes_at: time | None,
+    timezone: str,
+    accepts_orders: bool,
+    max_concurrent_orders: int,
+    live_order_count: int,
+    unavailable_names: list[str],
+    now: datetime | None = None,
+) -> Admission:
+    """The gate. Pure, so every refusal is testable without a database.
+
+    Order matters: the checks run cheapest-and-most-explanatory first, and a
+    diner is told the single most useful reason rather than all of them.
+    """
+    local = now or _local_now(timezone)
+
+    # Availability first. It is the most specific thing we can say, and the one
+    # the diner can act on immediately by changing their order.
+    if unavailable_names:
+        names = ", ".join(unavailable_names)
+        plural = "those are" if len(unavailable_names) > 1 else "that's"
+        return Admission(
+            False,
+            Refusal.unavailable_items,
+            f"Sorry — {names} just went off the menu, so {plural} not available "
+            f"right now. Take it out and I'll place the rest.",
+        )
+
+    if not accepts_orders:
+        # Distinct from `closed` on purpose: "we're not taking orders" and
+        # "we're shut" are different sentences, and conflating them tells a
+        # diner to come back at 11am when the kitchen is open and simply full.
+        return Admission(
+            False,
+            Refusal.paused,
+            f"{restaurant_name} has paused new orders for a bit. Do try again "
+            f"shortly.",
+        )
+
+    if not is_open_at(local.time(), opens_at, closes_at):
+        when = f" We open at {_friendly(opens_at)}." if opens_at else ""
+        return Admission(
+            False,
+            Refusal.closed,
+            f"{restaurant_name} is closed right now.{when}",
+        )
+
+    # 0 means no limit, which is what every existing restaurant has.
+    if max_concurrent_orders and live_order_count >= max_concurrent_orders:
+        return Admission(
+            False,
+            Refusal.at_capacity,
+            f"The kitchen is at full capacity right now. Try again in a few "
+            f"minutes and I'll get this in.",
+        )
+
+    return Admission.ok()

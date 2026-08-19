@@ -46,9 +46,9 @@ status.
 
 ---
 
-## 2. Two traps that have already cost real hours
+## 2. Traps that have already cost real hours
 
-Both are recorded here because they cost hours once and will again.
+All three are recorded here because they cost hours once and will again.
 
 1. **Registering a webhook callback URL and subscribing the WABA are separate
    steps.** Webhooks silently failed because the WABA was subscribed to Meta's
@@ -60,6 +60,78 @@ Both are recorded here because they cost hours once and will again.
    `api_precheck: false` while the dashboard showed the calls registered fine,
    and it claims "previous submission in review" on apps with no history.
    Always verify against the dashboard before concluding something is missing.
+
+3. **The classifier prompt is 6,760 tokens, and it is most of the bill.** The
+   v5 inversion ([§20](#20-intent-router-v5--the-taxonomy-was-never-explained-to-the-model-2026-08-17))
+   was justified on accuracy and on nano's 5,000-unit quota. Quota is a rate
+   limit, not a budget, and the cost was never checked. `SYSTEM_PROMPT` is
+   ~2,900 tokens and `FEWSHOT` adds ~3,900 more across 55 pairs — that second
+   half is the one that gets missed, because it is easy to measure the prompt
+   constant, see ~2,900, and stop. Read live `usage.prompt_tokens` instead;
+   both estimates made by reading the file came in low.
+
+   Prompt caching on Azure is **automatic** for any prefix over 1,024 tokens, so
+   there was never a switch to turn on — which is exactly why nobody verified
+   it. The `usage` object was read nowhere, so an edit to `SYSTEM_PROMPT` or
+   `FEWSHOT`, a deployment swap, or traffic thin enough that the cache expires
+   between messages would drop the hit rate to zero with no symptom but the
+   invoice. `LLMClassifier._log_cache` now logs `prompt=N cached=N (N%)` at INFO
+   on every call.
+
+   **Measured live against `gpt-5-4-nano`, 2026-08-19:** first call
+   `prompt=6759 cached=0`, second `prompt=6760 cached=6400` — a **95% hit
+   rate**, rising to **98%** with `prompt_cache_key` set. `api_version`
+   `2024-12-01-preview` does return `prompt_tokens_details`; no bump needed.
+
+   Two request fields are set in `routing.json`, both config-gated because the
+   gpt-5 family answers an unsupported parameter with a hard 400 — and with
+   `on_classifier_failure: max_capability` a 400 escalates *every* message to
+   the strongest model, raising the bill rather than lowering it. Both were held
+   at `null` until a live call proved them accepted.
+
+   * **`prompt_cache_retention: "24h"`** — the one that actually matters here.
+     The default `in_memory` policy is cleared "within 5 to 10 minutes of
+     inactivity" and always inside an hour. Our traffic is precisely the shape
+     that punishes: one message at a time, spread thin across restaurants, long
+     gaps between. Extended retention holds the prefix for up to 24 hours and
+     Azure **prices both policies identically**, so there is no trade to weigh.
+     gpt-5.4 is on the supported list. Tested 2026-08-19: accepted, HTTP 200.
+   * **`prompt_cache_key: "nokvo-intent-router"`** — accepted (HTTP 200), but
+     Microsoft documents it for **gpt-5.6 and later** and this is gpt-5.4. Treat
+     it as harmless rather than effective; there is no evidence it does anything
+     on this model. **It also does not scale as one fixed value:** past roughly
+     **15 requests/minute** on the same prefix+key combination Azure starts
+     missing the cache deliberately, and the documented fix is to spread traffic
+     across several keys. Partition it (by restaurant, say) before volume gets
+     there, or it will start *causing* misses.
+
+   Editing `SYSTEM_PROMPT` or `FEWSHOT` invalidates the cache by itself, so
+   expect the hit rate to fall to zero on such a deploy and recover within
+   minutes. Cache *writes* are free on models before gpt-5.6. Hit sizes land on
+   128-token boundaries (6,400 or 6,656 out of 6,760) — rounding, not partial
+   failure.
+
+   **Caching does not degrade answers and does not change latency.** It caches
+   the prefix computation, not the response; every call still runs full
+   inference. Measured 2026-08-19 over a shared connection with alternating
+   order, n=10 per arm: cache hit 1,814 ms mean, forced miss 1,830 ms — a 16 ms
+   gap against a 226–349 ms standard deviation. Latency here is dominated by
+   generation, not prefill. An earlier n=6 run suggested caching was 21%
+   *slower*; that was an artifact of opening a new TLS connection per call and
+   always running the warm arm first. **Do not confuse this with the router's
+   `embedding_cache` tier** — that one *is* a semantic response cache and does
+   affect answer quality, which is what the 2026-08-17 inversion
+   ([§20](#20-intent-router-v5--the-taxonomy-was-never-explained-to-the-model-2026-08-17))
+   was about.
+
+   **The discount is 90%.** Cached input on gpt-5.4-nano bills at **$0.02/M**
+   against $0.20/M standard. Microsoft's docs say only "a discount on input
+   token pricing" without naming it; the figure is on the rate card. That puts
+   the ₹5-per-order fee in the black — break-even falls to **32%**
+   discovery-to-order conversion and it earns **₹0.81/order** at 40%, against a
+   99% break-even and −₹4.57 uncached. At 1,000 restaurants averaging 300
+   orders/month that is **₹9.29 cr/yr profit**. Full model in the
+   unit-economics artifact.
 
 ---
 
@@ -594,6 +666,13 @@ Still open:
 | 2026-08-19 | **`order_modification` refuses at every status** — cancel-and-replace destroys a real order first, and a diner who goes quiet mid-flow ends up with neither. |
 | 2026-08-19 | Reconcile **Rule E**: `order_modification` → cart update when the dish is in the cart and a quantity is stated. Cart membership is the whole discriminator. |
 | 2026-08-19 | Secrets live in gitignored `backend/.env`, **every value single-quoted** — unquoted values are truncated at the first `;` when sourced. |
+| 2026-08-19 | **Admission control at placement**: closed, paused, at capacity, or a dish sold out since it entered the cart. Every refusal is a specific sentence relayed to the diner. |
+| 2026-08-19 | Structured `opens_at`/`closes_at`/`timezone` alongside the human-readable `hours`. NULL means always open, so no existing restaurant changed behaviour. |
+| 2026-08-19 | **Auto-cancel on SLA breach**, chosen over escalation. Fenced by four guards: `new` only, per-restaurant timeout, a mandatory prior warning, and an advisory lock. |
+| 2026-08-19 | Orders stuck in `preparing` are flagged and **never** auto-anything — the kitchen has committed to real food. |
+| 2026-08-19 | **Notifications are driven from Postgres, not Kafka.** A customer-facing message must not stop flowing because a broker is unreachable. |
+| 2026-08-19 | The 24h WhatsApp window is read from `processed_messages.received_at`, which already existed. Outside it, notifications are `skipped_window` and never attempted. |
+| 2026-08-19 | `cancelled_by` and `cancellation_reason` recorded; a restaurant rejecting must pick a reason (422 without one), and the reason reaches the diner. |
 
 ---
 
@@ -2508,3 +2587,152 @@ not in Key Vault at all — a restart meant reconstructing them by hand.
 - **Conversation memory** remains the largest quality ceiling. Every message is
   still classified in isolation; `DinerSession` holds `last_added` /
   `last_referenced` / `last_shown`, not a transcript.
+
+---
+
+## 28. The order engine: admission, acceptance, notifications (2026-08-19)
+
+[§22](#22-orderservice--azure-event-hubs-over-kafka-2026-08-18) made an order
+durable. [§27](#27-order-lifecycle-status-cancellation-reorder-2026-081819) made
+it operable. It still was not *managed* — and the production data said so:
+
+```
+new         n=4   oldest = 22.8h     ← nobody accepted, nobody noticed
+preparing   n=1   oldest = 12.1h     ← started cooking, never finished
+```
+
+Four orders sat unacknowledged for the best part of a day. **No mechanism in the
+system would ever have noticed**, and the diner was told nothing — a grep for
+outbound messaging in `backend/app/` returned nothing at all. An order could also
+be placed at 3am, because `restaurants.hours` is a human-readable string that no
+code read.
+
+### Two decisions did most of the work
+
+**`new` already meant "awaiting acceptance".** No new status was needed: accept
+is `new → preparing`, reject is `new → cancelled`, and both were already legal.
+What was missing was not a state — it was actions, a timer, and a reason.
+
+**Notifications are driven from Postgres, not Kafka.** Routing them through
+`nokvo.orders` would look tidier on a diagram, and is wrong: a customer-facing
+message must not stop flowing because a broker is unreachable. That is not
+hypothetical — a truncated connection string ([§27](#27)) took publishing down
+for hours the same day while orders kept flowing normally. Event Hubs keeps
+analytics and external consumers; a `notifications` row written in the **same
+transaction** keeps the diner.
+
+```
+set_status()
+  ├─ orders.status                  ┐
+  ├─ outbox_events   (analytics)    ├─ ONE transaction
+  └─ notifications   (the diner)    ┘
+```
+
+The outbox pattern, applied a third time, for the third time for the same
+reason: the message is a *consequence* of the write, never a precondition.
+
+### Admission control
+
+`place_order()` now refuses before anything is written: closed, manually paused,
+at capacity, or containing a dish that has since sold out. `restaurants.hours`
+stays as the string the composer shows; alongside it sit `opens_at`,
+`closes_at`, `timezone`, `accepts_orders`, `max_concurrent_orders`.
+
+All nullable or defaulted, so **no existing restaurant's behaviour changed** —
+NULL hours mean always open, which is what every row had.
+
+**Overnight hours are why `is_open_at()` is a function.** A kitchen open
+18:00–02:00 is ordinary, and `opens <= now <= closes` says it is *never* open:
+23:00 is not between 18:00 and 02:00, and neither is 01:00. When the window wraps
+midnight the test inverts to an OR.
+
+Availability is re-read at placement rather than trusted from when the item went
+into the cart — a cart can be an hour old, and accepting an order for something
+since sold out is a phone call the restaurant has to make.
+
+**Every refusal is a specific, actionable sentence**, carried all the way to the
+diner: the backend puts it in `detail`, `nokvo_client.CartAPIError` extracts it,
+and `agent.py` relays it verbatim rather than inventing an apology.
+
+```
+"Spice Route Kitchen is closed right now. We open at 11am."
+"Chicken 65 just went off the menu, so that's not available right now."
+"The kitchen is at full capacity right now. Try again in a few minutes."
+```
+
+### Acceptance, and a destructive timer built carefully
+
+**Auto-cancel on SLA breach was chosen over escalation.** The risk is real and
+worth recording: a merely busy kitchen has genuine orders destroyed by a timer,
+and the timeout becomes a business-critical number that will be wrong for
+someone. Four guards make it as safe as a timer can be, and each is load-bearing:
+
+1. **Only an order still at `new`.** `accepted_at IS NULL` is in the query, not
+   in a later branch — an order the restaurant ever took responsibility for is
+   unreachable from the sweeper. It cannot touch food that is cooking.
+2. **The timeout is per restaurant** (`acceptance_sla_minutes`, default 20). A
+   global constant would impose a service level on kitchens that never agreed
+   to one.
+3. **A warning always precedes a cancellation.** At half-time the diner is told
+   it is running late, and `sla_warned_at` makes that exactly-once — the sweeper
+   ticks every 60s, so without it they would be told once a minute.
+4. **A per-restaurant advisory lock**, as `OutboxRelay._owns` uses, so two
+   replicas cannot both cancel the same order.
+
+Orders stuck in `preparing` are **flagged and never touched**. The kitchen has
+committed to real food; only a human can decide what happened to it.
+
+`cancelled_by` (`diner` / `restaurant` / `system`) and `cancellation_reason` are
+recorded, because a cancellation that says nothing about who ended it or why
+made the 22.8h backlog unanalysable after the fact — and left the diner with
+"cancelled" and no explanation. A restaurant rejecting must now pick a reason;
+the API returns 422 without one.
+
+### The 24-hour window, from data that already existed
+
+Meta permits free-form messages only within 24h of the diner's last inbound
+message. **`processed_messages.received_at` already records every inbound
+delivery for idempotency**, so `MAX(received_at)` per diner *is* the window — no
+new tracking, no new table.
+
+Outside it a notification is marked `skipped_window` and **never attempted**:
+visible and countable, with no failed send and no policy exposure. Templates are
+a later addition once App Review clears; nothing here needs them.
+
+`notifications.event_key` is UNIQUE (`"ND072622:order_preparing"`) and that is
+the entire idempotency story — WhatsApp has no idempotency key on send, so a
+retried dispatch would message someone twice with no undo. The same mechanism
+`processed_messages.provider_message_id` uses inbound, now applied outbound.
+
+Wording is templated, never model-generated. §24 settled that: answers are worth
+generating, receipts are not.
+
+### Verified
+
+- **657 offline tests** (was 619) + `verify_whatsapp.py` 10/10.
+- **The sweeper met the exact backlog it was built for.** On first start it
+  auto-cancelled all four stale orders, emitted four `order.cancelled` events,
+  and queued four explanations.
+- **The window logic fired correctly on real data, uncontrived.** Those four
+  diners had last written over 24h earlier, so all four notifications were
+  `skipped_window` and **no send was attempted**. A diner who had written five
+  minutes earlier took the other branch and was attempted — failing only on the
+  unset `WHATSAPP_TOKEN`, which is the documented degradation: notifications
+  queue in Postgres until a token exists.
+- **Admission live**, all four refusals, each with its own sentence, and the
+  closed-kitchen message reaching the diner through `agent.handle()`.
+- **213-case cart benchmark**: 210/213 this run against 211/213 on the previous
+  one. Both inside the ±1.9pp noise floor, and the difference is a *different*
+  case failing each time — `update-multi-3` (Rule E's target) is fixed and
+  stayed fixed, while `update-single-1` flipped to `complex_multi_constraint_search`
+  this run. Intent accuracy rose (90.4% → 91.4%). Spurious mutation **0.0%**,
+  ambiguous-op safety **100%**, executor **100%**, non-mutating **100%**.
+
+### Left to do
+
+- **`WHATSAPP_TOKEN` is unset**, so notifications queue rather than send. The
+  System User token from [§27](#27)'s blockers unblocks this and the handset
+  testing at once.
+- **Console UI for accept/reject** with the reason picker, and a settings surface
+  for hours, capacity and SLA. The API is done; the board still only advances.
+- The two Indic-script resolver failures remain the honest next target.

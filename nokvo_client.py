@@ -26,7 +26,18 @@ TIMEOUT = float(os.environ.get("NOKVO_API_TIMEOUT", "10"))
 
 
 class CartAPIError(RuntimeError):
-    """The backend refused or could not be reached. Never swallowed locally."""
+    """The backend refused or could not be reached.
+
+    `detail` carries the server's own diner-facing sentence when there is one —
+    "Spice Route Kitchen is closed right now. We open at 11am." Callers relay
+    that verbatim rather than inventing an apology, because the specific reason
+    is the entire value of a refusal.
+    """
+
+    def __init__(self, message: str, *, detail: str = "", status: int = 0) -> None:
+        super().__init__(message)
+        self.detail = detail
+        self.status = status
 
 
 def _request(method: str, path: str, payload=None, params=None) -> dict:
@@ -44,7 +55,18 @@ def _request(method: str, path: str, payload=None, params=None) -> dict:
             return json.loads(response.read().decode() or "{}")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode()[:300]
-        raise CartAPIError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
+        # FastAPI puts the human sentence in `detail`. Pull it out so the
+        # agent can show the diner WHY, rather than "something went wrong".
+        sentence = ""
+        try:
+            sentence = json.loads(detail).get("detail", "") or ""
+        except (ValueError, AttributeError):
+            pass
+        raise CartAPIError(
+            f"{method} {path} -> HTTP {exc.code}: {detail}",
+            detail=sentence,
+            status=exc.code,
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise CartAPIError(f"{method} {path} -> {exc}") from exc
 

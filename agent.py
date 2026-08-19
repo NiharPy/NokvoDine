@@ -541,7 +541,16 @@ def place_order(wa_id, sess):
     restaurant actually watches. The order is now a Postgres row, and its
     `order.placed` event is written in the same transaction.
     """
-    order = nokvo_client.place_order(RESTAURANT_SLUG, wa_id)
+    try:
+        order = nokvo_client.place_order(RESTAURANT_SLUG, wa_id)
+    except nokvo_client.CartAPIError as exc:
+        # A refusal is not a failure. The backend has already written the
+        # sentence — "we're closed, we open at 11am", "that dish just went off
+        # the menu" — and its whole value is being specific, so it is relayed
+        # verbatim. Only a genuinely unexplained error gets a generic apology.
+        if exc.detail:
+            return [{"kind": "text", "body": exc.detail}]
+        raise
 
     body = (
         f"✅ Order *{order['code']}* confirmed\n\n"

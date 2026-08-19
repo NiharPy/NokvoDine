@@ -79,11 +79,22 @@ async def update_status(
     # yours" is the rule the rest of the tenant-scoped code follows.
     order = await _get_owned_order(db, order_id, rid)
 
+    # A rejection without a reason is the message that generates a phone call.
+    # Required here rather than defaulted, so the console cannot quietly send
+    # "cancelled" with nothing attached.
+    if body.status is OrderStatus.cancelled and body.reason is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "A reason is required when rejecting an order.",
+        )
+
     try:
         # `set_status` owns the transition table, the `completed_at` stamp and
         # the outbox event, all in one transaction. Reaching around it is what
         # left the event stream empty.
-        return await OrderService(db).set_status(rid, order.code, body.status)
+        return await OrderService(db).set_status(
+            rid, order.code, body.status, reason=body.reason
+        )
     except InvalidTransition as exc:
         # 409 rather than 400: the request is well-formed and the order exists,
         # it just cannot go there from where it is. The console is built so this

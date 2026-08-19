@@ -43,6 +43,7 @@ from app.models.restaurant import Restaurant
 from app.orders.lifecycle import CancelDecision, OrderLifecycle
 from app.orders.service import (
     BelowMinimum,
+    NotAdmissible,
     EmptyCart,
     OrderError,
     OrderService,
@@ -733,6 +734,12 @@ async def place_order(body: OrderIn, db: SessionDep) -> OrderOut:
     except EmptyCart as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except BelowMinimum as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except NotAdmissible as exc:
+        # 409, like the other two refusals above: the request is well-formed and
+        # the cart is real, the restaurant simply cannot serve it right now. The
+        # detail is a diner-facing sentence, not a code — the agent relays it
+        # verbatim.
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except OrderError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc

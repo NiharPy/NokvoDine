@@ -4,7 +4,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
-from app.models.order import OrderStatus
+from app.models.order import OrderStatus, RejectionReason
 
 
 class OrderItemOut(BaseModel):
@@ -38,6 +38,10 @@ class OrderOut(BaseModel):
 
 class OrderStatusUpdate(BaseModel):
     status: OrderStatus
+    # Required when rejecting. A fixed list rather than free text, because the
+    # reason reaches the DINER — "cancelled" alone invites a phone call, and a
+    # typed-in reason invites one that should not be sent.
+    reason: RejectionReason | None = None
 
 
 class TopItem(BaseModel):

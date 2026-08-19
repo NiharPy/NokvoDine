@@ -27,8 +27,9 @@ from __future__ import annotations
 import logging
 import random
 import string
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -37,8 +38,11 @@ from app.cart.errors import CartError
 from app.cart.service import CartService
 from app.models.cart import Cart, CartStatus
 from app.models.menu import MenuItem
+from app.models.restaurant import Restaurant
 from app.models.order import (
     LIFECYCLE,
+    CancelledBy,
+    RejectionReason,
     Order,
     OrderItem,
     OrderStatus,
@@ -53,9 +57,15 @@ from app.orders.events import (
     order_placed,
     order_status_changed,
 )
+from app.orders import notify
+from app.orders.admission import Admission, check as admission_check
 from app.taste import signals
 
 log = logging.getLogger("nokvo.orders")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
 
 
 class OrderError(Exception):
@@ -74,6 +84,18 @@ class BelowMinimum(OrderError):
 
 class OrderNotFound(OrderError):
     pass
+
+
+class NotAdmissible(OrderError):
+    """The restaurant cannot serve this order right now.
+
+    Carries the diner-facing sentence from `app/orders/admission.py`, because
+    the whole point of refusing is to say something the diner can act on.
+    """
+
+    def __init__(self, admission: Admission) -> None:
+        super().__init__(admission.message)
+        self.admission = admission
 
 
 class InvalidTransition(OrderError):
@@ -150,6 +172,12 @@ class OrderService:
         totals = await self._carts.calculate_totals(cart, restaurant_id)
         if not totals.meets_minimum and not allow_below_minimum:
             raise BelowMinimum(totals.minimum_paise - totals.subtotal_paise)
+
+        # Can this restaurant serve it AT ALL, right now? Checked before
+        # anything is written, so a refusal leaves no trace and no half-order.
+        # Until this existed an order could be placed at 3am, or for a dish that
+        # sold out an hour after it went into the cart.
+        await self._admit(restaurant_id, cart)
 
         names = {
             item.id: item
@@ -242,10 +270,98 @@ class OrderService:
         log.info("order %s placed for restaurant %s", order.code, restaurant_id)
         return order
 
+    async def _admit(self, restaurant_id: int, cart) -> None:  # noqa: ANN001
+        """Raise `NotAdmissible` if this order cannot be served right now."""
+        restaurant = await self._db.get(Restaurant, restaurant_id)
+        if restaurant is None:
+            raise OrderError("Unknown restaurant.")
+
+        # Availability is re-read HERE, not trusted from when the item went into
+        # the cart. A cart can be an hour old, and `CartService` checked
+        # availability at add time — accepting an order for something since sold
+        # out is a phone call the restaurant has to make.
+        item_ids = [line.menu_item_id for line in cart.items]
+        gone = (
+            (
+                await self._db.execute(
+                    select(MenuItem.name).where(
+                        MenuItem.id.in_(item_ids),
+                        MenuItem.available.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        live = 0
+        if restaurant.max_concurrent_orders:
+            live = (
+                await self._db.execute(
+                    select(func.count())
+                    .select_from(Order)
+                    .where(
+                        Order.restaurant_id == restaurant_id,
+                        Order.status.in_(
+                            (OrderStatus.new, OrderStatus.preparing)
+                        ),
+                    )
+                )
+            ).scalar_one()
+
+        verdict = admission_check(
+            restaurant_name=restaurant.name,
+            opens_at=restaurant.opens_at,
+            closes_at=restaurant.closes_at,
+            timezone=restaurant.timezone,
+            accepts_orders=restaurant.accepts_orders,
+            max_concurrent_orders=restaurant.max_concurrent_orders,
+            live_order_count=live,
+            unavailable_names=list(gone),
+        )
+        if not verdict.allowed:
+            log.info(
+                "refused order for restaurant %s: %s",
+                restaurant_id, verdict.refusal.value if verdict.refusal else "?",
+            )
+            raise NotAdmissible(verdict)
+
+    async def _queue_notification(self, order: Order) -> None:
+        """Queue the diner's message in the CALLER'S transaction.
+
+        Deliberately not committed here: it belongs to the same unit of work as
+        the status change, so there is no ordering in which the order moves and
+        the message is lost, or the message goes out for a change that rolled
+        back.
+
+        A duplicate is refused by `notifications.event_key` rather than checked
+        for — the same mechanism as the inbound side, one layer out.
+        """
+        restaurant = await self._db.get(Restaurant, order.restaurant_id)
+        if restaurant is None:
+            return
+        message = notify.for_status_change(
+            order, restaurant.name, restaurant.prep_time_minutes
+        )
+        if message is not None:
+            self._db.add(message)
+
     async def set_status(
-        self, restaurant_id: int, code: str, status: OrderStatus
+        self,
+        restaurant_id: int,
+        code: str,
+        status: OrderStatus,
+        *,
+        reason: "RejectionReason | None" = None,
+        by: CancelledBy | None = None,
     ) -> Order:
-        """Move an order through its lifecycle, emitting the change."""
+        """Move an order through its lifecycle, emitting the change.
+
+        `reason` and `by` are recorded on a cancellation. Before they existed a
+        cancelled order said nothing about who ended it or why, which made the
+        22.8-hour backlog of 2026-08-19 unanalysable after the fact — and left
+        the diner with "cancelled" and no explanation.
+        """
         order = await self._owned(restaurant_id, code)
         if status is order.status:
             return order  # idempotent: the console can double-tap safely
@@ -257,9 +373,17 @@ class OrderService:
         previous = order.status
         order.status = status
         if status is OrderStatus.completed:
-            from datetime import UTC, datetime
-
-            order.completed_at = datetime.now(UTC)
+            order.completed_at = _utcnow()
+        # The moment the restaurant took responsibility. NULL is what the SLA
+        # sweeper looks for, and the only condition under which it may cancel.
+        if status is OrderStatus.preparing and order.accepted_at is None:
+            order.accepted_at = _utcnow()
+        if status is OrderStatus.cancelled:
+            # Default to the restaurant: the console is the only caller that
+            # does not name an actor, and it is the restaurant using it.
+            order.cancelled_by = by or order.cancelled_by or CancelledBy.restaurant
+            if reason is not None:
+                order.cancellation_reason = reason.value
 
         self._db.add(
             OutboxEvent(
@@ -270,12 +394,31 @@ class OrderService:
                 )
             )
         )
+        # Same transaction as the status change and the event. Three writes, one
+        # unit of work: the analytics stream, the diner's phone, and the row
+        # they both describe.
+        await self._queue_notification(order)
         await self._db.commit()
         await self._db.refresh(order)
         return order
 
-    async def cancel(self, restaurant_id: int, code: str) -> Order:
-        return await self.set_status(restaurant_id, code, OrderStatus.cancelled)
+    async def cancel(
+        self,
+        restaurant_id: int,
+        code: str,
+        *,
+        by: CancelledBy = CancelledBy.diner,
+        reason: str | None = None,
+    ) -> Order:
+        """Cancel, attributing it. Defaults to the diner, because this is the
+        path `OrderLifecycle` uses and a diner asking is the common case."""
+        order = await self.set_status(
+            restaurant_id, code, OrderStatus.cancelled, by=by
+        )
+        if reason and not order.cancellation_reason:
+            order.cancellation_reason = reason
+            await self._db.commit()
+        return order
 
     async def get(self, restaurant_id: int, code: str) -> Order:
         return await self._owned(restaurant_id, code)

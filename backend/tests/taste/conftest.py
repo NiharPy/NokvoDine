@@ -41,6 +41,7 @@ _TABLES = [
         "diner_taste_edges",
         "menu_item_taste_edges",
         "preference_signals",
+        "notifications",
     )
 ]
 

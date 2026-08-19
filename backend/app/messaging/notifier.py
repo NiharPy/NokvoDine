@@ -1,0 +1,201 @@
+"""Draining the notification queue to WhatsApp.
+
+Same shape as `OutboxRelay` and `PreferenceProjector`, and started beside them:
+`FOR UPDATE SKIP LOCKED`, a bounded batch, backoff when idle. The third loop of
+this kind, which is a sign the pattern is right rather than that it is repeated.
+
+TWO RULES THAT ARE ABOUT META'S POLICY, NOT ABOUT US
+
+**The 24-hour customer service window.** Free-form messages are permitted only
+within 24 hours of the diner's last inbound message; outside it, only templates
+approved in advance. Attempting a send outside the window earns a rejection, and
+repeated policy violations put the WhatsApp integration — the thing the whole
+product runs on — at risk.
+
+So outside the window a notification is marked `skipped_window` and **never
+attempted**. It stays in the log, visible and countable, which is what makes the
+gap something you can measure rather than a silence.
+
+The data for that check already existed: `processed_messages.received_at`
+records every inbound delivery for idempotency, so `MAX(received_at)` per diner
+*is* the window. No new tracking, no new table.
+
+**Opt-out is honoured here too.** `STOP` is checked by `agent.py` on the inbound
+path; an outbound loop that ignored it would send to someone who has
+unsubscribed, which README §5 calls out as exactly what App Review is assessing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.models.messaging import ProcessedMessage
+from app.models.notification import Notification, NotificationStatus
+from app.messaging.whatsapp import SendError, WhatsAppSender
+
+log = logging.getLogger("nokvo.messaging.notifier")
+
+# Meta's customer service window. Shortened slightly from the true 24h so a
+# message queued at 23h59m does not lose the race between this check and the
+# send itself.
+WINDOW = timedelta(hours=23, minutes=45)
+
+MAX_ATTEMPTS = 5
+
+
+class Notifier:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker,
+        sender: WhatsAppSender | None = None,
+        *,
+        batch_size: int = 20,
+        idle_seconds: float = 3.0,
+    ) -> None:
+        self._sessions = session_factory
+        self._sender = sender or WhatsAppSender()
+        self._batch = batch_size
+        self._idle = idle_seconds
+        self._task: asyncio.Task | None = None
+        self._stopping = asyncio.Event()
+        self.sent_count = 0
+        self.skipped_count = 0
+        self.failed_count = 0
+
+    # ------------------------------------------------------------- lifecycle
+    async def start(self) -> None:
+        if not self._sender.configured:
+            # Said once, at startup, rather than on every tick. Notifications
+            # still queue in Postgres and go out when a token appears.
+            log.warning(
+                "WhatsApp credentials are unset — notifications will queue "
+                "unsent. Set WHATSAPP_TOKEN and WHATSAPP_PHONE_NUMBER_ID."
+            )
+        self._stopping.clear()
+        self._task = asyncio.create_task(self._run(), name="notifier")
+        log.info("notifier started")
+
+    async def stop(self) -> None:
+        self._stopping.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        log.info(
+            "notifier stopped (sent=%d skipped=%d failed=%d)",
+            self.sent_count, self.skipped_count, self.failed_count,
+        )
+
+    async def _run(self) -> None:
+        backoff = self._idle
+        while not self._stopping.is_set():
+            try:
+                done = await self.drain_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — the loop must outlive any error
+                log.exception("notifier tick failed")
+                done = 0
+            if done:
+                backoff = self._idle
+                continue
+            await asyncio.sleep(min(backoff, 30.0))
+            backoff = min(backoff * 1.5, 30.0)
+
+    # ------------------------------------------------------------------ work
+    async def _within_window(self, db, diner_wa_id: str) -> bool:
+        """Has this diner messaged us recently enough to be messaged back?
+
+        Reuses `processed_messages`, which already records every inbound
+        delivery for idempotency. The newest row for a diner is, by definition,
+        the last time they wrote to us.
+        """
+        last = (
+            await db.execute(
+                select(func.max(ProcessedMessage.received_at)).where(
+                    ProcessedMessage.diner_wa_id == diner_wa_id
+                )
+            )
+        ).scalar_one_or_none()
+        if last is None:
+            return False
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=UTC)
+        return datetime.now(UTC) - last <= WINDOW
+
+    async def drain_once(self) -> int:
+        """Send one batch. Returns how many rows reached a terminal state.
+
+        Public so tests drive it deterministically, as `OutboxRelay.drain_once`
+        and `PreferenceProjector.drain_once` are.
+        """
+        async with self._sessions() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(Notification)
+                        .where(Notification.status == NotificationStatus.pending)
+                        .order_by(Notification.id)
+                        .limit(self._batch)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not rows:
+                return 0
+
+            handled = 0
+            for row in rows:
+                if not await self._within_window(db, row.diner_wa_id):
+                    # Never attempted. See the module docstring — this is a
+                    # policy boundary, not a failure.
+                    row.status = NotificationStatus.skipped_window
+                    self.skipped_count += 1
+                    handled += 1
+                    log.info(
+                        "notification %s skipped: outside the 24h window",
+                        row.event_key,
+                    )
+                    continue
+
+                try:
+                    row.provider_message_id = await self._sender.send_text(
+                        row.diner_wa_id, row.body
+                    )
+                except SendError as exc:
+                    row.attempts += 1
+                    row.last_error = str(exc)[:500]
+                    if exc.permanent or row.attempts >= MAX_ATTEMPTS:
+                        row.status = NotificationStatus.failed
+                        self.failed_count += 1
+                        log.error("notification %s giving up: %s", row.event_key, exc)
+                        handled += 1
+                    else:
+                        log.warning(
+                            "notification %s failed (attempt %d): %s",
+                            row.event_key, row.attempts, exc,
+                        )
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    row.attempts += 1
+                    row.last_error = str(exc)[:500]
+                    log.exception("unexpected error sending %s", row.event_key)
+                    continue
+
+                row.status = NotificationStatus.sent
+                row.sent_at = datetime.now(UTC)
+                self.sent_count += 1
+                handled += 1
+
+            await db.commit()
+            return handled

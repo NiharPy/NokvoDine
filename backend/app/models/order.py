@@ -66,6 +66,50 @@ STATUS_LABELS: dict[OrderStatus, str] = {
 }
 
 
+class CancelledBy(str, enum.Enum):
+    """Who ended the order.
+
+    Recorded because without it a cancellation is unanalysable after the fact,
+    and the three cases need very different responses: a diner changing their
+    mind is normal, a restaurant rejecting is a supply problem, and the system
+    cancelling means nobody answered in time — which is the one worth counting.
+    """
+
+    diner = "diner"
+    restaurant = "restaurant"
+    system = "system"
+
+
+# Fixed reasons a restaurant may reject with. A list rather than free text
+# because the reason reaches the DINER, and "cancelled" on its own invites a
+# phone call — while a typed-in reason invites one that should not be sent.
+class RejectionReason(str, enum.Enum):
+    out_of_stock = "out_of_stock"
+    too_busy = "too_busy"
+    closing = "closing"
+    cannot_deliver = "cannot_deliver"
+    other = "other"
+
+
+REJECTION_WORDING: dict[RejectionReason, str] = {
+    RejectionReason.out_of_stock: "they've run out of something in this order",
+    RejectionReason.too_busy: "the kitchen is too busy right now",
+    RejectionReason.closing: "the kitchen is closing for the day",
+    RejectionReason.cannot_deliver: "they can't deliver to that address",
+    RejectionReason.other: "they can't take this one right now",
+}
+
+# What the diner is told when nobody answered in time. Not a RejectionReason:
+# the restaurant did not reject it, they simply never looked.
+NO_RESPONSE_WORDING = "the restaurant didn't confirm it in time"
+
+
+assert set(REJECTION_WORDING) == set(RejectionReason), (
+    "every rejection reason needs diner-facing wording: "
+    f"missing {set(RejectionReason) - set(REJECTION_WORDING)}"
+)
+
+
 def next_status(current: OrderStatus) -> OrderStatus | None:
     """The one step forward from here, or None at the end of the line.
 
@@ -115,7 +159,22 @@ class Order(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), index=True
     )
+    # When the restaurant took responsibility for it. NULL means they never did,
+    # which is what the SLA sweeper looks for — and the only condition under
+    # which it may auto-cancel.
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # Set together, or not at all.
+    cancelled_by: Mapped[CancelledBy | None] = mapped_column(
+        Enum(CancelledBy, name="cancelled_by", native_enum=False)
+    )
+    cancellation_reason: Mapped[str | None] = mapped_column(String(200))
+
+    # Raised once when the SLA half-time passes, so the warning is sent exactly
+    # once however often the sweeper ticks. A timestamp rather than a flag
+    # because "when were they warned" is the question asked after a complaint.
+    sla_warned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan"

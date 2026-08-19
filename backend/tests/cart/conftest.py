@@ -29,6 +29,7 @@ from app.models.messaging import DinerSession, ProcessedMessage  # noqa: F401
 from app.models.order import Order, OrderItem  # noqa: F401
 from app.models.outbox import OrderEventLog, OutboxEvent  # noqa: F401
 from app.models.restaurant import Restaurant
+from app.models.notification import Notification  # noqa: F401
 from app.models.taste import PreferenceSignal  # noqa: F401
 
 _TABLES = [
@@ -52,18 +53,40 @@ _TABLES = [
         # Leaving it out would make every order test fail on a missing table
         # rather than on anything it was written to check.
         "preference_signals",
+        # `set_status` queues the diner's message in the same
+        # transaction as the status change, so the order path
+        # depends on this table exactly as it depends on the outbox.
+        "notifications",
     )
 ]
 
 
 @pytest_asyncio.fixture
-async def db() -> AsyncSession:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def sessions():
+    """A session FACTORY over one in-memory database.
+
+    Exposed separately from `db` because the background loops — `OutboxRelay`,
+    `PreferenceProjector`, `SLASweeper`, `Notifier` — all take a factory rather
+    than a session: each tick opens its own transaction, which is the whole
+    point of `FOR UPDATE SKIP LOCKED`. `db` below shares this engine, so a test
+    can seed through the session and then drive a loop that sees the same rows.
+
+    An in-memory SQLite database belongs to one connection, so the engine is
+    given a StaticPool — without it each new session gets a fresh, empty
+    database and the loops find nothing.
+    """
+    from sqlalchemy import event
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
     # SQLite does not enforce foreign keys, or therefore ON DELETE RESTRICT,
     # unless asked per connection. Without this the ownership tests would pass
     # for the wrong reason.
-    from sqlalchemy import event
-
     @event.listens_for(engine.sync_engine, "connect")
     def _fk_on(dbapi_connection, _record):  # noqa: ANN001
         cursor = dbapi_connection.cursor()
@@ -73,12 +96,16 @@ async def db() -> AsyncSession:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
 
-    session_factory = async_sessionmaker(
+    yield async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
     )
-    async with session_factory() as session:
-        yield session
     await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(sessions) -> AsyncSession:
+    async with sessions() as session:
+        yield session
 
 
 @pytest_asyncio.fixture

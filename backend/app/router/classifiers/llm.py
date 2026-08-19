@@ -695,6 +695,41 @@ class LLMClassifier:
         self._max_tokens = int(settings.get("max_tokens", 400))
         self._timeout = float(settings.get("timeout_seconds", 20.0))
         self._allow_unknown = bool(settings.get("allow_unknown", True))
+
+        # PROMPT CACHING. Azure caches any prefix over 1024 tokens automatically
+        # and ours is ~6,000 — SYSTEM_PROMPT is built once at import with
+        # `% _CATALOGUE` and FEWSHOT is a module constant, so the prefix is
+        # byte-identical on every call and only the final user turn varies.
+        # There is nothing to switch on; what was missing is proof it works,
+        # which `_log_cache` below now supplies.
+        #
+        # `prompt_cache_key` does not enable caching. It biases which backend
+        # node a request lands on, which raises the hit rate when traffic is
+        # spread thin — exactly our shape, one message at a time across many
+        # restaurants. It is documented for gpt-5.6 and later and this
+        # deployment is gpt-5-4-nano, so it was held at None until tested: the
+        # gpt-5 family answers an unsupported parameter with a hard 400, and a
+        # classifier that 400s is worse than one that misses cache, because
+        # `on_classifier_failure` is `max_capability` and every message would
+        # escalate to the strongest model. Tested live 2026-08-19 — nano
+        # accepts it (HTTP 200) — so routing.json now sets it. Still read from
+        # config, so it can be dropped without a code change if that regresses.
+        self._prompt_cache_key = settings.get("prompt_cache_key") or None
+
+        # Cache RETENTION, which matters more here than the key does. The
+        # default policy is `in_memory`, which Azure clears "within 5 to 10
+        # minutes of inactivity" and always inside an hour. Our traffic is the
+        # shape that punishes: one message at a time, spread thin across many
+        # restaurants, with long gaps between them — so the prefix goes cold
+        # repeatedly through a normal day and every cold call pays full price
+        # for 6,760 tokens.
+        #
+        # `24h` keeps it warm for up to a day, and Azure charges the SAME rate
+        # for both policies, so there is no cost trade to weigh. gpt-5.4 is on
+        # the supported list for extended retention. Config-gated for the same
+        # reason as the key: an unsupported value is a 400, and a 400 here
+        # escalates every message to max_capability.
+        self._prompt_cache_retention = settings.get("prompt_cache_retention") or None
         # The gpt-5 family rejects `max_tokens` and `temperature`.
         self._use_completion_tokens = bool(
             settings.get("uses_max_completion_tokens", True)
@@ -725,6 +760,10 @@ class LLMClassifier:
         else:
             body["max_tokens"] = self._max_tokens
             body["temperature"] = self._temperature
+        if self._prompt_cache_key:
+            body["prompt_cache_key"] = self._prompt_cache_key
+        if self._prompt_cache_retention:
+            body["prompt_cache_retention"] = self._prompt_cache_retention
         return body
 
     async def classify(self, text: str, language: str) -> Classification | None:
@@ -748,12 +787,39 @@ class LLMClassifier:
                 raise LLMUnavailable(
                     f"classifier HTTP {response.status_code}: {response.text[:200]}"
                 )
-            content = response.json()["choices"][0]["message"]["content"]
+            payload = response.json()
+            self._log_cache(payload.get("usage") or {})
+            content = payload["choices"][0]["message"]["content"]
         finally:
             if owned:
                 await client.aclose()
 
         return self._parse(content, language)
+
+    @staticmethod
+    def _log_cache(usage: dict) -> None:
+        """Record how much of the prompt was served from cache.
+
+        Caching is automatic, which is precisely why it needs watching: there
+        is no setting to inspect and no error raised when it stops working. An
+        edit to SYSTEM_PROMPT or FEWSHOT, a deployment swap, or traffic thin
+        enough that the cache expires between messages all drop the hit rate to
+        zero, and the only symptom is the invoice.
+
+        Logged rather than raised. A missing `usage` block means an older API
+        version, not a fault, and a classifier must never fail over telemetry.
+        """
+        prompt = usage.get("prompt_tokens")
+        if not prompt:
+            return
+        details = usage.get("prompt_tokens_details") or {}
+        cached = details.get("cached_tokens", 0)
+        log.info(
+            "classifier prompt=%d cached=%d (%.0f%%)",
+            prompt,
+            cached,
+            100.0 * cached / prompt,
+        )
 
     def _parse(self, content: str, language: str) -> Classification | None:
         """Parse defensively. A malformed label is a decline, never a crash."""

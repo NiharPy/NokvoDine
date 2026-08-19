@@ -14,5 +14,6 @@ from tests.cart.conftest import (  # noqa: F401
     other_menu,
     other_restaurant,
     restaurant,
+    sessions,
     sqlite_file_db,
 )
