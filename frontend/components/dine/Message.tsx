@@ -2,11 +2,17 @@
 
 import { useEffect, useState } from "react";
 
+import { AddressForm } from "@/components/dine/AddressForm";
 import { BrandMark } from "@/components/dine/BrandMark";
 import { CheckIcon, CopyIcon } from "@/components/dine/Icons";
+import { ReplyOptions } from "@/components/dine/ReplyOptions";
 import { RichText } from "@/components/dine/RichText";
 import { ThinkingTrace, thinkingLabel } from "@/components/dine/ThinkingTrace";
-import type { RoutingData, ServedData } from "@/lib/dine/transport";
+import type {
+  OptionsData,
+  RoutingData,
+  ServedData,
+} from "@/lib/dine/transport";
 
 /**
  * One turn in the thread.
@@ -24,12 +30,18 @@ export function Message({
   text,
   routing,
   served,
+  options,
+  addressRequested,
+  onPickOption,
   streaming,
 }: {
   role: "user" | "assistant";
   text: string;
   routing?: RoutingData;
   served?: ServedData;
+  options?: OptionsData;
+  addressRequested?: boolean;
+  onPickOption?: (text: string) => void;
   streaming?: boolean;
 }) {
   if (role === "user") {
@@ -53,6 +65,14 @@ export function Message({
           <RichText text={text} />
           {streaming && <span className="dine-caret" aria-hidden="true" />}
         </div>
+        {/* Options before the copy control: one is the thing to do next, the
+            other is a utility that only appears on hover. */}
+        {!streaming && addressRequested && onPickOption && (
+          <AddressForm onSubmit={onPickOption} />
+        )}
+        {!streaming && !addressRequested && options && onPickOption && (
+          <ReplyOptions data={options} onPick={onPickOption} />
+        )}
         {!streaming && text.trim() !== "" && <CopyButton text={text} />}
       </div>
     </div>

@@ -27,6 +27,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.chat import language
 from app.chat.dispatcher import Attempt, DispatchError, Dispatcher
+from app.chat.options import OptionsFilter
+from app.chat.options import payload as options_payload
 from app.core.config import settings
 from app.core.ratelimit import Ceiling, SlidingWindow, limiter
 from app.router.service import IntentRouter, get_router
@@ -57,7 +59,31 @@ script, answer in Telugu script; if they wrote romanised Hinglish, answer the
 same way.
 
 Never invent prices, totals, taxes or delivery fees. If you do not have a
-number, say so and offer to check — do not estimate."""
+number, say so and offer to check — do not estimate.
+
+When your reply ENDS BY ASKING the diner something — a question, or a request
+to confirm — add one final line, exactly in this form:
+
+[[OPTIONS]] First answer | Second answer | Third answer
+
+Rules for that line:
+- Only when you are actually asking. A reply that just states something, or
+  ends with a suggestion rather than a question, gets no line at all.
+- Two or three options normally, and never more than ten.
+- Each option is what the DINER would say back to you, not what you would say.
+- Write them in the same language and script as the rest of your reply.
+- Keep each one under 20 characters, and make them mutually exclusive.
+- Never mention this line, never explain it, and never put it anywhere except
+  the very end of your reply.
+
+When you need the diner's DELIVERY ADDRESS, do not ask them to type it out.
+Ask for it in one short sentence and end your reply with this line instead:
+
+[[ADDRESS]]
+
+The diner is then shown a proper form — flat or house number, block, building,
+landmark, city, pincode and phone — so never list those fields yourself, and
+never use both this line and the options line in the same reply."""
 
 
 class ChatMessage(BaseModel):
@@ -92,11 +118,20 @@ async def _stream(
         (m.content for m in reversed(body.messages) if m.role == "user"), ""
     )
 
+    # `start` goes out BEFORE routing, and the ordering is load-bearing.
+    #
+    # `engine.route()` awaits the LLM classifier, which takes ~2.5-3.5s on a
+    # good day and has been seen to hang far longer when Azure is slow. Emitted
+    # after it, the client holds an open 200 response with zero bytes in it for
+    # the whole wait — indistinguishable from a dead backend, and the UI sits
+    # on "Thinking" with no way to tell the difference. One event up front says
+    # the connection is alive before anything is known about the answer.
+    yield _sse({"type": "start"})
+
     decision = await engine.route(latest)
     text_id = uuid.uuid4().hex[:12]
 
-    yield _sse({"type": "start"})
-    # Routing metadata first, so the UI can label the answer before it arrives.
+    # Routing metadata next, so the UI can label the answer before it arrives.
     yield _sse(
         {
             "type": "data-routing",
@@ -131,11 +166,19 @@ async def _stream(
 
     dispatcher = Dispatcher()
     attempts: list[Attempt] = []
+    # Strips the model's `[[OPTIONS]]` trailer out of the stream before any of
+    # it can be sent. See app/chat/options.py — the filter holds back the tail
+    # of every delta so a sentinel split across chunks is never half-emitted.
+    trailer = OptionsFilter()
 
     try:
         async for kind, payload in dispatcher.stream(decision, conversation):
             if kind == "delta":
-                yield _sse({"type": "text-delta", "id": text_id, "delta": payload})
+                visible = trailer.feed(payload)
+                if visible:
+                    yield _sse(
+                        {"type": "text-delta", "id": text_id, "delta": visible}
+                    )
             elif kind == "done":
                 attempts = payload  # type: ignore[assignment]
     except DispatchError as exc:
@@ -145,6 +188,12 @@ async def _stream(
         yield _sse({"type": "finish"})
         yield "data: [DONE]\n\n"
         return
+
+    # Whatever the filter was holding back when the stream ended. Non-empty
+    # only when no trailer arrived, which is the common case.
+    tail, asked, choices = trailer.finish()
+    if tail:
+        yield _sse({"type": "text-delta", "id": text_id, "delta": tail})
 
     yield _sse({"type": "text-end", "id": text_id})
 
@@ -162,6 +211,20 @@ async def _stream(
                 },
             }
         )
+
+    # The tappable answers, when the reply asked something. Omitted entirely
+    # otherwise — a question mark is not required to produce buttons, but a
+    # button is never produced without the model having asked for one.
+    if asked == "address":
+        # The client owns the field list. Nothing about an address is decided
+        # here, and nothing is stored: the form's output comes back as an
+        # ordinary message, which is the same thing a diner typing their
+        # address by hand already produces.
+        yield _sse({"type": "data-address-request", "id": text_id, "data": {}})
+    else:
+        offered = options_payload(choices)
+        if offered:
+            yield _sse({"type": "data-options", "id": text_id, "data": offered})
 
     yield _sse({"type": "finish"})
     yield "data: [DONE]\n\n"

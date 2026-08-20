@@ -40,6 +40,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cart.commands import CartOperation, CartProposal
+from app.core.similarity import (
+    MIN_FUZZY_LENGTH,
+    SIMILAR_ENOUGH,
+    fold,
+    similar,
+)
 from app.models.cart import Cart, CartItem
 from app.models.menu import MenuItem
 from app.models.messaging import DinerSession
@@ -113,42 +119,14 @@ _STOPWORDS = frozenset(
 )
 
 
-# How close two words must be to count as the same dish, spelled differently.
-#
-# Measured against this menu, not guessed. Real transliteration variants a diner
-# types — biriyani/biryani, kolhapuri/kohlapuri, jamun/jamoon, tandoori/tanduri —
-# bottom out at 0.727. The closest pair of genuinely DIFFERENT menu words,
-# biryani/phirni, tops out at 0.615. 0.70 sits in that gap.
-#
-# Re-run `tests/cart/test_resolver.py::test_the_similarity_threshold_separates_
-# this_menu` after changing the menu: the gap is a property of these words, and
-# a new dish could narrow it.
-_SIMILAR_ENOUGH = 0.70
-# Below this length a single character is too much of the word for similarity to
-# mean anything: "dal" and "dahi" would match, and so would "65" and "6".
-_MIN_FUZZY_LENGTH = 4
-
-
-def _similar(a: str, b: str) -> bool:
-    """Same word, spelled differently — not a different word that looks alike."""
-    if a == b:
-        return True
-    if len(a) < _MIN_FUZZY_LENGTH or len(b) < _MIN_FUZZY_LENGTH:
-        return False
-    return difflib.SequenceMatcher(None, a, b).ratio() >= _SIMILAR_ENOUGH
-
-
-def _fold(text: str) -> str:
-    """Lowercase, strip accents and punctuation, collapse whitespace.
-
-    Deliberately conservative: no stemming, no transliteration. Fuzzy matching
-    that is too clever is how "mutton" starts matching "button", and a wrong
-    confident match on a destructive operation is the worst outcome here.
-    """
-    text = unicodedata.normalize("NFKD", text or "")
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    text = re.sub(r"[^\w\s]", " ", text.lower())
-    return re.sub(r"\s+", " ", text).strip()
+# The similarity rule now lives in `app/core/similarity.py`, because the
+# discovery search needs the same judgement and a measured threshold must not
+# exist in two places. The reasoning, and the test that re-derives the gap from
+# `menu.json`, are unchanged — only the definition moved.
+_SIMILAR_ENOUGH = SIMILAR_ENOUGH
+_MIN_FUZZY_LENGTH = MIN_FUZZY_LENGTH
+_similar = similar
+_fold = fold
 
 
 def _tokens(text: str) -> set[str]:

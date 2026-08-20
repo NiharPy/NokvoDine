@@ -145,6 +145,26 @@ export type RoutingData = {
   language?: string;
 };
 
+/**
+ * The tappable answers, when the reply asked the diner something.
+ *
+ * Emitted after `text-end` and omitted entirely when the model asked nothing,
+ * so an absent part means "no question was asked", not "options failed".
+ */
+export type OptionsData = {
+  options?: string[];
+  style?: "buttons" | "list";
+};
+
+/**
+ * A request for the diner's delivery address, rendered as a form.
+ *
+ * Carries no payload: the field list belongs to the client, and a model
+ * choosing the fields is a model inventing a form. The part's presence IS the
+ * signal.
+ */
+export type AddressRequest = Record<string, never>;
+
 /** …and on its last one, once a deployment has actually answered. */
 export type ServedData = {
   served_by?: string;

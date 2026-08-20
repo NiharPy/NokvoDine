@@ -8,6 +8,7 @@ would test FastAPI's routing, which is not the thing at risk here.
 from __future__ import annotations
 
 import pytest
+import pytest_asyncio
 
 from app.api.discovery import search
 from tests.discovery.conftest import add_item, add_restaurant
@@ -206,3 +207,101 @@ async def test_a_dish_carries_its_kitchen_s_whatsapp(db):
 
     dish = (await search(db=db, q="biryani")).dishes[0]
     assert dish.restaurant_whatsapp_phone == "919000000101"
+
+
+# ------------------------------------------------------------------- spelling
+
+
+@pytest_asyncio.fixture
+async def biryani_menu(db):
+    """Three biryanis at one kitchen — enough to separate right from nearly."""
+    restaurant = await add_restaurant(db, "d", "Deccan Dum House", cuisine="Hyderabadi")
+    for name in ("Chicken Dum Biryani", "Mutton Dum Biryani", "Veg Biryani"):
+        await add_item(db, restaurant, name)
+    await add_item(db, restaurant, "Phirni")
+    return restaurant
+
+
+@pytest.mark.parametrize(
+    "spelling", ["biryani", "biriyani", "briyani", "birayani", "BIRYANI"]
+)
+@pytest.mark.asyncio
+async def test_a_misspelt_biryani_still_finds_biryani(db, biryani_menu, spelling):
+    """One letter used to be the whole difference.
+
+    `biryani` matched three dishes and `biriyani` matched none. README §25
+    records that for Indic-language diners this variance is the norm, not an
+    edge case, so substring matching alone is not a search.
+    """
+    dishes = (await search(db=db, q=spelling)).dishes
+    assert len(dishes) == 3
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_matching_does_not_lose_the_qualifier(db, biryani_menu):
+    """The failure the cart resolver's completeness rule exists to prevent.
+
+    Matching on any word overlap would turn "mutton biriyani" into Chicken
+    Biryani — a different dish, confidently.
+    """
+    for query, expected in [
+        ("mutton biriyani", "Mutton Dum Biryani"),
+        ("chicken biriyani", "Chicken Dum Biryani"),
+        ("veg biriyani", "Veg Biryani"),
+    ]:
+        dishes = (await search(db=db, q=query)).dishes
+        assert [d.name for d in dishes] == [expected], query
+
+
+@pytest.mark.asyncio
+async def test_a_dish_that_is_not_on_the_menu_still_finds_nothing(db, biryani_menu):
+    """Fuzzy matching must not become "matches everything".
+
+    `phirni` is the closest genuinely different word to `biryani` on this menu
+    (0.615 against a 0.70 threshold) and must stay separate; `prawn biryani`
+    names a dish this kitchen does not cook.
+    """
+    assert (await search(db=db, q="prawn biryani")).dishes == []
+    assert (await search(db=db, q="pizza")).dishes == []
+    # ...and the near-miss word still finds only itself.
+    assert [d.name for d in (await search(db=db, q="phirni")).dishes] == ["Phirni"]
+
+
+@pytest.mark.asyncio
+async def test_exact_matching_still_wins_and_fuzzy_never_runs(db, biryani_menu):
+    """The fallback is a fallback. A query that matches exactly must not pay
+    for a scan, and must not pick up near-misses it did not ask for."""
+    dishes = (await search(db=db, q="dum")).dishes
+    assert {d.name for d in dishes} == {"Chicken Dum Biryani", "Mutton Dum Biryani"}
+
+
+@pytest.mark.asyncio
+async def test_a_misspelt_restaurant_is_found_too(db, biryani_menu):
+    assert (await search(db=db, q="decan")).restaurants[0].slug == "d"
+    assert (await search(db=db, q="hyderbadi")).restaurants[0].slug == "d"
+
+
+@pytest.mark.asyncio
+async def test_a_cuisine_that_merely_looks_like_the_query_is_not_a_match(db):
+    """Found on live data: searching "biriyani" returned **Osmania Bake
+    House**, whose cuisine is "Irani".
+
+    `biryani`/`irani` scores 0.833 — above a threshold measured on dish words,
+    where that pair did not exist. No ratio separates it from jamun/jamoon at
+    0.727, so the guard is length, not similarity.
+    """
+    await add_restaurant(db, "osmania", "Osmania Bake House", cuisine="Irani Cafe")
+    deccan = await add_restaurant(db, "deccan", "Deccan Dum House", cuisine="Hyderabadi")
+    await add_item(db, deccan, "Chicken Dum Biryani")
+
+    found = await search(db=db, q="biriyani")
+    assert [r.slug for r in found.restaurants] == []
+    assert [d.name for d in found.dishes] == ["Chicken Dum Biryani"]
+
+
+@pytest.mark.asyncio
+async def test_real_variants_still_survive_the_length_guard(db):
+    """The guard must cost nothing on the pairs it was chosen to preserve."""
+    await add_restaurant(db, "deccan", "Deccan Dum House", cuisine="Hyderabadi")
+    assert (await search(db=db, q="decan")).restaurants[0].slug == "deccan"
+    assert (await search(db=db, q="hyderbadi")).restaurants[0].slug == "deccan"

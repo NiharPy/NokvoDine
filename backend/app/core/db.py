@@ -46,10 +46,26 @@ def VectorColumn(dim: int):
     return Vector(dim).with_variant(JSON(), "sqlite")
 
 
+# asyncpg's own timeouts, and only for Postgres — aiosqlite takes a `timeout`
+# too but means something entirely different by it (how long to wait on a file
+# lock), so passing it there would be a silent mistranslation.
+#
+# Without these, an unreachable database does not fail: it HANGS. With DNS
+# down, `pool_pre_ping` opens a new connection, waits on a socket that will
+# never answer, and the request behind it waits forever. Every caller inherits
+# that — the discovery search hung past 25s and the type-ahead simply stopped
+# responding, with no error anywhere to say why.
+_ASYNCPG_TIMEOUTS = (
+    {"timeout": 5.0, "command_timeout": 15.0}
+    if settings.database_url.startswith("postgresql")
+    else {}
+)
+
 engine = create_async_engine(
     settings.database_url,
     echo=False,
     future=True,
+    connect_args=_ASYNCPG_TIMEOUTS,
     # Azure Postgres closes idle connections server-side, so a pooled connection
     # can be dead by the time it is handed out. Without pre-ping the first
     # statement fails with "connection is closed" — harmless for a request that

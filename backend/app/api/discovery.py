@@ -26,19 +26,25 @@ ingress and is not built yet.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from math import asin, cos, radians, sin, sqrt
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import String, cast, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.ratelimit import SlidingWindow, limiter
+from app.core.similarity import fold, similar
 from app.models.menu import MenuItem
 from app.models.restaurant import Restaurant
+
+log = logging.getLogger("nokvo.api.discovery")
 
 router = APIRouter(prefix="/api/discovery", tags=["discovery"])
 
@@ -55,6 +61,20 @@ SCAN_CAP = 60
 # of typing, so a fast diner can honestly make a dozen in a minute. Sixty
 # leaves that untouched and still stops a scraper walking the alphabet.
 _LIMIT = SlidingWindow(limit=settings.search_rate_per_minute, window=60.0)
+
+# A type-ahead that takes longer than this has already missed its moment — the
+# diner has typed two more characters and a newer request is on its way. The
+# engine now carries its own connect timeout, so this is the second line rather
+# than the first, and it bounds every cause rather than one of them.
+QUERY_BUDGET_SECONDS = 3.0
+
+# Rows pulled for the fuzzy fallback, which runs only when exact matching found
+# nothing. `pg_trgm` with a GIN index is the real answer to spelling variance
+# and is what this should become — but it is Postgres-only, and the offline
+# suite runs on SQLite, so scoring a bounded scan in Python is what works on
+# both. At twelve restaurants that scan is trivial; it is not a plan for
+# twelve thousand.
+FUZZY_SCAN = 400
 
 
 class RestaurantHit(BaseModel):
@@ -105,6 +125,30 @@ class SearchResults(BaseModel):
     dishes: list[DishHit]
 
 
+def _fuzzy_hit(query_tokens: list[str], candidate: str) -> bool:
+    """Does every word the diner typed find a near-match in `candidate`?
+
+    The completeness rule is borrowed from the cart resolver and matters for
+    the same reason: matching on ANY word overlap silently turns "mutton
+    biryani" into Chicken Biryani. Requiring all of them keeps a misspelling
+    findable without making a different dish findable.
+
+    `max_length_gap=1` is the second half of that, and it was added because
+    live data broke the first half. Searching "biriyani" returned **Osmania
+    Bake House**, whose cuisine is "Irani": `biryani`/`irani` scores 0.833,
+    above a threshold measured on dish words where no such pair existed. No
+    ratio separates that from jamun/jamoon at 0.727 — length does. See
+    `app/core/similarity.similar`.
+    """
+    words = fold(candidate).split()
+    if not words:
+        return False
+    return all(
+        any(similar(token, word, max_length_gap=1) for word in words)
+        for token in query_tokens
+    )
+
+
 def _contains(term: str) -> str:
     """A LIKE pattern that matches `term` literally.
 
@@ -153,8 +197,40 @@ async def search(
     if len(term) < MIN_QUERY:
         return SearchResults(query=term, restaurants=[], dishes=[])
 
+    try:
+        return await asyncio.wait_for(
+            _search(db, term, lat, lng, limit), timeout=QUERY_BUDGET_SECONDS
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        # EMPTY, not an error. Search is an enhancement — the diner can always
+        # just ask the question, which is the actual feature — and an error
+        # under the composer would make a working surface look broken.
+        #
+        # The cost of that choice, stated plainly: "the database is unreachable"
+        # renders identically to "nothing matched". That is tolerable HERE
+        # because the surface degrades to "no suggestions" rather than to "no
+        # restaurants exist", and a diner reads an empty dropdown as "keep
+        # typing". It would not be tolerable on anything they act on.
+        log.warning("discovery search failed for %r: %s", term, exc)
+        return SearchResults(query=term, restaurants=[], dishes=[])
+
+
+async def _search(
+    db: AsyncSession,
+    term: str,
+    lat: float | None,
+    lng: float | None,
+    limit: int,
+) -> SearchResults:
+    """The queries themselves, split out so the handler above can bound them.
+
+    Separate because `asyncio.wait_for` needs something to wrap, and because it
+    keeps the failure policy — what a diner sees when this cannot run — in one
+    readable place rather than threaded through the query code.
+    """
     pattern = _contains(term)
     lowered = term.lower()
+    tokens = [t for t in fold(term).split() if t]
 
     restaurant_rows = (
         (
@@ -186,6 +262,35 @@ async def search(
         )
         for r in restaurant_rows
     ]
+    # SPELLING. `biryani` matched three dishes and `biriyani` matched none —
+    # one letter, and README §25 already records that for Indic-language diners
+    # this variance is the norm rather than an edge case. Substring matching
+    # cannot see past it, so when it finds nothing the same similarity rule the
+    # cart resolver uses gets a turn.
+    #
+    # Only as a FALLBACK: exact substring is faster, more precise, and right
+    # nearly always. This costs a scan on the queries that would otherwise have
+    # returned an empty dropdown.
+    if not restaurants and tokens:
+        rows = (
+            (await db.execute(select(Restaurant).limit(FUZZY_SCAN)))
+            .scalars()
+            .all()
+        )
+        restaurants = [
+            RestaurantHit(
+                slug=r.slug,
+                name=r.name,
+                cuisine=r.cuisine,
+                area=r.delivery_area,
+                distance_km=_distance_km(lat, lng, r.latitude, r.longitude),
+                whatsapp_phone=r.whatsapp_phone,
+                is_demo=r.is_demo,
+            )
+            for r in rows
+            if _fuzzy_hit(tokens, f"{r.name} {r.cuisine or ''}")
+        ]
+
     # Rank: what the diner literally started typing first, then what is
     # closest, then alphabetically. Unknown distance sorts last rather than
     # being treated as zero — "we don't know" must never outrank "2 km away".
@@ -236,6 +341,32 @@ async def search(
         )
         for item, restaurant in dish_rows
     ]
+    if not dishes and tokens:
+        rows = (
+            await db.execute(
+                select(MenuItem, Restaurant)
+                .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+                .where(MenuItem.available.is_(True))
+                .limit(FUZZY_SCAN)
+            )
+        ).all()
+        dishes = [
+            DishHit(
+                id=item.id,
+                name=item.name,
+                description=item.description,
+                price_paise=item.price_paise,
+                veg=item.veg,
+                spice=item.spice,
+                restaurant_slug=restaurant.slug,
+                restaurant_name=restaurant.name,
+                restaurant_whatsapp_phone=restaurant.whatsapp_phone,
+                is_demo=restaurant.is_demo,
+            )
+            for item, restaurant in rows
+            if _fuzzy_hit(tokens, item.name)
+        ]
+
     dishes.sort(
         key=lambda d: (
             0 if d.name.lower().startswith(lowered) else 1,

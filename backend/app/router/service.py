@@ -22,6 +22,7 @@ model outage into a total outage.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -32,6 +33,20 @@ from app.router.config import RouterConfig, get_config
 from app.router.normalize import count_constraints, detect_language, looks_multi_intent
 from app.router.policy import decide, failure_decision
 from app.router.schemas import Classification, RoutingDecision
+
+# A wall-clock ceiling on the whole classification step.
+#
+# The tiers already degrade correctly — `_safe` swallows a broken one and
+# `failure_decision` covers all of them failing — but nothing bounded how LONG
+# they were allowed to take to fail. With DNS down, the LLM tier's own 20s
+# httpx timeout is what decides, and the diner waits the full 20s for a verdict
+# that was never coming.
+#
+# 8s sits well above a healthy call (~2.5-3.5s p50, measured) and well below
+# the point where a diner concludes the thing is broken. Exceeding it is not an
+# error: routing falls back to `failure_decision`, which is the same outcome as
+# every tier failing, reached sooner.
+ROUTE_BUDGET_SECONDS = 8.0
 
 log = logging.getLogger("nokvo.router")
 
@@ -101,7 +116,18 @@ class IntentRouter:
         constraints = count_constraints(text)
         multi = looks_multi_intent(text)
 
-        classification = await self._classify(text, language, multi)
+        try:
+            classification = await asyncio.wait_for(
+                self._classify(text, language, multi),
+                timeout=ROUTE_BUDGET_SECONDS,
+            )
+        except TimeoutError:
+            log.warning(
+                "routing exceeded its %.1fs budget; falling back to %s",
+                ROUTE_BUDGET_SECONDS,
+                "failure_decision",
+            )
+            classification = None
 
         if classification is None:
             decision = failure_decision(cfg, language=language)

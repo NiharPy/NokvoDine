@@ -25,7 +25,13 @@ from app.router.schemas import ModelName, RoutingDecision
 log = logging.getLogger("nokvo.chat")
 
 CHAT_API_VERSION = "2024-05-01-preview"
+# Generous overall, because a long answer legitimately streams for a while.
 REQUEST_TIMEOUT = 60.0
+# Strict on the handshake, because *reaching* Azure either works in a moment or
+# is not going to. Without this, an unreachable endpoint — DNS down, wrong
+# host, network gone — consumed the whole 60s before raising, and the diner sat
+# in front of a silent stream for a minute to be told it was unavailable.
+CONNECT_TIMEOUT = 5.0
 
 
 class DispatchError(RuntimeError):
@@ -102,7 +108,8 @@ class Dispatcher:
                 body["temperature"] = temperature
 
             try:
-                async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                timeout = httpx.Timeout(REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT)
+                async with httpx.AsyncClient(timeout=timeout) as client:
                     async with client.stream(
                         "POST",
                         self._url(endpoint, deployment),

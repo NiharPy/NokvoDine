@@ -17,6 +17,7 @@ import { Message, Thinking } from "@/components/dine/Message";
 import {
   describeError,
   dineTransport,
+  type OptionsData,
   type RoutingData,
   type ServedData,
 } from "@/lib/dine/transport";
@@ -166,6 +167,19 @@ export default function DinePage() {
                     text={text}
                     routing={routingOf(message)}
                     served={servedOf(message)}
+                    /* Only the newest message offers options. Buttons from
+                       three turns back are a trap: they still look tappable,
+                       and they answer a question the conversation has long
+                       since moved past. */
+                    options={
+                      message.id === last?.id && !busy
+                        ? optionsOf(message)
+                        : undefined
+                    }
+                    addressRequested={
+                      message.id === last?.id && !busy && wantsAddress(message)
+                    }
+                    onPickOption={submit}
                     streaming={status === "streaming" && message.id === last?.id}
                   />
                 );
@@ -296,6 +310,16 @@ function routingOf(message: UIMessage | undefined): RoutingData | undefined {
 function servedOf(message: UIMessage | undefined): ServedData | undefined {
   const part = message?.parts.find((p) => p.type === "data-served");
   return (part as { data?: ServedData } | undefined)?.data;
+}
+
+/** The part's presence is the whole signal — it carries no data. */
+function wantsAddress(message: UIMessage | undefined): boolean {
+  return Boolean(message?.parts.some((p) => p.type === "data-address-request"));
+}
+
+function optionsOf(message: UIMessage | undefined): OptionsData | undefined {
+  const part = message?.parts.find((p) => p.type === "data-options");
+  return (part as { data?: OptionsData } | undefined)?.data;
 }
 
 /**

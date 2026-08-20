@@ -2830,8 +2830,108 @@ and presses Enter. Nothing asks them to pick a mode.
   swallowed to "no suggestions": search is an enhancement, and an error card
   under the composer would make a working surface look broken.
 
+### Two ceilings, added after it hung (2026-08-20)
+
+With the machine's DNS down, search did not fail — it **hung**, past 25s, with
+no error anywhere to say why. `pool_pre_ping` opened a fresh connection, waited
+on a socket that would never answer, and the request behind it waited with it.
+The type-ahead simply stopped responding.
+
+- **`app/core/db.py`** now passes asyncpg `timeout=5.0` and
+  `command_timeout=15.0`. Postgres only — aiosqlite takes a `timeout` too but
+  means "how long to wait on a file lock" by it, so passing it there would be a
+  silent mistranslation. Every caller of the database inherits this, not just
+  search.
+- **`QUERY_BUDGET_SECONDS = 3.0`** on the handler. A type-ahead slower than
+  that has already missed its moment — the diner has typed two more characters
+  and a newer request is on its way.
+
+A timeout or a `SQLAlchemyError` returns **empty results, not an error**, and
+the cost of that is worth stating: "the database is unreachable" then renders
+identically to "nothing matched". It is tolerable here because the surface
+degrades to *no suggestions* rather than to *no restaurants exist*, and a diner
+reads an empty dropdown as "keep typing". It would not be tolerable on anything
+they act on. Failures log at WARNING.
+
+Measured with DNS down: **hung past 25s → 3.078s, empty, HTTP 200.**
+
+### Spelling: `biriyani` found nothing (2026-08-20)
+
+Reported as "search is not working". It was, for one spelling:
+
+| query | dishes |
+|---|---|
+| `biryani` | 3 |
+| `biriyani` | **0** |
+| `briyani` | **0** |
+
+One letter. [§25](#25) already records that for Indic-language diners this
+variance is the norm rather than an edge case — and the cart resolver already
+solved it, with a threshold **measured against this menu**: real transliteration
+variants bottom out at 0.727, the closest genuinely different pair
+(biryani/phirni) tops out at 0.615, and 0.70 sits in the gap.
+
+So the rule moved to `app/core/similarity.py` and both callers now share it. A
+measured constant in two places is two places to drift, and the resolver's test
+that re-derives the gap from `menu.json` must guard every user of the number,
+not only the one it was written for. The resolver keeps its private aliases, so
+nothing else in that file changed.
+
+In discovery it runs **only as a fallback**, when exact substring found
+nothing: substring is faster, more precise, and right nearly always. The
+completeness rule comes with it — every word the diner typed must find a
+near-match — because matching on any word overlap is exactly how "mutton
+biriyani" becomes Chicken Biryani.
+
+| query | result |
+|---|---|
+| `biriyani`, `briyani`, `birayani` | all three biryanis |
+| `mutton biriyani` | Mutton Dum Biryani **only** |
+| `prawn biryani` | nothing — not on this menu |
+| `phirni` | Phirni only; the 0.615 pair stays separate |
+
+### The fix was wrong, and live data said so
+
+First live query after enabling it: `biriyani` returned **Osmania Bake House**,
+whose cuisine is "Irani".
+
+```
+biryani / irani    0.833   different words
+jamoon  / jamun    0.727   same word, respelt
+```
+
+**No threshold sits between those.** Raising `SIMILAR_ENOUGH` to exclude
+"irani" destroys "jamun". The 0.70 constant was measured against *dish words*,
+where `irani` was never a competitor; widening the pool to restaurant cuisines
+broke the property it relied on — a measured number stays true only over the
+data it was measured on.
+
+`SequenceMatcher` is generous when a short word is nearly a subsequence of a
+longer one, which is exactly that failure. Length is the discriminator ratio
+lacks: a transliteration variant respells a word without changing how long it
+is. Every true pair differs by at most **one** character — biriyani/biryani,
+jamoon/jamun, decan/deccan, tanduri/tandoori, hyderbadi/hyderabadi — while
+irani/biryani differs by two and irani/biriyani by three.
+
+So `similar()` takes an optional `max_length_gap`, discovery passes `1`, and
+the cart resolver passes nothing — its behaviour is byte-for-byte unchanged,
+because it was measured on a pool where no such pair exists.
+
+Verified live: `biriyani` → five biryanis and **no** restaurants; `biryani` →
+the same five; `decan` → Deccan Dum House.
+
+`FUZZY_SCAN = 400` bounds the fallback. **`pg_trgm` with a GIN index is the
+real answer** and is what this should become; it is Postgres-only and the
+offline suite runs on SQLite, which is why scoring a bounded scan in Python is
+what works on both today. Trivial at twelve restaurants; not a plan for twelve
+thousand.
+
 ### Left to do
 
+- **Repeated failures still pay the full budget.** Every keystroke waits 3s
+  while the database is down, exactly as every message waits 8s while the
+  classifier is ([§32](#32)). One circuit breaker would fix both: after N
+  consecutive failures, skip the call for a while.
 - **Geolocation is not requested**, so `distance_km` is null in the browser
   even though the endpoint computes it. A "show distances" affordance that asks
   on click — rather than a prompt on first keystroke — is the honest version.
@@ -2996,3 +3096,202 @@ sentence the backend wrote.
 `credentials: "include"` stays on the transport. The cookie is ignored now, and
 keeping it means not revisiting this the day an authenticated chat surface
 appears.
+
+---
+
+## 32. Reply buttons on the general chatbot (2026-08-20)
+
+`/dine` answered in prose only, so every clarifying question — and the live
+streams show it asks one on most turns — made the diner type the answer back.
+Now the possible answers appear as tappable buttons, as they already do on
+WhatsApp.
+
+This is **not a new vocabulary**. `agent.py` has emitted
+`{"kind": "buttons", "buttons": [{"id", "title"}]}` since it was written, and
+`agent.py:848` states the principle: *"the composed text leads, and the
+affordance follows."* This teaches the web surface to speak it.
+
+Scope: `/dine` only. `agent.py`, `whatsapp_api.py` and `app/chat/composer.py`
+are untouched, so nothing on the live ordering path changed.
+
+### The model emits them in-band
+
+```
+Which biryani did you have in mind?
+[[OPTIONS]] Chicken | Mutton | Veg
+```
+
+~30 output tokens per turn, no second call, no added latency — which matters
+because [§2](#2)'s third trap is that token cost here is the bill. A second
+extraction call would have doubled the prompts.
+
+**Pipe-delimited, not JSON.** The trailer arrives mid-stream in fragments. A
+truncated JSON object is unparseable garbage; a truncated pipe line just yields
+fewer options.
+
+### `app/chat/options.py` — the part that must not fail
+
+The only visible way this breaks is literal `[[OPTIONS]]` on a diner's screen,
+so `OptionsFilter` holds back the last `len(SENTINEL) - 1` characters of every
+delta. A sentinel split across chunks — `"[[OP"` then `"TIONS]] a | b"` — is
+therefore always reassembled before any of it could have been emitted, because
+that is the longest possible partial match. `tests/chat/test_options.py`
+parametrises **every** split point rather than sampling; the off-by-one only
+shows at one of them.
+
+Trailing whitespace is held back too. The model writes a newline *before* the
+sentinel, and emitted eagerly that newline is already gone by the time the
+sentinel is recognised — leaving the answer ending in a stray blank line that
+no later `rstrip` can reach.
+
+**Every failure path is fail-open**: no sentinel, an empty trailer, an
+unparseable one, or a model that ignores the instruction entirely all yield
+zero options and unmodified prose. Observed live: one reply asked a question
+and emitted no trailer, and simply rendered as it would have before.
+
+**The caps are WhatsApp's** — 3 buttons × 20 chars, or 10 list rows × 24 —
+duplicated from `whatsapp_api.py` rather than imported, because `agent.py` is
+stdlib-only by decision ([§3](#3)) and cannot import this package. Keeping the
+numbers in step makes a payload built here renderable on WhatsApp unchanged, so
+reusing it there later is wiring rather than redesign. ≤3 render as buttons and
+more as a list, the same choice `agent.py` makes between `send_buttons` and
+`send_list`.
+
+### These are suggested replies, not resolved actions
+
+`app/api/diner.py:641` records that *"a tapped button is not natural
+language"*: WhatsApp buttons carry ids (`act:cart`, `confirm:yes`) that resolve
+to an action, skipping the router and the referent resolver.
+
+The general bot has no action layer, so a tapped option sends its text as the
+diner's own message through the ordinary path. It saves typing; it resolves
+nothing. Nothing downstream should be written as though it does.
+
+Options render **only on the newest message**. Buttons from three turns back
+still look tappable and answer a question the conversation has moved past.
+
+### A stall this uncovered, unrelated to buttons
+
+`_stream()` emitted `start` **after** `await engine.route(...)`. Routing takes
+~2.5–3.5s normally, and was measured at **62.6s** during this work while Azure
+was slow. For that whole time the client held an open 200 response with zero
+bytes in it — indistinguishable from a dead backend — and the UI sat on
+"Thinking" with nothing to say. `start` now goes out first, so the connection
+announces itself before anything is known about the answer.
+
+**Then the machine's internet went down entirely**, which turned the same
+weakness into a total outage of the surface, and made the real shape of it
+obvious. The tiers already degraded correctly — `_safe()` swallows a broken
+tier, `failure_decision()` covers all of them failing — but **nothing bounded
+how long they were allowed to take to fail**. Two ceilings now do:
+
+- **`ROUTE_BUDGET_SECONDS = 8.0`** in `app/router/service.py` wraps the whole
+  classification step. Above a healthy call (~2.5–3.5s p50, measured), below
+  the point where a diner concludes it is broken. Exceeding it is not an error:
+  routing falls back to `failure_decision`, the same outcome as every tier
+  failing, reached sooner. Every caller benefits, including the composer.
+- **`CONNECT_TIMEOUT = 5.0`** in `app/chat/dispatcher.py`. `REQUEST_TIMEOUT`
+  stays 60s because a long answer legitimately streams for a while, but
+  *reaching* Azure either works in a moment or is not going to. `httpx.Timeout`
+  separates the two; one number for both meant an unreachable endpoint burned
+  the full 60s before raising.
+
+Measured with DNS down: **60s+ of silence → a real answer in 9.3s**, routing
+falling back at 8006ms with `source: "failure"` and the floor model answering.
+
+**Still open:** while the classifier stays down, *every* message pays the full
+8s budget. A circuit breaker — skip the LLM tier for a while after N
+consecutive failures — would make the second and later messages instant. Live
+evidence it is worth having: a four-turn conversation in this state cost 8s per
+turn, every turn. Also note the floor model writes **worse options**: one reply
+asked for a delivery address and offered "Dine-in | Takeaway | Delivery",
+answering the previous question rather than its own.
+
+### Verified
+
+- 21 filter tests, every sentinel split point among them. Suite: 698 passed,
+  21 skipped.
+- Live wire: `I want biryani tonight` → visible text ends clean, `data-options`
+  carries `["Chicken biryani", "Mutton biryani", "Veg biryani"]`, style
+  `buttons`, **zero** leaked deltas.
+- Browser: buttons render under the answer, tapping one posts it as the diner's
+  bubble, and the previous turn's buttons clear.
+
+---
+
+## 33. The delivery address, as fields (2026-08-20)
+
+"Please share your delivery address" produces whatever the diner happens to
+type, and what they happen to type is missing the flat number about as often as
+not — which is the commonest reason a rider ends up phoning. `/dine` now asks
+for the parts separately: flat or house number, block or apartment, street,
+landmark, city, pincode, phone.
+
+Same mechanism as [§32](#32)'s buttons. The model ends its reply with
+`[[ADDRESS]]`, the backend strips it and emits `data-address-request`, the
+client renders the form.
+
+### One filter, not two
+
+`[[ADDRESS]]` was added to the SAME `OptionsFilter` rather than given its own.
+A second filter chained after the first would double the surface on which `[[`
+can escape onto a diner's screen, and that is the only way this family of
+features fails visibly. `SENTINELS` is now a mapping, the hold-back is sized to
+the longest of them, and the earliest one in the stream wins — so a model that
+emits both keeps the one it committed to first. Every split point of the new
+sentinel is parametrised in the tests, as it was for the old one.
+
+The address request deliberately carries **no payload**. The field list is the
+client's business; a model choosing the fields is a model inventing a form.
+
+### It creates no new data path
+
+This is the part worth being precise about, because a form that collects a home
+address and a phone number invites the assumption that something now stores
+them.
+
+`POST /api/chat` is **stateless** — the client sends the whole conversation
+each turn and nothing is persisted server-side — so the form's output is
+submitted as an ordinary message. It is exactly what a diner typing their
+address by hand already produces, only complete and validated. No table, no
+retention policy, no consent surface, because no new place for the data to live
+was created.
+
+What is true here is equally true of a typed address, and is unchanged by this:
+it travels to the model as prompt content. Anyone wiring this to storage later
+should start at `Diner` and the consent versioning in `app/taste/consent.py`
+([§26](#26)), not by adding a column.
+
+### Validation is Indian, not generic
+
+- Pincode `^[1-9][0-9]{5}$` — six digits, never leading zero.
+- Phone `^(?:91)?[6-9][0-9]{9}$` — ten digits starting 6–9, `91` prefix optional.
+- Fields carry real `autoComplete` tokens (`address-line1`, `postal-code`,
+  `tel`) so the browser's own address autofill works, and 16px inputs for the
+  same reason the composer has them: anything smaller and iOS zooms the page.
+
+Submitted, the fields compose into the lines a rider would actually read:
+
+```
+302, Blue Ridge Apartments
+Road No 12, Banjara Hills
+Near Karachi Bakery
+Hyderabad 500034
+Phone: 9876543210
+```
+
+### ⚠️ The question that prompted this should not have been asked
+
+The reply that started this — *"Please share your delivery address and a
+reachable phone number"* — came from the **floor model improvising an ordering
+flow that does not exist on this surface**. `/dine` is public discovery; it
+takes no orders and hands off to the restaurant's own WhatsApp
+([§29](#29), [§31](#31)). It only said that because routing had failed to
+`nano` while the network was down.
+
+The form is built and works. But the better fix for that specific reply is
+upstream: either `/dine` grows a real order path, or its prompt stops it
+roleplaying one. Until one of those happens, the form can be rendered on a
+surface that cannot fulfil what it is collecting for — and **WhatsApp Flows is
+where an address belongs**, on the surface where `agent.py` actually places the
+order.
