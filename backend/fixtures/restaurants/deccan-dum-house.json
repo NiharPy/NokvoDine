@@ -1,0 +1,135 @@
+{
+  "restaurant_id": "deccan-dum-house",
+  "name": "Deccan Dum House",
+  "cuisine": "Hyderabadi",
+  "hours": "11:30 - 23:30",
+  "delivery_area": "Within 6 km of Tolichowki, Hyderabad",
+  "delivery_fee_paise": 3500,
+  "tax_rate": 0.05,
+  "min_order_paise": 25000,
+  "prep_time_minutes": 40,
+  "latitude": 17.3985,
+  "longitude": 78.4012,
+  "whatsapp_phone": "919000000101",
+  "is_demo": true,
+  "opens_at": "11:30",
+  "closes_at": "23:30",
+  "categories": [
+    {
+      "id": "biryani",
+      "title": "Dum Biryani",
+      "items": [
+        {
+          "id": "chicken_dum_biryani",
+          "name": "Chicken Dum Biryani",
+          "price_paise": 34000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Sealed-pot basmati, bone-in chicken, saffron",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "mutton_dum_biryani",
+          "name": "Mutton Dum Biryani",
+          "price_paise": 46000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Slow-cooked mutton, whole spices",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "veg_dum_biryani",
+          "name": "Vegetable Dum Biryani",
+          "price_paise": 26000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Seasonal vegetables, mint, fried onion",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "egg_biryani",
+          "name": "Egg Biryani",
+          "price_paise": 24000,
+          "veg": false,
+          "spice": "medium",
+          "popular": false,
+          "description": "Two boiled eggs, spiced rice",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "kebab",
+      "title": "Kebabs",
+      "items": [
+        {
+          "id": "murgh_malai",
+          "name": "Murgh Malai Kebab",
+          "price_paise": 32000,
+          "veg": false,
+          "spice": "mild",
+          "popular": true,
+          "description": "Cream and cheese marinade, charcoal",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "seekh_kebab",
+          "name": "Mutton Seekh Kebab",
+          "price_paise": 36000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Minced mutton, green chilli, skewered",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sides",
+      "title": "Sides",
+      "items": [
+        {
+          "id": "mirchi_salan",
+          "name": "Mirchi Ka Salan",
+          "price_paise": 12000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Peanut-sesame gravy, long chillies",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "double_ka_meetha",
+          "name": "Double Ka Meetha",
+          "price_paise": 14000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Fried bread, saffron milk, dry fruit",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

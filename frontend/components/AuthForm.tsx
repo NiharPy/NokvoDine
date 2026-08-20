@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { NokvoLockup } from "@/components/Logo";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
@@ -91,9 +92,7 @@ export default function AuthForm({ mode }: { mode: Mode }) {
     <main className="flex min-h-full flex-1 items-center justify-center px-4 py-12">
       <div className="w-full max-w-sm">
         <div className="mb-8 text-center">
-          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-neutral-500">
-            NOKVO Dine
-          </p>
+          <NokvoLockup className="mx-auto" style={{ height: 20 }} />
           <h1 className="mt-3 text-2xl font-semibold tracking-tight">
             {copy.heading}
           </h1>

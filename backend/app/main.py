@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import analytics, auth, diner, menu, orders
+from app.api import analytics, auth, discovery, diner, menu, orders
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.events.publisher import build_publisher
@@ -117,6 +117,7 @@ app.include_router(menu.router)
 app.include_router(orders.router)
 app.include_router(analytics.router)
 app.include_router(diner.router)
+app.include_router(discovery.router)
 app.include_router(router_api)
 app.include_router(chat_api)
 

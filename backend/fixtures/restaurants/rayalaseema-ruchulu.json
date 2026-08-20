@@ -1,0 +1,133 @@
+{
+  "restaurant_id": "rayalaseema-ruchulu",
+  "name": "Rayalaseema Ruchulu",
+  "cuisine": "Andhra",
+  "hours": "11:00 - 23:00",
+  "delivery_area": "Within 6 km of Himayatnagar, Hyderabad",
+  "delivery_fee_paise": 3000,
+  "tax_rate": 0.05,
+  "min_order_paise": 25000,
+  "prep_time_minutes": 35,
+  "latitude": 17.4012,
+  "longitude": 78.4812,
+  "whatsapp_phone": "919000000108",
+  "is_demo": true,
+  "opens_at": "11:00",
+  "closes_at": "23:00",
+  "categories": [
+    {
+      "id": "mains",
+      "title": "Mains",
+      "items": [
+        {
+          "id": "natu_kodi",
+          "name": "Natu Kodi Pulusu",
+          "price_paise": 44000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Country chicken, thin fiery gravy",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "ragi_sangati",
+          "name": "Ragi Sangati",
+          "price_paise": 14000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Finger millet mudde, natu kodi gravy",
+          "customizable": []
+        },
+        {
+          "id": "kodi_vepudu",
+          "name": "Kodi Vepudu",
+          "price_paise": 38000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Dry chicken fry, curry leaf",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "mamsam_curry",
+          "name": "Mamsam Curry",
+          "price_paise": 46000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Goat, stone-ground masala",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "veg",
+      "title": "Vegetarian",
+      "items": [
+        {
+          "id": "ulavacharu",
+          "name": "Ulavacharu",
+          "price_paise": 16000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Horse gram broth, ghee",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "gutti_vankaya",
+          "name": "Gutti Vankaya",
+          "price_paise": 18000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Stuffed brinjal, peanut sesame",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sides",
+      "title": "Sides",
+      "items": [
+        {
+          "id": "ragi_java",
+          "name": "Ragi Java",
+          "price_paise": 6000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Cool millet drink, buttermilk",
+          "customizable": []
+        },
+        {
+          "id": "karam_podi",
+          "name": "Karam Podi",
+          "price_paise": 4000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Dry chilli garlic powder, with ghee",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

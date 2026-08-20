@@ -1,0 +1,141 @@
+{
+  "restaurant_id": "noodle-theory",
+  "name": "Noodle Theory",
+  "cuisine": "Pan-Asian",
+  "hours": "11:00 - 23:00",
+  "delivery_area": "Within 6 km of Gachibowli, Hyderabad",
+  "delivery_fee_paise": 3500,
+  "tax_rate": 0.05,
+  "min_order_paise": 22000,
+  "prep_time_minutes": 25,
+  "latitude": 17.4401,
+  "longitude": 78.3489,
+  "whatsapp_phone": "919000000106",
+  "is_demo": true,
+  "opens_at": "11:00",
+  "closes_at": "23:00",
+  "categories": [
+    {
+      "id": "noodles",
+      "title": "Noodles",
+      "items": [
+        {
+          "id": "hakka_noodles",
+          "name": "Veg Hakka Noodles",
+          "price_paise": 22000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Wok-tossed, julienned vegetables",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "pad_thai",
+          "name": "Chicken Pad Thai",
+          "price_paise": 29000,
+          "veg": false,
+          "spice": "medium",
+          "popular": false,
+          "description": "Tamarind, peanut, lime",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "khao_suey",
+          "name": "Burmese Khao Suey",
+          "price_paise": 27000,
+          "veg": true,
+          "spice": "mild",
+          "popular": false,
+          "description": "Coconut broth, noodles, condiments",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rice",
+      "title": "Rice",
+      "items": [
+        {
+          "id": "chicken_fried_rice",
+          "name": "Chicken Fried Rice",
+          "price_paise": 24000,
+          "veg": false,
+          "spice": "mild",
+          "popular": true,
+          "description": "Egg, spring onion, light soy",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "small",
+      "title": "Small Plates",
+      "items": [
+        {
+          "id": "dim_sum",
+          "name": "Vegetable Dim Sum",
+          "price_paise": 21000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Steamed, six pieces, chilli oil",
+          "customizable": []
+        },
+        {
+          "id": "chilli_paneer",
+          "name": "Chilli Paneer",
+          "price_paise": 23000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Dry, capsicum, garlic",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "soup",
+      "title": "Soups",
+      "items": [
+        {
+          "id": "hot_and_sour",
+          "name": "Hot & Sour Soup",
+          "price_paise": 13000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "White pepper, vinegar, vegetables",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "tom_yum",
+          "name": "Tom Yum",
+          "price_paise": 16000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Lemongrass, galangal, prawn",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

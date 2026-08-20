@@ -1,0 +1,127 @@
+{
+  "restaurant_id": "osmania-bake-house",
+  "name": "Osmania Bake House",
+  "cuisine": "Irani Cafe",
+  "hours": "06:00 - 22:00",
+  "delivery_area": "Within 6 km of Nampally, Hyderabad",
+  "delivery_fee_paise": 2000,
+  "tax_rate": 0.05,
+  "min_order_paise": 10000,
+  "prep_time_minutes": 15,
+  "latitude": 17.3875,
+  "longitude": 78.4664,
+  "whatsapp_phone": "919000000107",
+  "is_demo": true,
+  "opens_at": "06:00",
+  "closes_at": "22:00",
+  "categories": [
+    {
+      "id": "bakes",
+      "title": "Bakes",
+      "items": [
+        {
+          "id": "osmania_biscuit",
+          "name": "Osmania Biscuit",
+          "price_paise": 4000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Slightly salted, crumbly, six pieces",
+          "customizable": []
+        },
+        {
+          "id": "dilkush",
+          "name": "Dilkush",
+          "price_paise": 6000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Sweet bun, coconut and tutti frutti",
+          "customizable": []
+        },
+        {
+          "id": "veg_puff",
+          "name": "Vegetable Puff",
+          "price_paise": 5000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Flaky pastry, spiced potato",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "chicken_puff",
+          "name": "Chicken Puff",
+          "price_paise": 7000,
+          "veg": false,
+          "spice": "medium",
+          "popular": false,
+          "description": "Flaky pastry, minced chicken",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chai",
+      "title": "Chai & Coffee",
+      "items": [
+        {
+          "id": "irani_chai",
+          "name": "Irani Chai",
+          "price_paise": 4000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Slow-brewed, condensed milk",
+          "customizable": []
+        },
+        {
+          "id": "black_tea",
+          "name": "Black Tea",
+          "price_paise": 3000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "No milk, lemon on request",
+          "customizable": []
+        }
+      ]
+    },
+    {
+      "id": "breakfast",
+      "title": "Breakfast",
+      "items": [
+        {
+          "id": "bun_maska",
+          "name": "Bun Maska",
+          "price_paise": 5000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Warm bun, thick butter",
+          "customizable": []
+        },
+        {
+          "id": "kheema_pav",
+          "name": "Kheema Pav",
+          "price_paise": 16000,
+          "veg": false,
+          "spice": "medium",
+          "popular": false,
+          "description": "Minced mutton, buttered pav",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

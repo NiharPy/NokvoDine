@@ -1,0 +1,131 @@
+{
+  "restaurant_id": "ammas-tiffin-room",
+  "name": "Amma's Tiffin Room",
+  "cuisine": "South Indian",
+  "hours": "06:30 - 22:00",
+  "delivery_area": "Within 6 km of Ameerpet, Hyderabad",
+  "delivery_fee_paise": 2500,
+  "tax_rate": 0.05,
+  "min_order_paise": 12000,
+  "prep_time_minutes": 20,
+  "latitude": 17.4374,
+  "longitude": 78.4487,
+  "whatsapp_phone": "919000000102",
+  "is_demo": true,
+  "opens_at": "06:30",
+  "closes_at": "22:00",
+  "categories": [
+    {
+      "id": "tiffin",
+      "title": "Tiffin",
+      "items": [
+        {
+          "id": "masala_dosa",
+          "name": "Masala Dosa",
+          "price_paise": 11000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Crisp crepe, potato masala, coconut chutney",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "idli_vada",
+          "name": "Idli Vada Combo",
+          "price_paise": 9000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Two idli, one vada, sambar",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "pesarattu",
+          "name": "Pesarattu",
+          "price_paise": 12000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Green gram crepe, ginger chutney",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "upma",
+          "name": "Rava Upma",
+          "price_paise": 8000,
+          "veg": true,
+          "spice": "mild",
+          "popular": false,
+          "description": "Semolina, curry leaf, cashew",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "meals",
+      "title": "Meals",
+      "items": [
+        {
+          "id": "veg_thali",
+          "name": "Andhra Veg Meals",
+          "price_paise": 18000,
+          "veg": true,
+          "spice": "medium",
+          "popular": true,
+          "description": "Rice, three curries, sambar, rasam, curd",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "curd_rice",
+          "name": "Curd Rice",
+          "price_paise": 9000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Set curd, tempering, pomegranate",
+          "customizable": []
+        }
+      ]
+    },
+    {
+      "id": "filter",
+      "title": "Coffee & Sweets",
+      "items": [
+        {
+          "id": "filter_coffee",
+          "name": "Filter Coffee",
+          "price_paise": 5000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Chicory blend, steel tumbler",
+          "customizable": []
+        },
+        {
+          "id": "mysore_pak",
+          "name": "Mysore Pak",
+          "price_paise": 7000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Ghee-heavy, freshly cut",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

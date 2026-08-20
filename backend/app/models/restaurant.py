@@ -10,6 +10,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     Integer,
     Numeric,
     String,
@@ -68,6 +69,41 @@ class Restaurant(Base):
     # a slow kitchen must be able to raise it rather than being told what its
     # own service level is. Generous by default.
     acceptance_sla_minutes: Mapped[int] = mapped_column(Integer, default=20)
+
+    # ------------------------------------------------------ discovery
+    #
+    # Everything below serves the central discovery surface, not the console.
+    # A restaurant that never appears in discovery is unaffected by all of it.
+
+    # Coordinates for "near me". `delivery_area` above stays as it is: a
+    # human-readable sentence a diner reads ("Within 6 km of Banjara Hills").
+    # These are the machine-readable version, added for the same reason
+    # `opens_at`/`closes_at` were — nothing could READ that string, so distance
+    # could not be computed and "near me" could only ever be answered with a
+    # guess.
+    #
+    # Nullable on purpose, and discovery must stay correct when they are NULL:
+    # a restaurant without coordinates is ranked by the other signals and never
+    # described as near or far. Inventing a distance is worse than omitting one.
+    latitude: Mapped[float | None] = mapped_column(Float)
+    longitude: Mapped[float | None] = mapped_column(Float)
+
+    # E.164 digits, no '+' — the form `wa.me/<number>` wants.
+    #
+    # Discovery hands a diner off to the restaurant's OWN WhatsApp to order, so
+    # without this there is no destination and every handoff has to fall back to
+    # one shared number with the slug written into the message. Nullable because
+    # existing restaurants have none and must keep working.
+    whatsapp_phone: Mapped[str | None] = mapped_column(String(20))
+
+    # Seeded demo listings. Indexed so they can be excluded from a real
+    # discovery result set with one predicate, and cleared with one DELETE once
+    # real restaurants have onboarded — the same reason `Order.is_demo` exists.
+    #
+    # This flag is a correctness requirement, not bookkeeping: a demo listing
+    # presented to a diner as a real business is a restaurant that cannot fill
+    # the order.
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)

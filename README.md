@@ -2736,3 +2736,263 @@ generating, receipts are not.
 - **Console UI for accept/reject** with the reason picker, and a settings surface
   for hours, capacity and SLA. The API is done; the board still only advances.
 - The two Indic-script resolver failures remain the honest next target.
+
+---
+
+## 29. Discovery search: the first public endpoint (2026-08-20)
+
+`GET /api/discovery/search?q=&lat=&lng=&limit=` — restaurants and dishes
+matching a substring, for the type-ahead behind the discovery chat box. Built
+in `backend/app/api/discovery.py`, registered in `main.py`, covered by
+`tests/discovery/` (11 tests; suite is 668 passed / 21 skipped).
+
+### It is public, and that was forced rather than chosen
+
+Both existing auth patterns fail for a type-ahead, and understanding *why*
+matters more than the conclusion, because the same reasoning applies to every
+diner-facing surface added from here.
+
+| Pattern | Used by | Why it fails here |
+|---|---|---|
+| Session cookie | `/api/chat`, the console | The diner in the search box has not signed in. Behind a session the box returns nothing to precisely the person it exists for. |
+| Shared secret | `/api/diner/*` (`DINER_API_KEY`) | Works because `agent.py` is a server and a server can hold a secret. This runs as JavaScript on a phone; any key ships to the browser and is a speed bump. |
+
+So the endpoint is public, and the payload is picked to make that *safe*
+rather than merely tolerable: name, cuisine, area, dish names, prices — what a
+restaurant already publishes to be found by. No diner data, no orders, no cart.
+`test_payload_carries_no_private_data` asserts the exact field set rather than
+assuming it, so a field added to `Restaurant` or `MenuItem` later cannot become
+world-readable by being added to a response schema without a test failing.
+
+What public actually costs is scraping and hammering, and **authentication
+would not have answered either** — a key in the browser is read out and reused.
+The brakes are structural instead: `MIN_QUERY = 2`, `SCAN_CAP = 60` rows before
+ranking, `limit ≤ 20`. Rate limiting belongs at the ingress and is not built.
+
+### Four decisions inside the query
+
+1. **LIKE wildcards in the query are escaped.** `%` and `_` are wildcards, so
+   an unescaped `%` from a diner typing "50% off" widens their own query into a
+   scan matching everything — a broken search, and on a public endpoint a free
+   table dump. `_contains()` escapes all three characters and every call site
+   passes `escape="\\"`.
+
+2. **Distance is computed only when both points are known.** `Restaurant.latitude`
+   is nullable and the model already says why: a restaurant without coordinates
+   is ranked by other signals and never described as near or far. Unknown
+   distance sorts *last*, never as zero — "we don't know" must not outrank
+   "2 km away".
+
+3. **Demo listings are flagged, not filtered.** All twelve seeded restaurants
+   are `is_demo`, so excluding them returns an empty search. `is_demo` rides in
+   the payload and the caller MUST mark it — a demo listing shown as a real
+   business is a restaurant that cannot fill the order.
+
+4. **Tag matching casts JSON to text.** `MenuItem.tags` is JSONB on Postgres
+   and JSON on the SQLite the offline suite runs against, with no containment
+   operator common to both. Casting to text and matching the serialised array
+   is portable and good enough to *suggest*; it is substring, not containment,
+   so "veg" also matches "non-veg". Worth a real index if tag search ever
+   carries weight beyond the type-ahead.
+
+### Verified live
+
+Against `nokvo-dine-pg-test` with the seeded fixtures: `dum` → Deccan Dum House
+at 5.2 km from Banjara Hills; `south` → Amma's Tiffin Room at 0.0 km from its
+own coordinates; `tangy` → three dishes by tag; `%%` → nothing; `b` → nothing.
+
+### The type-ahead (frontend)
+
+`lib/dine/search.ts` + `components/dine/SearchResults.tsx`, wired into the
+composer. **One input, two behaviours**: a diner who knows what they want types
+the dish and is taken to the kitchen; a diner who does not describes a craving
+and presses Enter. Nothing asks them to pick a mode.
+
+- **Picking a result hands off to that restaurant's own WhatsApp** — the reason
+  `whatsapp_phone` exists. `wa.me` opens the chat with the text pre-filled and
+  the diner presses send themselves; nothing is sent from a keypress in a
+  search box. `DishHit` carries `restaurant_whatsapp_phone` for this, added
+  after the fact: a diner searching "biryani" picks a *dish*, so without it the
+  commonest row in the list could not finish the journey.
+- **Enter still sends the typed message** whenever no row is highlighted, and ↑
+  from the first row returns to the text. The chat is never captured by the
+  search.
+- **Arrow keys are not intercepted while an IME is composing.** Telugu and
+  Hindi input use arrows for candidates and Enter to commit — first-class on
+  this surface, not an edge case.
+- **Requests are aborted, not just debounced.** Typing "biryani" otherwise
+  leaves seven requests racing and the list settles on whichever landed last.
+- **No entrance animation on the panel**, unlike everything else here. It
+  reopens on nearly every keystroke, so a 420ms fade means it spends its life
+  fading rather than being read — and the compositor layer a running animation
+  forces made it visibly blend with the thread behind it.
+- **Nothing searched while an answer streams**, and every search failure is
+  swallowed to "no suggestions": search is an enhancement, and an error card
+  under the composer would make a working surface look broken.
+
+### Left to do
+
+- **Geolocation is not requested**, so `distance_km` is null in the browser
+  even though the endpoint computes it. A "show distances" affordance that asks
+  on click — rather than a prompt on first keystroke — is the honest version.
+
+---
+
+## 30. The discovery UI: rebuild, and the real logo (2026-08-19/20)
+
+`/dine` was a working chat in a mobile column stranded on a desktop screen.
+This is the pass that made it a product. Files: `app/dine/{page,layout}.tsx`,
+`components/dine/*`, `components/Logo.tsx`, the `--dine-*` half of
+`app/globals.css`.
+
+### Six defects, all found by looking at it rather than by reasoning about it
+
+1. **The page scrolled instead of the thread.** `min-h-dvh` is a floor, so the
+   panel's `flex-1` had nothing definite to resolve against: it grew to its own
+   `max-h`, the root grew with it, and the composer went below the fold on any
+   long answer. `h-dvh` fixed it — every `flex-1` and `min-h-0` beneath it now
+   divides up something real.
+2. **Markdown rendered as literal text.** The models emit headings, lists and
+   emphasis; only `**bold**` was handled, so `*emphasis*` showed its asterisks
+   and lists showed their hyphens. `RichText` now parses the rest — still
+   hand-built React nodes, no dependency, no `dangerouslySetInnerHTML`.
+3. **Autoscroll fought the reader.** `scrollIntoView` on every render dragged
+   the thread back to the bottom while the diner was scrolled up reading it.
+   It now follows only when already pinned, with a "Latest" pill to return.
+4. **Two thinking indicators** could render at once, because "is it thinking?"
+   was asked in two places. It is now one question about content, asked once.
+5. **No way to stop a running answer.** The send button becomes stop.
+6. **A single-line `<input>`**, replaced with an auto-growing textarea with an
+   IME composition guard — this surface answers in the diner's own script by
+   design, so Enter committing a half-typed Telugu word is a real case.
+
+`3455.46 ms` and a raw `45%` were also shown as chips, giving debug output the
+weight of content. They are now one quiet line: `2.9s` and a three-bar meter,
+with the exact figure in a `title` for whoever is debugging the router.
+
+### The logo
+
+The supplied master is 1080×540 with the artwork occupying **869×119** of it —
+78% transparent padding, so the file rendered unmodified at any useful height
+is a fifth the size you asked for. Cut to its alpha bounds with a pure-`zlib`
+PNG decode (no Pillow in this environment) into `public/brand/`: the lockup,
+and the mark alone at 165×102.
+
+**It is drawn in silver on transparent — artwork for a dark background.** On
+the console's white header the near-white wordmark is simply invisible.
+`.nokvo-art` inverts it under `prefers-color-scheme: light`, in CSS rather than
+through a prop, so no caller can place the logo somewhere it disappears.
+`invert(1)` maps the silver ramp onto #1f1f1f–#5f5f5f, so it lands as a dark
+grey gradient and the metallic character survives.
+
+It replaces the placeholder flame in four places: the dine header, the empty
+state, the console `NavBar`, and `AuthForm`. The eight remaining "NOKVO Dine"
+strings are `<title>` metadata and one `aria-label` — a browser tab and a
+screen reader cannot take an image.
+
+Sized by HEIGHT everywhere, never dropped in a square slot: the mark is 1.6:1
+and the lockup 7.3:1.
+
+### Left to do
+
+- **Light mode and 390px are still unverified.** Both are written; only dark at
+  desktop width has actually been looked at.
+
+---
+
+## 31. `/dine` is open to anyone (2026-08-20)
+
+`POST /api/chat` no longer requires a console session. `/dine` is the central
+discovery surface — the thing a stranger opens before they have chosen a
+restaurant, let alone made an account — and a login in front of it meant a
+diner's very first message failed on the one surface built for people who have
+never been here.
+
+The session dependency was the **only** thing the endpoint used auth for: the
+handler declared `user: CurrentUser` and never read it. Nothing but `/dine`
+calls it, so removing it changed no other caller.
+
+### What replaced the login, and what did not
+
+Nothing replaced it as a *gate*, deliberately. But `/api/chat` spends money on
+every call — [§2](#2)'s third trap records the classifier prompt alone at
+~6,760 tokens, "most of the bill" — and an open endpoint that bills per request
+needs a floor:
+
+- **`app/core/ratelimit.py`** — a per-IP sliding window. 20 messages/min on
+  chat, 60/min on discovery search. Both are far above any real diner and far
+  below an unattended loop. Verified: the 61st search in a minute returns 429
+  with a sentence, not a status code.
+- **A global ceiling**, 600 chat requests/hour across *everyone*. The per-IP
+  window assumes an abuser has one address, which is wrong for a proxy pool, a
+  botnet, or ordinary mobile data — so on its own it stops carelessness and
+  nothing else. The ceiling assumes nothing and is the only control here that
+  bounds the bill however the traffic is spread. It can also refuse honest
+  diners, so it is set from a budget, and tripping it logs at WARNING because
+  the alternative is finding out from an invoice.
+- **The key table is bounded** (8,192 clients, least-recently-seen evicted).
+  An unbounded one turns the limiter into the leak it was added to prevent.
+- **A total-length cap on the conversation.** 40 messages × 4,000 characters is
+  ~40k tokens billed per request, which was survivable behind a login and is
+  not now. Capped at 20,000 characters total; a real conversation is nowhere
+  near it, a pasted novel is. Returns 422.
+
+### ⚠️ `TRUST_PROXY_HEADERS` must be turned on when this deploys
+
+It defaults to **False**, and that default is correct locally and wrong in
+production, in a way that looks like a working system in both directions.
+
+- **Off, behind Container Apps' ingress**: `request.client.host` is the
+  *ingress's* address for every diner, so the entire world shares one 20/min
+  bucket. Chat stops working for everybody after twenty messages. Loud, at
+  least.
+- **On, exposed directly**: `X-Forwarded-For` is attacker-controlled, so a
+  fresh value per request means a fresh bucket per request and the per-client
+  limit does nothing at all — while still logging, still returning 200s, and
+  still looking exactly like a limiter.
+
+Only turn it on where something in front **overwrites** the header rather than
+appending to what the client sent. Container Apps' ingress does. The default is
+off because the failure it produces is visible.
+
+**The limiters are in-process and in-memory**, so each replica counts
+separately — with N replicas the real ceiling is N × the configured one — and a
+restart forgets everything. They are a brake on casual abuse and on a runaway
+client, not a defence against a distributed one. Real rate limiting belongs at
+the ingress, where it sees every replica at once and rejects before a worker is
+occupied.
+
+### Checked and found not to be a problem
+
+**Off-topic traffic does not escalate to an expensive model.** `unknown` is a
+`complex` intent, and `complex` was the tier to worry about — but `routing.json`
+maps it to `nano`, so somebody using the food bot as a free general-purpose LLM
+gets the cheap deployment, not the dear one. Worth stating because the taxonomy
+docstring says `unknown` "routes to the most capable model", which reads as the
+opposite until you follow it into the tier map.
+
+### Still open
+
+- **Nothing refuses off-topic questions.** The rate limit bounds how *much*
+  someone can misuse this; it does not stop the bot answering homework at
+  NOKVO's expense. A cheap scope check before dispatch is the next control.
+- **Abuse is visible only in logs.** No metric, no alert. A tripped ceiling
+  says so at WARNING and that is all.
+
+It is applied as a **dependency**, not a call inside the handler. `search()` is
+called directly by `tests/discovery/` precisely because its inputs are its
+inputs; threading a `Request` through for a cross-cutting concern made twelve
+tests fail on constructing a fake HTTP request to exercise a database query.
+The failure was the design review.
+
+### The frontend lost a branch
+
+`DineErrorKind` no longer has `unauthenticated`, and the error card no longer
+offers "Sign in". On a surface open to everyone there is no account a diner
+could go and get that would fix anything, so the only honest action is retry.
+FastAPI's `detail` is lifted out of the response body, so the 429 reads as the
+sentence the backend wrote.
+
+`credentials: "include"` stays on the transport. The cookie is ignored now, and
+keeping it means not revisiting this the day an authenticated chat surface
+appears.

@@ -1,0 +1,133 @@
+{
+  "restaurant_id": "bay-of-bengal",
+  "name": "Bay of Bengal",
+  "cuisine": "Coastal Andhra",
+  "hours": "12:00 - 23:00",
+  "delivery_area": "Within 6 km of Madhapur, Hyderabad",
+  "delivery_fee_paise": 4500,
+  "tax_rate": 0.05,
+  "min_order_paise": 35000,
+  "prep_time_minutes": 45,
+  "latitude": 17.4483,
+  "longitude": 78.3915,
+  "whatsapp_phone": "919000000105",
+  "is_demo": true,
+  "opens_at": "12:00",
+  "closes_at": "23:00",
+  "categories": [
+    {
+      "id": "seafood",
+      "title": "Seafood",
+      "items": [
+        {
+          "id": "apollo_fish",
+          "name": "Apollo Fish",
+          "price_paise": 38000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Boneless basa, curry leaf, dry chilli",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "prawn_fry",
+          "name": "Royyala Vepudu",
+          "price_paise": 42000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Prawns, coarse masala, shallow fried",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "crab_curry",
+          "name": "Coastal Crab Curry",
+          "price_paise": 52000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Tamarind, coconut, whole spice",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "fish_pulusu",
+          "name": "Chepala Pulusu",
+          "price_paise": 36000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Tangy tamarind fish stew",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "veg",
+      "title": "Vegetarian",
+      "items": [
+        {
+          "id": "gongura_pappu",
+          "name": "Gongura Pappu",
+          "price_paise": 18000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Sorrel leaf dal, ghee",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "veg_fry",
+          "name": "Vankaya Vepudu",
+          "price_paise": 16000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Brinjal, dry masala",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rice",
+      "title": "Rice",
+      "items": [
+        {
+          "id": "steamed_rice",
+          "name": "Steamed Rice",
+          "price_paise": 6000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Sona masuri",
+          "customizable": []
+        },
+        {
+          "id": "ghee_rice",
+          "name": "Ghee Rice",
+          "price_paise": 10000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Ghee, cashew, fried onion",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

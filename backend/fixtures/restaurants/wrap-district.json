@@ -1,0 +1,135 @@
+{
+  "restaurant_id": "wrap-district",
+  "name": "Wrap District",
+  "cuisine": "Rolls & Shawarma",
+  "hours": "12:00 - 02:00",
+  "delivery_area": "Within 6 km of Manikonda, Hyderabad",
+  "delivery_fee_paise": 2500,
+  "tax_rate": 0.05,
+  "min_order_paise": 15000,
+  "prep_time_minutes": 20,
+  "latitude": 17.4029,
+  "longitude": 78.3841,
+  "whatsapp_phone": "919000000111",
+  "is_demo": true,
+  "opens_at": "12:00",
+  "closes_at": "02:00",
+  "categories": [
+    {
+      "id": "rolls",
+      "title": "Rolls",
+      "items": [
+        {
+          "id": "chicken_shawarma",
+          "name": "Chicken Shawarma Roll",
+          "price_paise": 18000,
+          "veg": false,
+          "spice": "medium",
+          "popular": true,
+          "description": "Garlic mayo, pickle, pita",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "paneer_kathi",
+          "name": "Paneer Kathi Roll",
+          "price_paise": 16000,
+          "veg": true,
+          "spice": "medium",
+          "popular": true,
+          "description": "Egg paratha, tangy chutney",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "mutton_kathi",
+          "name": "Mutton Kathi Roll",
+          "price_paise": 22000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Minced mutton, onion, lime",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "falafel_wrap",
+          "name": "Falafel Wrap",
+          "price_paise": 15000,
+          "veg": true,
+          "spice": "mild",
+          "popular": false,
+          "description": "Hummus, lettuce, tahini",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plates",
+      "title": "Plates",
+      "items": [
+        {
+          "id": "shawarma_plate",
+          "name": "Shawarma Plate",
+          "price_paise": 26000,
+          "veg": false,
+          "spice": "medium",
+          "popular": true,
+          "description": "Rice, garlic sauce, salad",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "grilled_platter",
+          "name": "Mixed Grill Platter",
+          "price_paise": 38000,
+          "veg": false,
+          "spice": "hot",
+          "popular": false,
+          "description": "Chicken, kebab, bread, dips",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sides",
+      "title": "Sides",
+      "items": [
+        {
+          "id": "peri_fries",
+          "name": "Peri Peri Fries",
+          "price_paise": 11000,
+          "veg": true,
+          "spice": "hot",
+          "popular": true,
+          "description": "Skin-on, peri dust",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "hummus_pita",
+          "name": "Hummus & Pita",
+          "price_paise": 13000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Olive oil, paprika, warm pita",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

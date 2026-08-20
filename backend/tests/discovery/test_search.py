@@ -1,0 +1,208 @@
+"""`GET /api/discovery/search` — matching, ranking, and what it refuses to say.
+
+The endpoint function is called directly rather than over HTTP. Its only
+dependency is the session, which is passed in; going through an ASGI client
+would test FastAPI's routing, which is not the thing at risk here.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from app.api.discovery import search
+from tests.discovery.conftest import add_item, add_restaurant
+
+
+@pytest.mark.asyncio
+async def test_short_query_returns_empty_not_an_error(db):
+    """One keystroke is not a query.
+
+    The caller fires this on every keypress, so a 422 for "b" would mean the
+    search box spends most of its life displaying an error.
+    """
+    await add_restaurant(db, "bawarchi", "Bawarchi")
+
+    for term in ("", " ", "b"):
+        result = await search(db=db, q=term)
+        assert result.restaurants == []
+        assert result.dishes == []
+
+
+@pytest.mark.asyncio
+async def test_matches_restaurant_by_name_cuisine_and_area(db):
+    await add_restaurant(
+        db,
+        "deccan-dum-house",
+        "Deccan Dum House",
+        cuisine="Hyderabadi",
+        area="Within 6 km of Tolichowki, Hyderabad",
+    )
+
+    assert (await search(db=db, q="deccan")).restaurants[0].slug == "deccan-dum-house"
+    assert (await search(db=db, q="hyderabadi")).restaurants[0].slug == "deccan-dum-house"
+    assert (await search(db=db, q="tolichowki")).restaurants[0].slug == "deccan-dum-house"
+
+
+@pytest.mark.asyncio
+async def test_matches_dish_by_name_description_and_tag(db):
+    restaurant = await add_restaurant(db, "r", "Kitchen")
+    await add_item(
+        db,
+        restaurant,
+        "Chepala Pulusu",
+        description="Andhra fish curry",
+        tags=["tangy", "spicy"],
+    )
+
+    assert (await search(db=db, q="chepala")).dishes[0].name == "Chepala Pulusu"
+    assert (await search(db=db, q="fish curry")).dishes[0].name == "Chepala Pulusu"
+    assert (await search(db=db, q="tangy")).dishes[0].name == "Chepala Pulusu"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_items_are_not_offered(db):
+    """A sold-out dish in a search result is a promise the kitchen cannot keep."""
+    restaurant = await add_restaurant(db, "r", "Kitchen")
+    await add_item(db, restaurant, "Mutton Biryani", available=False)
+    await add_item(db, restaurant, "Chicken Biryani", available=True)
+
+    names = [d.name for d in (await search(db=db, q="biryani")).dishes]
+    assert names == ["Chicken Biryani"]
+
+
+@pytest.mark.asyncio
+async def test_wildcards_in_the_query_are_escaped(db):
+    """`%` is a LIKE wildcard, so an unescaped one matches the whole table.
+
+    A diner typing "50% off" would otherwise widen their own query into a scan
+    that returns everything — which reads as a broken search, and is a free
+    table dump on a public endpoint.
+    """
+    restaurant = await add_restaurant(db, "r", "Kitchen")
+    await add_item(db, restaurant, "Paneer Tikka")
+
+    assert (await search(db=db, q="%%")).dishes == []
+    assert (await search(db=db, q="__")).dishes == []
+
+
+@pytest.mark.asyncio
+async def test_distance_is_computed_only_when_both_points_are_known(db):
+    """`Restaurant.latitude` is nullable, and a guessed distance reads as measured."""
+    await add_restaurant(
+        db, "near", "Near Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await add_restaurant(db, "unknown", "Unknown Kitchen")
+
+    # Diner at the first restaurant's own coordinates.
+    hits = {
+        r.slug: r
+        for r in (await search(db=db, q="kitchen", lat=17.4374, lng=78.4487)).restaurants
+    }
+    assert hits["near"].distance_km == 0.0
+    assert hits["unknown"].distance_km is None
+
+    # No diner location: nobody gets a distance, including the one with coords.
+    without = {r.slug: r for r in (await search(db=db, q="kitchen")).restaurants}
+    assert without["near"].distance_km is None
+
+
+@pytest.mark.asyncio
+async def test_nearer_restaurant_ranks_first_and_unknown_distance_ranks_last(db):
+    """"We don't know" must never outrank "2 km away"."""
+    await add_restaurant(db, "far", "Kitchen Far", latitude=17.50, longitude=78.50)
+    await add_restaurant(db, "near", "Kitchen Near", latitude=17.4374, longitude=78.4487)
+    await add_restaurant(db, "nowhere", "Kitchen Nowhere")
+
+    order = [
+        r.slug
+        for r in (await search(db=db, q="kitchen", lat=17.4374, lng=78.4487)).restaurants
+    ]
+    assert order == ["near", "far", "nowhere"]
+
+
+@pytest.mark.asyncio
+async def test_what_the_diner_typed_ranks_above_a_substring_match(db):
+    restaurant = await add_restaurant(db, "r", "Kitchen")
+    await add_item(db, restaurant, "Butter Naan")
+    await add_item(db, restaurant, "Naan Basket")
+
+    assert [d.name for d in (await search(db=db, q="naan")).dishes] == [
+        "Naan Basket",
+        "Butter Naan",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_demo_listings_are_flagged_rather_than_hidden(db):
+    """Every seeded restaurant is a demo today, so filtering them empties the
+    search. The flag is how the UI keeps the promise instead."""
+    await add_restaurant(db, "demo", "Demo Kitchen", is_demo=True)
+    await add_restaurant(db, "real", "Real Kitchen", is_demo=False)
+
+    hits = {r.slug: r.is_demo for r in (await search(db=db, q="kitchen")).restaurants}
+    assert hits == {"demo": True, "real": False}
+
+
+@pytest.mark.asyncio
+async def test_payload_carries_no_private_data(db):
+    """This is the only public endpoint in the application.
+
+    Anything added to these models later is visible to anyone the moment it is
+    added to a response schema, so the field list is asserted rather than
+    assumed.
+    """
+    restaurant = await add_restaurant(
+        db, "r", "Kitchen", whatsapp_phone="919000000101"
+    )
+    await add_item(db, restaurant, "Paneer Tikka")
+
+    result = await search(db=db, q="kitchen")
+    assert set(result.restaurants[0].model_dump()) == {
+        "slug",
+        "name",
+        "cuisine",
+        "area",
+        "distance_km",
+        "whatsapp_phone",
+        "is_demo",
+    }
+
+    dish = (await search(db=db, q="paneer")).dishes[0]
+    assert set(dish.model_dump()) == {
+        "id",
+        "name",
+        "description",
+        "price_paise",
+        "veg",
+        "spice",
+        "restaurant_slug",
+        "restaurant_name",
+        "restaurant_whatsapp_phone",
+        "is_demo",
+    }
+
+
+@pytest.mark.asyncio
+async def test_limit_caps_each_group_independently(db):
+    restaurant = await add_restaurant(db, "r", "Kitchen")
+    for i in range(9):
+        await add_item(db, restaurant, f"Naan {i}", slug=f"naan-{i}")
+
+    assert len((await search(db=db, q="naan", limit=4)).dishes) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_dish_carries_its_kitchen_s_whatsapp(db):
+    """The handoff has to work from the row a diner actually picked.
+
+    Searching "biryani" returns dishes, not venues, so a dish that cannot say
+    which number to open leaves the commonest result in the list unable to
+    finish the journey discovery exists to start.
+    """
+    restaurant = await add_restaurant(
+        db, "deccan", "Deccan Dum House", whatsapp_phone="919000000101"
+    )
+    await add_item(db, restaurant, "Chicken Dum Biryani")
+
+    dish = (await search(db=db, q="biryani")).dishes[0]
+    assert dish.restaurant_whatsapp_phone == "919000000101"

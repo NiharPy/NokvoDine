@@ -38,6 +38,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cart.service import CartService
+from app.chat import language
 from app.chat.dispatcher import DispatchError, Dispatcher
 from app.models.menu import MenuCategory, MenuItem
 from app.models.order import STATUS_LABELS, Order, OrderStatus
@@ -78,45 +79,15 @@ separately. Just answer what they asked."""
 # drifts to Telugu for an English question when left to infer it from the text,
 # which is the kind of thing that reads as a broken product rather than a
 # translation quirk.
-_LANGUAGES = {
-    "en": "English",
-    "hi": "Hindi, in Devanagari script",
-    "te": "Telugu, in Telugu script",
-    # Naming the register was not enough: deepseek-flash answered "biryani entha
-    # anna" in Telugu script. Constraining the CHARACTER SET is much harder to
-    # ignore than the word "romanised".
-    "hi-en": (
-        "romanised Hinglish — Hindi words spelled in LATIN CHARACTERS ONLY, "
-        "the way the diner typed them. Do not use Devanagari."
-    ),
-    "te-en": (
-        "romanised Tenglish — Telugu words spelled in LATIN CHARACTERS ONLY, "
-        "the way the diner typed them. Do not use Telugu script."
-    ),
-    "mx": "the same mix of languages and scripts the diner used",
-    "mixed": "the same mix of languages and scripts the diner used",
-    "und": "the same language and script the diner used",
-}
-
-
-# Registers that must come back in Latin characters, and what must not appear.
-_ROMANISED = {"hi-en", "te-en"}
-_NON_LATIN = re.compile(r"[\u0900-\u097F\u0C00-\u0C7F]")  # Devanagari, Telugu
+_LANGUAGES = language.LANGUAGES
 
 
 _MARKDOWN_BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 _MARKDOWN_BULLET = re.compile(r"^[ \t]*[-*][ \t]+", re.MULTILINE)
 
 
-def _violates_script(text: str, language: str) -> bool:
-    """Did a romanised register come back in Indic script?
-
-    Cheap to check and worth checking: the models comply most of the time and
-    not always — the same run-to-run variance measured on the classifier (19% of
-    labels change between identical runs). A prompt cannot make this
-    deterministic, so it is verified rather than trusted.
-    """
-    return language in _ROMANISED and bool(_NON_LATIN.search(text))
+def _violates_script(text: str, lang: str) -> bool:
+    return language.violates_script(text, lang)
 
 
 def _rupees(paise: int) -> str:

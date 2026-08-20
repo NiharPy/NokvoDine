@@ -24,3 +24,403 @@ body {
   color: var(--foreground);
   font-family: var(--font-geist-sans), system-ui, sans-serif;
 }
+
+/* ----------------------------------------------------------- brand artwork */
+
+/* The supplied master is drawn in silver on transparent — artwork for a DARK
+   background. On a light surface the near-white wordmark is invisible, so it
+   is inverted there.
+
+   Done in CSS against `prefers-color-scheme` rather than passed in as a prop,
+   so no caller can place the logo somewhere it silently disappears. That is
+   not hypothetical: the console header is white, and the untreated lockup
+   renders as an empty gap on it.
+
+   `invert(1)` maps the silver ramp (#e0e0e0 … #a0a0a0) onto #1f1f1f … #5f5f5f
+   — a dark grey gradient, not flat black, so the metallic character of the
+   mark survives the flip. */
+.nokvo-art {
+  filter: invert(1);
+}
+
+@media (prefers-color-scheme: dark) {
+  .nokvo-art {
+    filter: none;
+  }
+}
+
+/* ============================================================================
+   DINE — the diner-facing discovery surface.
+
+   ADDITIVE ONLY. The console shares this stylesheet, so nothing above this
+   line is renamed or redefined; every token and class here is new and
+   `--dine-*` / `.dine-*` prefixed. A console page that never references a
+   dine name cannot be affected by anything below.
+
+   The register is deliberately different from the console's. The console is a
+   neutral greyscale tool an operator stares at for a whole shift. This is a
+   diner deciding what to eat on a phone, so it runs warm — saffron and chilli
+   against warm paper, rather than another grey app.
+   ============================================================================ */
+
+:root {
+  /* Surfaces: warm-tinted neutrals, never pure grey, never pure white.
+     `bg` is the room the panel sits in; `panel` is the panel itself. Two
+     tokens rather than one because on a wide screen the conversation is a
+     framed object with light behind it, and on a phone the two collapse to
+     nearly the same value. */
+  --dine-bg:        oklch(0.975 0.010 78);
+  --dine-panel:     oklch(0.995 0.004 85);
+  --dine-surface:   oklch(0.985 0.007 80);
+  --dine-surface-2: oklch(0.958 0.011 76);
+  --dine-line:      oklch(0.900 0.012 70);
+  --dine-hairline:  oklch(0.885 0.014 70 / 0.8);
+
+  --dine-ink:       oklch(0.225 0.015 60);
+  --dine-ink-2:     oklch(0.455 0.012 60);
+  --dine-ink-3:     oklch(0.615 0.010 60);
+
+  --dine-brand:     oklch(0.655 0.160 52);   /* saffron */
+  --dine-brand-2:   oklch(0.600 0.185 32);   /* chilli, the gradient's far end */
+  --dine-brand-ink: oklch(0.995 0.003 85);
+  --dine-brand-dim: oklch(0.560 0.150 50);   /* brand on a light surface, as text */
+  --dine-ember:     var(--dine-brand-2);
+
+  /* Semantic, not decorative: the Indian veg/non-veg mark carries meaning and
+     is the first thing a diner looks for. Kept as tokens rather than the
+     console's inline green/red so both surfaces can converge later. */
+  --dine-veg:       oklch(0.545 0.140 145);
+  --dine-nonveg:    oklch(0.545 0.190 28);
+
+  --dine-radius-card:  16px;
+  --dine-radius-pill:  999px;
+  --dine-radius-sheet: 28px;
+
+  /* Two shadows, two jobs. `card` lifts a bubble off the panel by a hair;
+     `panel` lifts the whole conversation off the page and is the thing that
+     makes the surface read as an object rather than a document. */
+  --dine-shadow-card: 0 1px 2px oklch(0.35 0.03 60 / 0.05),
+                      0 6px 20px oklch(0.35 0.03 60 / 0.06);
+  --dine-shadow-panel: 0 1px 0 oklch(1 0 0 / 0.6) inset,
+                       0 2px 6px oklch(0.30 0.03 60 / 0.05),
+                       0 24px 60px -20px oklch(0.30 0.03 60 / 0.22);
+  --dine-shadow-brand: 0 1px 2px oklch(0.4 0.12 45 / 0.20),
+                       0 8px 20px -6px oklch(0.55 0.16 45 / 0.38);
+
+  --dine-grain-opacity: 0.035;
+
+  --dine-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dine-dur-fast: 140ms;
+  --dine-dur-base: 260ms;
+  --dine-dur-slow: 420ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Warm charcoal, not black. Pure #000 with saffron on it reads as a
+       terminal; the brown-shifted greys read as evening. */
+    --dine-bg:        oklch(0.152 0.011 55);
+    --dine-panel:     oklch(0.196 0.013 58);
+    --dine-surface:   oklch(0.228 0.014 58);
+    --dine-surface-2: oklch(0.262 0.015 58);
+    --dine-line:      oklch(0.320 0.014 58);
+    --dine-hairline:  oklch(0.400 0.014 58 / 0.5);
+
+    --dine-ink:       oklch(0.955 0.008 70);
+    --dine-ink-2:     oklch(0.780 0.012 70);
+    --dine-ink-3:     oklch(0.625 0.012 70);
+
+    --dine-brand:     oklch(0.760 0.155 58);
+    --dine-brand-2:   oklch(0.690 0.175 34);
+    --dine-brand-ink: oklch(0.185 0.025 55);
+    --dine-brand-dim: oklch(0.800 0.130 62);
+
+    --dine-veg:       oklch(0.720 0.150 148);
+    --dine-nonveg:    oklch(0.690 0.180 28);
+
+    --dine-shadow-card: 0 1px 2px oklch(0 0 0 / 0.35),
+                        0 6px 20px oklch(0 0 0 / 0.28);
+    --dine-shadow-panel: 0 1px 0 oklch(1 0 0 / 0.05) inset,
+                         0 2px 6px oklch(0 0 0 / 0.35),
+                         0 30px 70px -24px oklch(0 0 0 / 0.75);
+    --dine-shadow-brand: 0 1px 2px oklch(0 0 0 / 0.35),
+                         0 8px 24px -8px oklch(0.70 0.16 50 / 0.45);
+
+    --dine-grain-opacity: 0.05;
+  }
+}
+
+@theme inline {
+  --color-dine-bg:        var(--dine-bg);
+  --color-dine-panel:     var(--dine-panel);
+  --color-dine-surface:   var(--dine-surface);
+  --color-dine-surface-2: var(--dine-surface-2);
+  --color-dine-line:      var(--dine-line);
+  --color-dine-hairline:  var(--dine-hairline);
+  --color-dine-ink:       var(--dine-ink);
+  --color-dine-ink-2:     var(--dine-ink-2);
+  --color-dine-ink-3:     var(--dine-ink-3);
+  --color-dine-brand:     var(--dine-brand);
+  --color-dine-brand-2:   var(--dine-brand-2);
+  --color-dine-brand-ink: var(--dine-brand-ink);
+  --color-dine-brand-dim: var(--dine-brand-dim);
+  --color-dine-ember:     var(--dine-ember);
+  --color-dine-veg:       var(--dine-veg);
+  --color-dine-nonveg:    var(--dine-nonveg);
+
+  --radius-dine-card:  var(--dine-radius-card);
+  --radius-dine-pill:  var(--dine-radius-pill);
+  --radius-dine-sheet: var(--dine-radius-sheet);
+
+  --font-dine-display: var(--font-instrument-serif), "Iowan Old Style",
+                       "Palatino Linotype", Palatino, Georgia, serif;
+}
+
+/* ---------------------------------------------------------------- the room */
+
+/* Three soft lights behind the panel — saffron high left, chilli high right,
+   a cool one low so the bottom of the screen does not go muddy. Fixed rather
+   than scrolled: the light source should not move when the thread does. */
+.dine-aurora {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(58rem 38rem at 10% -12%,
+      color-mix(in oklch, var(--dine-brand) 26%, transparent), transparent 70%),
+    radial-gradient(48rem 34rem at 95% 4%,
+      color-mix(in oklch, var(--dine-brand-2) 22%, transparent), transparent 68%),
+    radial-gradient(64rem 46rem at 50% 116%,
+      color-mix(in oklch, var(--dine-veg) 12%, transparent), transparent 72%);
+  animation: dine-breathe 24s var(--dine-ease) infinite alternate;
+}
+
+/* Film grain. Without it, large flat gradient fields band visibly on an 8-bit
+   panel; with it they read as paper. Generated in CSS so it costs no request. */
+.dine-grain {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: var(--dine-grain-opacity);
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* The conversation as a physical object. Edge-to-edge on a phone (no radius,
+   no border — a frame inside a frame looks like a mistake at 390px), a lifted
+   card from `lg` up. */
+.dine-panel {
+  position: relative;
+  z-index: 1;
+  background: var(--dine-panel);
+  isolation: isolate;
+}
+
+@media (min-width: 1024px) {
+  .dine-panel {
+    border: 1px solid var(--dine-hairline);
+    border-radius: var(--dine-radius-sheet);
+    box-shadow: var(--dine-shadow-panel);
+    overflow: hidden;
+  }
+}
+
+/* A scrollbar that does not announce itself. */
+.dine-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklch, var(--dine-ink-3) 40%, transparent) transparent;
+}
+.dine-scroll::-webkit-scrollbar { width: 10px; }
+.dine-scroll::-webkit-scrollbar-track { background: transparent; }
+.dine-scroll::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklch, var(--dine-ink-3) 32%, transparent);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+.dine-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in oklch, var(--dine-ink-3) 55%, transparent);
+}
+
+/* ------------------------------------------------------------------ pieces */
+
+.dine-display {
+  /* The stack is written out here rather than routed through a `--dine-*`
+     token on `:root`, and that is not a style preference.
+
+     `--font-instrument-serif` is declared by next/font on the ROUTE WRAPPER,
+     not on `:root`. A custom property is substituted at computed-value time on
+     the element that DECLARES it, so `--dine-font-display: var(--font-instrument-serif)…`
+     on `:root` is invalid there — and descendants then inherit that invalid
+     value rather than re-resolving it further down. The variable read back as
+     empty and every heading quietly stayed in Geist, with no error anywhere.
+     Declaring the stack on the element that uses it resolves in the wrapper's
+     scope, where the font variable actually exists. */
+  font-family: var(--font-instrument-serif), "Iowan Old Style",
+               "Palatino Linotype", Palatino, Georgia, serif;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+/* The saffron→chilli ramp, used on the send button, the brand mark and the
+   user's own bubble so all three read as the same material. */
+.dine-brand-gradient {
+  background-image: linear-gradient(135deg, var(--dine-brand) 0%, var(--dine-brand-2) 100%);
+}
+
+.dine-focus:focus-visible {
+  outline: 2px solid var(--dine-brand);
+  outline-offset: 2px;
+}
+
+/* Composer: the ring is drawn with a box-shadow rather than a border so
+   focusing does not shift the textarea by a pixel. */
+.dine-composer {
+  background: var(--dine-surface);
+  border: 1px solid var(--dine-line);
+  border-radius: 22px;
+  transition: box-shadow var(--dine-dur-base) var(--dine-ease),
+              border-color var(--dine-dur-base) var(--dine-ease);
+}
+.dine-composer:focus-within {
+  border-color: color-mix(in oklch, var(--dine-brand) 60%, var(--dine-line));
+  box-shadow: 0 0 0 4px color-mix(in oklch, var(--dine-brand) 14%, transparent);
+}
+
+/* ---------------------------------------------------------------- markdown */
+
+/* Typography for model output. The models emit real markdown — headings,
+   ordered and unordered lists, bold — and rendering it as flat text with
+   literal hyphens is most of what made this surface look unfinished. */
+.dine-prose {
+  color: var(--dine-ink);
+  font-size: 15.5px;
+  line-height: 1.62;
+  letter-spacing: -0.003em;
+  overflow-wrap: anywhere;
+}
+.dine-prose > * + * { margin-top: 0.72em; }
+.dine-prose strong { font-weight: 600; color: var(--dine-ink); }
+.dine-prose em { font-style: italic; }
+.dine-prose h1, .dine-prose h2, .dine-prose h3 {
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  line-height: 1.3;
+  color: var(--dine-ink);
+}
+.dine-prose h1 { font-size: 1.2em; }
+.dine-prose h2 { font-size: 1.1em; }
+.dine-prose h3 { font-size: 1em; }
+.dine-prose > h1 + *, .dine-prose > h2 + *, .dine-prose > h3 + * { margin-top: 0.4em; }
+.dine-prose ul, .dine-prose ol { padding-left: 1.35em; }
+.dine-prose ul { list-style: disc; }
+.dine-prose ol { list-style: decimal; }
+.dine-prose li + li { margin-top: 0.3em; }
+.dine-prose li::marker {
+  color: var(--dine-brand-dim);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.dine-prose li > ul, .dine-prose li > ol { margin-top: 0.3em; }
+.dine-prose code {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 0.88em;
+  background: var(--dine-surface-2);
+  border-radius: 6px;
+  padding: 0.12em 0.36em;
+}
+.dine-prose a {
+  color: var(--dine-brand-dim);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.dine-prose blockquote {
+  border-left: 2px solid color-mix(in oklch, var(--dine-brand) 45%, transparent);
+  padding-left: 0.85em;
+  color: var(--dine-ink-2);
+}
+.dine-prose hr {
+  border: 0;
+  border-top: 1px solid var(--dine-line);
+  margin-block: 1em;
+}
+/* A price is the number a diner scans for. Tabular figures stop the digits
+   jittering as the answer streams in. */
+.dine-prose .dine-price {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ motion */
+
+@keyframes dine-breathe {
+  from { transform: scale(1); opacity: 0.9; }
+  to   { transform: scale(1.08); opacity: 1; }
+}
+@keyframes dine-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes dine-caret {
+  0%, 45%  { opacity: 1; }
+  55%, 100%{ opacity: 0.15; }
+}
+@keyframes dine-shimmer {
+  from { background-position: -140% 0; }
+  to   { background-position: 240% 0; }
+}
+@keyframes dine-pulse-dot {
+  0%, 100% { opacity: 0.35; transform: translateY(0); }
+  50%      { opacity: 1; transform: translateY(-2px); }
+}
+
+.dine-rise {
+  animation: dine-rise var(--dine-dur-slow) var(--dine-ease) both;
+}
+
+/* The streaming caret. Sized in `em` so it matches whatever line it lands on. */
+.dine-caret {
+  display: inline-block;
+  width: 0.46em;
+  height: 1.02em;
+  margin-left: 0.08em;
+  vertical-align: -0.16em;
+  border-radius: 2px;
+  background: var(--dine-brand);
+  animation: dine-caret 1s steps(1, end) infinite;
+}
+
+.dine-skeleton {
+  border-radius: 8px;
+  background-color: var(--dine-surface-2);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in oklch, var(--dine-ink-3) 16%, transparent) 50%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  animation: dine-shimmer 1.6s linear infinite;
+}
+
+.dine-dot { animation: dine-pulse-dot 1.15s var(--dine-ease) infinite; }
+
+/* Motion is a garnish. When the OS asks for none, everything here holds still
+   — including the ambient light, which is the one people forget. */
+@media (prefers-reduced-motion: reduce) {
+  :root { --dine-dur-fast: 0ms; --dine-dur-base: 0ms; --dine-dur-slow: 0ms; }
+  .dine-aurora,
+  .dine-rise,
+  .dine-caret,
+  .dine-skeleton,
+  .dine-dot {
+    animation: none;
+  }
+  .dine-skeleton { background-image: none; }
+  .dine-caret { opacity: 0.8; }
+}

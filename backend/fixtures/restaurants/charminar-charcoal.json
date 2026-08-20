@@ -1,0 +1,133 @@
+{
+  "restaurant_id": "charminar-charcoal",
+  "name": "Charminar Charcoal",
+  "cuisine": "Mughlai",
+  "hours": "17:00 - 01:00",
+  "delivery_area": "Within 6 km of Old City, Hyderabad",
+  "delivery_fee_paise": 4000,
+  "tax_rate": 0.05,
+  "min_order_paise": 30000,
+  "prep_time_minutes": 35,
+  "latitude": 17.3616,
+  "longitude": 78.4747,
+  "whatsapp_phone": "919000000103",
+  "is_demo": true,
+  "opens_at": "17:00",
+  "closes_at": "01:00",
+  "categories": [
+    {
+      "id": "kebab",
+      "title": "Charcoal Kebabs",
+      "items": [
+        {
+          "id": "galouti",
+          "name": "Galouti Kebab",
+          "price_paise": 38000,
+          "veg": false,
+          "spice": "medium",
+          "popular": true,
+          "description": "Melt-in-mouth mince, warm spice",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "boti_kebab",
+          "name": "Boti Kebab",
+          "price_paise": 34000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Mutton cubes, raw papaya marinade",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "chicken_tikka",
+          "name": "Chicken Tikka",
+          "price_paise": 30000,
+          "veg": false,
+          "spice": "medium",
+          "popular": false,
+          "description": "Yoghurt, red chilli, tandoor",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "paneer_tikka",
+          "name": "Paneer Tikka",
+          "price_paise": 28000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Char-grilled cottage cheese, mint",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "curries",
+      "title": "Curries",
+      "items": [
+        {
+          "id": "nihari",
+          "name": "Nihari",
+          "price_paise": 42000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Overnight shank stew, marrow",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "haleem",
+          "name": "Haleem",
+          "price_paise": 30000,
+          "veg": false,
+          "spice": "medium",
+          "popular": true,
+          "description": "Wheat, lentil and mutton, hand-pounded",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "breads",
+      "title": "Breads",
+      "items": [
+        {
+          "id": "sheermal",
+          "name": "Sheermal",
+          "price_paise": 8000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Saffron milk bread",
+          "customizable": []
+        },
+        {
+          "id": "roomali_roti",
+          "name": "Roomali Roti",
+          "price_paise": 5000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Handkerchief-thin, griddled",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

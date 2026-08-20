@@ -1,0 +1,127 @@
+{
+  "restaurant_id": "pizza-cartel",
+  "name": "Pizza Cartel",
+  "cuisine": "Italian",
+  "hours": "11:00 - 00:00",
+  "delivery_area": "Within 6 km of Hitech City, Hyderabad",
+  "delivery_fee_paise": 4900,
+  "tax_rate": 0.05,
+  "min_order_paise": 30000,
+  "prep_time_minutes": 30,
+  "latitude": 17.4504,
+  "longitude": 78.3808,
+  "whatsapp_phone": "919000000109",
+  "is_demo": true,
+  "opens_at": "11:00",
+  "closes_at": "00:00",
+  "categories": [
+    {
+      "id": "pizza",
+      "title": "Pizza",
+      "items": [
+        {
+          "id": "margherita",
+          "name": "Margherita",
+          "price_paise": 29000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "San Marzano, fior di latte, basil",
+          "customizable": []
+        },
+        {
+          "id": "diavola",
+          "name": "Diavola",
+          "price_paise": 38000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Spicy salami, chilli, mozzarella",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "quattro_formaggi",
+          "name": "Quattro Formaggi",
+          "price_paise": 42000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Four cheese, honey drizzle",
+          "customizable": []
+        },
+        {
+          "id": "paneer_tikka_pizza",
+          "name": "Paneer Tikka Pizza",
+          "price_paise": 36000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Tandoori paneer, onion, coriander",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pasta",
+      "title": "Pasta",
+      "items": [
+        {
+          "id": "arrabbiata",
+          "name": "Penne Arrabbiata",
+          "price_paise": 28000,
+          "veg": true,
+          "spice": "hot",
+          "popular": false,
+          "description": "Tomato, garlic, dried chilli",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "alfredo",
+          "name": "Chicken Alfredo",
+          "price_paise": 34000,
+          "veg": false,
+          "spice": "none",
+          "popular": true,
+          "description": "Cream, parmesan, grilled chicken",
+          "customizable": []
+        }
+      ]
+    },
+    {
+      "id": "sides",
+      "title": "Sides",
+      "items": [
+        {
+          "id": "garlic_bread",
+          "name": "Garlic Bread",
+          "price_paise": 14000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Butter, garlic, herbs",
+          "customizable": []
+        },
+        {
+          "id": "tiramisu",
+          "name": "Tiramisu",
+          "price_paise": 18000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Mascarpone, espresso, cocoa",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

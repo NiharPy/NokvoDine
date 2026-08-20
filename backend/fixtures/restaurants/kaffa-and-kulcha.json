@@ -1,0 +1,135 @@
+{
+  "restaurant_id": "kaffa-and-kulcha",
+  "name": "Kaffa & Kulcha",
+  "cuisine": "Punjabi",
+  "hours": "11:00 - 23:00",
+  "delivery_area": "Within 6 km of Begumpet, Hyderabad",
+  "delivery_fee_paise": 3200,
+  "tax_rate": 0.05,
+  "min_order_paise": 20000,
+  "prep_time_minutes": 30,
+  "latitude": 17.4433,
+  "longitude": 78.4649,
+  "whatsapp_phone": "919000000110",
+  "is_demo": true,
+  "opens_at": "11:00",
+  "closes_at": "23:00",
+  "categories": [
+    {
+      "id": "kulcha",
+      "title": "Kulcha",
+      "items": [
+        {
+          "id": "amritsari_kulcha",
+          "name": "Amritsari Aloo Kulcha",
+          "price_paise": 16000,
+          "veg": true,
+          "spice": "medium",
+          "popular": true,
+          "description": "Stuffed, tandoor-blistered, white butter",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "paneer_kulcha",
+          "name": "Paneer Kulcha",
+          "price_paise": 19000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Cottage cheese, coriander",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "onion_kulcha",
+          "name": "Onion Kulcha",
+          "price_paise": 15000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Sharp onion, ajwain",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "curries",
+      "title": "Curries",
+      "items": [
+        {
+          "id": "dal_makhani",
+          "name": "Dal Makhani",
+          "price_paise": 22000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Overnight black lentil, cream",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "butter_chicken",
+          "name": "Butter Chicken",
+          "price_paise": 34000,
+          "veg": false,
+          "spice": "mild",
+          "popular": true,
+          "description": "Tomato, fenugreek, cashew",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "chole",
+          "name": "Pindi Chole",
+          "price_paise": 20000,
+          "veg": true,
+          "spice": "medium",
+          "popular": false,
+          "description": "Dark, tea-brewed chickpea",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "drinks",
+      "title": "Drinks",
+      "items": [
+        {
+          "id": "lassi",
+          "name": "Sweet Lassi",
+          "price_paise": 9000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Thick curd, sugar, malai",
+          "customizable": []
+        },
+        {
+          "id": "chaas",
+          "name": "Salted Chaas",
+          "price_paise": 6000,
+          "veg": true,
+          "spice": "mild",
+          "popular": false,
+          "description": "Cumin, curry leaf, buttermilk",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

@@ -1,0 +1,131 @@
+{
+  "restaurant_id": "thali-junction",
+  "name": "Thali Junction",
+  "cuisine": "Multi-cuisine",
+  "hours": "11:00 - 22:30",
+  "delivery_area": "Within 6 km of Secunderabad, Hyderabad",
+  "delivery_fee_paise": 3000,
+  "tax_rate": 0.05,
+  "min_order_paise": 18000,
+  "prep_time_minutes": 25,
+  "latitude": 17.4399,
+  "longitude": 78.4983,
+  "whatsapp_phone": "919000000112",
+  "is_demo": true,
+  "opens_at": "11:00",
+  "closes_at": "22:30",
+  "categories": [
+    {
+      "id": "thali",
+      "title": "Thalis",
+      "items": [
+        {
+          "id": "north_thali",
+          "name": "North Indian Thali",
+          "price_paise": 22000,
+          "veg": true,
+          "spice": "medium",
+          "popular": true,
+          "description": "Two curries, dal, rice, four roti, sweet",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "south_thali",
+          "name": "South Indian Thali",
+          "price_paise": 20000,
+          "veg": true,
+          "spice": "medium",
+          "popular": true,
+          "description": "Sambar, rasam, three curries, curd",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "nonveg_thali",
+          "name": "Non-Veg Thali",
+          "price_paise": 30000,
+          "veg": false,
+          "spice": "hot",
+          "popular": true,
+          "description": "Chicken curry, egg, dal, rice, roti",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "mini_thali",
+          "name": "Mini Thali",
+          "price_paise": 14000,
+          "veg": true,
+          "spice": "mild",
+          "popular": false,
+          "description": "One curry, dal, rice, two roti",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "extras",
+      "title": "Extras",
+      "items": [
+        {
+          "id": "butter_roti",
+          "name": "Butter Roti",
+          "price_paise": 3000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Whole wheat, tandoor",
+          "customizable": []
+        },
+        {
+          "id": "jeera_rice",
+          "name": "Jeera Rice",
+          "price_paise": 11000,
+          "veg": true,
+          "spice": "mild",
+          "popular": false,
+          "description": "Cumin, ghee",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sweet",
+      "title": "Sweets",
+      "items": [
+        {
+          "id": "gulab_jamun",
+          "name": "Gulab Jamun",
+          "price_paise": 7000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Two pieces, warm syrup",
+          "customizable": []
+        },
+        {
+          "id": "rasmalai",
+          "name": "Rasmalai",
+          "price_paise": 9000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Saffron milk, pistachio",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

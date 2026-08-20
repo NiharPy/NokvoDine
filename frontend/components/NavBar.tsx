@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { NokvoLockup } from "@/components/Logo";
 import { usePathname } from "next/navigation";
 
 import { useAuth } from "@/components/AuthContext";
@@ -22,9 +23,10 @@ export default function NavBar() {
       <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-3 px-4 py-3">
         <Link
           href="/orders"
-          className="text-xs font-semibold uppercase tracking-[0.2em] text-neutral-500 transition hover:text-neutral-900 dark:hover:text-neutral-100"
+          aria-label="NOKVO Dine"
+          className="shrink-0 opacity-80 transition hover:opacity-100"
         >
-          NOKVO Dine
+          <NokvoLockup style={{ height: 17 }} />
         </Link>
 
         <nav className="flex flex-1 flex-wrap items-center gap-1">

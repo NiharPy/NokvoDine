@@ -1,0 +1,125 @@
+{
+  "restaurant_id": "green-fork",
+  "name": "Green Fork",
+  "cuisine": "Salads & Bowls",
+  "hours": "08:00 - 22:30",
+  "delivery_area": "Within 6 km of Jubilee Hills, Hyderabad",
+  "delivery_fee_paise": 3900,
+  "tax_rate": 0.05,
+  "min_order_paise": 20000,
+  "prep_time_minutes": 20,
+  "latitude": 17.4326,
+  "longitude": 78.4071,
+  "whatsapp_phone": "919000000104",
+  "is_demo": true,
+  "opens_at": "08:00",
+  "closes_at": "22:30",
+  "categories": [
+    {
+      "id": "bowls",
+      "title": "Bowls",
+      "items": [
+        {
+          "id": "quinoa_bowl",
+          "name": "Quinoa Power Bowl",
+          "price_paise": 32000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Quinoa, chickpea, avocado, tahini",
+          "customizable": []
+        },
+        {
+          "id": "falafel_bowl",
+          "name": "Falafel Mezze Bowl",
+          "price_paise": 29000,
+          "veg": true,
+          "spice": "mild",
+          "popular": true,
+          "description": "Falafel, hummus, pickled onion",
+          "customizable": [
+            "spice"
+          ]
+        },
+        {
+          "id": "grilled_chicken_bowl",
+          "name": "Grilled Chicken Bowl",
+          "price_paise": 34000,
+          "veg": false,
+          "spice": "mild",
+          "popular": false,
+          "description": "Herb chicken, brown rice, greens",
+          "customizable": [
+            "spice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "salads",
+      "title": "Salads",
+      "items": [
+        {
+          "id": "caesar",
+          "name": "Caesar Salad",
+          "price_paise": 26000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Cos lettuce, parmesan, garlic crouton",
+          "customizable": []
+        },
+        {
+          "id": "greek_salad",
+          "name": "Greek Salad",
+          "price_paise": 24000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Feta, olive, cucumber, oregano",
+          "customizable": []
+        }
+      ]
+    },
+    {
+      "id": "juices",
+      "title": "Cold Press",
+      "items": [
+        {
+          "id": "green_juice",
+          "name": "Green Detox",
+          "price_paise": 16000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Spinach, apple, celery, lime",
+          "customizable": []
+        },
+        {
+          "id": "beet_juice",
+          "name": "Beet & Carrot",
+          "price_paise": 15000,
+          "veg": true,
+          "spice": "none",
+          "popular": false,
+          "description": "Cold-pressed, no added sugar",
+          "customizable": []
+        },
+        {
+          "id": "protein_smoothie",
+          "name": "Peanut Protein Smoothie",
+          "price_paise": 19000,
+          "veg": true,
+          "spice": "none",
+          "popular": true,
+          "description": "Banana, peanut, oats, dates",
+          "customizable": []
+        }
+      ]
+    }
+  ],
+  "faq": {
+    "delivery": "We deliver within our listed area. Delivery time depends on distance and kitchen load.",
+    "payment": "Payment is handled by the restaurant when you place the order on WhatsApp."
+  }
+}

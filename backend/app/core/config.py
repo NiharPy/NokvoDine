@@ -31,6 +31,33 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = ["http://localhost:3000"]
 
+    # ------------------------------------------------- public-endpoint limits
+    #
+    # `/api/chat` and `/api/discovery/search` have no login in front of them
+    # (README §29, §31), and chat bills per request. These are the numbers that
+    # keep an open endpoint from becoming an open tab.
+
+    # Trust `X-Forwarded-For` for the client's identity.
+    #
+    # MUST stay False unless something in front of this OVERWRITES that header
+    # — Container Apps' ingress does. Exposed directly with this on, an abuser
+    # sends a different `X-Forwarded-For` on every request, lands in a fresh
+    # bucket each time, and the per-client limit does nothing at all. Off, the
+    # worst case is that everyone behind one proxy shares a bucket, which
+    # throttles honest traffic instead of ignoring dishonest traffic — the
+    # right way round to be wrong.
+    trust_proxy_headers: bool = False
+
+    # Per client, per minute.
+    chat_rate_per_minute: int = 20
+    search_rate_per_minute: int = 60
+
+    # Across EVERY client, per hour. The per-client limit assumes an abuser has
+    # one address; this one does not assume anything. It is the only control
+    # here that bounds the bill no matter how the traffic is spread, so it is
+    # the number to set from a budget rather than from a guess about usage.
+    chat_ceiling_per_hour: int = 600
+
     # Menu photos. Pull the connection string from Key Vault — see README §14.
     # Unset means image upload returns 503 rather than failing obscurely.
     azure_storage_connection_string: str = ""

@@ -23,13 +23,28 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from app.api.auth import CurrentUser
+from app.chat import language
 from app.chat.dispatcher import Attempt, DispatchError, Dispatcher
+from app.core.config import settings
+from app.core.ratelimit import Ceiling, SlidingWindow, limiter
 from app.router.service import IntentRouter, get_router
 
 log = logging.getLogger("nokvo.chat.api")
+
+# PUBLIC, deliberately: `/dine` is the central discovery surface and a diner
+# arriving there has not signed in. Requiring a console session made a
+# stranger's very first message fail — on the one surface built for strangers.
+#
+# The session dependency was the only thing this endpoint used auth for; the
+# handler never read the user. Nothing else calls it.
+#
+# TWO limits, because they fail differently. The per-client one assumes an
+# abuser has one address; the global one assumes nothing and is what actually
+# bounds the bill. See app/core/ratelimit.py.
+_LIMIT = SlidingWindow(limit=settings.chat_rate_per_minute, window=60.0)
+_CEILING = Ceiling(limit=settings.chat_ceiling_per_hour, window=3600.0)
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -52,6 +67,18 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+
+    # 40 messages of 4,000 characters is 160,000 characters — roughly 40k
+    # tokens billed per request, which was survivable while a login stood in
+    # front of this and is not now. No real conversation with a diner comes
+    # close to 20,000; a pasted novel does.
+    @field_validator("messages")
+    @classmethod
+    def _total_length(cls, messages: list[ChatMessage]) -> list[ChatMessage]:
+        total = sum(len(m.content) for m in messages)
+        if total > 20_000:
+            raise ValueError("conversation is too long")
+        return messages
 
 
 def _sse(event: dict[str, object]) -> str:
@@ -84,9 +111,23 @@ async def _stream(
     )
     yield _sse({"type": "text-start", "id": text_id})
 
-    conversation = [{"role": "system", "content": SYSTEM_PROMPT}] + [
-        {"role": m.role, "content": m.content} for m in body.messages
-    ]
+    # The router has ALREADY detected the language — it is emitted in the
+    # `data-routing` event above — so pin it explicitly rather than leaving the
+    # model to re-derive it from the text. Left to infer, it drifts: asked
+    # "Best biryani near me" in English, this endpoint answered in Telugu
+    # script. `app/chat/composer.py` has passed this instruction since it was
+    # written; this endpoint simply never did.
+    #
+    # Placed immediately before the latest turn, matching the composer, so the
+    # instruction is the last thing read before the answer is written.
+    turns = [{"role": m.role, "content": m.content} for m in body.messages]
+    hint = {"role": "system", "content": language.instruction(decision.language)}
+    conversation = (
+        [{"role": "system", "content": SYSTEM_PROMPT}]
+        + turns[:-1]
+        + [hint]
+        + turns[-1:]
+    )
 
     dispatcher = Dispatcher()
     attempts: list[Attempt] = []
@@ -126,8 +167,10 @@ async def _stream(
     yield "data: [DONE]\n\n"
 
 
-@router.post("")
-async def chat(body: ChatRequest, engine: RouterDep, user: CurrentUser):
+@router.post(
+    "", dependencies=[Depends(limiter(_LIMIT, "messages", _CEILING))]
+)
+async def chat(body: ChatRequest, engine: RouterDep):
     return StreamingResponse(
         _stream(body, engine),
         media_type="text/event-stream",
