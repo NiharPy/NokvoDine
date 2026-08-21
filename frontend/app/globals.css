@@ -355,6 +355,87 @@ body {
   white-space: nowrap;
 }
 
+/* ------------------------------------------------------------- place cards */
+
+/* A kitchen card lifts on hover the way the opener buttons do, but by less:
+   four of these stack in one answer, and the motion that reads as inviting on
+   two tiles reads as restless on four. */
+.dine-card {
+  background: var(--dine-surface);
+  border: 1px solid var(--dine-line);
+  border-radius: var(--dine-radius-card);
+  transition: border-color var(--dine-dur-base) var(--dine-ease),
+              box-shadow var(--dine-dur-base) var(--dine-ease),
+              transform var(--dine-dur-base) var(--dine-ease);
+}
+@media (hover: hover) {
+  .dine-card:hover {
+    border-color: color-mix(in oklch, var(--dine-brand) 45%, var(--dine-line));
+    box-shadow: var(--dine-shadow-card);
+    transform: translateY(-1px);
+  }
+}
+
+/* The identity tile.
+
+   No restaurant image exists anywhere in the schema — not a column, not a
+   fixture — so a card cannot lead with a photo and must not leave a grey
+   rectangle where one would go. It leads with the initial on the saffron ramp
+   instead, and `--dine-tile-angle` rotates that ramp per kitchen so a stack of
+   four is four different objects rather than one repeated four times. The hue
+   never changes: this is identity, not a category colour, and four unrelated
+   hues in a list would imply a meaning none of them carry. */
+.dine-tile {
+  background-image: linear-gradient(
+    var(--dine-tile-angle, 135deg),
+    var(--dine-brand) 0%,
+    var(--dine-brand-2) 100%
+  );
+  color: var(--dine-brand-ink);
+}
+
+/* A dish row is a link to a WhatsApp conversation, so it gets a pressed state
+   — the whole row, not just the name. */
+.dine-dish-row {
+  transition: background-color var(--dine-dur-fast) var(--dine-ease);
+}
+@media (hover: hover) {
+  .dine-dish-row:hover { background-color: var(--dine-surface-2); }
+}
+.dine-dish-row:active { background-color: var(--dine-surface-2); }
+
+/* Status pills. `open` is stated quietly and `closed` more quietly still: a
+   closed kitchen is still worth messaging, and a red badge would read as an
+   error rather than as an opening time. */
+.dine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  border-radius: var(--dine-radius-pill);
+  padding: 0.15em 0.55em;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.dine-pill-open {
+  color: var(--dine-veg);
+  background: color-mix(in oklch, var(--dine-veg) 12%, transparent);
+}
+.dine-pill-shut {
+  color: var(--dine-ink-3);
+  background: var(--dine-surface-2);
+}
+
+/* One line of description, and never two: the card's job is to be scanned. */
+.dine-clamp-1 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  overflow: hidden;
+}
+
 /* ------------------------------------------------------------------ motion */
 
 @keyframes dine-breathe {
@@ -423,4 +504,8 @@ body {
   }
   .dine-skeleton { background-image: none; }
   .dine-caret { opacity: 0.8; }
+  /* The card lift is a transition rather than an animation, so it is not
+     covered by the `animation: none` list above — and a hover that moves the
+     thing under the pointer is exactly what this preference is asking about. */
+  .dine-card:hover { transform: none; }
 }

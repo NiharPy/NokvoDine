@@ -3295,3 +3295,253 @@ roleplaying one. Until one of those happens, the form can be rendered on a
 surface that cannot fulfil what it is collecting for — and **WhatsApp Flows is
 where an address belongs**, on the surface where `agent.py` actually places the
 order.
+
+---
+
+## 34. `/dine` answers with kitchens, not just prose (2026-08-21)
+
+A diner asks in natural language and the reply is now two or three sentences of
+prose followed by **real restaurant cards** — each carrying the dishes that
+matched, prices, veg marks, opening state, and a WhatsApp handoff. Discovery,
+not ordering ([§29](#29), [§31](#31)).
+
+This closes the open item [§33](#33) ended on, and it closes it the way that
+section said it should be closed: upstream, in the prompt and the retrieval,
+rather than downstream in a nicer form.
+
+### The problem was that the bot could not see
+
+`POST /api/chat` had **no database access and no tools**. It answered in prose
+about kitchens it could not see, name or reach, and the only real restaurant
+data on the surface was trapped in the type-ahead dropdown above the composer.
+Its system prompt opened *"You are the NOKVO Dine assistant for a restaurant on
+WhatsApp"* — a per-restaurant ordering bot, which is a different product.
+
+**The cards are the retrieval result and the prose is written from it.** The
+model is never the source of a restaurant name. That is [§26](#26)'s "the model
+phrases, the database decides", applied to the discovery surface.
+
+### Retrieval is mechanical, and concurrent with routing
+
+```
+diner message
+   ├─ parse()          pure, microseconds
+   ├─ engine.route()   ~2.5–3.5s   ─┐ asyncio.gather
+   └─ find_places()    ~50ms       ─┘
+                ↓
+   data-routing → data-places → text-start → deltas → text-end → data-options
+                     ↑ cards on screen before the first token
+```
+
+**No second model call.** [§2](#2)'s third trap records the classifier prompt as
+most of the bill and [§32](#32) rejected an extraction call for buttons on that
+exact ground; the same reasoning applies here, and `app/discovery/query.py` runs
+in microseconds and is exhaustively testable, which the model version would not
+be. Running it inside the same `gather` as routing makes it free in wall-clock
+terms.
+
+`data-places` is **omitted entirely** when nothing is found, exactly as
+`data-options` is when the model asked nothing. An absent part means "nothing
+matched"; an empty list would have the client render a "0 kitchens" header.
+
+### Why the parser has filters and not just keywords
+
+Three of the four opening prompts the empty state puts in front of a diner
+carry **no searchable noun at all**:
+
+| opener | terms | filters |
+|---|---|---|
+| Best biryani near me | `biryani` | — |
+| Something spicy, under ₹400 | — | `spice=hot`, `≤ ₹400` |
+| Vegetarian dinner for two | — | `veg` |
+| A light dinner, nothing heavy | `light`, `heavy` | — |
+
+A keyword-only parser returns nothing for the buttons the page itself offers.
+Two rules inside it are correctness rather than coverage, and both are
+parametrised in `tests/discovery/test_query.py`:
+
+- **Negation is matched and consumed first.** "not spicy" contains "spicy", so
+  a parser that checks for heat first reads it backwards and serves a chilli
+  dish to the diner who asked to avoid one.
+- **A bare number is not a ceiling.** "Biryani for 400" could as easily be four
+  hundred people, and a filter invented from an ambiguous number hides results
+  the diner asked for, silently.
+
+### Every term must match — the decision the search rests on
+
+`or_` across terms answers "prawn biryani" with every biryani in the city, and
+looks like a working search while doing it. It is the same failure [§29](#29)
+records as the reason the cart resolver's completeness rule was borrowed, and
+`test_search.py` already pins it for `/search`.
+
+A term may be satisfied by the **dish or by its kitchen**, which is the other
+half of the rule: "hyderabadi biryani" is one craving spanning two tables — no
+dish is called "hyderabadi", no restaurant is called "biryani".
+
+| query | result |
+|---|---|
+| `mutton biriyani` | Mutton Dum Biryani only, via the fuzzy fallback |
+| `hyderabadi biryani` | Deccan Dum House's biryanis |
+| `prawn biryani` | nothing, and therefore no cards at all |
+| `%%`, `%biryani%` | nothing — wildcards stay escaped |
+
+`matched_on` is checked against the **fuzzy** rule as well as substring.
+Reported as a name match, "mutton biriyani" would rank Mutton Dum Biryani below
+any kitchen holding the word exactly — the diner's own spelling would demote
+the dish they asked for.
+
+### Two defects that only appeared once it was on screen
+
+1. **`SCAN_CAP = 60` silently edited the truth.** "Vegetarian dinner for two"
+   matches roughly half the database, and the cap is right for a type-ahead
+   with a substring but arbitrary for a craving without one. Live, Deccan Dum
+   House came back with two of its three vegetarian dishes and **no expand
+   control** — `dish_count` had been truncated along with the rows, so the card
+   believed it was showing everything and offered no route to the third.
+   `PLACE_SCAN = 240` now bounds this query separately. Still a bounded scan,
+   still not a plan for twelve thousand restaurants.
+
+2. **The expand control lied about what it did.** It read "1 more from this
+   kitchen" — `dish_count` counts what MATCHED — and then fetched all eight
+   dishes on the menu. It now reads "See the full menu": the count is a fact
+   about the search, and a label has to be a fact about the button.
+
+### ⚠️ The model invented its own sentinel, and it reached a diner
+
+Asked "Something spicy, under ₹400", `gpt-5-4-nano` ended its reply with:
+
+```
+[[Biryani]] Biryani | [[Kebab/Meal]] Kebab/Meal | [[Anything Spicy]] Anything spicy
+```
+
+Right idea, wrong sentinel. `OptionsFilter` matched two exact strings, found
+nothing to strip, and printed the whole line — which [§32](#32) names as *the
+only visible way this family of features breaks*.
+
+**Instructing the model harder does not fix this.** A model that can invent
+`[[Biryani]]` can invent anything, so the guard has to hold whatever it
+invents. `app/chat/options.py` now recognises any complete `[[…]]` marker that
+**begins a line**, treats it as an options trailer, and strips the markers
+before splitting on the pipes — so the buttons the model meant are recovered
+rather than merely dropped. Two constraints keep it from over-reaching:
+
+- **Line-leading only**, so `[[` inside prose stays ordinary text.
+- **Bounded lookahead** (64 chars), so a `[[` that never closes releases
+  instead of holding the rest of the answer hostage.
+
+An invented marker is read as **options, never as an address** — erring towards
+buttons costs nothing, while erring the other way puts a form collecting a home
+address on a surface that takes no orders. Every split point is parametrised,
+as it was for the original sentinel.
+
+### The address form is now unreachable from `/dine`, by design
+
+[§33](#33) built it and then said the real fix was upstream. The `[[ADDRESS]]`
+instruction is gone from this prompt, and if a model asks anyway the sentinel is
+stripped and **no form is rendered** — logged at WARNING, because a model
+drifting back into an ordering flow is worth knowing about.
+
+`app/chat/options.py`'s `SENTINELS` mapping, its split-point tests and
+`AddressForm.tsx` are all untouched. They are correct, and WhatsApp Flows is
+still where an address belongs.
+
+### The public payload got wider, so the guard got wider with it
+
+`Place` and `PlaceDish` add `locality`, `hours`, `opens_at`, `open_now`,
+`accepts_orders`, `prep_time_minutes`, `popular`, `image_url`, `tags`.
+`test_the_place_payload_carries_no_private_data` asserts the **exact** field
+set, as [§29](#29)'s equivalent does, and a second test names what is
+deliberately absent: `delivery_fee_paise`, `min_order_paise`, `tax_rate`,
+`acceptance_sla_minutes`, ingredients and macros. `/dine` does not price an
+order, so it does not publish the inputs to one.
+
+`open_now` is **nullable, not false**, when a kitchen has never configured
+hours — every restaurant row predating [§29](#29)'s discovery fields has NULLs,
+and none of them should render as shut. `is_open_at()` in
+`app/orders/admission.py` is reused rather than reimplemented; it already
+handles the overnight case (Charminar Charcoal is 17:00–01:00), and `local_now`
+was made public for the same reason.
+
+### Coordinates, and what is not done with them
+
+`ChatRequest` takes optional `lat`/`lng`, and the card group offers "Show
+distances" — **on tap, never on load**. A refusal hides the affordance rather
+than showing an error; the cards are already useful without it. This closes
+[§29](#29)'s "geolocation is not requested" item.
+
+`/api/chat` is **stateless** — the client sends the whole conversation each turn
+and nothing is persisted — so a coordinate travels with one request, resolves
+one set of distances, and is gone. That is the same argument [§33](#33) makes
+about the address form, and it is worth restating because a field carrying
+someone's location invites the assumption that something now keeps it.
+
+`data-places` carries the resolved `query` and `filters` so the client can
+re-run **the search the server actually ran**, rather than guessing at it and
+getting a different set of kitchens back.
+
+### The card, and why it has no photograph
+
+There is no restaurant image anywhere in the schema — not a column, not a
+fixture — so a card cannot lead with one and must not leave a grey box where
+one would go. It leads with the initial on the saffron ramp, with the gradient
+**angle** varying per slug and the hue never varying: four kitchens should be
+four distinguishable objects, but four hues would imply a category that does
+not exist. `MenuItem.image_url` is carried and rendered as a small thumbnail
+when a kitchen has uploaded one, over a tinted ground so a slow blob is a
+loading tile rather than a hole.
+
+Restaurant names are set in **Instrument Serif** — the second use of
+`.dine-display` in the whole app, and the cheapest thing that makes this read as
+designed. It must be the class, never the `font-dine-display` utility; the
+comment at `globals.css:249` records why that token resolves to nothing.
+
+Other decisions worth not rediscovering:
+
+- **Cards render DURING streaming**, unlike reply options, which are correctly
+  held until the answer finishes. A tapped option sends a message and must not
+  answer a half-formed question; a card resolves nothing, and reading it early
+  is the entire benefit of emitting it before the first token.
+- **⚠️ `page.tsx`'s empty-message guard had to change.** It returned `null` for
+  an assistant message with no text — which, now that cards arrive first, is a
+  message already carrying four kitchens. Miss this and they never appear.
+- **A null `whatsapp_phone` is never a dead control.** The primary action
+  becomes "Ask about this kitchen" and posts a chat message, the same fallback
+  `Composer.tsx` already used. `Spice Route Kitchen`, seeded from `menu.json`
+  rather than the discovery fixtures, has no number and is the live case.
+- **`VegMark` and `DemoBadge` moved to `components/dine/Marks.tsx`** and are
+  shared with the type-ahead. The veg mark must look identical everywhere it
+  appears, and the demo badge is a promise the backend relies on the client to
+  keep.
+- **The dish name wins the line at 390px.** "Popular" competed with the name
+  and the price for one row and the name lost — "Chicken Bir…" tells a diner
+  nothing — so below `sm` the signal survives as a dot.
+- **`prep_time_minutes` is labelled "~40 min prep", never a bare "~40 min".**
+  It is how long the KITCHEN takes, and an unlabelled figure on a restaurant
+  card is read as a delivery estimate by anyone who has used a food app — a
+  number this surface does not have and could not honestly produce.
+- **No new dependency.** Six more hand-drawn glyphs; the frontend still has
+  five runtime packages.
+
+### Verified
+
+- **929 passed, 21 skipped.** New: `tests/discovery/test_query.py` (34),
+  `tests/discovery/test_places.py`, `tests/chat/test_places.py`, and the
+  invented-marker suite in `tests/chat/test_options.py`.
+- **Live**, against the seeded fixtures: `best biryani near me` → Deccan Dum
+  House and Spice Route Kitchen, cards before the first token, prose naming
+  only those two. `prawn biryani` → no cards, and the model says it could not
+  find one rather than inventing a restaurant. `Something spicy, under ₹400` →
+  four kitchens, no `[[` on screen across repeated runs.
+- **Browser**: cards, expand-to-full-menu, the WhatsApp handoff pre-filled and
+  **unsent**, light mode, and 390px. [§30](#30)'s "light mode and 390px are
+  still unverified" is now closed for this surface.
+
+### Left to do
+
+- **The share control is untested in the browser**; `navigator.share` needs a
+  user gesture on a secure origin.
+- **`/api/discovery/places` has no cache.** Every turn re-runs the same query
+  for a diner who is refining, and the answers are highly repetitive.
+- **`PLACE_SCAN = 240` is the same shape of problem `FUZZY_SCAN` has.** Real
+  filtering belongs in the index — `pg_trgm` plus a real predicate — and both
+  constants should disappear together.

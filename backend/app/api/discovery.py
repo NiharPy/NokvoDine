@@ -28,10 +28,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from math import asin, cos, radians, sin, sqrt
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -41,8 +42,10 @@ from app.core.config import settings
 from app.core.db import get_session
 from app.core.ratelimit import SlidingWindow, limiter
 from app.core.similarity import fold, similar
+from app.discovery.query import Craving, parse
 from app.models.menu import MenuItem
 from app.models.restaurant import Restaurant
+from app.orders.admission import is_open_at, local_now
 
 log = logging.getLogger("nokvo.api.discovery")
 
@@ -378,4 +381,462 @@ async def _search(
         query=term,
         restaurants=restaurants[:limit],
         dishes=dishes[:limit],
+    )
+
+
+# ============================================================================
+# PLACES — the same data, grouped the way a diner reads it.
+#
+# `/search` above answers a type-ahead: two flat lists, because the diner is
+# picking one row out of a dropdown. The chat surface asks a different
+# question. "Best biryani near me" is answered by KITCHENS, each carrying the
+# dishes that actually matched — a dish with no kitchen under it cannot be
+# ordered, and a kitchen with no dish under it does not explain why it is on
+# the screen.
+#
+# Same brakes as `/search`, deliberately: the same escaping, the same scan
+# caps, the same 3-second budget, and the same fail-to-empty policy. This is a
+# second shape over the same public data, not a second security posture.
+# ============================================================================
+
+# Four kitchens is what fits on a phone before the answer above them scrolls
+# away, and a diner choosing where to eat is not helped by a fifth.
+PLACE_LIMIT = 4
+# Enough to show why this kitchen matched, not its whole menu. `dish_count`
+# carries the true total, and the card's expand control fetches the rest.
+DISHES_PER_PLACE = 3
+
+# Candidate dishes pulled before grouping — deliberately far above `SCAN_CAP`,
+# which `/search` uses.
+#
+# The two endpoints face different query shapes. A type-ahead always has a
+# substring, so its candidate set is small and sixty is generous. A craving
+# does not: "vegetarian dinner for two" carries no keyword at all and matches
+# roughly half the database, so sixty rows is an arbitrary slice of it.
+#
+# Observed live, and it is why this number exists at all: that exact query
+# returned Deccan Dum House with two of its three vegetarian dishes and NO
+# expand control — `dish_count` had been truncated along with the rows, so the
+# card believed it was already showing everything and offered no way to the
+# third. A cap that silently edits the truth is worse than a slower query.
+#
+# Still a bounded scan, and still not a plan for twelve thousand restaurants —
+# the same caveat `FUZZY_SCAN` carries. Real filtering belongs in the index.
+PLACE_SCAN = 240
+
+# Ordered, so "spicy" can mean "at least medium" and "mild" can mean "at most
+# mild". A NULL level is excluded by BOTH — `spice` is nullable, and a dish
+# nobody has graded must not be promised as hot or as gentle.
+_SPICE_ORDER = ("none", "mild", "medium", "hot")
+_SPICE_FILTERS = {
+    "hot": ("medium", "hot"),
+    "mild": ("none", "mild"),
+}
+
+# "Within 6 km of Tolichowki, Hyderabad" -> "Tolichowki". `delivery_area` is a
+# sentence a diner reads; a card needs the token out of it.
+_LOCALITY = re.compile(r"\bof\s+(.+)$", re.IGNORECASE)
+
+
+class PlaceDish(BaseModel):
+    id: int
+    name: str
+    description: str | None
+    price_paise: int
+    veg: bool
+    spice: str | None
+    popular: bool
+    # Nullable everywhere today — no seeded fixture has a photo — so a card
+    # MUST be designed to look finished without one. Carried because the column
+    # exists and the console can fill it.
+    image_url: str | None
+    tags: list[str]
+
+
+class Place(BaseModel):
+    """A kitchen, with the dishes that matched, as a card renders it."""
+
+    slug: str
+    name: str
+    cuisine: str | None
+    # The full sentence, kept because it is the honest answer to "do you
+    # deliver to me", and the locality parsed out of it because that is what
+    # fits on one line of a card.
+    area: str | None
+    locality: str | None
+    distance_km: float | None
+    whatsapp_phone: str | None
+    is_demo: bool
+
+    hours: str | None
+    # "HH:MM", for a card that wants to say "Opens 11:30" rather than "Closed".
+    opens_at: str | None
+    prep_time_minutes: int
+    # None when the kitchen has not configured hours. NOT False: "we don't
+    # know" and "it is shut" are different sentences, and only one of them
+    # should stop a diner messaging them.
+    open_now: bool | None
+    accepts_orders: bool
+
+    dishes: list[PlaceDish]
+    # Every dish that matched, not just the ones carried above.
+    dish_count: int
+    matched_on: Literal["dish", "name", "cuisine", "area"]
+
+
+class PlaceResults(BaseModel):
+    query: str
+    places: list[Place]
+
+
+class PlaceMenu(BaseModel):
+    """One kitchen's full public menu — what "+N more" expands into."""
+
+    slug: str
+    name: str
+    dishes: list[PlaceDish]
+
+
+def _locality(area: str | None) -> str | None:
+    if not area:
+        return None
+    match = _LOCALITY.search(area.strip())
+    token = match.group(1) if match else area
+    # "Tolichowki, Hyderabad" -> "Tolichowki". The city is the same for every
+    # row here and spends a card's width saying nothing.
+    return token.split(",")[0].strip() or None
+
+
+def _dish(item: MenuItem) -> PlaceDish:
+    return PlaceDish(
+        id=item.id,
+        name=item.name,
+        description=item.description,
+        price_paise=item.price_paise,
+        veg=item.veg,
+        spice=item.spice,
+        popular=item.popular,
+        image_url=item.image_url,
+        tags=list(item.tags or []),
+    )
+
+
+def _dish_filters(craving: Craving) -> list:
+    """The craving's constraints, as SQL.
+
+    Applied in the QUERY rather than to the rows it returns, because `SCAN_CAP`
+    truncates before Python ever sees them: filtering afterwards would silently
+    return "no vegetarian dishes" whenever the first sixty matches happened to
+    be meat.
+    """
+    clauses = [MenuItem.available.is_(True)]
+    if craving.veg is not None:
+        clauses.append(MenuItem.veg.is_(craving.veg))
+    if craving.max_price_paise is not None:
+        clauses.append(MenuItem.price_paise <= craving.max_price_paise)
+    if craving.spice in _SPICE_FILTERS:
+        clauses.append(MenuItem.spice.in_(_SPICE_FILTERS[craving.spice]))
+    return clauses
+
+
+def _term_clause(term: str, columns) -> object:
+    pattern = _contains(term)
+    return or_(*[column.ilike(pattern, escape="\\") for column in columns])
+
+
+def _open_now(restaurant: Restaurant) -> bool | None:
+    if restaurant.opens_at is None or restaurant.closes_at is None:
+        return None
+    local = local_now(restaurant.timezone)
+    return is_open_at(local.time(), restaurant.opens_at, restaurant.closes_at)
+
+
+async def find_places(
+    db: AsyncSession,
+    craving: Craving,
+    lat: float | None = None,
+    lng: float | None = None,
+    limit: int = PLACE_LIMIT,
+) -> list[Place]:
+    """Kitchens matching a craving, each carrying the dishes that matched.
+
+    Bounded and fail-open for the same reason `/search` is: this runs on a
+    surface where a slow or broken database must degrade to "no cards", never
+    to a broken answer. The chat handler relies on that — a discovery outage
+    must not cost the diner their reply.
+    """
+    if craving.is_empty():
+        return []
+    try:
+        return await asyncio.wait_for(
+            _find_places(db, craving, lat, lng, limit),
+            timeout=QUERY_BUDGET_SECONDS,
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        log.warning("place search failed for %r: %s", craving.terms, exc)
+        return []
+
+
+async def _find_places(
+    db: AsyncSession,
+    craving: Craving,
+    lat: float | None,
+    lng: float | None,
+    limit: int,
+) -> list[Place]:
+    """One joined query, then grouping.
+
+    EVERY term must be satisfied — and this is the decision that matters most
+    in this function. Matching on ANY word overlap is precisely how "mutton
+    biriyani" becomes Chicken Biryani, which README §29 records as the failure
+    the cart resolver's completeness rule was borrowed to prevent, and which
+    `tests/discovery/test_search.py` pins for `/search`. An OR here returns
+    every biryani in the city to a diner who asked for prawn biryani, and it
+    looks like a working search while doing it.
+
+    A term may be satisfied by the DISH or by its KITCHEN, which is the second
+    half of the rule. "Hyderabadi biryani" is one craving spanning two tables:
+    no dish is called "hyderabadi" and no restaurant is called "biryani", so
+    requiring both terms of one column finds nothing a diner would accept.
+    """
+    dish_columns = (MenuItem.name, MenuItem.description, cast(MenuItem.tags, String))
+    place_columns = (Restaurant.name, Restaurant.cuisine, Restaurant.delivery_area)
+
+    where = _dish_filters(craving)
+    where += [
+        _term_clause(term, (*dish_columns, *place_columns))
+        for term in craving.terms
+    ]
+
+    rows = (
+        await db.execute(
+            select(MenuItem, Restaurant)
+            .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+            .where(*where)
+            # A craving of pure constraints — "vegetarian dinner for two", the
+            # commonest shape of the openers this surface offers — reaches
+            # here with no term at all, so the ordering has to be the one a
+            # diner would pick by if `PLACE_SCAN` ever bites.
+            .order_by(MenuItem.popular.desc(), MenuItem.price_paise.asc())
+            .limit(PLACE_SCAN)
+        )
+    ).all()
+
+    # SPELLING, exactly as `/search` handles it and for the same reason: only
+    # as a fallback, and only when the diner gave words to misspell.
+    #
+    # `_fuzzy_hit` already applies the same completeness rule across the tokens
+    # it is handed, so the whole craving goes in at once rather than a term at
+    # a time. The `max_length_gap=1` guard inside it is what keeps `biriyani`
+    # off a kitchen whose cuisine is "Irani" — see README §29.
+    if not rows and craving.terms:
+        scanned = (
+            await db.execute(
+                select(MenuItem, Restaurant)
+                .join(Restaurant, MenuItem.restaurant_id == Restaurant.id)
+                .where(*_dish_filters(craving))
+                .limit(FUZZY_SCAN)
+            )
+        ).all()
+        terms = list(craving.terms)
+        rows = [
+            (item, restaurant)
+            for item, restaurant in scanned
+            if _fuzzy_hit(terms, _haystack(item, restaurant))
+        ]
+
+    kitchens: dict[int, Restaurant] = {}
+    matches: dict[int, list[MenuItem]] = {}
+    for item, restaurant in rows:
+        kitchens[restaurant.id] = restaurant
+        matches.setdefault(restaurant.id, []).append(item)
+
+    places = [
+        _place(
+            kitchens[rid],
+            dishes,
+            _matched_on(kitchens[rid], dishes, craving.terms),
+            _distance_km(
+                lat, lng, kitchens[rid].latitude, kitchens[rid].longitude
+            ),
+        )
+        for rid, dishes in matches.items()
+    ]
+
+    places.sort(
+        key=lambda p: (
+            # What the diner asked for beats what merely shares a word with it.
+            0 if p.matched_on == "dish" else 1,
+            # Unknown distance sorts LAST, never as zero — "we don't know"
+            # must not outrank "2 km away". Same rule as `/search`.
+            p.distance_km if p.distance_km is not None else float("inf"),
+            0 if any(d.popular for d in p.dishes) else 1,
+            p.name.lower(),
+        )
+    )
+    return places[:limit]
+
+
+def _haystack(item: MenuItem, restaurant: Restaurant) -> str:
+    """Everything one term is allowed to match, as one string."""
+    return " ".join(
+        filter(
+            None,
+            (
+                item.name,
+                item.description,
+                " ".join(item.tags or []),
+                restaurant.name,
+                restaurant.cuisine,
+                restaurant.delivery_area,
+            ),
+        )
+    )
+
+
+def _matched_on(
+    restaurant: Restaurant, dishes: list[MenuItem], terms: tuple[str, ...]
+) -> str:
+    """Did the food match, or only the kitchen it is served in?
+
+    This drives the ranking — a diner who typed a dish wants the kitchen that
+    cooks it ahead of one that merely shares a word with it — and it drives
+    what the card says about itself. A kitchen reached through its cuisine is
+    a suggestion; a kitchen reached through a dish is an answer.
+    """
+    if not terms:
+        return "dish"
+    tokens = list(terms)
+    for item in dishes:
+        food = fold(
+            " ".join(filter(None, (item.name, item.description, " ".join(item.tags or []))))
+        )
+        # Substring first, then the same similarity rule the fuzzy fallback
+        # used to find this row in the first place. Without the second test a
+        # misspelt dish is reported as a NAME match — "mutton biriyani" reaches
+        # Mutton Dum Biryani through the fallback, and would then be ranked and
+        # described as though the diner had merely typed the restaurant.
+        if all(term in food for term in tokens) or _fuzzy_hit(tokens, food):
+            return "dish"
+    return _identity_field(restaurant, terms)
+
+
+def _identity_field(
+    restaurant: Restaurant, terms: tuple[str, ...]
+) -> Literal["name", "cuisine", "area"]:
+    """Which part of the kitchen the diner's words actually hit."""
+    for field, value in (
+        ("name", restaurant.name),
+        ("cuisine", restaurant.cuisine),
+        ("area", restaurant.delivery_area),
+    ):
+        folded = fold(value or "")
+        if any(term in folded for term in terms):
+            return field  # type: ignore[return-value]
+    return "name"
+
+
+def _place(
+    restaurant: Restaurant,
+    dishes: list[MenuItem],
+    matched_on: str,
+    distance_km: float | None,
+) -> Place:
+    ordered = sorted(
+        dishes, key=lambda d: (0 if d.popular else 1, d.price_paise, d.name.lower())
+    )
+    return Place(
+        slug=restaurant.slug,
+        name=restaurant.name,
+        cuisine=restaurant.cuisine,
+        area=restaurant.delivery_area,
+        locality=_locality(restaurant.delivery_area),
+        distance_km=distance_km,
+        whatsapp_phone=restaurant.whatsapp_phone,
+        is_demo=restaurant.is_demo,
+        hours=restaurant.hours,
+        opens_at=restaurant.opens_at.strftime("%H:%M") if restaurant.opens_at else None,
+        prep_time_minutes=restaurant.prep_time_minutes,
+        open_now=_open_now(restaurant),
+        accepts_orders=restaurant.accepts_orders,
+        dishes=[_dish(item) for item in ordered[:DISHES_PER_PLACE]],
+        dish_count=len(ordered),
+        matched_on=matched_on,  # type: ignore[arg-type]
+    )
+
+
+@router.get(
+    "/places",
+    response_model=PlaceResults,
+    dependencies=[Depends(limiter(_LIMIT, "searches"))],
+)
+async def places(
+    db: SessionDep,
+    q: Annotated[str, Query(max_length=200)] = "",
+    veg: Annotated[bool | None, Query()] = None,
+    max_price_paise: Annotated[int | None, Query(ge=0, le=10_000_000)] = None,
+    spice: Annotated[str | None, Query(max_length=16)] = None,
+    lat: Annotated[float | None, Query(ge=-90, le=90)] = None,
+    lng: Annotated[float | None, Query(ge=-180, le=180)] = None,
+    limit: Annotated[int, Query(ge=1, le=10)] = PLACE_LIMIT,
+) -> PlaceResults:
+    """Kitchens for a craving, grouped with the dishes that matched.
+
+    `q` is parsed as a SENTENCE, so this answers a raw "best biryani near me"
+    as well as the extracted terms the chat surface already holds. Explicit
+    filter parameters override whatever the parse found — that is what lets the
+    client re-run the exact card set it is already showing, with coordinates
+    attached, and get the same kitchens back in the same order plus distances.
+    """
+    craving = parse(q)
+    craving = Craving(
+        terms=craving.terms,
+        veg=craving.veg if veg is None else veg,
+        max_price_paise=(
+            craving.max_price_paise if max_price_paise is None else max_price_paise
+        ),
+        spice=craving.spice if spice not in _SPICE_ORDER else spice,
+    )
+    return PlaceResults(
+        query=" ".join(craving.terms),
+        places=await find_places(db, craving, lat, lng, limit),
+    )
+
+
+@router.get(
+    "/places/{slug}",
+    response_model=PlaceMenu,
+    dependencies=[Depends(limiter(_LIMIT, "searches"))],
+)
+async def place_menu(db: SessionDep, slug: str) -> PlaceMenu:
+    """One kitchen's full public menu — what a card's "+N more" expands into.
+
+    Only `available` items, and only the same public fields a card already
+    shows. This is a wider view of the SAME data, not a wider payload: nothing
+    here is a field `/places` would have refused to return.
+    """
+    restaurant = (
+        await db.execute(select(Restaurant).where(Restaurant.slug == slug))
+    ).scalar_one_or_none()
+    if restaurant is None:
+        raise HTTPException(status_code=404, detail="No such restaurant.")
+
+    items = (
+        (
+            await db.execute(
+                select(MenuItem)
+                .where(
+                    MenuItem.restaurant_id == restaurant.id,
+                    MenuItem.available.is_(True),
+                )
+                .order_by(MenuItem.popular.desc(), MenuItem.sort_order.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return PlaceMenu(
+        slug=restaurant.slug,
+        name=restaurant.name,
+        dishes=[_dish(item) for item in items],
     )

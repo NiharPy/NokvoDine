@@ -31,6 +31,8 @@ is what makes reusing it on that side later a wiring job rather than a redesign.
 
 from __future__ import annotations
 
+import re
+
 # Two trailers, ONE filter. A second filter chained after the first would
 # double the surface on which `[[` can escape to a diner's screen, and that is
 # the only way this feature fails visibly — so both are recognised by the same
@@ -48,6 +50,26 @@ _HOLD = max(len(s) for s in SENTINELS) - 1
 # same length today, and `_HOLD` is what actually guards the stream.
 SENTINEL = "[[OPTIONS]]"
 SENTINEL_ADDRESS = "[[ADDRESS]]"
+
+# A MARKER THE MODEL INVENTED, which is how this leaked in the end.
+#
+# Seen live on 2026-08-21. Asked "Something spicy, under ₹400", the model wrote
+# its trailer as:
+#
+#     [[Biryani]] Biryani | [[Kebab/Meal]] Kebab/Meal | [[Anything Spicy]] Anything spicy
+#
+# — the right idea, the wrong sentinel. Matching two exact strings, the filter
+# saw nothing to strip and the whole line went to the diner's screen, which the
+# docstring above calls the one thing this module must never do. Instructing
+# the model more firmly does not fix it: a model that can invent `[[Biryani]]`
+# can invent anything, and the guard has to hold whatever it invents.
+#
+# Constrained on purpose. It must begin a LINE, because the model is told to
+# put its trailer on one and because `[[` inside prose — a diner quoting wiki
+# syntax, a model echoing it back — must stay ordinary text. And it is bounded
+# in length, so a stray `[[` that never closes cannot swallow the answer.
+_MARKER = re.compile(r"\[\[[^\]\n]{0,40}\]\]")
+_MARKER_LOOKAHEAD = 64
 
 # Mirrors whatsapp_api.py — see the module docstring on why these are copied.
 MAX_BUTTONS = 3
@@ -76,6 +98,11 @@ class OptionsFilter:
         self._trailer: str | None = None
         # Which sentinel fired: "options", "address", or None.
         self._kind: str | None = None
+        # The last character actually emitted, so "does this begin a line?" can
+        # be answered about a `[[` sitting at index 0 of the buffer. Without it
+        # the buffer's own start looks like a line start and mid-line brackets
+        # would be mistaken for a trailer.
+        self._prev = ""
 
     def feed(self, delta: str) -> str:
         """Return the part of `delta` that is safe to show the diner now."""
@@ -105,11 +132,32 @@ class OptionsFilter:
             self._pending = ""
             return visible
 
+        # A marker the model invented rather than one of ours. Treated as an
+        # options trailer: it is unambiguously the model trying to offer
+        # choices, and the alternative is printing `[[Biryani]]` at a diner.
+        invented = self._invented_at()
+        if invented is not None:
+            visible = self._pending[:invented].rstrip()
+            self._kind = "options"
+            self._trailer = self._pending[invented:]
+            self._pending = ""
+            self._prev = visible[-1:] or self._prev
+            return visible
+
         # Hold back one character less than the longest sentinel. One arriving
         # split across deltas — "[[OP" then "TIONS]] a | b" — is then always
         # reassembled before any of it could have been emitted, because the
         # longest possible partial match is exactly that long.
         hold = _HOLD
+
+        # An unclosed `[[` at the start of a line could still become either a
+        # real sentinel or an invented one, so hold from it rather than from a
+        # fixed offset. Bounded by `_MARKER_LOOKAHEAD`, so a `[[` that never
+        # closes releases instead of holding the rest of the answer hostage.
+        open_at = self._open_bracket_at()
+        if open_at is not None:
+            hold = max(hold, len(self._pending) - open_at)
+
         if len(self._pending) <= hold:
             return ""
 
@@ -125,7 +173,32 @@ class OptionsFilter:
             self._pending = emit[len(settled) :] + self._pending
             emit = settled
 
+        self._prev = emit[-1:] or self._prev
         return emit
+
+    def _starts_line(self, index: int) -> bool:
+        if index > 0:
+            return self._pending[index - 1] == "\n"
+        return self._prev in ("", "\n")
+
+    def _invented_at(self) -> int | None:
+        """Index of a complete, line-leading marker that is not one of ours."""
+        for match in _MARKER.finditer(self._pending):
+            if self._starts_line(match.start()):
+                return match.start()
+        return None
+
+    def _open_bracket_at(self) -> int | None:
+        """Index of a line-leading `[[` that has not closed yet."""
+        index = self._pending.find("[[")
+        while index != -1:
+            if (
+                self._starts_line(index)
+                and len(self._pending) - index <= _MARKER_LOOKAHEAD
+            ):
+                return index
+            index = self._pending.find("[[", index + 1)
+        return None
 
     def finish(self) -> tuple[str, str | None, list[str]]:
         """`(remaining_text, kind, options)`.
@@ -152,6 +225,17 @@ def parse(trailer: str) -> list[str]:
     into a button.
     """
     body = trailer.strip()
+    if not body:
+        return []
+
+    # An invented trailer interleaves markers with the options it meant:
+    #
+    #     [[Biryani]] Biryani | [[Kebab/Meal]] Kebab/Meal
+    #
+    # Dropping the markers recovers exactly the list the model intended, so a
+    # model that gets the sentinel wrong still gets its buttons. A trailer that
+    # used the real sentinel contains no markers and is untouched by this.
+    body = _MARKER.sub(" ", body).strip()
     if not body:
         return []
 

@@ -155,3 +155,93 @@ def test_the_earliest_sentinel_wins_when_a_model_emits_both():
 def test_no_sentinel_still_reports_no_kind():
     text, kind, options = run_full(["Just an answer."])
     assert (text, kind, options) == ("Just an answer.", None, [])
+
+
+# ---------------------------------------------------- markers the model invents
+
+LEAKED = (
+    "What's your mood: biryani or kebab/meal?\n"
+    "[[Biryani]] Biryani | [[Kebab/Meal]] Kebab/Meal | [[Anything Spicy]] Anything spicy"
+)
+
+
+@pytest.mark.parametrize("split", range(1, len(LEAKED)))
+def test_an_invented_marker_never_reaches_the_screen(split):
+    """Seen live on 2026-08-21, and it is the failure this module exists to stop.
+
+    The model had the right idea and the wrong sentinel — `[[Biryani]]` instead
+    of `[[OPTIONS]]` — so an exact-match filter found nothing to strip and the
+    whole line was printed to a diner. Every split point, because the off-by-one
+    only shows at one of them.
+    """
+    trailing = OptionsFilter()
+    visible = trailing.feed(LEAKED[:split]) + trailing.feed(LEAKED[split:])
+    tail, kind, options = trailing.finish()
+
+    assert "[[" not in visible + tail
+    assert (visible + tail) == "What's your mood: biryani or kebab/meal?"
+    assert kind == "options"
+    # And the buttons the model meant are recovered rather than merely dropped.
+    assert options == ["Biryani", "Kebab/Meal", "Anything spicy"]
+
+
+def test_a_marker_mid_sentence_is_ordinary_text():
+    """`[[` is only a trailer at the start of a line.
+
+    A diner asking about wiki syntax, or a model quoting them, must not have
+    the rest of the answer swallowed as buttons.
+    """
+    text = "In wiki syntax [[a link]] means a page reference."
+
+    trailing = OptionsFilter()
+    visible = trailing.feed(text)
+    tail, kind, options = trailing.finish()
+
+    assert visible + tail == text
+    assert kind is None
+    assert options == []
+
+
+def test_an_unclosed_bracket_is_released_rather_than_held_forever():
+    """A `[[` that never closes must not hold the answer hostage.
+
+    Held from the bracket, an answer that opens one and never closes it would
+    stall and then dump — so the hold is bounded, and beyond that the text is
+    ordinary again.
+    """
+    text = "Here is a thought:\n[[ and then I kept writing for quite a while " + (
+        "x" * 120
+    )
+
+    trailing = OptionsFilter()
+    visible = trailing.feed(text)
+    tail, kind, options = trailing.finish()
+
+    assert visible + tail == text
+    assert kind is None
+
+
+def test_the_real_sentinel_still_wins_over_an_invented_one():
+    """Ours is checked first, so a reply carrying both keeps the real trailer."""
+    text = "Pick one.\n[[OPTIONS]] Chicken | Mutton\n[[Later]] Nope"
+
+    trailing = OptionsFilter()
+    trailing.feed(text)
+    _, kind, options = trailing.finish()
+
+    assert kind == "options"
+    assert options == ["Chicken", "Mutton"]
+
+
+def test_an_invented_address_marker_is_stripped_as_options_not_a_form():
+    """Erring towards options is the safe direction.
+
+    An invented marker becomes an options trailer, which at worst offers no
+    buttons. Reading it as an address request would put a form collecting a
+    home address on a surface that takes no orders.
+    """
+    trailing = OptionsFilter()
+    trailing.feed("Where to?\n[[ADDRESS PLEASE]] ")
+    _, kind, _ = trailing.finish()
+
+    assert kind == "options"

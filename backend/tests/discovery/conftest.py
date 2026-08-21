@@ -13,6 +13,8 @@ of the payload rather than about matching.
 
 from __future__ import annotations
 
+from datetime import time
+
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -56,6 +58,12 @@ async def add_restaurant(
     longitude: float | None = None,
     whatsapp_phone: str | None = None,
     is_demo: bool = False,
+    hours: str | None = None,
+    opens_at: time | None = None,
+    closes_at: time | None = None,
+    timezone: str = "Asia/Kolkata",
+    accepts_orders: bool = True,
+    prep_time_minutes: int = 30,
 ) -> Restaurant:
     restaurant = Restaurant(
         slug=slug,
@@ -66,6 +74,12 @@ async def add_restaurant(
         longitude=longitude,
         whatsapp_phone=whatsapp_phone,
         is_demo=is_demo,
+        hours=hours,
+        opens_at=opens_at,
+        closes_at=closes_at,
+        timezone=timezone,
+        accepts_orders=accepts_orders,
+        prep_time_minutes=prep_time_minutes,
     )
     db.add(restaurant)
     await db.commit()
@@ -84,6 +98,9 @@ async def add_item(
     tags: list[str] | None = None,
     veg: bool = True,
     available: bool = True,
+    spice: str | None = None,
+    popular: bool = False,
+    image_url: str | None = None,
 ) -> MenuItem:
     category = MenuCategory(
         restaurant_id=restaurant.id, slug=f"cat-{name.lower().replace(' ', '-')}", title="Menu"
@@ -102,6 +119,9 @@ async def add_item(
         tags=tags or [],
         veg=veg,
         available=available,
+        spice=spice,
+        popular=popular,
+        image_url=image_url,
     )
     db.add(item)
     await db.commit()

@@ -17,6 +17,7 @@ internal change would train people to ignore the channel.
 
 from __future__ import annotations
 
+from app.core.money import rupees
 from app.models.notification import Notification, NotificationKind
 from app.models.order import (
     NO_RESPONSE_WORDING,
@@ -36,9 +37,8 @@ _KINDS: dict[OrderStatus, NotificationKind] = {
 }
 
 
-def _rupees(paise: int) -> str:
-    whole, frac = divmod(int(paise), 100)
-    return f"₹{whole:,}" if frac == 0 else f"₹{whole:,}.{frac:02d}"
+# Shared with the WhatsApp composer and discovery — see app/core/money.py.
+_rupees = rupees
 
 
 def _cancellation_body(order: Order, restaurant_name: str) -> str:

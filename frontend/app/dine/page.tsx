@@ -14,6 +14,7 @@ import {
   RefreshIcon,
 } from "@/components/dine/Icons";
 import { Message, Thinking } from "@/components/dine/Message";
+import type { Coords, PlacesData } from "@/lib/dine/places";
 import {
   describeError,
   dineTransport,
@@ -42,7 +43,17 @@ const OPENERS = [
 const PIN_THRESHOLD_PX = 80;
 
 export default function DinePage() {
-  const transport = useMemo(() => dineTransport(), []);
+  /**
+   * Where the diner is, once they have said — held here rather than inside the
+   * card group so it survives that group unmounting, and so every LATER turn
+   * is searched with coordinates on the server rather than asking again.
+   *
+   * Changing it rebuilds the transport, which `useChat` picks up for the next
+   * request; see `dineTransport`.
+   */
+  const [coords, setCoords] = useState<Coords | undefined>(undefined);
+
+  const transport = useMemo(() => dineTransport(coords), [coords]);
   const { messages, sendMessage, status, error, stop, setMessages, regenerate, clearError } =
     useChat({ transport });
 
@@ -99,6 +110,8 @@ export default function DinePage() {
     },
     [busy, error, clearError, sendMessage],
   );
+
+  const grantCoords = useCallback((next: Coords) => setCoords(next), []);
 
   function newThread() {
     stop();
@@ -157,9 +170,17 @@ export default function DinePage() {
             <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-6">
               {messages.map((message) => {
                 const text = textOf(message);
+                const found = placesOf(message);
                 // The empty shell of the answer being routed: `Thinking` is
                 // already standing in for it below.
-                if (message.role === "assistant" && text === "") return null;
+                //
+                // ⚠️ The cards arrive BEFORE the first token, so "empty" is no
+                // longer a question about text alone. Asking only about text
+                // here throws away a message that is already carrying four
+                // kitchens, and they never appear.
+                if (message.role === "assistant" && text === "" && !found) {
+                  return null;
+                }
                 return (
                   <Message
                     key={message.id}
@@ -167,6 +188,9 @@ export default function DinePage() {
                     text={text}
                     routing={routingOf(message)}
                     served={servedOf(message)}
+                    places={found}
+                    coords={coords}
+                    onGrantCoords={grantCoords}
                     /* Only the newest message offers options. Buttons from
                        three turns back are a trap: they still look tappable,
                        and they answer a question the conversation has long
@@ -310,6 +334,11 @@ function routingOf(message: UIMessage | undefined): RoutingData | undefined {
 function servedOf(message: UIMessage | undefined): ServedData | undefined {
   const part = message?.parts.find((p) => p.type === "data-served");
   return (part as { data?: ServedData } | undefined)?.data;
+}
+
+function placesOf(message: UIMessage | undefined): PlacesData | undefined {
+  const part = message?.parts.find((p) => p.type === "data-places");
+  return (part as { data?: PlacesData } | undefined)?.data;
 }
 
 /** The part's presence is the whole signal — it carries no data. */

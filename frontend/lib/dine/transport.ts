@@ -1,5 +1,7 @@
 import { DefaultChatTransport, type UIMessage } from "ai";
 
+import type { Coords } from "@/lib/dine/places";
+
 /**
  * Talks to FastAPI's `POST /api/chat`, which already speaks the AI SDK
  * UI-message-stream protocol (see backend/app/chat/api.py).
@@ -92,19 +94,33 @@ async function chatFetch(
   );
 }
 
-export function dineTransport() {
+/**
+ * A new transport is built whenever `coords` changes, and that is safe rather
+ * than merely tolerable: `useChat` stores whatever it was last given in a ref
+ * and resolves it at send time, so replacing the object between turns rebinds
+ * the next request without disturbing the thread. Late-binding it by hand —
+ * passing a getter that reads a ref — would duplicate machinery the SDK
+ * already has, and the React Compiler rejects reading a ref during render.
+ */
+export function dineTransport(coords: Coords | undefined) {
   return new DefaultChatTransport({
     api: `${API}/api/chat`,
     credentials: "include",
     fetch: chatFetch,
-    prepareSendMessagesRequest: ({ messages }) => ({
-      body: {
-        messages: messages.map((m) => ({
-          role: m.role === "assistant" ? "assistant" : "user",
-          content: textOf(m),
-        })),
-      },
-    }),
+    prepareSendMessagesRequest: ({ messages }) => {
+      return {
+        body: {
+          messages: messages.map((m) => ({
+            role: m.role === "assistant" ? "assistant" : "user",
+            content: textOf(m),
+          })),
+          // Sent only once granted, and stored nowhere: `/api/chat` is
+          // stateless, so this travels with one request, resolves one set of
+          // distances, and is gone.
+          ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
+        },
+      };
+    },
   });
 }
 
@@ -164,6 +180,15 @@ export type OptionsData = {
  * signal.
  */
 export type AddressRequest = Record<string, never>;
+
+/**
+ * The kitchens found for this answer, streamed before the first token.
+ *
+ * The type itself lives in `lib/dine/places.ts` beside the client that
+ * re-fetches it. Re-exported here so a caller reading the wire protocol finds
+ * every part of it in one file, as it does for options and routing.
+ */
+export type { PlacesData } from "@/lib/dine/places";
 
 /** …and on its last one, once a deployment has actually answered. */
 export type ServedData = {

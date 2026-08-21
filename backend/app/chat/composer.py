@@ -44,6 +44,7 @@ from app.models.menu import MenuCategory, MenuItem
 from app.models.order import STATUS_LABELS, Order, OrderStatus
 from app.models.restaurant import Restaurant
 from app.core.config import settings
+from app.core.money import rupees
 from app.router.schemas import RoutingDecision
 from app.taste.graph import profile_for
 from app.taste.render import PROFILE_RULES, render_profile
@@ -90,9 +91,8 @@ def _violates_script(text: str, lang: str) -> bool:
     return language.violates_script(text, lang)
 
 
-def _rupees(paise: int) -> str:
-    whole, frac = divmod(int(paise), 100)
-    return f"₹{whole:,}" if frac == 0 else f"₹{whole:,}.{frac:02d}"
+# Shared with the order notifier and discovery — see app/core/money.py.
+_rupees = rupees
 
 
 # How many past orders the model is shown. Three: enough for "my last order" and

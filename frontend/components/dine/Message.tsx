@@ -5,9 +5,11 @@ import { useEffect, useState } from "react";
 import { AddressForm } from "@/components/dine/AddressForm";
 import { BrandMark } from "@/components/dine/BrandMark";
 import { CheckIcon, CopyIcon } from "@/components/dine/Icons";
+import { PlaceResults } from "@/components/dine/PlaceResults";
 import { ReplyOptions } from "@/components/dine/ReplyOptions";
 import { RichText } from "@/components/dine/RichText";
 import { ThinkingTrace, thinkingLabel } from "@/components/dine/ThinkingTrace";
+import type { Coords, PlacesData } from "@/lib/dine/places";
 import type {
   OptionsData,
   RoutingData,
@@ -30,6 +32,9 @@ export function Message({
   text,
   routing,
   served,
+  places,
+  coords,
+  onGrantCoords,
   options,
   addressRequested,
   onPickOption,
@@ -39,6 +44,9 @@ export function Message({
   text: string;
   routing?: RoutingData;
   served?: ServedData;
+  places?: PlacesData;
+  coords?: Coords;
+  onGrantCoords?: (coords: Coords) => void;
   options?: OptionsData;
   addressRequested?: boolean;
   onPickOption?: (text: string) => void;
@@ -65,6 +73,21 @@ export function Message({
           <RichText text={text} />
           {streaming && <span className="dine-caret" aria-hidden="true" />}
         </div>
+        {/* The cards come after the prose and before everything else — the
+            answer's commentary, then the answer.
+
+            Rendered WHILE STREAMING, unlike the options below, because they
+            arrive seconds before the first token and reading them early is the
+            whole point. A card resolves nothing; an option sends a message,
+            which is why that one waits. */}
+        {places && onPickOption && onGrantCoords && (
+          <PlaceResults
+            data={places}
+            coords={coords}
+            onGrant={onGrantCoords}
+            onAsk={onPickOption}
+          />
+        )}
         {/* Options before the copy control: one is the thing to do next, the
             other is a utility that only appears on hover. */}
         {!streaming && addressRequested && onPickOption && (

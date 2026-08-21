@@ -1,5 +1,6 @@
 "use client";
 
+import { DemoBadge, VegMark } from "@/components/dine/Marks";
 import { formatPaise } from "@/lib/money";
 import type { DishHit, RestaurantHit, SearchResults } from "@/lib/dine/search";
 
@@ -78,7 +79,7 @@ export function SearchPanel({
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[14px] font-medium text-dine-ink">
                   {hit.name}
-                  {hit.is_demo && <DemoBadge />}
+                  {hit.is_demo && <DemoBadge className="ml-1.5" />}
                 </p>
                 <p className="mt-0.5 truncate text-[12px] text-dine-ink-3">
                   {[hit.cuisine, hit.area].filter(Boolean).join(" · ") ||
@@ -108,14 +109,14 @@ export function SearchPanel({
               onHover={onHover}
               onPick={() => onPick({ kind: "dish", hit })}
             >
-              <VegMark veg={hit.veg} />
+              <VegMark veg={hit.veg} className="mt-[3px]" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[14px] font-medium text-dine-ink">
                   {hit.name}
                 </p>
                 <p className="mt-0.5 truncate text-[12px] text-dine-ink-3">
                   {hit.restaurant_name}
-                  {hit.is_demo && <DemoBadge />}
+                  {hit.is_demo && <DemoBadge className="ml-1.5" />}
                 </p>
               </div>
               <span className="shrink-0 self-center text-[13px] font-medium tabular-nums text-dine-ink-2">
@@ -173,43 +174,6 @@ function RowButton({
     >
       {children}
     </button>
-  );
-}
-
-/**
- * The Indian veg / non-veg mark.
- *
- * `--dine-veg` and `--dine-nonveg` were defined as semantic tokens rather than
- * decorative ones precisely for this: the square-and-dot is the first thing a
- * diner looks at on a menu, and for a great many of them it decides whether
- * the rest of the row is worth reading.
- */
-function VegMark({ veg }: { veg: boolean }) {
-  const tone = veg ? "text-dine-veg" : "text-dine-nonveg";
-  return (
-    <span
-      className={`mt-[3px] grid size-3.5 shrink-0 place-items-center rounded-[3px] border-[1.5px] border-current ${tone}`}
-      aria-label={veg ? "Vegetarian" : "Non-vegetarian"}
-      title={veg ? "Vegetarian" : "Non-vegetarian"}
-    >
-      <span className="size-1.5 rounded-full bg-current" />
-    </span>
-  );
-}
-
-/**
- * Seeded listings are marked, never silently mixed in.
- *
- * All twelve seeded restaurants are `is_demo` today, so the backend flags
- * rather than filters them — which only keeps the promise if the UI actually
- * prints the flag. A demo listing shown as a real business is a restaurant
- * that cannot fill the order.
- */
-function DemoBadge() {
-  return (
-    <span className="ml-1.5 rounded-dine-pill border border-dine-line px-1.5 py-px align-middle text-[9.5px] font-semibold tracking-wide text-dine-ink-3 uppercase">
-      Demo
-    </span>
   );
 }
 

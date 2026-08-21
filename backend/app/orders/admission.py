@@ -11,6 +11,9 @@ now — we open at 11am" tells a diner what to do. "Could not place order" does
 not, and it is the kind of message that ends a customer relationship over a
 solvable problem.
 
+`is_open_at()`, `local_now()` and `check()` are importable on their own:
+discovery asks the same "is this kitchen open" question for a card as this
+module asks before writing an order, and one answer is better than two.
 `is_open_at()` and `check()` are pure functions of their arguments. Opening hours
 are the sort of logic that looks obvious and is not — see the overnight case
 below — so they are testable without a database or a clock.
@@ -45,7 +48,7 @@ class Admission:
         return Admission(True)
 
 
-def _local_now(timezone: str) -> datetime:
+def local_now(timezone: str) -> datetime:
     """Now, in the restaurant's own timezone.
 
     "Is it open" is a question about local time, and the server's clock is not
@@ -110,7 +113,7 @@ def check(
     Order matters: the checks run cheapest-and-most-explanatory first, and a
     diner is told the single most useful reason rather than all of them.
     """
-    local = now or _local_now(timezone)
+    local = now or local_now(timezone)
 
     # Availability first. It is the most specific thing we can say, and the one
     # the diner can act on immediately by changing their order.
