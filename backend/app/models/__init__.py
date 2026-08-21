@@ -15,6 +15,7 @@ from app.models.notification import (
     NotificationStatus,
 )
 from app.models.order import (
+    COUNTED,
     LIFECYCLE,
     STATUS_LABELS,
     CancelledBy,
@@ -38,6 +39,7 @@ from app.models.taste import (
 from app.models.user import User, normalize_name
 
 __all__ = [
+    "COUNTED",
     "STATUS_LABELS",
     "RejectionReason",
     "NotificationStatus",

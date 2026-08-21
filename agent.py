@@ -28,6 +28,17 @@ OPTED_OUT = set()
 
 SPICE_LEVELS = ("mild", "medium", "hot")
 
+# WhatsApp's cap on rows in one interactive list.
+#
+# Duplicated from `whatsapp_api.MAX_LIST_ROWS` rather than imported, for the
+# reason `app/chat/options.py` duplicates the same numbers: this module returns
+# message dicts and knows nothing about sending them — `webhook.py` owns that
+# boundary — so importing the sender here would couple the two. What matters is
+# that the numbers stay in step, because `send_list` truncates past this
+# SILENTLY. A list built here with eleven rows arrives with ten and nothing
+# says which one went missing.
+MAX_LIST_ROWS = 10
+
 
 # ---------------------------------------------------------------- money
 # Integer paise throughout. Never floats — rounding errors on a bill are a
@@ -113,6 +124,46 @@ def tag_line(item_id):
     """The restaurant's descriptive tags, as a short readable line."""
     tags = live_item(item_id).get("tags") or []
     return " · ".join(tags[:4])
+
+
+# ------------------------------------------------------------- what sells
+# Ranked from real order lines in Postgres. Until this existed, `recommend()`
+# printed "Here's what people order most:" above a list sorted by the `popular`
+# boolean out of `menu.json` — a claim about customer behaviour backed by a
+# field a restaurant typed in by hand.
+#
+# Cached like the menu, but for longer: a menu changes when someone edits it,
+# and popularity changes over days. Five minutes keeps the aggregate off the
+# reply path almost always while still moving within one service.
+_POPULAR_TTL_SECONDS = 300
+_popular = {"fetched_at": 0.0, "basis": "none", "items": []}
+
+
+def popular_picks(limit=5):
+    """`(basis, items)` — the dishes people order most, or no claim at all.
+
+    `basis` decides the WORDING, and that is the point of returning it:
+    "recent" and "all_time" support a sentence about customers, "none" does
+    not. See `_POPULAR_LEAD`.
+
+    Returns `("none", [])` on any failure, for the same reason `live_item`
+    returns `{}`: a ranking that cannot be fetched should cost a better
+    ordering, never the diner's reply.
+    """
+    now = time.time()
+    if now - _popular["fetched_at"] > _POPULAR_TTL_SECONDS:
+        try:
+            payload = nokvo_client.get_popular(RESTAURANT_SLUG, limit=MAX_LIST_ROWS)
+            _popular["basis"] = payload.get("basis") or "none"
+            _popular["items"] = payload.get("items") or []
+        except Exception:  # noqa: BLE001 — see docstring
+            _popular["basis"], _popular["items"] = "none", []
+        # Bumped even on failure, so a broken backend is not hammered once per
+        # message.
+        _popular["fetched_at"] = now
+
+    items = _popular["items"][:limit]
+    return (_popular["basis"] if items else "none"), items
 
 
 def _sync(sess, payload):
@@ -261,8 +312,47 @@ def extract_recommendation_filters(text):
         "veg_only": veg,
         "spice": spice,
         "party_size": party,
+        "top_n": extract_top_n(low),
         "dish_query": text,
     }
+
+
+# Spelled-out counts a diner actually uses. Beyond ten there is no point: a
+# WhatsApp list holds ten rows.
+_WORD_NUMBERS = {
+    "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_TOP_N = re.compile(
+    r"\b(?:top|best|most\s+(?:ordered|popular))\s+(\d{1,2}|"
+    + "|".join(_WORD_NUMBERS)
+    + r")\b"
+)
+
+# What "what's good here?" has always shown. Unchanged, so a diner who names no
+# number sees exactly what they saw before.
+DEFAULT_PICKS = 3
+
+
+def extract_top_n(low):
+    """"top 5" -> 5. A PARAMETER, not an intent.
+
+    "What's your top 5?" already classifies as a recommendation — the router
+    has 1,500 benchmarked cases behind that — so nothing here decides what the
+    message means. It reads the one number the recommender needs, which is the
+    same job `extract_recommendation_filters` was left with when the keyword
+    classifier was removed.
+
+    Capped at `MAX_LIST_ROWS`, because a diner who asks for twenty and receives
+    ten has been silently truncated by `send_list` with nothing to explain the
+    difference.
+    """
+    m = _TOP_N.search(low)
+    if not m:
+        return DEFAULT_PICKS
+    raw = m.group(1)
+    n = _WORD_NUMBERS.get(raw) or int(raw)
+    return max(1, min(n, MAX_LIST_ROWS))
 
 
 def match_dish(text):
@@ -291,26 +381,86 @@ def welcome():
                 "right here.\n\nWhat are you in the mood for?"
             ),
         },
+    ] + menu_list()
+
+
+def menu_list(page=0):
+    """The category list, paged so `send_list` never has to truncate it.
+
+    ⚠️ THE BUG THIS FIXES. `send_list` caps at ten rows ACROSS ALL SECTIONS and
+    drops the excess SILENTLY — no error, no warning, and nothing on the
+    diner's phone to say a category is missing. A restaurant with ten or more
+    categories simply lost its last ones, and adding the "Most ordered" row
+    made it one category worse.
+
+    Truncating in the sender is invisible; paging in the builder is not. This
+    never hands over more rows than fit, and when there are more it spends the
+    last slot saying so.
+    """
+    rows = []
+    # "Most ordered" leads, and only on the first page: it is the only way to
+    # reach the popularity list without knowing to ask for it in words, so it
+    # must never be the row that pages away.
+    if page == 0:
+        rows.append(
+            {
+                "id": "pop:top",
+                "title": "🔥 Most ordered",
+                "description": "What people actually pick here",
+            }
+        )
+
+    categories = MENU["categories"]
+    # One slot is reserved for "More" up front, and given back below when the
+    # remainder turns out to fit. Sizing the page first and discovering the
+    # overflow afterwards is how the off-by-one gets made.
+    start = _page_start(page)
+    room = MAX_LIST_ROWS - len(rows)
+    remaining = categories[start:]
+    shown = remaining if len(remaining) <= room else remaining[: room - 1]
+
+    rows += [
+        {
+            "id": f"cat:{c['id']}",
+            "title": c["title"],
+            "description": f"{len(c['items'])} items",
+        }
+        for c in shown
+    ]
+    if len(shown) < len(remaining):
+        rows.append(
+            {
+                "id": f"more:{page + 1}",
+                "title": "More categories →",
+                "description": f"{len(remaining) - len(shown)} more",
+            }
+        )
+
+    return [
         {
             "kind": "list",
             "header": "Our Menu",
             "body": "Browse by category, or just tell me what you feel like eating.",
             "button": "View menu",
-            "sections": [
-                {
-                    "title": "Categories",
-                    "rows": [
-                        {
-                            "id": f"cat:{c['id']}",
-                            "title": c["title"],
-                            "description": f"{len(c['items'])} items",
-                        }
-                        for c in MENU["categories"]
-                    ],
-                }
-            ],
-        },
+            "sections": [{"title": "Categories", "rows": rows}],
+        }
     ]
+
+
+def _page_start(page):
+    """Where page `n` begins, walking the same arithmetic `menu_list` uses.
+
+    Page 0 gives a slot to "Most ordered", so the pages are not equal sizes and
+    the start index cannot be `page * size`. Walking it is a few lines; getting
+    the closed form wrong silently skips a category, which is the failure this
+    whole function exists to prevent.
+    """
+    index, total = 0, len(MENU["categories"])
+    for n in range(page):
+        room = MAX_LIST_ROWS - (1 if n == 0 else 0)
+        remaining = total - index
+        index += remaining if remaining <= room else room - 1
+    return min(index, total)
 
 
 def _row_description(item):
@@ -356,16 +506,44 @@ def show_category(cat_id):
 RECOMMENDABLE = ("starters", "mains")
 
 
-def recommend(sess, veg_only, spice, party_size):
-    pool = [i for cat, i in all_items() if cat["id"] in RECOMMENDABLE]
+# What the lead line is allowed to claim, given what the ranking is made of.
+#
+# THE WORDING IS CHOSEN BY THE DATA. This mapping is the whole mechanism: the
+# agent cannot say "what people order most" unless the backend found orders to
+# say it about, because the sentence is looked up by `basis` rather than
+# written next to the list. Without it the old false claim would simply move.
+_POPULAR_LEAD = {
+    "recent": "Here's what people order most this month:",
+    "all_time": "Here's what people order most:",
+    "none": "Our kitchen's picks:",
+}
+
+
+def recommend(sess, veg_only, spice, party_size, top_n=DEFAULT_PICKS):
+    # REAL ORDERS FIRST, the menu's `popular` flag as the fallback.
+    #
+    # `popular` is a boolean a restaurant typed into `menu.json`. It is a fine
+    # thing for a kitchen to say about itself and it was never evidence of what
+    # anyone ordered — which is what this list has always claimed to show.
+    basis, ranked = popular_picks(MAX_LIST_ROWS)
+    by_slug = {i["id"]: i for _, i in all_items()}
+    pool = [by_slug[r["slug"]] for r in ranked if r["slug"] in by_slug]
+
+    if not pool:
+        basis = "none"
+        pool = [i for cat, i in all_items() if cat["id"] in RECOMMENDABLE]
+        pool.sort(key=lambda i: (not i["popular"], i["price_paise"]))
+
+    # Filters apply to the RANKED pool, so "top 5 veg" is the five most ordered
+    # vegetarian dishes — not the vegetarian ones that happened to survive a
+    # generic top 5.
     if veg_only:
         pool = [i for i in pool if i["veg"]]
     if spice:
         exact = [i for i in pool if i["spice"] == spice]
         pool = exact or pool
 
-    pool.sort(key=lambda i: (not i["popular"], i["price_paise"]))
-    picks = pool[:3]
+    picks = pool[:top_n]
     if not picks:
         return [{"kind": "text", "body": "Nothing matched — want to see the full menu?"}]
 
@@ -378,7 +556,10 @@ def recommend(sess, veg_only, spice, party_size):
         bits.append("vegetarian")
     if spice:
         bits.append(spice)
-    lead = f"Good picks {' · '.join(bits)}:" if bits else "Here's what people order most:"
+    # A filtered list is "good picks", never "what people order most" — the
+    # ranking is real but the diner narrowed it, so it is no longer a statement
+    # about the restaurant's customers.
+    lead = f"Good picks {' · '.join(bits)}:" if bits else _POPULAR_LEAD[basis]
 
     if party_size and party_size >= 2:
         lead += (
@@ -389,18 +570,20 @@ def recommend(sess, veg_only, spice, party_size):
         {"kind": "text", "body": lead},
         {
             "kind": "list",
-            "header": "Recommended",
+            "header": "Most ordered" if basis != "none" else "Recommended",
             "body": "Tap any dish to add it to your order.",
             "button": "Add a dish",
             "sections": [
                 {
-                    "title": "Our picks",
+                    "title": "Most ordered" if basis != "none" else "Our picks",
                     "rows": [
                         {
                             "id": f"item:{i['id']}",
                             "title": i["name"],
-                            "description": f"{rupees(i['price_paise'])} · "
-                            f"{i['spice']} · {i['description']}",
+                            # Live price and tags, same as every other list here
+                            # — `_row_description` reads them through
+                            # `live_item`, so a console edit shows up.
+                            "description": _row_description(i),
                         }
                         for i in picks
                     ],
@@ -858,7 +1041,7 @@ def handle(wa_id, text=None, reply_id=None, message_id=None):
         sess["stage"] = "browsing"
         # welcome()[0] is the canned greeting; the model's is better and in the
         # diner's own language, so it replaces it and the category list stays.
-        return (lead + welcome()[1:]) if composed else welcome()
+        return (lead + menu_list()) if composed else welcome()
 
     if intent in FAQ_INTENTS:
         if composed:
@@ -868,11 +1051,15 @@ def handle(wa_id, text=None, reply_id=None, message_id=None):
             return [{"kind": "text", "body": answer}]
 
     if intent == "menu_lookup":
-        return lead + welcome()[1:]
+        return lead + menu_list()
 
     if intent in RECOMMENDATION_INTENTS:
         suggestions = recommend(
-            sess, parsed["veg_only"], parsed["spice"], parsed["party_size"]
+            sess,
+            parsed["veg_only"],
+            parsed["spice"],
+            parsed["party_size"],
+            parsed["top_n"],
         )
         if composed:
             # Drop `recommend()`'s own canned lead line; keep its tappable dishes.
@@ -890,7 +1077,13 @@ def handle(wa_id, text=None, reply_id=None, message_id=None):
     if item:
         return offer_item(wa_id, sess, item)
 
-    return recommend(sess, parsed["veg_only"], parsed["spice"], parsed["party_size"])
+    return recommend(
+        sess,
+        parsed["veg_only"],
+        parsed["spice"],
+        parsed["party_size"],
+        parsed["top_n"],
+    )
 
 
 def handle_reply(wa_id, sess, reply_id):
@@ -919,6 +1112,20 @@ def handle_reply(wa_id, sess, reply_id):
     if kind == "cat":
         return show_category(rest)
 
+    if kind == "more":
+        # The next page of categories. Paging exists because `send_list` drops
+        # the excess silently; see `menu_list`.
+        try:
+            return menu_list(int(rest))
+        except ValueError:
+            return menu_list()
+
+    if kind == "pop":
+        # Five, because the diner tapped a row that says "most ordered" rather
+        # than asking a question with a number in it. No filters: this is the
+        # unqualified list, and narrowing it is what the conversation is for.
+        return recommend(sess, veg_only=False, spice=None, party_size=None, top_n=5)
+
     if kind == "item":
         item = find_item(rest)
         return offer_item(wa_id, sess, item) if item else [
@@ -937,7 +1144,7 @@ def handle_reply(wa_id, sess, reply_id):
 
     if kind == "act":
         if rest == "more":
-            return welcome()[1:]
+            return menu_list()
         if rest == "cart":
             return [{"kind": "text", "body": cart_text(sess)}]
         if rest == "checkout":

@@ -7,15 +7,18 @@ import { DemoBadge, VegMark } from "@/components/dine/Marks";
 import {
   CheckIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   ExternalLinkIcon,
   ShareIcon,
   WhatsAppGlyph,
 } from "@/components/dine/Icons";
 import {
+  describeReason,
   fetchPlaceMenu,
   handoffUrl,
   type Place,
   type PlaceDish,
+  type PlacesData,
 } from "@/lib/dine/places";
 import { formatPaise } from "@/lib/money";
 
@@ -36,9 +39,12 @@ import { formatPaise } from "@/lib/money";
  */
 export function PlaceCard({
   place,
+  data,
   onAsk,
 }: {
   place: Place;
+  /** The resolved craving, so the card can say why it is on the screen. */
+  data: PlacesData;
   /** Fallback for a kitchen with no WhatsApp number — never a dead control. */
   onAsk: (text: string) => void;
 }) {
@@ -100,7 +106,20 @@ export function PlaceCard({
         </div>
       </header>
 
-      <ul className="border-t border-dine-line/60">
+      {/* THE REASON, immediately above the evidence for it.
+          Without this line the card shows a kitchen and three dishes and
+          leaves the diner to infer that the dishes are why the kitchen is
+          here. The label names the search; the rows below are the answer. */}
+      <p className="flex items-baseline gap-2 border-t border-dine-line/60 px-3.5 py-2">
+        <span className="shrink-0 text-[9.5px] font-semibold tracking-[0.12em] text-dine-ink-3 uppercase">
+          Why
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-dine-brand-dim">
+          {describeReason(place, data)}
+        </span>
+      </p>
+
+      <ul className="border-t border-dine-line/40">
         {shown.map((dish) => (
           <DishRow key={dish.id} place={place} dish={dish} onAsk={onAsk} />
         ))}
@@ -252,11 +271,23 @@ function DishRow({
           </span>
         )}
       </span>
+      {/* SAY THAT THE ROW GOES SOMEWHERE. Tapping it opens WhatsApp with this
+          dish already named, which is the single most useful thing on the
+          card — and nothing on the row admitted it. WhatsApp's own glyph
+          rather than a chevron, because it promises WHERE the tap lands; the
+          fallback row goes to the assistant instead and gets the chevron. */}
+      <span className="mt-[3px] shrink-0 text-dine-ink-3 transition-colors group-hover/dish:text-dine-brand-dim">
+        {url ? (
+          <WhatsAppGlyph className="size-4" />
+        ) : (
+          <ChevronRightIcon className="size-4" />
+        )}
+      </span>
     </>
   );
 
   const shell =
-    "dine-dish-row dine-focus flex w-full items-start gap-2.5 px-3.5 py-2.5 text-left";
+    "dine-dish-row dine-focus group/dish flex w-full items-start gap-2.5 px-3.5 py-2.5 text-left";
 
   // A kitchen with no number is not a dead row: the question goes back to the
   // assistant instead. Same fallback the search dropdown already uses.

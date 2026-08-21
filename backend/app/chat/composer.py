@@ -43,6 +43,7 @@ from app.chat.dispatcher import DispatchError, Dispatcher
 from app.models.menu import MenuCategory, MenuItem
 from app.models.order import STATUS_LABELS, Order, OrderStatus
 from app.models.restaurant import Restaurant
+from app.orders.popularity import POPULAR_LIMIT, most_ordered
 from app.core.config import settings
 from app.core.money import rupees
 from app.router.schemas import RoutingDecision
@@ -74,6 +75,30 @@ Write like a person on WhatsApp:
 You cannot change the cart. If the diner is asking you to add, remove or change
 something, do not claim you did it — the ordering system handles that
 separately. Just answer what they asked."""
+
+
+# Attached to the system prompt ONLY when a MOST ORDERED block is present, the
+# same way `PROFILE_RULES` is. Appended unconditionally it would change the
+# prompt for every restaurant with no order history, and those must keep
+# exactly today's behaviour rather than a near-identical version of it.
+POPULARITY_RULES = """
+
+ABOUT "MOST ORDERED", IF IT APPEARS IN THE FACTS:
+- It is the ONLY basis for saying a dish is best, most popular, most ordered,
+  a top pick, or a bestseller. Answer such questions from that list, in that
+  order, and name no dish that is not on it.
+- The `popular` tag in the menu is the KITCHEN'S OWN LABEL, not evidence of
+  what sells. Never present it as what customers order.
+- Never quote how many times anything was ordered. You are not given the
+  numbers, and inventing one is inventing a fact about the business."""
+
+# The same question, when there is no evidence. Also conditional, because a
+# restaurant with a ranking must not be told there isn't one.
+NO_POPULARITY_RULES = """
+
+If the diner asks what is best, most popular or most ordered: this restaurant
+has no order history to answer from, so offer the kitchen's own picks and say
+so plainly. Never claim to know what customers order most."""
 
 
 # The router already detected this and it was going unused. Nano in particular
@@ -185,6 +210,41 @@ class ReplyComposer:
                 lines.append(f"      tags: {', '.join(item.tags)}")
             if item.ingredients:
                 lines.append(f"      ingredients: {', '.join(item.ingredients)}")
+            # Nutrition, when the kitchen has measured it. The agent can rank a
+            # list by these, and prose above a list it cannot see is how the
+            # model ended up contradicting one — so whatever the list ranks on,
+            # the model is shown too.
+            nutrition = []
+            if item.calories is not None:
+                nutrition.append(f"{item.calories} kcal")
+            if item.protein_g is not None:
+                nutrition.append(f"{item.protein_g:g}g protein")
+            if nutrition:
+                lines.append(f"      per serving: {', '.join(nutrition)}")
+
+        # WHAT PEOPLE ACTUALLY ORDER, so the prose above the agent's tappable
+        # list describes that list instead of inventing a different ranking.
+        #
+        # Live evidence of the defect this closes: asked "what are your top 5
+        # best?", the model answered "Paneer Butter Masala, Butter Chicken,
+        # Chicken Biryani, Chicken 65, Paneer Tikka" — read off the `popular`
+        # tags above — while the list underneath showed the three dishes that
+        # had actually been ordered. Both were on the diner's screen at once.
+        #
+        # Names only, in order. No counts: how much a restaurant sells is its
+        # own business, and a model handed a number will eventually quote it.
+        basis, ranked = await most_ordered(self._db, restaurant, POPULAR_LIMIT)
+        if ranked:
+            window = (
+                "last 30 days" if basis == "recent" else "all time"
+            )
+            lines.append("")
+            lines.append(
+                f"MOST ORDERED (real order counts, {window} — ranked, "
+                "most first):"
+            )
+            for rank, item in enumerate(ranked, start=1):
+                lines.append(f"  {rank}. {item.name}")
 
         cart = await self._carts.get_cart(restaurant_id, diner_wa_id)
         totals = await self._carts.calculate_totals(cart, restaurant_id)
@@ -341,6 +401,9 @@ class ReplyComposer:
         system = SYSTEM_PROMPT
         if "DINER PROFILE" in facts:
             system += PROFILE_RULES
+        system += (
+            POPULARITY_RULES if "MOST ORDERED" in facts else NO_POPULARITY_RULES
+        )
 
         messages = [
             {"role": "system", "content": system},

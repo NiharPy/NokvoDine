@@ -55,6 +55,23 @@ LIFECYCLE: tuple[OrderStatus, ...] = (
     OrderStatus.completed,
 )
 
+# Orders that HAPPENED — everything a cancellation did not undo.
+#
+# Derived from the enum rather than listed, and that is the whole point. This
+# was previously spelled `COUNTED = (new, completed)` inside
+# `app/api/analytics.py`, written when those were the only non-cancelled
+# states. `preparing` and `out_for_delivery` were added on 2026-08-18 (README
+# §27) and nothing updated it, so from that day the console quietly left every
+# order currently in the kitchen out of its revenue, its order count and its
+# top-items list.
+#
+# A literal tuple cannot notice a new state; a derivation cannot miss one. Any
+# question of the form "did this order count?" — revenue, analytics, popularity
+# — asks here, so there is one answer to keep true.
+COUNTED: tuple[OrderStatus, ...] = tuple(
+    s for s in OrderStatus if s is not OrderStatus.cancelled
+)
+
 # What a diner is told. The enum values are wire format and appear in events and
 # the console; these are the words that reach a phone.
 STATUS_LABELS: dict[OrderStatus, str] = {

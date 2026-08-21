@@ -135,6 +135,25 @@ def get_menu(restaurant_slug: str) -> dict:
     return _request("GET", "/api/diner/menu", params={"restaurant_slug": restaurant_slug})
 
 
+def get_popular(restaurant_slug: str, limit: int = 5) -> dict:
+    """The dishes this restaurant's customers actually order most.
+
+    Ranked in Postgres from real order lines, not from the `popular` flag a
+    restaurant typed into `menu.json` — which is what the agent used to sort by
+    while telling diners "here's what people order most".
+
+    Carries no order counts, deliberately: how much a restaurant sells is its
+    own business and everything the agent receives is read aloud to whoever
+    messaged it. What it carries instead is `basis` — "recent", "all_time" or
+    "none" — so the agent can pick wording the data supports.
+    """
+    return _request(
+        "GET",
+        "/api/diner/popular",
+        params={"restaurant_slug": restaurant_slug, "limit": limit},
+    )
+
+
 def place_order(restaurant_slug: str, diner_wa_id: str) -> dict:
     """Turn the active cart into a durable order.
 

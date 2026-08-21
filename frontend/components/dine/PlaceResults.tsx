@@ -123,7 +123,7 @@ export function PlaceResults({
             // reading the first.
             style={{ animationDelay: `${i * 55}ms` }}
           >
-            <PlaceCard place={place} onAsk={onAsk} />
+            <PlaceCard place={place} data={data} onAsk={onAsk} />
           </div>
         ))}
       </div>

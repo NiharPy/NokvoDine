@@ -17,6 +17,7 @@
  */
 
 import { whatsappHandoff } from "@/lib/dine/search";
+import { formatPaise } from "@/lib/money";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -157,4 +158,50 @@ export function handoffText(place: Place, dish?: PlaceDish): string {
 export function handoffUrl(place: Place, dish?: PlaceDish): string | null {
   if (!place.whatsapp_phone) return null;
   return whatsappHandoff(place.whatsapp_phone, handoffText(place, dish));
+}
+
+/**
+ * WHY THIS KITCHEN IS ON THE SCREEN, in one line.
+ *
+ * The cards were showing the right kitchens and the right dishes and never
+ * saying that the dishes were the REASON for the kitchen. A diner reading a
+ * restaurant with three dishes under it has to infer the connection back to
+ * what they typed; stating it costs one line and removes the inference.
+ *
+ * Built from `matched_on` and the craving the backend actually resolved, so
+ * the line is derived from the search rather than written about it. It cannot
+ * claim a match that did not happen.
+ */
+export function describeReason(place: Place, data: PlacesData): string {
+  const query = data.query?.trim();
+  const constraints = describeFilters(data.filters);
+
+  // No keyword at all — "vegetarian dinner for two" — so the constraints ARE
+  // the reason, and there is nothing else honest to say.
+  if (!query) return constraints.join(" · ") || "Worth a look";
+
+  const quoted = `“${query}”`;
+  const lead =
+    place.matched_on === "dish"
+      ? `Matches ${quoted}`
+      : place.matched_on === "cuisine"
+        ? `${place.cuisine ?? "This cuisine"} kitchen`
+        : place.matched_on === "area"
+          ? `Delivers around ${place.locality ?? "here"}`
+          : `The kitchen you named`;
+
+  return [lead, ...constraints].join(" · ");
+}
+
+function describeFilters(filters: PlaceFilters | undefined): string[] {
+  if (!filters) return [];
+  const out: string[] = [];
+  if (filters.veg === true) out.push("Vegetarian");
+  if (filters.veg === false) out.push("Non-veg");
+  if (filters.spice === "hot") out.push("Spicy");
+  if (filters.spice === "mild") out.push("Mild");
+  if (filters.max_price_paise != null) {
+    out.push(`Under ${formatPaise(filters.max_price_paise)}`);
+  }
+  return out;
 }

@@ -3522,6 +3522,53 @@ Other decisions worth not rediscovering:
 - **No new dependency.** Six more hand-drawn glyphs; the frontend still has
   five runtime packages.
 
+### The card has to say WHY, not just what
+
+The first version showed the right kitchens with the right dishes under them
+and never said that the dishes were the **reason** for the kitchen. A diner
+reading a restaurant with three dishes below it is left to infer the connection
+back to what they typed, and inference is not something a card should ask for.
+
+Each card now carries one line above the dish rows — a `WHY` label, then the
+reason — and the rows below it are the evidence:
+
+| the diner asked | `matched_on` | the line reads |
+|---|---|---|
+| best biryani near me | `dish` | Matches “biryani” |
+| something spicy, under ₹400 | `dish`, no terms | Spicy · Under ₹400 |
+| mughlai food | `cuisine` | Mughlai kitchen |
+| deccan | `name` | The kitchen you named |
+| tolichowki | `area` | Delivers around Tolichowki |
+
+`describeReason()` builds it from `matched_on` and the craving the backend
+actually resolved, **not** from prose about the search — so the line cannot
+claim a match that did not happen. A cuisine match says "Mughlai kitchen"
+rather than pretending a dish matched, which is the honest answer and also the
+one that tells a diner most.
+
+Naming a single dish in the line was rejected: three dishes matched, ranking
+one of them as *the* reason is arbitrary, and the list directly beneath is
+already the specific answer.
+
+### Every dish row is its own handoff, and now looks like one
+
+Tapping a dish opens WhatsApp with **that dish already named** — so the kitchen
+does not have to open by asking what the diner wants, which is the work
+discovery just did. Nothing on the row admitted this: it was the most useful
+control on the card and had no affordance at all.
+
+Each row now ends in WhatsApp's own glyph, and the fallback row — a kitchen
+with no `whatsapp_phone`, which posts a question to the assistant instead —
+ends in a chevron. The glyph promises **where the tap lands**, which a chevron
+cannot. Verified live: Deccan's three rows are `wa.me/919000000101` links with
+the dish pre-filled and unsent; Spice Route Kitchen, seeded from `menu.json`
+with no number, renders buttons and a chevron.
+
+The hover group is **named** (`group/dish`). `Message.tsx` puts a bare `group`
+on the whole assistant turn for its copy control, and an unnamed `group-hover`
+would have fired from that ancestor — every dish glyph on every card lighting
+up on hovering anywhere in the reply.
+
 ### Verified
 
 - **929 passed, 21 skipped.** New: `tests/discovery/test_query.py` (34),
@@ -3532,8 +3579,9 @@ Other decisions worth not rediscovering:
   only those two. `prawn biryani` → no cards, and the model says it could not
   find one rather than inventing a restaurant. `Something spicy, under ₹400` →
   four kitchens, no `[[` on screen across repeated runs.
-- **Browser**: cards, expand-to-full-menu, the WhatsApp handoff pre-filled and
-  **unsent**, light mode, and 390px. [§30](#30)'s "light mode and 390px are
+- **Browser**: cards, the `WHY` line across dish/cuisine/filter-only matches,
+  expand-to-full-menu, the WhatsApp handoff pre-filled and **unsent** from both
+  the footer button and each dish row, light mode, and 390px. [§30](#30)'s "light mode and 390px are
   still unverified" is now closed for this surface.
 
 ### Left to do
@@ -3545,3 +3593,175 @@ Other decisions worth not rediscovering:
 - **`PLACE_SCAN = 240` is the same shape of problem `FUZZY_SCAN` has.** Real
   filtering belongs in the index — `pg_trgm` plus a real predicate — and both
   constants should disappear together.
+
+---
+
+## 35. The restaurant bot ranks by what people actually order (2026-08-21)
+
+Two questions were asked of `agent.py`: can it offer a tappable menu on "hi",
+and can it answer "what are your top 5?" from real order counts.
+
+**The first was already built** — `welcome()` → `cat:` → `show_category()` →
+`item:` → spice buttons → cart, all wired since the agent was written. It gained
+one row. **The second was not, and the gap was worse than "missing".**
+
+### The bot was already making the claim
+
+`agent.py` printed this above its recommendation list since it was written:
+
+> *"Here's what people order most:"*
+
+…sorted by `not i["popular"]` — a **boolean a restaurant typed into
+`menu.json`**. The composer had the same problem one layer down: `_facts` tagged
+menu items `[popular]` from the same column, so the model read those tags and
+called them top picks. Both were claims about customer behaviour that nothing in
+the system supported.
+
+The aggregate itself already existed and was correct — `app/api/analytics.py`
+has grouped `OrderItem` by name and summed `qty` all along. It was simply
+unreachable: it is scoped by `RestaurantId`, which resolves through a **console
+session**, and `agent.py` holds the `X-Nokvo-Diner-Key` shared secret.
+
+### No new intent, and that is the main scoping decision
+
+"What's your top 5?" already classifies as a recommendation intent and already
+reaches `recommend()`. **What changed is how that branch is answered, not what
+the router decides.**
+
+A `bestseller_request` intent would have meant editing `taxonomy.py`,
+`exemplars.py`, the classifier prompt, rebuilding the pgvector index and
+re-running the 1,500-case benchmark — and **invalidating the prompt cache**,
+which [§2](#2)'s third trap identifies as most of the bill. It buys nothing:
+this way the answer improves for every recommendation question, not only the one
+phrased as "top 5".
+
+What *is* read locally is the **number** — `extract_top_n`, in the file whose
+docstring already says its job is *"recommendation PARAMETERS… Not
+classification"*. Capped at 10, because `send_list` truncates past that silently
+and a diner who asks for twenty must get ten rather than a quietly shortened
+message.
+
+### `GET /api/diner/popular`, and the counts that never leave
+
+Behind the existing `AgentAuth`. The ranking lives in
+`app/orders/popularity.py`, shared with `ReplyComposer` — the prose above the
+list and the list itself must describe the same order, and two queries would
+eventually disagree while a diner was looking at both.
+
+**No count is in the payload.** Ranking happens in SQL; only the order comes
+back. How much a restaurant sells is its own business and everything here is
+read aloud to whoever messaged them, so "247 times" is a number this endpoint
+cannot leak — there is no field for one, and
+`test_the_payload_never_carries_order_volume` asserts the exact field set the
+way [§29](#29) does for discovery.
+
+Four decisions inside the query:
+
+1. **Grouped by `menu_items.id`, not by `order_items.name`** — the opposite of
+   `analytics.py`, deliberately. That is a revenue report and must still count a
+   dish after the menu item was deleted, so it groups the snapshot. This
+   produces a list a diner **taps to order**, so every row must still exist, be
+   available, and carry today's price. `menu_item_id` is `ON DELETE SET NULL`,
+   so the join drops delisted dishes for free.
+2. **By quantity, not by number of orders.** Three biryanis on one bill is three
+   biryanis sold.
+3. **`available IS TRUE`** — a best-seller that is off today must not be offered
+   when every row is tappable.
+4. **Demo orders count only for a demo restaurant.** A test order against a real
+   business is noise in its rankings; a demo listing's demo orders are the only
+   orders it has, and excluding them would mean this can never demonstrate
+   itself on the seeded data.
+
+### `basis` is the mechanism that keeps the wording honest
+
+The window is 30 days. All-time ossifies — a dish that sold well a year ago
+stays first forever and the list stops being news — but a quiet month is not
+evidence either, so the endpoint returns **what the ranking is made of**:
+
+| condition | `basis` | the agent then says |
+|---|---|---|
+| ≥ 5 orders in 30 days | `recent` | "Here's what people order most this month:" |
+| fewer, but history exists | `all_time` | "Here's what people order most:" |
+| nothing, or the query failed | `none` | "Our kitchen's picks:" |
+
+`_POPULAR_LEAD` in `agent.py` is a **lookup keyed on `basis`**, not a sentence
+written next to the list. The agent cannot claim popularity unless the backend
+found orders to claim it about, which is what stops the old false statement from
+simply moving somewhere new. The window is chosen from **how many orders exist**
+before the ranking runs, never from how many rows came back — a thin month that
+happens to return five dishes is still a thin month.
+
+A **filtered** list drops the claim entirely: "top 5 veg" is answered "Good
+picks vegetarian:", because the ranking is real but the diner narrowed it and it
+is no longer a statement about the restaurant's customers.
+
+### The model was contradicting the list, on the same screen
+
+Found live, and it is the same defect [§34](#34) fixed on `/dine`. Asked "what
+are your top 5 best?", the reply was:
+
+```
+TEXT: Top picks from our menu: Paneer Butter Masala ₹340, Butter Chicken ₹420,
+      Chicken Biryani ₹380, Chicken 65 ₹320, and Paneer Tikka ₹280.
+LIST: Chicken Biryani · Chicken 65 · Paneer Tikka
+```
+
+Five invented from the `[popular]` tags, three real, both on the diner's screen.
+`_facts` now carries a **MOST ORDERED** block — names in rank order, no numbers,
+with the window stated — and `POPULARITY_RULES` attaches to the system prompt
+only when that block exists, exactly as `PROFILE_RULES` does ([§26](#26)). A
+restaurant with no history gets `NO_POPULARITY_RULES` instead: being told to
+answer from a block it does not have is how a model invents one.
+
+The rules say the `popular` tag is **the kitchen's own label and not evidence of
+what sells**, and that no count may ever be quoted — the model is not given the
+numbers, and inventing one is inventing a fact about the business.
+
+Verified live after the change: *"From our Most Ordered list (last 30 days), the
+top is Chicken Biryani. After that, Chicken 65 and Paneer Tikka."*
+
+### ⚠️ `COUNTED` had been silently wrong since 2026-08-18
+
+```python
+COUNTED = (OrderStatus.new, OrderStatus.completed)   # in app/api/analytics.py
+```
+
+Written when those were the only non-cancelled states. [§27](#27) added
+`preparing` and `out_for_delivery` and **nothing updated this**, so from that day
+every order actually in the kitchen was missing from the console's revenue, its
+order count *and* its top-items list. There were **no analytics tests at all**,
+which is why nothing said so.
+
+`COUNTED` now lives in `app/models/order.py` and **derives itself from the
+enum** — every member except `cancelled`. A literal tuple cannot notice a state
+added later; a derivation cannot miss one. Both callers import it.
+
+**This moves numbers the console already displays**, upward. Confirmed by
+reverting the constant and watching five of the new tests fail.
+
+### Verified
+
+- **966 passed, 21 skipped** (was 929). New: `tests/cart/test_popular.py` (22),
+  `tests/cart/test_analytics.py` — the suite that should have existed —
+  and `tests/cart/test_composer_popularity.py`.
+- Both state-sensitive suites are **parametrised over the order statuses**, so a
+  status added later fails loudly rather than going quietly uncounted.
+- **Live**, against the test Postgres: `/api/diner/popular` returns
+  `basis: "recent"` with three real dishes; "hi" leads with 🔥 Most ordered;
+  tapping it returns the ranked list; "top 5 veg" filters the ranked pool and
+  changes the lead line; with the backend unreachable the agent degrades to
+  `basis: none`, "Our kitchen's picks:", and the static sort — a ranking that
+  cannot be fetched costs a better ordering, never the reply.
+
+### Left to do
+
+- **`welcome()` can lose a category.** `send_list` caps at ten rows across all
+  sections and truncates silently, so a restaurant with ten or more categories
+  now loses its last one. The 🔥 row goes first so it is never what disappears,
+  but the truncation itself is pre-existing and unfixed — a second list, or
+  paging, is the answer.
+- **The popularity cache is per-process** (`_POPULAR_TTL_SECONDS = 300`), like
+  the menu cache above it. Two agent replicas can show rankings five minutes
+  apart.
+- **`RECENT_ORDER_FLOOR = 5` is a guess**, unlike the measured constants in
+  [§25](#25). It has never been checked against real traffic.

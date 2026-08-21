@@ -19,13 +19,15 @@ agent decides how to word it; this decides what is true.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,6 +43,11 @@ from app.models.menu import MenuCategory, MenuItem
 from app.models.messaging import MessageStatus
 from app.models.restaurant import Restaurant
 from app.orders.lifecycle import CancelDecision, OrderLifecycle
+from app.orders.popularity import (
+    POPULAR_BUDGET_SECONDS,
+    POPULAR_LIMIT,
+    most_ordered,
+)
 from app.orders.service import (
     BelowMinimum,
     NotAdmissible,
@@ -563,6 +570,17 @@ class MenuItemOut(BaseModel):
     tags: list[str] = Field(default_factory=list)
     image_url: str | None = None
     customizable: list[str] = Field(default_factory=list)
+    # Nutrition, per serving. Carried so the agent can answer "what's the
+    # lightest?" from the kitchen's own figures rather than from the model's
+    # impression of a dish name.
+    #
+    # Nullable everywhere and NULL on every seeded row, which is the case that
+    # matters: a ranking built over the two dishes somebody happened to measure
+    # is not "our lightest dishes", so the caller must check coverage before
+    # claiming one. `float`, not `Decimal`, because the agent is stdlib-only
+    # and JSON-decodes this into arithmetic.
+    calories: int | None = None
+    protein_g: float | None = None
 
 
 class MenuCategoryOut(BaseModel):
@@ -615,11 +633,87 @@ async def read_menu(restaurant_slug: str, db: SessionDep) -> MenuOut:
                         tags=list(i.tags or []),
                         image_url=i.image_url,
                         customizable=list(i.customizable or []),
+                        calories=i.calories,
+                        protein_g=float(i.protein_g) if i.protein_g is not None else None,
                     )
                     for i in sorted(c.items, key=lambda x: x.sort_order)
                 ],
             )
             for c in rows
+        ],
+    )
+
+
+# ---------------------------------------------------------------- popularity
+#
+# The ranking itself lives in `app/orders/popularity.py`, shared with
+# `ReplyComposer` — the prose above this list and the list itself must describe
+# the same order, and two queries would eventually disagree while a diner was
+# looking at both.
+
+
+class PopularItem(BaseModel):
+    """One dish, ranked — and deliberately WITHOUT its order count.
+
+    Ranking happens in SQL; only the order of this list leaves the database.
+    Order volume is the restaurant's business, and everything here is read
+    aloud to whoever messaged them, so "247 times" is a number this endpoint
+    should not be able to leak. A field that does not exist cannot.
+    """
+
+    slug: str
+    name: str
+    price_paise: int
+    description: str | None = None
+    veg: bool = True
+    spice: str | None = None
+
+
+class PopularOut(BaseModel):
+    restaurant_slug: str
+    # WHAT THE RANKING IS MADE OF, so the agent can choose its words from the
+    # data instead of guessing. "Here's what people order most" and "our
+    # kitchen's picks" are different sentences and only one of them is ever
+    # true; deciding it here is what stops the old false claim reappearing
+    # somewhere new.
+    basis: Literal["recent", "all_time", "none"]
+    items: list[PopularItem]
+
+
+@router.get("/popular", response_model=PopularOut, dependencies=[AgentAuth])
+async def read_popular(
+    restaurant_slug: str,
+    db: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=POPULAR_LIMIT)] = 5,
+) -> PopularOut:
+    """The dishes this restaurant's customers actually order most."""
+    restaurant = await _restaurant(db, restaurant_slug)
+    try:
+        basis, items = await asyncio.wait_for(
+            most_ordered(db, restaurant, limit), timeout=POPULAR_BUDGET_SECONDS
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        # `none`, not an error — and `none` is honest here in a way an empty
+        # list alone would not be. It tells the agent "you have no evidence of
+        # popularity", which is exactly true when the query could not run, and
+        # the agent then says "our kitchen's picks" rather than claiming
+        # anything about customers.
+        log.warning("popular lookup failed for %r: %s", restaurant_slug, exc)
+        basis, items = "none", []
+
+    return PopularOut(
+        restaurant_slug=restaurant.slug,
+        basis=basis,
+        items=[
+            PopularItem(
+                slug=i.slug,
+                name=i.name,
+                price_paise=i.price_paise,
+                description=i.description,
+                veg=i.veg,
+                spice=i.spice,
+            )
+            for i in items
         ],
     )
 

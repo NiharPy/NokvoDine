@@ -3,8 +3,15 @@
 Aggregation runs in the database, not in Python over a full table scan — this
 has to stay honest once a restaurant has thousands of orders.
 
-Cancelled orders are excluded from revenue but counted nowhere else either;
-only `new` and `completed` represent money the restaurant expects.
+Cancelled orders are excluded from revenue and from everything else; every
+other state is money the restaurant expects.
+
+⚠️ That last sentence used to read "only `new` and `completed`", and the code
+matched it. `preparing` and `out_for_delivery` were added on 2026-08-18 (README
+§27) and this was never updated, so for three days every order actually in the
+kitchen was missing from revenue, from the order count, and from the top-items
+list. The set now comes from `COUNTED` in `app/models/order.py`, which derives
+itself from the enum — a literal tuple cannot notice a new state.
 """
 
 from typing import Annotated
@@ -15,14 +22,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
 from app.core.tenancy import RestaurantId
-from app.models import Order, OrderItem, OrderStatus
+from app.models import COUNTED, Order, OrderItem, OrderStatus
 from app.schemas.order import AnalyticsSummary, TopItem
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
-
-COUNTED = (OrderStatus.new, OrderStatus.completed)
 
 
 @router.get("/summary", response_model=AnalyticsSummary)
