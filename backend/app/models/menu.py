@@ -100,5 +100,14 @@ class MenuItem(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
+    # Added for catalog sync: `created_at` alone gives no way to find dishes
+    # edited since the last push, so every pass would have to hash the entire
+    # menu. Meta allows 100 catalog batch calls per hour, which is generous per
+    # call and unforgiving if the work is done per item.
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
 
     category: Mapped["MenuCategory"] = relationship(back_populates="items")

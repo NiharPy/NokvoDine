@@ -34,9 +34,10 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.channels import payloads, registry
+from app.channels.base import Channel, SendError
 from app.models.messaging import ProcessedMessage
 from app.models.notification import Notification, NotificationStatus
-from app.messaging.whatsapp import SendError, WhatsAppSender
 
 log = logging.getLogger("nokvo.messaging.notifier")
 
@@ -52,13 +53,16 @@ class Notifier:
     def __init__(
         self,
         session_factory: async_sessionmaker,
-        sender: WhatsAppSender | None = None,
+        channel: Channel | None = None,
         *,
         batch_size: int = 20,
         idle_seconds: float = 3.0,
     ) -> None:
         self._sessions = session_factory
-        self._sender = sender or WhatsAppSender()
+        # `channel` overrides per-tenant resolution for EVERY row. Only a test
+        # seam and a single-tenant deployment want that; in production it is
+        # None and each notification is sent by its own restaurant's provider.
+        self._channel = channel
         self._batch = batch_size
         self._idle = idle_seconds
         self._task: asyncio.Task | None = None
@@ -69,13 +73,14 @@ class Notifier:
 
     # ------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        if not self._sender.configured:
-            # Said once, at startup, rather than on every tick. Notifications
-            # still queue in Postgres and go out when a token appears.
-            log.warning(
-                "WhatsApp credentials are unset — notifications will queue "
-                "unsent. Set WHATSAPP_TOKEN and WHATSAPP_PHONE_NUMBER_ID."
-            )
+        # No credential check at startup any more, and its absence is the
+        # point: there is no longer one process-wide token to be missing.
+        # Each notification is sent by ITS OWN restaurant's provider, resolved
+        # per row from `whatsapp_accounts`, so "are we configured" is a
+        # per-tenant question with a per-tenant answer. A restaurant that has
+        # not connected yet gets a NullChannel whose refusal is retryable, so
+        # its notifications queue in Postgres and go out when it connects —
+        # the same outcome the old warning described, now scoped correctly.
         self._stopping.clear()
         self._task = asyncio.create_task(self._run(), name="notifier")
         log.info("notifier started")
@@ -168,9 +173,15 @@ class Notifier:
                     )
                     continue
 
+                # PER TENANT. A restaurant on Gupshup and a restaurant on
+                # Meta can be draining out of the same batch, which is what
+                # makes a restaurant-by-restaurant cutover possible.
+                channel = self._channel or await registry.provider_for(
+                    db, row.restaurant_id
+                )
                 try:
-                    row.provider_message_id = await self._sender.send_text(
-                        row.diner_wa_id, row.body
+                    row.provider_message_id = await channel.send(
+                        payloads.text(row.diner_wa_id, row.body)
                     )
                 except SendError as exc:
                     row.attempts += 1

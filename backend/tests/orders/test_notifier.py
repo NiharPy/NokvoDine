@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.messaging.notifier import Notifier
-from app.messaging.whatsapp import SendError
+from app.channels.base import SendError
 from app.models.messaging import MessageStatus, ProcessedMessage
 from app.models.notification import (
     Notification,
@@ -26,18 +26,27 @@ from tests.cart.conftest import DINER
 
 
 class StubSender:
-    """Records what it was asked to send. Never touches the network."""
+    """A `Channel` that records what it was asked to send.
+
+    Speaks the provider-seam interface — `send(payload)` with a Meta-shaped
+    dict — rather than the old `send_text(to, body)`. `sent` keeps the
+    (recipient, body) pairs the assertions were already written against, so
+    what changed here is the interface and not what the tests check.
+    """
 
     def __init__(self, fail_with: SendError | None = None) -> None:
         self.sent: list[tuple[str, str]] = []
         self.fail_with = fail_with
         self.configured = True
 
-    async def send_text(self, to: str, body: str) -> str:
+    async def send(self, payload: dict) -> str:
         if self.fail_with is not None:
             raise self.fail_with
-        self.sent.append((to, body))
+        self.sent.append((payload["to"], payload["text"]["body"]))
         return f"wamid.STUB{len(self.sent)}"
+
+    async def mark_read(self, message_id: str) -> None:
+        return None
 
 
 async def _inbound(db, *, hours_ago: float, wa_id: str = DINER):
@@ -207,14 +216,20 @@ async def test_a_retried_send_still_sends_only_once(db, sessions, restaurant):
 
 
 async def test_missing_credentials_queue_rather_than_crash(db, sessions, restaurant):
-    """A missing token must not take down the loop — orders keep flowing and
-    notifications wait for a token to appear."""
-    from app.messaging.whatsapp import WhatsAppSender
+    """An unconnected restaurant must not take down the loop.
+
+    Orders keep flowing and its notifications wait. This used to be about a
+    missing process-wide token; it is now about a restaurant with no
+    `whatsapp_accounts` row, which is the same failure scoped correctly — and
+    `NullChannel` raises a NON-permanent SendError precisely so the row stays
+    `pending` rather than being parked and thrown away.
+    """
+    from app.channels.base import NullChannel
 
     await _inbound(db, hours_ago=1)
     row = await _queue(db, restaurant)
 
-    notifier = Notifier(sessions, WhatsAppSender(token="", phone_number_id=""))
+    notifier = Notifier(sessions, NullChannel("restaurant has no connection"))
     await notifier.drain_once()
 
     db.expire_all()

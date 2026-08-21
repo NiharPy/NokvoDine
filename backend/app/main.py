@@ -11,12 +11,23 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import analytics, auth, discovery, diner, menu, orders
+from app.api import (
+    analytics,
+    auth,
+    discovery,
+    diner,
+    menu,
+    orders,
+    webhooks,
+    whatsapp,
+)
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
 from app.messaging.notifier import Notifier
+from app.catalog.syncer import CatalogSyncer
+from app.onboarding.reconciler import OnboardingReconciler
 from app.orders.sla import SLASweeper
 from app.taste.extract import PreferenceExtractor
 from app.taste.projector import PreferenceProjector
@@ -90,12 +101,44 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("SLA sweeper failed to start; orders will not be swept")
 
+    # Onboarding progress. The fourth loop of this shape, and the only one that
+    # polls an external system rather than draining a queue — Gupshup documents
+    # no webhook that fires when embedded signup finishes, so an account
+    # reaches `live` because this asked or it never reaches it at all.
+    #
+    # Started unconditionally. With no partner credentials configured every
+    # tick finds no rows to poll, which costs nothing; making the loop
+    # conditional would mean a deployment that gained credentials later still
+    # onboarded nobody until it was restarted.
+    reconciler = OnboardingReconciler(SessionLocal)
+    app.state.onboarding_reconciler = reconciler
+    try:
+        await reconciler.start()
+    except Exception:  # noqa: BLE001
+        log.exception("onboarding reconciler failed to start; signups will stall")
+
+    # Menu -> Meta catalog. The fifth loop of this shape, and the one with the
+    # loosest deadline: a dish appearing in the catalog a minute after it was
+    # saved is fine, and Meta's limit is 100 catalog batch calls per hour, so a
+    # tighter loop would buy nothing.
+    #
+    # A restaurant with no catalog connected is simply never a candidate, which
+    # is why this starts unconditionally.
+    catalog_syncer = CatalogSyncer(SessionLocal)
+    app.state.catalog_syncer = catalog_syncer
+    try:
+        await catalog_syncer.start()
+    except Exception:  # noqa: BLE001
+        log.exception("catalog syncer failed to start; catalogs will drift")
+
     try:
         yield
     finally:
         # Reverse start order, and the sweeper first: it is the only loop that
         # WRITES orders, so stopping it before the notifier means no message is
         # queued with nothing left running to send it.
+        await catalog_syncer.stop()
+        await reconciler.stop()
         await sweeper.stop()
         await notifier.stop()
         await projector.stop()
@@ -118,6 +161,8 @@ app.include_router(orders.router)
 app.include_router(analytics.router)
 app.include_router(diner.router)
 app.include_router(discovery.router)
+app.include_router(whatsapp.router)
+app.include_router(webhooks.router)
 app.include_router(router_api)
 app.include_router(chat_api)
 

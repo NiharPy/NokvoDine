@@ -1,0 +1,642 @@
+"""Inbound WhatsApp deliveries, from either provider.
+
+TWO ROUTES, ONE HANDLER. Gupshup's v3 subscription delivers Meta's native
+envelope, so past the authentication check there is nothing provider-specific
+left to do — `app/channels/routing.py` walks both with the same code. That is
+the property that makes a tenant's cutover invisible to everything above this
+module.
+
+AUTHENTICATION DIFFERS, AND IT IS THE ONE PLACE IT MUST
+
+  * Meta signs every payload with `X-Hub-Signature-256`. Verified here, FAILING
+    CLOSED, ported from `webhook.py` — which learned that lesson the hard way:
+    the check used to return True whenever the secret was unset, and the secret
+    *was* unset, on an endpoint already subscribed in Meta and exposed through
+    a public tunnel. An unset secret is not "checking is off", it is "this
+    endpoint is open".
+
+  * Gupshup does not sign callbacks at all. There is no HMAC to verify, so the
+    route is authenticated by a high-entropy token in the URL path compared in
+    constant time, AND by the payload's `phone_number_id` resolving to a known
+    active tenant. Both must hold. An unset token refuses everything.
+
+ACK FIRST, PROCESS AFTER. Meta and Gupshup both retry anything that is not a
+fast 200, and a slow handler earns duplicate deliveries or a disabled endpoint.
+The work runs in a background task with its OWN database session — FastAPI
+finalises `yield` dependencies before background tasks run, so reusing the
+request's session here would be a use-after-close.
+
+THIS ROUTE DOES NOT REPLACE `webhook.py`. That process still serves the test
+WABA and is the code path a Meta reviewer may re-test; README §6 keeps it until
+App Review clears and the cutover happens. This is the multi-tenant path that
+real restaurants reach through Gupshup.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, status
+from fastapi.responses import PlainTextResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.diner import MessageIn, handle_message
+from app.catalog.intake import (
+    CatalogFollowUp,
+    CatalogOrderIntake,
+    is_catalog_button,
+)
+from app.channels import payloads, registry, routing
+from app.chat import navigation, render
+from app.channels.base import SendError
+from app.cart.idempotency import IdempotencyGuard
+from app.cart.pipeline import Effect
+from app.core.config import settings
+from app.core.db import SessionLocal
+from app.models.messaging import MessageStatus
+from app.models.restaurant import Restaurant
+from app.models.whatsapp import ChannelProvider, WhatsAppAccount
+from app.router.service import get_router
+
+log = logging.getLogger("nokvo.api.webhooks")
+
+router = APIRouter(prefix="/api/webhooks/whatsapp", tags=["webhooks"])
+
+# What a diner is told when the pipeline could not run. Deliberately not "try
+# again" phrasing that implies their message was understood — it was not
+# processed at all, and their cart is untouched. Same sentence as `webhook.py`
+# uses, for the same reason.
+PIPELINE_DOWN_REPLY = (
+    "Sorry — I couldn't reach the kitchen system just then. "
+    "Nothing has changed in your cart. Please send that again in a moment."
+)
+
+
+# ---------------------------------------------------------------- extraction
+
+
+def reply_id(message: dict) -> str | None:
+    """The payload id behind an interactive reply, if there is one.
+
+    `message_text` returns the diner-visible TITLE, which is what the router
+    should see. This returns the machine id, which is what the catalog flow's
+    own buttons are keyed by — two different questions about the same message.
+    """
+    if message.get("type") != "interactive":
+        return None
+    interactive = message.get("interactive") or {}
+    reply = interactive.get(interactive.get("type") or "", {}) or {}
+    return reply.get("id") or None
+
+
+def message_text(message: dict) -> str | None:
+    """The words to route, from whichever message shape carried them.
+
+    Mirrors `webhook.py:describe_and_route`. An interactive reply is
+    represented by its TITLE rather than its payload id, because the id is the
+    demo agent's private vocabulary (`spice_medium`) and the router is trained
+    on language. A title is what the diner actually saw themselves choose.
+    """
+    kind = message.get("type")
+
+    if kind == "text":
+        return (message.get("text") or {}).get("body") or None
+    if kind == "button":
+        return (message.get("button") or {}).get("text") or None
+    if kind == "interactive":
+        interactive = message.get("interactive") or {}
+        reply = interactive.get(interactive.get("type") or "", {}) or {}
+        return reply.get("title") or reply.get("id") or None
+    # Unsupported types — image, audio, location, order — are not routed. They
+    # are not errors, and they must not be turned into an empty message that
+    # the classifier then has to have an opinion about.
+    return None
+
+
+def flow_submission(message: dict) -> dict | None:
+    """The answers from a completed Flow, or None.
+
+    `response_json` is a JSON STRING inside the payload, not an object. A
+    malformed one is treated as "not a submission" rather than raised: the ack
+    has already gone out, so there is no retry, and dropping to the normal path
+    at least answers the diner.
+    """
+    if message.get("type") != "interactive":
+        return None
+    interactive = message.get("interactive") or {}
+    if interactive.get("type") != "nfm_reply":
+        return None
+    raw = (interactive.get("nfm_reply") or {}).get("response_json")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        log.warning("flow reply had unparseable response_json")
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+async def _send_cart(db, channel, restaurant, diner_wa_id: str) -> None:
+    """Send the cart, falling back to buttons if the flow will not go.
+
+    ⚠️ A FLOW CAN FAIL AT SEND TIME, NOT ONLY AT BUILD TIME. Meta returns
+    `(#139000) Blocked by Integrity` when a WABA is not cleared to use Flows —
+    and it returns it on the SEND, after we have already decided the flow is
+    the right surface. Without this the diner taps "Review order" and gets
+    silence, which is the one outcome worse than an old-fashioned cart.
+
+    So the fallback lives at the point of sending rather than the point of
+    choosing. Nothing upstream can predict this.
+    """
+    replies = await _cart_view(db, restaurant, diner_wa_id)
+    addressed = render.addressed(replies, diner_wa_id)
+
+    is_flow = (
+        len(addressed) == 1
+        and addressed[0].get("type") == "interactive"
+        and addressed[0]["interactive"].get("type") == "flow"
+    )
+
+    try:
+        for reply in addressed:
+            await channel.send(reply)
+        return
+    except SendError as exc:
+        if not is_flow:
+            log.error("could not send the cart: %s", exc)
+            return
+        log.warning("flow send refused (%s); falling back to the button cart", exc)
+
+    buttons = await navigation.CartNavigation(db).summary(restaurant.id, diner_wa_id)
+    await _send_all(channel, render.addressed(buttons, diner_wa_id))
+
+
+async def _cart_view(db, restaurant, diner_wa_id: str) -> list[dict]:
+    """The cart, as a Flow when one fits and as buttons when it does not.
+
+    The fallback is not defensive clutter: a cart with more lines than the flow
+    has slots, a tenant with no flow configured, and an older WhatsApp client
+    are all real, and each of them still has to be able to order.
+    """
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one_or_none()
+
+    if account is not None:
+        try:
+            offered = await navigation.CartFlow(db).offer(
+                account, restaurant, diner_wa_id
+            )
+            if offered is not None:
+                return [offered]
+        except Exception:  # noqa: BLE001 — never lose the cart to a flow error
+            log.exception("could not offer the cart flow; falling back to buttons")
+
+    return await navigation.CartNavigation(db).summary(restaurant.id, diner_wa_id)
+
+
+# ------------------------------------------------------------------ handling
+
+
+async def _record_unroutable(
+    db: AsyncSession, provider_message_id: str, phone_number_id: str | None
+) -> None:
+    """Claim an undeliverable message so its retries stop.
+
+    `processed_messages.restaurant_id` is nullable precisely for this: "a
+    delivery can be rejected before the tenant is known — an unknown
+    phone_number_id still needs recording so retries stay deduped". Dropping it
+    silently means the provider redelivers forever and nothing shows why.
+    """
+    if not provider_message_id:
+        return
+    guard = IdempotencyGuard(db)
+    if await guard.claim(provider_message_id, None, None):
+        await guard.complete(provider_message_id, MessageStatus.ignored)
+        await db.commit()
+    log.warning(
+        "dropped %s: no active tenant for phone_number_id %s",
+        provider_message_id, phone_number_id,
+    )
+
+
+async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
+    """Process one webhook envelope. Runs AFTER the 200 has gone out.
+
+    Must never raise. The provider already has its acknowledgement, so there is
+    no retry coming — an exception escaping here is a diner who asked for food
+    and got silence, which README §23 records as the failure worth being loud
+    about.
+    """
+    engine = get_router()
+
+    async with SessionLocal() as db:
+        for phone_number_id, _contacts, message in routing.iter_messages(payload):
+            provider_message_id = message.get("id") or ""
+            diner_wa_id = message.get("from") or ""
+
+            restaurant_id = await routing.resolve_tenant(db, phone_number_id)
+            if restaurant_id is None:
+                await _record_unroutable(db, provider_message_id, phone_number_id)
+                continue
+
+            restaurant = (
+                await db.execute(
+                    select(Restaurant).where(Restaurant.id == restaurant_id)
+                )
+            ).scalar_one_or_none()
+            if restaurant is None:
+                await _record_unroutable(db, provider_message_id, phone_number_id)
+                continue
+
+            channel = await registry.provider_for(db, restaurant_id)
+
+            # Read receipt first and best-effort — it never raises, and it is
+            # what stops a diner staring at an unticked message while the
+            # classifier runs.
+            if provider_message_id:
+                await channel.mark_read(provider_message_id)
+
+            # ---- a cart the diner assembled in the catalog
+            #
+            # Claimed FIRST, so a redelivered `order` cannot double-add. The
+            # normal path claims inside `handle_message`; this one has to do it
+            # itself because it never gets there.
+            if message.get("type") == "order":
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    log.info("duplicate catalog order %s ignored", provider_message_id)
+                    continue
+                await _catalog_order(db, channel, restaurant, diner_wa_id, message)
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- a completed Flow: the whole cart, submitted at once
+            #
+            # `nfm_reply` carries the form's answers as a JSON string. It is
+            # the surface that escapes the three-button ceiling, so the cart
+            # arrives complete rather than one tap at a time.
+            submission = flow_submission(message)
+            if submission is not None:
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                try:
+                    replies = await navigation.CartFlow(db).submitted(
+                        restaurant, diner_wa_id, submission
+                    )
+                    await _send_all(channel, render.addressed(replies, diner_wa_id))
+                except Exception:  # noqa: BLE001 — the ack has gone
+                    log.exception("flow submission failed")
+                    await _reply(channel, diner_wa_id, PIPELINE_DOWN_REPLY)
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- a menu tap: a category, a dish, a spice level
+            #
+            # Before the router, and for the same reason the catalog buttons
+            # are: `cat:breads` is an id this application minted, not language,
+            # and asking a classifier to interpret it would be both wasteful
+            # and unreliable.
+            tapped = reply_id(message)
+            if render.is_menu_action(tapped):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                replies = await navigation.MenuNavigation(db).handle(
+                    restaurant, diner_wa_id, tapped
+                )
+                if replies is not None:
+                    await _send_all(channel, render.addressed(replies, diner_wa_id))
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- a cart tap: view, edit, +/-, remove, checkout
+            if render.is_cart_action(tapped):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                # "View cart" and "Edit cart" both MEAN "show me the cart", and
+                # the flow is the cart. Routing only the typed request through
+                # it left every button on the old stepper — which is most of
+                # the ways a diner actually gets here.
+                if tapped.split(":", 1)[0] in (render.CART, render.EDIT):
+                    await _send_cart(db, channel, restaurant, diner_wa_id)
+                    replies = None
+                else:
+                    replies = await navigation.CartNavigation(db).handle(
+                        restaurant, diner_wa_id, tapped
+                    )
+                if replies is not None:
+                    await _send_all(channel, render.addressed(replies, diner_wa_id))
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- a button the catalog flow itself asked for
+            #
+            # Intercepted BEFORE the router, because the router is trained on
+            # language and `cat_spice:chicken_biryani:medium` is not language.
+            button = reply_id(message)
+            if is_catalog_button(button):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                await _catalog_button(db, channel, restaurant, diner_wa_id, button)
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- "what's in my cart", typed rather than tapped
+            #
+            # Before the router, because the taxonomy has no cart-view intent:
+            # these phrasings classify as `unknown` and the composer answers
+            # them in prose. Matched whole, never by substring — "add 2 naan to
+            # my cart" must still reach the pipeline.
+            typed = message_text(message)
+            if navigation.looks_like_cart_view(typed):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                await _send_cart(db, channel, restaurant, diner_wa_id)
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            text = typed
+            if not text:
+                log.info(
+                    "ignoring unsupported message type %r for restaurant %s",
+                    message.get("type"), restaurant_id,
+                )
+                continue
+
+            try:
+                # THE EXISTING PIPELINE, called in-process. Idempotency claim,
+                # routing, extraction, resolution, validation, execution — all
+                # of it, unchanged. Reusing the endpoint function rather than
+                # reimplementing it is what keeps one cart implementation.
+                outcome = await handle_message(
+                    MessageIn(
+                        restaurant_slug=restaurant.slug,
+                        diner_wa_id=diner_wa_id,
+                        message=text[:4000],
+                        provider_message_id=provider_message_id or None,
+                    ),
+                    db,
+                    engine,
+                )
+            except HTTPException as exc:
+                log.error("pipeline refused %s: %s", provider_message_id, exc.detail)
+                await _reply(channel, diner_wa_id, PIPELINE_DOWN_REPLY)
+                continue
+            except Exception:  # noqa: BLE001 — nothing may escape this loop
+                log.exception("pipeline failed for %s", provider_message_id)
+                await _reply(channel, diner_wa_id, PIPELINE_DOWN_REPLY)
+                continue
+
+            if outcome.duplicate:
+                # A redelivery. The cart was not touched; replying again would
+                # double the conversation for no new information.
+                log.info("duplicate delivery %s ignored", provider_message_id)
+                continue
+
+            # ---- render, rather than narrate
+            #
+            # `ReplyComposer` writes good sentences for QUESTIONS. "Show me the
+            # menu" is not a question — the answer is a thing to tap, and a
+            # wall of text is what this path produced before (README §36).
+            rich = await _rich_reply(db, restaurant, diner_wa_id, outcome)
+            if rich:
+                await _send_all(channel, render.addressed(rich, diner_wa_id))
+                continue
+
+            if outcome.reply:
+                await _reply(channel, diner_wa_id, outcome.reply)
+
+
+# Intents whose honest answer is something to tap. Everything else keeps the
+# composer's prose — a question about allergens wants a sentence, not a list.
+GREETING = "greeting"
+MENU_LOOKUP = "menu_lookup"
+CART_INTENTS = frozenset(
+    {"simple_cart_add", "simple_cart_remove", "simple_cart_update"}
+)
+
+
+async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] | None:
+    """Lists and photos for navigation intents, None to fall back to text.
+
+    Deliberately narrow. Widening this to cover recommendations or cart
+    confirmations means deciding what a list of "dishes you might like" looks
+    like, and that is a design question rather than a port.
+    """
+    intent = getattr(outcome, "intent", "")
+    try:
+        if intent == GREETING:
+            return await navigation.welcome(db, restaurant)
+        if intent == MENU_LOOKUP:
+            return await navigation.menu(db, restaurant)
+
+        # A cart that CHANGED is shown, not narrated. "Your cart has Chicken 65
+        # x1 and Paneer Tikka x1, total ₹669" is a paragraph a diner has to
+        # parse and cannot act on; the same information with ➕ ➖ under it is
+        # something they can use.
+        if intent in CART_INTENTS or getattr(outcome, "effect", None) is Effect.mutated:
+            cart = getattr(outcome, "cart", None)
+            if cart is not None and cart.items:
+                # Buttons, not the flow: this path RETURNS replies for the
+                # caller to send, so it cannot catch a flow refusal and fall
+                # back. The cart is offered as a flow where the diner asks for
+                # it, and where the failure is recoverable.
+                return [render.cart_summary(cart.items, cart.totals)]
+    except Exception:  # noqa: BLE001 — a rendering failure must not eat the reply
+        log.exception("could not render %s; falling back to text", intent)
+    return None
+
+
+async def _catalog_order(db, channel, restaurant, diner_wa_id: str, message: dict):
+    """A submitted catalog cart. Never raises into the delivery loop."""
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one_or_none()
+
+    try:
+        outcome = await CatalogOrderIntake(db).handle(
+            restaurant,
+            diner_wa_id,
+            message.get("order") or {},
+            expected_catalog_id=account.catalog_id if account else None,
+        )
+    except Exception:  # noqa: BLE001 — the ack has gone; nothing may escape
+        log.exception("catalog intake failed for restaurant %s", restaurant.slug)
+        await _reply(channel, diner_wa_id, PIPELINE_DOWN_REPLY)
+        return
+
+    await _send_all(channel, outcome.replies)
+
+
+async def _catalog_button(db, channel, restaurant, diner_wa_id: str, button: str):
+    try:
+        outcome = await CatalogFollowUp(db).handle(restaurant, diner_wa_id, button)
+    except Exception:  # noqa: BLE001
+        log.exception("catalog follow-up failed for restaurant %s", restaurant.slug)
+        await _reply(channel, diner_wa_id, PIPELINE_DOWN_REPLY)
+        return
+
+    await _send_all(channel, outcome.replies)
+
+
+async def _send_all(channel, replies: list[dict]) -> None:
+    """Send in order, and let one failure stop the rest.
+
+    Ordering matters here — "added to your order" then the spice question reads
+    as a conversation, and the question alone reads as a non-sequitur. If the
+    first will not go, the second should not either.
+    """
+    for reply in replies:
+        try:
+            await channel.send(reply)
+        except SendError as exc:
+            log.error("could not send reply: %s", exc)
+            return
+
+
+async def _reply(channel, to: str, body: str) -> None:
+    """Send, and never let a send failure escape into the loop."""
+    if not to:
+        return
+    try:
+        await channel.send(payloads.text(to, body))
+    except SendError as exc:
+        log.error("could not reply to %s: %s", to, exc)
+
+
+# ------------------------------------------------------------- Meta's routes
+
+
+def verify_meta_signature(raw_body: bytes, header: str | None) -> bool:
+    """Validate `X-Hub-Signature-256`. FAILS CLOSED.
+
+    Ported from `webhook.py:verify_signature`, including the escape hatch and
+    the reasoning behind it. `allow_unsigned_webhooks` is a deliberate
+    local-development affordance and must never be set anywhere Meta or Gupshup
+    can reach.
+    """
+    if not settings.whatsapp_app_secret:
+        return settings.allow_unsigned_webhooks
+    if not header or not header.startswith("sha256="):
+        return False
+    expected = hmac.new(
+        settings.whatsapp_app_secret.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, header[len("sha256="):])
+
+
+@router.get("/meta", response_class=PlainTextResponse)
+async def meta_verify(request: Request) -> PlainTextResponse:
+    """Meta's `hub.challenge` handshake."""
+    params = request.query_params
+    expected = settings.whatsapp_verify_token
+    if (
+        params.get("hub.mode") == "subscribe"
+        and expected
+        and secrets.compare_digest(params.get("hub.verify_token", ""), expected)
+    ):
+        return PlainTextResponse(params.get("hub.challenge", ""))
+    log.warning("meta webhook verification failed")
+    return PlainTextResponse("verification failed", status_code=403)
+
+
+@router.post("/meta")
+async def meta_inbound(
+    request: Request,
+    background: BackgroundTasks,
+    x_hub_signature_256: str | None = Header(default=None),
+) -> PlainTextResponse:
+    raw = await request.body()
+    if not verify_meta_signature(raw, x_hub_signature_256):
+        log.warning("rejected meta webhook: bad signature")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "bad signature")
+
+    payload = _parse(raw)
+    background.add_task(handle_inbound, payload, ChannelProvider.meta_cloud)
+    return PlainTextResponse("EVENT_RECEIVED")
+
+
+# ---------------------------------------------------------- Gupshup's route
+
+
+@router.post("/gupshup/{path_token}")
+async def gupshup_inbound(
+    path_token: str, request: Request, background: BackgroundTasks
+) -> PlainTextResponse:
+    """Gupshup's v3 (Meta-format) callback target.
+
+    The token in the path is the whole of the transport-level authentication,
+    because Gupshup signs nothing. Compared in constant time; an unset
+    configured token refuses every request rather than matching an empty one.
+    """
+    if not settings.gupshup_callback_token:
+        log.error("gupshup_callback_token is unset; refusing inbound webhook")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "inbound webhook is not configured"
+        )
+    if not secrets.compare_digest(path_token, settings.gupshup_callback_token):
+        log.warning("rejected gupshup webhook: bad path token")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "bad token")
+
+    payload = _parse(await request.body())
+    background.add_task(handle_inbound, payload, ChannelProvider.gupshup)
+    return PlainTextResponse("EVENT_RECEIVED")
+
+
+def _parse(raw: bytes) -> dict:
+    """Never raise on a malformed body — the ack has to go out regardless."""
+    try:
+        parsed = json.loads(raw.decode("utf-8") or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.warning("malformed webhook payload: %s", exc)
+        return {}
+    return parsed if isinstance(parsed, dict) else {}

@@ -1,0 +1,414 @@
+"""The inbound routes.
+
+Authentication first, because these are the only endpoints in the application
+that a stranger on the internet can reach and that mutate carts. Then the
+shared handler, whose job is to prove that a Gupshup delivery and a Meta
+delivery are the same thing past the door.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
+
+from app.api import webhooks
+from app.core.config import settings
+from app.models.whatsapp import ChannelProvider
+
+SECRET = "meta-app-secret"
+
+
+def envelope(phone_number_id: str, text: str = "two chicken biryanis", wamid="wamid.A"):
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"phone_number_id": phone_number_id},
+                            "contacts": [
+                                {"profile": {"name": "Nihar"}, "wa_id": "919000000001"}
+                            ],
+                            "messages": [
+                                {
+                                    "id": wamid,
+                                    "from": "919000000001",
+                                    "type": "text",
+                                    "text": {"body": text},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def client(monkeypatch):
+    """A bare app with only the webhook routes.
+
+    Deliberately not `app.main:app` — importing that starts four background
+    loops and opens the real engine, none of which this suite is about.
+    """
+    monkeypatch.setattr(settings, "gupshup_callback_token", "tok-secret")
+    monkeypatch.setattr(settings, "whatsapp_app_secret", SECRET)
+    monkeypatch.setattr(settings, "whatsapp_verify_token", "verify-me")
+    monkeypatch.setattr(settings, "allow_unsigned_webhooks", False)
+
+    api = FastAPI()
+    api.include_router(webhooks.router)
+    return AsyncClient(
+        transport=ASGITransport(app=api), base_url="http://test"
+    )
+
+
+@pytest.fixture
+def captured(monkeypatch):
+    """Capture what the route hands to the background handler."""
+    calls: list[tuple[dict, ChannelProvider]] = []
+
+    async def _fake(payload, provider):
+        calls.append((payload, provider))
+
+    monkeypatch.setattr(webhooks, "handle_inbound", _fake)
+    return calls
+
+
+def signed(body: bytes) -> str:
+    return "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+
+# ------------------------------------------------------------ Gupshup's route
+
+
+async def test_gupshup_accepts_a_correct_path_token(client, captured):
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/gupshup/tok-secret", json=envelope("pnid-1")
+        )
+    assert response.status_code == 200
+    assert response.text == "EVENT_RECEIVED"
+    assert captured[0][1] is ChannelProvider.gupshup
+
+
+async def test_gupshup_rejects_a_wrong_path_token(client, captured):
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/gupshup/wrong", json=envelope("pnid-1")
+        )
+    assert response.status_code == 403
+    assert captured == []
+
+
+async def test_gupshup_refuses_everything_when_the_token_is_unset(
+    client, captured, monkeypatch
+):
+    """An empty configured secret must never match an empty supplied one."""
+    monkeypatch.setattr(settings, "gupshup_callback_token", "")
+    async with client as http:
+        for supplied in ("", "anything"):
+            response = await http.post(
+                f"/api/webhooks/whatsapp/gupshup/{supplied}", json=envelope("pnid-1")
+            )
+            assert response.status_code in (404, 503), supplied
+    assert captured == []
+
+
+# --------------------------------------------------------------- Meta's route
+
+
+async def test_meta_accepts_a_correctly_signed_payload(client, captured):
+    body = json.dumps(envelope("pnid-1")).encode()
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/meta",
+            content=body,
+            headers={"X-Hub-Signature-256": signed(body), "Content-Type": "application/json"},
+        )
+    assert response.status_code == 200
+    assert captured[0][1] is ChannelProvider.meta_cloud
+
+
+async def test_meta_rejects_an_unsigned_payload(client, captured):
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/meta", json=envelope("pnid-1")
+        )
+    assert response.status_code == 403
+    assert captured == []
+
+
+async def test_meta_rejects_a_wrongly_signed_payload(client, captured):
+    body = json.dumps(envelope("pnid-1")).encode()
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/meta",
+            content=body,
+            headers={
+                "X-Hub-Signature-256": signed(b"a different body"),
+                "Content-Type": "application/json",
+            },
+        )
+    assert response.status_code == 403
+    assert captured == []
+
+
+async def test_signature_check_fails_closed_when_the_secret_is_unset(monkeypatch):
+    """The §23 bug, as a test.
+
+    This used to return True whenever the secret was unset — and it WAS unset,
+    on an endpoint already subscribed in Meta and exposed through a public
+    tunnel. Anyone who learned the URL could forge a `messages` payload and
+    place orders or empty carts.
+    """
+    monkeypatch.setattr(settings, "whatsapp_app_secret", "")
+    monkeypatch.setattr(settings, "allow_unsigned_webhooks", False)
+    assert webhooks.verify_meta_signature(b"{}", None) is False
+    assert webhooks.verify_meta_signature(b"{}", "sha256=deadbeef") is False
+
+    # ...and the escape hatch is opt-in, explicit, and only reachable with the
+    # secret genuinely absent.
+    monkeypatch.setattr(settings, "allow_unsigned_webhooks", True)
+    assert webhooks.verify_meta_signature(b"{}", None) is True
+
+
+async def test_meta_verification_handshake(client):
+    async with client as http:
+        ok = await http.get(
+            "/api/webhooks/whatsapp/meta",
+            params={
+                "hub.mode": "subscribe",
+                "hub.verify_token": "verify-me",
+                "hub.challenge": "12345",
+            },
+        )
+        bad = await http.get(
+            "/api/webhooks/whatsapp/meta",
+            params={
+                "hub.mode": "subscribe",
+                "hub.verify_token": "wrong",
+                "hub.challenge": "12345",
+            },
+        )
+
+    assert ok.status_code == 200 and ok.text == "12345"
+    assert bad.status_code == 403
+
+
+async def test_a_malformed_body_still_gets_its_ack(client, captured):
+    """A 200 must go out regardless, or the provider retries a payload that
+    will never parse — and eventually disables the endpoint."""
+    body = b"{not json"
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/meta",
+            content=body,
+            headers={"X-Hub-Signature-256": signed(body)},
+        )
+    assert response.status_code == 200
+    assert captured[0][0] == {}
+
+
+# ------------------------------------------------------------ text extraction
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ({"type": "text", "text": {"body": "two biryanis"}}, "two biryanis"),
+        ({"type": "button", "button": {"text": "Confirm order"}}, "Confirm order"),
+        (
+            {
+                "type": "interactive",
+                "interactive": {
+                    "type": "list_reply",
+                    "list_reply": {"id": "chicken_biryani", "title": "Chicken Biryani"},
+                },
+            },
+            "Chicken Biryani",
+        ),
+        (
+            {
+                "type": "interactive",
+                "interactive": {
+                    "type": "button_reply",
+                    "button_reply": {"id": "spice_medium", "title": "Medium"},
+                },
+            },
+            "Medium",
+        ),
+        # Unsupported types are not routed, and must not become empty strings
+        # the classifier then has to have an opinion about.
+        ({"type": "image", "image": {"id": "media-1"}}, None),
+        ({"type": "location", "location": {"latitude": 17.4}}, None),
+        ({"type": "text", "text": {"body": ""}}, None),
+    ],
+)
+def test_message_text_prefers_the_title_a_diner_actually_saw(message, expected):
+    assert webhooks.message_text(message) == expected
+
+
+# ----------------------------------------------------------- shared handling
+
+
+async def test_unknown_tenant_is_recorded_and_dropped(
+    monkeypatch, sessions, restaurant
+):
+    """Not silently ignored — the provider would redeliver forever."""
+    from sqlalchemy import select
+
+    from app.models.messaging import MessageStatus, ProcessedMessage
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    await webhooks.handle_inbound(
+        envelope("nobody-owns-this"), ChannelProvider.gupshup
+    )
+
+    async with sessions() as db:
+        row = (
+            await db.execute(
+                select(ProcessedMessage).where(
+                    ProcessedMessage.provider_message_id == "wamid.A"
+                )
+            )
+        ).scalar_one()
+
+    assert row.restaurant_id is None
+    assert row.status is MessageStatus.ignored
+
+
+async def test_a_pipeline_failure_still_answers_the_diner(
+    monkeypatch, sessions, db, restaurant, make_account
+):
+    """Meta already has its 200, so there is no retry coming.
+
+    Silence after someone asks for food is the failure README §23 calls out;
+    an honest "nothing changed in your cart" is the minimum.
+    """
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    async def _explode(body, session, engine):
+        raise HTTPException(500, "Could not handle that message.")
+
+    monkeypatch.setattr(webhooks, "handle_message", _explode)
+
+    sent: list[dict] = []
+
+    class _Channel:
+        async def send(self, payload):
+            sent.append(payload)
+            return "wamid.OUT"
+
+        async def mark_read(self, message_id):
+            return None
+
+    async def _channel(session, restaurant_id):
+        return _Channel()
+
+    monkeypatch.setattr(webhooks.registry, "provider_for", _channel)
+
+    await webhooks.handle_inbound(envelope("pnid-live"), ChannelProvider.gupshup)
+
+    assert sent, "the diner was left with silence"
+    assert "Nothing has changed in your cart" in sent[0]["text"]["body"]
+
+
+async def test_both_providers_take_the_same_path(
+    monkeypatch, sessions, db, restaurant, make_account
+):
+    """Past the door, a Gupshup delivery and a Meta delivery are one thing."""
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    seen: list[str] = []
+
+    async def _pipeline(body, session, engine):
+        seen.append(body.message)
+
+        class _Out:
+            duplicate = False
+            reply = "Added 2 × Chicken Biryani."
+
+        return _Out()
+
+    monkeypatch.setattr(webhooks, "handle_message", _pipeline)
+
+    sent: list[dict] = []
+
+    class _Channel:
+        async def send(self, payload):
+            sent.append(payload)
+            return "wamid.OUT"
+
+        async def mark_read(self, message_id):
+            return None
+
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(_Channel())
+    )
+
+    await webhooks.handle_inbound(
+        envelope("pnid-live", "two biryanis", "wamid.G"), ChannelProvider.gupshup
+    )
+    await webhooks.handle_inbound(
+        envelope("pnid-live", "two biryanis", "wamid.M"), ChannelProvider.meta_cloud
+    )
+
+    assert seen == ["two biryanis", "two biryanis"]
+    assert len(sent) == 2
+    assert sent[0] == sent[1]
+
+
+async def _returns(value):
+    return value
+
+
+async def test_a_duplicate_delivery_does_not_reply_twice(
+    monkeypatch, sessions, db, restaurant, make_account
+):
+    """The cross-provider dedup that makes a zero-downtime cutover safe.
+
+    During the overlap both providers may deliver the same `wamid`. The unique
+    constraint on `processed_messages.provider_message_id` makes the second one
+    a no-op; this asserts the webhook honours that rather than re-answering.
+    """
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    class _Out:
+        duplicate = True
+        reply = "Added 2 × Chicken Biryani."
+
+    async def _pipeline(body, session, engine):
+        return _Out()
+
+    monkeypatch.setattr(webhooks, "handle_message", _pipeline)
+
+    sent: list[dict] = []
+
+    class _Channel:
+        async def send(self, payload):
+            sent.append(payload)
+            return "x"
+
+        async def mark_read(self, message_id):
+            return None
+
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(_Channel())
+    )
+
+    await webhooks.handle_inbound(envelope("pnid-live"), ChannelProvider.gupshup)
+    assert sent == []

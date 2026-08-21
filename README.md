@@ -402,7 +402,7 @@ an App Review that is already pending. Revisit after approval.
 | P0 | `backend/` scaffold, Postgres, models, Alembic, seed from `menu.json`, port the `agent.py` domain logic. `verify_whatsapp.py` must stay green. | No |
 | P0.5 | **Auth — done, see [§8](#8-auth-built-2026-08-17)** | No |
 | P1 | Next.js shell, auth, menu CRUD, the copilot | No |
-| P2 | Embedded Signup, token exchange, WABA subscribe, per-tenant webhook routing | **Yes** |
+| P2 | Embedded Signup, token exchange, WABA subscribe, per-tenant webhook routing | ~~Yes~~ — **done 2026-08-21 through Gupshup**, see [§36](#36-gupshup-as-an-interim-bsp-behind-a-provider-seam-2026-08-21). Approval now gates only the move to NOKVO's own app. |
 | P3 | Live order feed and lifecycle | No |
 | P4 | Cut the Meta webhook from `webhook.py` to FastAPI | **Yes** |
 
@@ -626,7 +626,17 @@ Still open:
   preference sharing between businesses, which the pending App Review points at.
 - **Whether backend secrets live in `backend/.env`.** They currently exist only
   in the running process's environment; two of them are not in Key Vault, so a
-  restart is harder than it should be.
+  restart is harder than it should be. **This got worse on 2026-08-21**:
+  [§36](#36-gupshup-as-an-interim-bsp-behind-a-provider-seam-2026-08-21) adds
+  five more, and `whatsapp-credentials-key` in particular is one whose loss
+  makes every stored provider token unreadable. It belongs in Key Vault before
+  a real restaurant connects.
+
+Resolved on 2026-08-21 and moved to
+[§36](#36-gupshup-as-an-interim-bsp-behind-a-provider-seam-2026-08-21): **how
+restaurants reach WhatsApp before App Review clears** (a BSP, behind a seam),
+and **how a tenant moves off it afterwards** (a per-tenant column and a
+refusing preflight, not a flag day).
 
 ---
 
@@ -673,6 +683,23 @@ Still open:
 | 2026-08-19 | **Notifications are driven from Postgres, not Kafka.** A customer-facing message must not stop flowing because a broker is unreachable. |
 | 2026-08-19 | The 24h WhatsApp window is read from `processed_messages.received_at`, which already existed. Outside it, notifications are `skipped_window` and never attempted. |
 | 2026-08-19 | `cancelled_by` and `cancellation_reason` recorded; a restaurant rejecting must pick a reason (422 without one), and the reason reaches the diner. |
+| 2026-08-21 | **Gupshup adopted as an interim BSP**, so restaurants can take real orders while Meta App Review is still PENDING. Built as a seam to be crossed, not an integration to be ripped out. |
+| 2026-08-21 | **Embedded Signup over OBO.** The restaurant's own Meta portfolio owns the WABA; Gupshup is only a connected solution partner. Leaving is then a solution-partner change, not a phone-number migration. |
+| 2026-08-21 | **Restaurants bring their own number**, and NOKVO's wallet pays Gupshup for everyone. The number never belonged to NOKVO, so nothing about it has to be unwound on exit. |
+| 2026-08-21 | **`whatsapp_accounts.provider` is a per-tenant column, not a setting.** This is what makes the cutover restaurant-by-restaurant instead of a flag day. |
+| 2026-08-21 | **No internal message format.** Gupshup's passthrough speaks Meta's payloads and its v3 callbacks deliver Meta's envelope, so the seam is a transport adapter and `payloads.py` is shared verbatim. |
+| 2026-08-21 | **Two subscription columns**: `subscribed_at` (we called) and `subscription_verified_at` (we read it back and saw ourselves). Only the second may promote an account to `live` — §2's trap, generalised. |
+| 2026-08-21 | **Onboarding is polled, not evented** — Gupshup documents no completion webhook, so `OnboardingReconciler` is the only path to `live`. |
+| 2026-08-21 | Provider tokens are **Fernet-encrypted at rest** with rotation support; an unset key REFUSES rather than degrading to plaintext. |
+| 2026-08-21 | **`app/messaging/whatsapp.py` deleted.** `MetaChannel` is `WhatsAppSender` widened and per-tenant; two WhatsApp senders is the duplication the seam exists to prevent. |
+| 2026-08-21 | Migration **dry-runs by default and has no force flag**; `preflight` reports every blocker at once. `meta_tech_provider_ready` is hand-set because §2 records `devtools_app_review` as unreliable. |
+| 2026-08-21 | **The menu ships as a Meta catalog**, supplementing the interactive list rather than replacing it — the list stays as the fallback when a catalog is unavailable. |
+| 2026-08-21 | **A catalog `order` payload is never trusted for money.** Lines are re-priced from `menu_items`; the claimed price is logged when it differs, as the only measurement of catalog drift. |
+| 2026-08-21 | A submitted catalog cart becomes a **CartService cart and is confirmed**, not an order — so admission control still runs and there is a turn in which to ask for spice. |
+| 2026-08-21 | **`catalog_products` records what we believe is in the catalog**, because deletes are impossible without it: a removed menu row leaves nothing that knows a product was pushed. |
+| 2026-08-21 | **Dishes without a photo are excluded, not placeholdered**, and the console names them on `/menu` where the photo is uploaded. |
+| 2026-08-21 | Gupshup catalog management left as a **refusing stub** pending Phase 0 — the Partner Solution permissions granted do not mention catalogs. |
+| 2026-08-21 | **The menu is the only source of truth for the catalog — permanently.** No catalog editor will be built; sync is one-way, and products the menu does not account for are deleted on reconcile however they got there. |
 
 ---
 
@@ -3765,3 +3792,527 @@ reverting the constant and watching five of the new tests fail.
   apart.
 - **`RECENT_ORDER_FLOOR = 5` is a guess**, unlike the measured constants in
   [§25](#25). It has never been checked against real traffic.
+
+---
+
+## 36. Gupshup as an interim BSP, behind a provider seam (2026-08-21)
+
+### Why
+
+Meta App Review has been `PENDING` since 2026-08-16, and while it is, the Cloud
+API only delivers to test recipients and people holding a role on app
+`1380264684311808` ([§23](#23-live-whatsapp-path-demo-scaffolding-removed-2026-08-18)).
+Everything under the API has been ready for days. **The queue is the only thing
+between this product and real diners.**
+
+A BSP removes that gate — Gupshup already holds Tech Provider status, so a
+restaurant can onboard onto a WABA that has nothing to do with the pending app.
+The obvious risk is that a BSP which is easy to adopt is hard to leave, and
+leaving is the plan: the moment Advanced `whatsapp_business_management` is
+approved, NOKVO becomes its own Tech Provider and the Gupshup margin stops being
+worth paying. So this was built as **a seam that is crossed on purpose**, not as
+a Gupshup integration to be ripped out later.
+
+### The four decisions, made before any code
+
+| Decision | Choice | Consequence |
+|---|---|---|
+| Onboarding method | **Embedded Signup** — the restaurant's own Meta Business portfolio owns the WABA; Gupshup is a connected solution partner | Cutover is *add a second solution partner*, not migrate a phone number. No 2FA dance, no template re-approval, no downtime. Costs onboarding friction: each restaurant needs a Meta Business account. |
+| Phone numbers | **Restaurant brings its own** | Matches [§29](#29)/[§34](#34), where discovery hands a diner to the restaurant's own WhatsApp via `whatsapp_phone`. The number never belonged to NOKVO or Gupshup, so nothing about it has to be unwound. |
+| Billing | **NOKVO's Gupshup wallet pays for everyone**, recovered in the ₹5/order fee | One wallet per partner account; WABAs cannot span wallets. The restaurant never sees a Gupshup invoice. |
+| Catalog messages | **Deferred** | See [below](#the-catalog-question-and-why-it-is-still-deferred). |
+
+### The finding that shaped the whole design
+
+**Gupshup's partner passthrough speaks Meta's native format in both directions.**
+
+- **Send** — `POST {partner}/partner/app/{appId}/v3/message` takes Meta Cloud API
+  payloads verbatim. Gupshup's own words: *"raw passthrough APIs which will
+  imitate Meta's format to ensure new features are rolled out faster."*
+- **Receive** — a **v3 callback subscription** delivers `entry[].changes[].value`
+  in Meta's own envelope — the same structure `webhook.py:handle_payload` walks.
+
+So the seam is a **transport adapter, not a protocol translator**. Everything
+that differs fits in three fields:
+
+| | Meta Cloud API | Gupshup passthrough |
+|---|---|---|
+| URL | `graph.facebook.com/{v}/{phone_number_id}/messages` | `{partner}/partner/app/{appId}/v3/message` |
+| Auth | `Authorization: Bearer {token}` | `Authorization: {app_token}` (no `Bearer`) |
+| Encoding | JSON body | `application/x-www-form-urlencoded`, nested objects as JSON strings |
+
+**There is no internal message format.** `app/channels/payloads.py` builds
+Meta-shaped dicts and both channels send them unchanged, which is why a message
+type added there works on both providers with no further work.
+`tests/channels/test_registry_and_send.py::test_both_providers_carry_the_identical_message`
+asserts it directly.
+
+### `whatsapp_accounts.provider` is a column, not a setting
+
+The single most important choice here. As a process-wide setting, the cutover
+would be a flag day: every restaurant moves at once, on a deploy date, and one
+bad tenant rolls everyone back. As a per-tenant column it is a per-restaurant
+decision — one kitchen migrates on a quiet Tuesday, is watched for a day, and
+the next follows. `settings.whatsapp_provider_default` applies **only** to a
+restaurant onboarding for the first time and never moves a connected one.
+
+### Three Gupshup limits that are real
+
+1. **No completion webhook.** Nothing fires when embedded signup finishes.
+   Onboarding state is therefore **polled** — `OnboardingReconciler`, the fourth
+   loop of the `OutboxRelay`/`Notifier`/`PreferenceProjector` shape, and the only
+   one that polls an external system rather than draining a queue. Without it an
+   account never reaches `live` at all.
+2. **The embed link is rate-limited** — valid 5 days, max **5 fresh generations
+   and 40 regenerations per app**. Low enough that minting one per console page
+   load exhausts a restaurant's quota during testing. It is cached on the row
+   and reused until `embed_link_expires_at` passes.
+3. **Gupshup callbacks are unsigned.** There is no `X-Hub-Signature-256`, so
+   Meta's check does not transfer. The route is authenticated by a high-entropy
+   path token compared with `secrets.compare_digest` **and** by the payload's
+   `phone_number_id` resolving to a known active tenant. Both must hold; an
+   unset token refuses everything.
+
+### ⚠️ The §2 trap, generalised — and why there are two columns
+
+`subscribed_at` records that we **called** the subscribe endpoint.
+`subscription_verified_at` records that we then **read the list back and saw
+ourselves in it**. They are different claims, so they are different columns, and
+**only the second may promote an account to `live`.**
+
+This is [§2](#2-traps-that-have-already-cost-real-hours)'s first trap in a new
+place. Webhooks failed silently for hours because the WABA was subscribed to
+Meta's own 1P app rather than to NOKVO Dine — every dashboard showed a callback
+URL saved, and none showed that it was not ours. A 200 from a subscribe call
+means "we accepted your request", which is a different claim from "deliveries
+will arrive at your URL". `subscription_matches()` also rejects a **v2**
+subscription at the right URL: v2 carries Gupshup's proprietary envelope, so
+accepting it would silently reintroduce a translation layer and drop every diner
+message while the account looked healthy.
+
+### ✅ The §2 trap, verified live for the first time (2026-08-21)
+
+`GET /{waba-id}/subscribed_apps` on the test WABA `1883338595976435`, read back
+with a real token rather than trusted from a dashboard:
+
+```
+NOKVO Dine                      1380264684311808   <- the fix, confirmed
+WA DevX Webhook Events 1P App   2202427980234937
+```
+
+**NOKVO Dine is subscribed.** This is the first time that has been established
+by reading the list back rather than by looking at the dashboard — which is
+exactly the evidence §2 says was missing when webhooks failed silently for
+hours. The same read is what `ensure_subscription()` performs before promoting
+an account to `live`.
+
+Meta's own `WA DevX Webhook Events 1P App` is still subscribed alongside. That
+is the WhatsApp developer console's live webhook viewer, not a third party, and
+it is harmless — but it is worth knowing it is there, because it means the
+dashboard's event log keeps updating whether or not our endpoint works, which
+is precisely the false reassurance that made the original bug hard to see.
+
+Test WABA state at the time: owner **NOKVO AI LLP** (`2294520288050384`, type
+`SELF`), `business_verification_status: verified`, `account_review_status:
+APPROVED`, one number `+1 555-197-4355` (`1342343178954784`), quality GREEN,
+`CLOUD_API`, throughput STANDARD. No catalog connected, no commerce settings.
+
+### Zero downtime came free, from a constraint that already existed
+
+During a cutover both providers may briefly deliver the same `wamid`. The unique
+constraint `uq_processed_provider_msg_id` on
+`processed_messages.provider_message_id` makes the second one a no-op — and it
+is deliberately **not** scoped by restaurant, so it holds "even if [a message]
+somehow arrived addressed to two tenants". **No new deduplication was written.**
+That is what lets the cutover be watched rather than rushed.
+
+### What was built
+
+| File | Role |
+|---|---|
+| `app/channels/payloads.py` | Meta-shaped builders + every length limit, ported from `whatsapp_api.py` |
+| `app/channels/{base,meta,gupshup}.py` | `Channel` ABC, `MetaChannel`, `GupshupChannel`, `NullChannel` |
+| `app/channels/gupshup_partner.py` | Partner API: token cache, app create, embed link, subscriptions |
+| `app/channels/registry.py` | `provider_for(restaurant_id) → Channel` |
+| `app/channels/routing.py` | `resolve_tenant(phone_number_id)` + Meta-envelope walkers |
+| `app/core/crypto.py` | Fernet, with key rotation; provider tokens encrypted at rest |
+| `app/models/whatsapp.py` | `whatsapp_accounts`, `whatsapp_account_events` |
+| `app/onboarding/{provider,gupshup,meta,service,reconciler,migrate}.py` | The state machine, the poller, the cutover |
+| `app/api/whatsapp.py` | Console: connect / status / refresh / disconnect |
+| `app/api/webhooks.py` | Both inbound routes, one shared handler |
+| `frontend/app/(console)/whatsapp/page.tsx` | The merchant's connect flow |
+
+Migration `5275500d41c2`, on head `b4d17ac60f92`. Purely additive — two new
+tables, no existing table touched, so every restaurant already in `restaurants`
+keeps working with no row here at all.
+
+### `app/messaging/whatsapp.py` was deleted
+
+`WhatsAppSender` held one process-wide token and one phone number read from the
+environment: **single-tenant by construction**. `app/channels/meta.py` is that
+class widened past `send_text` and taking its credentials per tenant, so the
+original was removed rather than kept alongside. Two WhatsApp senders in one
+codebase is exactly the duplication the seam exists to prevent, and the one
+nobody is looking at is the one that drifts. `Notifier` now resolves a channel
+**per notification row**, which is what lets a Gupshup restaurant and a Meta
+restaurant drain out of the same batch.
+
+### The one behaviour the tests found and reasoning did not
+
+`ProviderState.complete` originally folded `healthy` into itself. It reads
+sensibly — "is this account ready" — and it is wrong: an unhealthy account still
+reports full identity, so a suspended live restaurant read as *incomplete*, took
+the still-onboarding branch, and **was never suspended at all**. Identity and
+health are separate questions and are now separate gates, checked in that order.
+Nothing about this was visible from reading the code; the parametrised status
+test is what surfaced it.
+
+### The cutover runbook
+
+`python -m app.onboarding.migrate --restaurant <slug> --to meta_cloud [--commit]`
+
+Dry run is the **default** — a command that can take a restaurant off the air
+must not do it because a flag was forgotten. `preflight` returns **every**
+blocker rather than the first, so one run tells an operator everything to fix:
+
+- `meta-not-approved` — `settings.meta_tech_provider_ready` is False. A hand-set
+  flag rather than a live App Review query **on purpose**: [§2](#2-traps-that-have-already-cost-real-hours)
+  records `devtools_app_review` contradicting the dashboard, and a migration
+  that can destroy a restaurant's ability to take orders must not be gated on a
+  surface known to be unreliable.
+- `obo-account` / `no-business-id` — no evidence the WABA belongs to the
+  restaurant. Treating an OBO account as a cutover is how a number ends up
+  half-migrated between two BSPs.
+- `no-destination-credential` — the restaurant has not granted NOKVO access yet.
+- `orders-in-flight` — real food is being cooked. Wait for the kitchen to clear.
+- `not-live`, `already-there`.
+
+There is **no force flag**. A migration that has to be forced is one whose
+preconditions were wrong, and the fix is the precondition.
+
+### Verified
+
+```
+1105 passed, 21 skipped                    backend suite, incl. 130 new
+alembic upgrade head → downgrade -1 → upgrade head    live Azure Postgres
+next build                                 /whatsapp renders; eslint + tsc clean
+python -m app.onboarding.migrate --to meta_cloud   refuses: meta-not-approved
+```
+
+`verify_whatsapp.py` and the `webhook.py` path are **untouched**, as are
+`agent.py`, `whatsapp_api.py`, `CartPipeline`, `IntentRouter`, `ReplyComposer`,
+`/api/diner/message` and `OrderService`. The webhook calls `handle_message`
+**in-process** rather than reimplementing it, which is what keeps one cart
+implementation.
+
+### ⚠️ Not done, and needed before a real restaurant
+
+- **No live Gupshup account has been touched.** Every partner-API response shape
+  in `gupshup_partner.py` was written from documentation, not from a real
+  account. `_pick()` collects every place the envelope might vary into one
+  function precisely so the first live call is a one-line fix rather than a
+  hunt. **Expect to adjust it.**
+- **The FastAPI inbound path replies with TEXT only.** Interactive lists, reply
+  buttons and dish photos live in `agent.py`, which is stdlib-frozen and
+  single-tenant by construction (`RESTAURANT_SLUG = MENU["restaurant_id"]`).
+  Porting it is [§6](#6-migration-to-fastapi)'s P0 work and is not part of this.
+  Until then the Gupshup path is a working text conversation, not the full
+  interactive one the demo shows.
+- **Config to set before this can run:** `gupshup_partner_email`,
+  `gupshup_partner_password`, `gupshup_callback_token`, `public_base_url`,
+  `whatsapp_credentials_key` (Key Vault `nokvo-dine-kv-82cdcc`, new secret
+  `whatsapp-credentials-key` — **not yet created**). Every one of them fails
+  closed while unset.
+- **The unit economics have not been remeasured.** Gupshup's per-conversation
+  markup lands on top of Meta's rates and changes the ₹5/order model in
+  [§2](#2-traps-that-have-already-cost-real-hours). Measure it against a real
+  invoice; do not estimate it.
+
+### The catalog question, and why it is still deferred
+
+The question that started this was whether the menu could render as a WhatsApp
+catalog. It can — Gupshup supports Single and Multi-Product Messages (30 items
+across 10 sections), they are session messages needing no template approval, and
+on the passthrough they are just another Meta-shaped `interactive` payload, so
+`payloads.products()` would drop into this seam with no new machinery.
+
+The send side is the small half. The rest is a **Meta Commerce catalog per
+restaurant** plus a `menu_items` → product sync with its own drift problem (a
+dish edited in the console and a stale product in the catalog is a diner
+ordering at last week's price); **catalog-to-WABA linking** and
+`catalog_management`, which [§13](#13-decision-log) records as deliberately
+dropped from the pending submission; and the real one — a catalog cart
+submission arrives as an inbound **`order` message type**, a cart the *customer*
+assembled at the *catalog's* prices. That is a second order-intake path that
+bypasses `CartPipeline`, admission control ([§28](#28)), and deterministic
+pricing, and it has to be reconciled against `CartService` and re-priced from
+`menu_items` before it can become an order. That reconciliation is a design in
+its own right, and it is worth doing once there are live restaurants whose menus
+are worth syncing.
+
+### Sources
+
+Gupshup partner documentation, read 2026-08-21:
+[passthrough APIs](https://partner-docs.gupshup.io/docs/whatsapp-passthrough-apis-for-partners) ·
+[onboarding APIs](https://partner-docs.gupshup.io/docs/onboarding-apis) ·
+[embed signed link](https://partner-docs.gupshup.io/reference/get_partner-app-appid-onboarding-embed-link) ·
+[partner token](https://partner-docs.gupshup.io/reference/post_partner-account-login) ·
+[app access token](https://partner-docs.gupshup.io/reference/get_partner-app-appid-token) ·
+[OBO → Embedded Signup](https://support.gupshup.io/hc/en-us/articles/35969705621529-How-to-convert-WhatsApp-Phone-Number-onboarding-method-from-OBO-to-Embedded-Signup) ·
+[WABA and wallet management](https://support.gupshup.io/hc/en-us/articles/29522963720473-WABA-and-Wallet-Management-Guide-for-Partners-onboarded-on-Gupshup-6th-March-24-onwards) ·
+[single & multi-product messages](https://support.gupshup.io/hc/en-us/articles/4413103335705-WhatsApp-Interactive-Single-Multi-Product-Messages) ·
+[partner portal changelog, v3 subscriptions](https://partner-docs.gupshup.io/changelog/partnerportal)
+
+---
+
+## 37. The menu as a WhatsApp catalog (2026-08-21)
+
+### Why
+
+The menu reached diners as an interactive **list**: ten rows across all
+sections, 24 characters of dish name, 72 of description, no price until a row is
+tapped. [§35](#35) already records the cost — a restaurant with ten or more
+categories silently loses its last one, because `send_list` truncates rather
+than fails.
+
+A Meta Commerce **catalog** is what WhatsApp built for this: photo, name, price
+and description per product, browsable natively, with a cart the diner fills
+themselves. "View catalog" opens the whole menu instead of ten rows of it.
+
+[§36](#36-gupshup-as-an-interim-bsp-behind-a-provider-seam-2026-08-21) deferred
+this deliberately, because the send side is the small half.
+
+### The decisions
+
+| Decision | Choice | Consequence |
+|---|---|---|
+| Who writes products | **Gupshup's catalog API** | No new Meta permission, so the PENDING App Review stays untouched. ⚠️ **Unverified — see Phase 0 below.** |
+| Cart submission | **Becomes our cart → bot confirms → places** | Admission control ([§28](#28)) and deterministic pricing both still apply, and there is a turn in which to ask for spice. |
+| Customizable dishes | **One product; the bot asks spice afterwards** | The catalog stays the size of the menu. |
+| Items with no photo | **Skipped, and the console names them** | Meta requires `image_link`. Honest about being partial rather than padded with placeholders. |
+
+### ⚠️ Phase 0 is NOT done, and the sync half is blocked on it
+
+The Partner Solution permissions configured on 2026-08-21 — *Message
+templates*, *Phone assets*, *Send messages and make calls* — **contain nothing
+about catalogs**, and Gupshup's partner documentation does not say whether a
+partner can manage a client's catalog at all. No live partner account has been
+available to test against.
+
+`app/catalog/gupshup.py` is therefore a **refusing stub**, the same pattern as
+`app/onboarding/meta.py`: it raises `CatalogUnavailable` naming the three
+questions rather than guessing endpoints that would certainly be wrong. Three
+questions, answerable in one session with partner credentials:
+
+1. Can a partner create/read/update a catalog on a client's WABA?
+2. Which endpoints, and do they take Meta's `items_batch` shape or a
+   proprietary one?
+3. Do catalog-to-WABA connection and commerce settings go through Gupshup or
+   Commerce Manager?
+
+**If the answer is no**, the fallback is the restaurant maintaining its catalog
+in Commerce Manager. The send side and the order intake work untouched;
+`sync.py` becomes a console screen listing what to upload.
+
+The direct-to-Meta path (`app/catalog/meta.py`) IS fully implemented against
+`POST /{catalog_id}/items_batch` — but it needs `catalog_management`, which
+[§13](#13-decision-log) records as deliberately dropped from the submission, and
+using it means amending a review PENDING since 2026-08-16.
+
+#### ✅ The permission split, verified live (2026-08-21)
+
+Measured against the Graph API with a real user token for app
+`1380264684311808` carrying `whatsapp_business_management` +
+`whatsapp_business_messaging` and **no** `catalog_management`:
+
+| Operation | Endpoint | Permission | Have it? |
+|---|---|---|---|
+| **Connect** an existing catalog to a WABA | `POST /{waba-id}/product_catalogs` | `whatsapp_business_management` | **YES** |
+| Read connected catalogs | `GET /{waba-id}/product_catalogs` | `whatsapp_business_management` | **YES** |
+| Read/write commerce settings | `/{phone-number-id}/whatsapp_commerce_settings` | `whatsapp_business_management` | **YES** |
+| **Create** a catalog, **write products** | `POST /{catalog_id}/items_batch` | `catalog_management` | **NO** |
+
+The connect call returns `(#100) The parameter catalog_id is required` on a
+token WITHOUT `catalog_management`, and `190 Invalid OAuth access token` on a
+bogus one — so authorisation genuinely passes and it is only the parameter that
+is missing. (Checked with a deliberately wrong token, because the same
+inference was made incorrectly about Gupshup's passthrough earlier the same day
+and a 4xx that looks like an auth pass often is not.)
+
+**This makes the Phase 0 fallback much stronger than first described.** If
+Gupshup exposes no catalog surface, NOKVO can still connect a catalog and
+enable commerce programmatically; only the PRODUCT SYNC needs a permission we
+do not have. The restaurant would upload its dishes in Commerce Manager, and
+everything else — connection, commerce settings, catalog messages, order intake
+— works today.
+
+### The inbound `order` payload is a claim, not a fact
+
+```json
+"order": {
+  "catalog_id": "...",
+  "product_items": [
+    {"product_retailer_id": "chicken_biryani", "quantity": "2",
+     "item_price": "320.00", "currency": "INR"}
+  ]
+}
+```
+
+It is composed by the diner's WhatsApp client from whatever the catalog said
+when they opened it. Three consequences, and they are the whole design:
+
+1. **`item_price` and `currency` are ignored.** Every line is re-priced from
+   `menu_items.price_paise`. The claimed price IS compared and **logged when it
+   disagrees** — that difference is the only direct measurement of catalog drift
+   there is.
+2. **`catalog_id` is checked against the restaurant's own.** The payload names
+   its own catalog; accepting that unchecked would let a cart assembled against
+   one restaurant's catalog be priced and cooked by another.
+3. **There is no customization field**, so a catalog cart cannot carry "medium
+   spice". That is why the bot asks.
+
+Idempotency came free: an `order` carries a `wamid`, so `IdempotencyGuard`
+deduplicates it like any other delivery.
+
+### The menu is the ONLY source of truth for the catalog
+
+Decided 2026-08-21, and it is an invariant rather than a current arrangement:
+
+**There is no catalog editor, and there will not be one. A dish is changed by
+changing the menu.** The catalog is a projection of `menu_items` and nothing
+else — not a second place where products live, not a surface anyone edits.
+
+Three consequences, all load-bearing:
+
+1. **Sync is one-way.** Anything edited directly in Commerce Manager is
+   reverted by the next pass. That is the intended behaviour, not a limitation
+   to work around, and it is what keeps a price on a diner's screen equal to a
+   price in the database.
+2. **Products the menu does not account for are DELETED**, however they got
+   there — added by hand, left by a previous integration, or orphaned by a
+   delete that failed after the catalog had already applied it. `believed`
+   (`catalog_products`) cannot see those, because we never recorded pushing
+   them; only `CatalogSync.run(reconcile=True)`, which asks the provider what
+   the catalog actually contains, finds them. Left alone such a product stays
+   orderable, at a price nobody set, for a dish the kitchen may not make.
+3. **The console's catalog notice belongs on `/menu`**, which is where it is —
+   the fix for a missing dish is uploading a photo, and that happens there.
+
+The reconcile pass costs a paged listing of the whole catalog, so it is
+occasional rather than every tick, and a listing that fails degrades to an
+ordinary sync: being unable to check for foreign products is not a reason to
+stop pushing the menu.
+
+### Sync is a diff, and `catalog_products` is why deletes are possible
+
+    desired = menu_items that can be products (have a photo)
+    actual  = catalog_products (what we BELIEVE is in the catalog)
+
+Creates and updates could be driven off a timestamp. **Deletes cannot**: once a
+dish is removed from `menu_items` its row is gone, and nothing left in the
+database knows a product was ever pushed for it. A deleted dish still orderable
+in the catalog is a kitchen being asked for food it no longer makes.
+
+`content_hash` is not an optimisation. Meta allows **100 catalog batch calls per
+hour per catalog**, so re-pushing a hundred unchanged dishes because one price
+moved would spend the budget on nothing — and the restaurant that edits its menu
+ten times in an afternoon is exactly the one that would hit the wall.
+
+`MenuItem.updated_at` was added for this; `created_at` alone gave no way to find
+recently-edited dishes.
+
+### Two bugs the tests found that reading the code did not
+
+**A dish that lost its photo was deleted from our own table.** It is removed
+from the *catalog* correctly, but it is still on the *menu* — so the row has to
+survive as `excluded_no_image`, or the console cannot say why the dish is
+missing until some later pass happens to recreate it.
+
+**A dish that gained its first photo was emitted as an UPDATE.** It works,
+because `allow_upsert` turns an UPDATE into a CREATE — but leaning on that means
+assuming upsert semantics we have **not verified for Gupshup**. Operations now
+match what we actually believe: CREATE when we do not think the product is
+there, including after a rejection.
+
+### Measured on the real menu (2026-08-21)
+
+Against the live test database, with a recording provider so nothing reached
+Meta:
+
+```
+Spice Route Kitchen — 13 dishes
+  CREATE 2 · UPDATE 0 · DELETE 0
+  excluded for no photo: 11
+  second run: empty
+```
+
+**Only 2 of 13 dishes have photos.** A restaurant connecting today would get a
+two-dish catalog, and that is the concrete argument for the console notice —
+which lives on `/menu` rather than `/whatsapp`, because uploading the photo
+happens there and a notice on a different screen from its remedy is one people
+learn to ignore.
+
+### What was built
+
+| File | Role |
+|---|---|
+| `app/catalog/product.py` | `MenuItem` → Meta `PRODUCT_ITEM`, pure, with `content_hash` |
+| `app/catalog/sync.py` | the diff (`plan()` is pure) and what it records |
+| `app/catalog/syncer.py` | the loop — the **fifth** of this shape |
+| `app/catalog/{provider,meta,gupshup,registry}.py` | the provider seam |
+| `app/catalog/intake.py` | absorbing a submitted cart, and the spice/confirm follow-ups |
+| `app/models/catalog.py` | `catalog_products` |
+| `payloads.{catalog_message,product,product_list}` | send side — Meta-shaped, so both providers carry them unchanged |
+| `GET /api/whatsapp/catalog` + `CatalogNotice.tsx` | which dishes are missing, and why |
+
+Migrations `1bc3def94bbf` (catalog_products, `menu_items.updated_at`) and
+`14363c9789c9` (catalog fields on `whatsapp_accounts`), both additive.
+
+⚠️ `menu_items.updated_at` is added NOT NULL in two steps — a bare
+`ADD COLUMN NOT NULL` fails on a populated table, and the model's `onupdate`
+default does nothing for existing rows. Backfilled to `now()` rather than
+`created_at`, so the first sync pushes the whole menu, which is what should
+happen against a catalog that does not exist yet.
+
+### The fallback rule
+
+**The catalog supplements the list flow; it never replaces it.** It needs a
+connected catalog, commerce settings on, and products that passed Meta's
+automatic review — three things that can independently be false, which is what
+`WhatsAppAccount.catalog_ready` tests. When any is, the bot uses interactive
+lists. Same shape as the router's tiers and the taste graph's fallback: losing
+the catalog costs a nicer rendering, never the ability to order.
+
+### Verified
+
+```
+1173 passed, 21 skipped                   backend suite (68 new catalog tests)
+alembic up → down → up ×2                 live Azure Postgres, 109 rows backfilled
+python3 verify_whatsapp.py                10 passed, 0 failed
+next build / eslint / tsc                 clean
+live sync against the real menu           2 create, 11 excluded, second run empty
+```
+
+The end-to-end test drives `handle_inbound` with a real envelope: submit a
+catalog cart → answer the spice question → confirm → assert the `Order` row
+carries **menu** prices and the chosen spice. A closed kitchen refuses at the
+confirm step, which is the whole reason the cart is confirmed rather than placed
+on submission.
+
+### Left to do
+
+- **Phase 0**, which gates the sync half entirely.
+- **Catalog provisioning is not automated.** `whatsapp_accounts.catalog_id`,
+  `catalog_connected_at` and `commerce_enabled_at` exist and are read, but
+  nothing sets them yet — creating the catalog, connecting it to the WABA and
+  enabling commerce settings is still manual, and belongs in the onboarding
+  reconciler with the same read-back discipline as the subscription check.
+- **Nothing sends a catalog message yet.** The three payload builders exist and
+  are tested, but no reply path chooses them over `list_()` — that needs the
+  bot to know `catalog_ready` and prefer the catalog when it is true.
+- **Meta reviews catalog items asynchronously** and can reject them.
+  `ProductState.rejected` carries the reason, but the reasons are not
+  predictable — expect to iterate once real dishes are submitted.
+- **The 30-product MPM cap** still needs a subset rule for a restaurant with
+  more than 30 matching dishes. The full catalog message has no such limit,
+  which is why it is the primary surface.

@@ -1,0 +1,242 @@
+"""Fixtures for the provider-seam tests.
+
+`whatsapp_api.py` lives at the REPO ROOT, not under `backend/`, because it is
+part of the stdlib-only demo path that README §5/§6 keep frozen until App
+Review clears. The parity test uses it as the oracle for the ported payload
+builders, so the root has to be importable from here.
+
+The database fixtures are local rather than imported from `tests/cart` because
+this suite needs `whatsapp_accounts`, which that suite's table list does not
+create. Same shape and same reasoning otherwise: SQLite in memory on a
+StaticPool, foreign keys switched on so ownership tests fail for the right
+reason.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from app.core.db import Base  # noqa: E402
+from app.models.messaging import ProcessedMessage  # noqa: E402,F401
+from app.models.notification import Notification  # noqa: E402,F401
+from app.models.order import Order, OrderItem  # noqa: E402,F401
+from app.models.restaurant import Restaurant  # noqa: E402
+from app.models.whatsapp import (  # noqa: E402
+    ChannelProvider,
+    ConnectionStatus,
+    OnboardingMethod,
+    WhatsAppAccount,
+    WhatsAppAccountEvent,  # noqa: F401
+)
+
+_TABLES = [
+    Base.metadata.tables[name]
+    for name in (
+        "restaurants",
+        "whatsapp_accounts",
+        "whatsapp_account_events",
+        "processed_messages",
+        "notifications",
+        # The migration preflight refuses while a kitchen still has orders in
+        # it, so that check needs a real table to count.
+        "orders",
+        "order_items",
+    )
+]
+
+
+@pytest.fixture
+def legacy_api(monkeypatch):
+    """The root `whatsapp_api` module with its network call replaced by a capture.
+
+    Returns a (module, sent) pair where `sent` accumulates the payloads the
+    module WOULD have POSTed. Patching `_post` rather than `urlopen` means
+    `_config()` never runs, so the fixture needs no credentials in the
+    environment — which is the point: this is a payload test, not a send test.
+    """
+    import whatsapp_api
+
+    sent: list[dict] = []
+    monkeypatch.setattr(whatsapp_api, "_post", lambda payload: sent.append(payload))
+    return whatsapp_api, sent
+
+
+# ------------------------------------------------------------------- database
+
+
+@pytest_asyncio.fixture
+async def sessions():
+    from sqlalchemy import event
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _fk_on(dbapi_connection, _record):  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
+
+    yield async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(sessions) -> AsyncSession:
+    async with sessions() as session:
+        yield session
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _clear_caches():
+    """Tenant resolution and channel lookup are both cached for 60s.
+
+    Autouse because a cached row from a previous test is a cross-test leak that
+    looks exactly like the bug these tests exist to catch.
+    """
+    from app.channels import registry, routing
+
+    routing.invalidate()
+    registry.invalidate()
+    yield
+    routing.invalidate()
+    registry.invalidate()
+
+
+@pytest_asyncio.fixture
+async def restaurant(db: AsyncSession) -> Restaurant:
+    r = Restaurant(slug="spice_route", name="Spice Route Kitchen", tax_rate=0.05)
+    db.add(r)
+    await db.commit()
+    await db.refresh(r)
+    return r
+
+
+@pytest_asyncio.fixture
+async def other_restaurant(db: AsyncSession) -> Restaurant:
+    """A second tenant. Every ownership test needs somewhere to leak *to*."""
+    r = Restaurant(slug="pizza_cartel", name="Pizza Cartel", tax_rate=0.05)
+    db.add(r)
+    await db.commit()
+    await db.refresh(r)
+    return r
+
+
+@pytest.fixture
+def crypto_key(monkeypatch):
+    from app.core import crypto
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "whatsapp_credentials_key", crypto.generate_key())
+    crypto.reset_cache()
+    yield
+    crypto.reset_cache()
+
+
+@pytest_asyncio.fixture
+async def make_account(db: AsyncSession, crypto_key):
+    """Build a `whatsapp_accounts` row, live and sendable by default."""
+    from app.core import crypto
+
+    async def _make(
+        restaurant: Restaurant,
+        *,
+        provider: ChannelProvider = ChannelProvider.gupshup,
+        status: ConnectionStatus = ConnectionStatus.live,
+        phone_number_id: str | None = None,
+        app_token: str = "gs-app-token",
+        access_token: str = "meta-access-token",
+        provider_app_id: str | None = "gs-app-1",
+        onboarding_method: OnboardingMethod = OnboardingMethod.embedded_signup,
+        meta_business_id: str | None = "meta-biz-1",
+        waba_id: str | None = "waba-1",
+        credentials: bool = True,
+    ) -> WhatsAppAccount:
+        account = WhatsAppAccount(
+            restaurant_id=restaurant.id,
+            provider=provider,
+            onboarding_method=onboarding_method,
+            status=status,
+            meta_business_id=meta_business_id,
+            waba_id=waba_id,
+            phone_number_id=phone_number_id or f"pnid-{restaurant.id}",
+            provider_app_id=provider_app_id,
+            credentials_encrypted=(
+                crypto.encrypt_json(
+                    {"app_token": app_token, "access_token": access_token}
+                )
+                if credentials
+                else None
+            ),
+        )
+        db.add(account)
+        await db.commit()
+        await db.refresh(account)
+        return account
+
+    return _make
+
+
+# ----------------------------------------------------------------- fake HTTP
+
+
+@pytest.fixture
+def http(monkeypatch):
+    """Route every httpx.AsyncClient through a handler this test controls.
+
+    The channels build their own client per call (short-lived, no shared pool),
+    so patching the class is what reaches them. `httpx.MockTransport` is used
+    rather than a hand-rolled stub so request construction — headers, form
+    encoding, URL building — is genuinely exercised rather than asserted
+    against a mock's recorded arguments.
+    """
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.requests: list[httpx.Request] = []
+            self.handler = lambda request: httpx.Response(200, json={})
+
+        def respond(self, handler) -> None:
+            self.handler = handler
+
+        def json(self, status_code: int = 200, payload: dict | None = None) -> None:
+            self.handler = lambda request: httpx.Response(
+                status_code, json=payload or {}
+            )
+
+        @property
+        def last(self) -> httpx.Request:
+            return self.requests[-1]
+
+    recorder = Recorder()
+    real_client = httpx.AsyncClient
+
+    def _factory(*args, **kwargs):
+        def _handle(request: httpx.Request) -> httpx.Response:
+            recorder.requests.append(request)
+            return recorder.handler(request)
+
+        kwargs["transport"] = httpx.MockTransport(_handle)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _factory)
+    return recorder

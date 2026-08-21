@@ -4,6 +4,7 @@ import Image from "next/image";
 import { useEffect, useState } from "react";
 
 import MenuItemDialog from "@/components/MenuItemDialog";
+import CatalogNotice from "@/components/CatalogNotice";
 import { PageHeader } from "@/components/PageHeader";
 import SectionHeader from "@/components/SectionHeader";
 import {
@@ -342,6 +343,11 @@ export default function MenuPage() {
         title="Menu"
         subtitle="What the WhatsApp agent can offer. Turning an item off hides it from diners immediately."
       />
+
+      {/* Renders nothing unless a catalog is connected AND something is
+          missing from it. Placed here rather than on the WhatsApp page because
+          the fix — uploading a photo — happens on this screen. */}
+      <CatalogNotice />
 
       {error && (
         <p

@@ -1,0 +1,428 @@
+"""Meta-shaped message payloads, shared by every provider.
+
+Ported from `whatsapp_api.py` at the repo root, which stays exactly as it is —
+README §5/§6 keep it and `agent.py` stdlib-only until App Review clears and the
+webhook is cut over. This is the second home for the same rules, and
+`tests/channels/test_payload_parity.py` uses that module as the oracle so the
+two cannot drift while both exist.
+
+WHY THE LIMITS LIVE HERE AND NOT IN A PROVIDER
+
+Meta enforces hard length limits on interactive messages and **silently rejects
+the whole request** if any field is over — no partial send, no useful error.
+Gupshup's passthrough hands our payload to Meta unchanged, so the same limits
+bind on both paths. Truncating in the shared builder rather than in each
+provider means a long dish name cannot break one channel and not the other,
+and it means adding a third provider inherits the clipping for free.
+
+We truncate rather than fail. A dish called something slightly shortened is a
+diner reading a slightly shortened dish name; a rejected payload is a diner
+receiving silence.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Meta's documented limits for interactive messages. Do not "round these up" —
+# they are the API's, not ours.
+LIST_ROW_TITLE = 24
+LIST_ROW_DESC = 72
+LIST_BUTTON = 20
+BUTTON_TITLE = 20
+BODY_TEXT = 1024
+SECTION_TITLE = 24
+HEADER_TEXT = 60
+FOOTER_TEXT = 60
+IMAGE_CAPTION = 1024
+MAX_LIST_ROWS = 10
+MAX_BUTTONS = 3
+
+
+def clip(text: Any, limit: int) -> str:
+    """Collapse whitespace, then fit within `limit`.
+
+    The whitespace collapse matters as much as the truncation: a menu
+    description with a newline in it renders as a broken row rather than a
+    wrapped one, and the length Meta counts is the raw length including that
+    newline.
+    """
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def text(to: str, body: str) -> dict:
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "text",
+        "text": {"preview_url": False, "body": clip(body, BODY_TEXT)},
+    }
+
+
+def image(to: str, image_url: str, caption: str | None = None) -> dict:
+    """A photo of a dish, with an optional caption.
+
+    WhatsApp fetches the URL itself, so it must be publicly reachable over
+    HTTPS — which is why the blob container is configured for public blob read
+    rather than SAS links (README §14): a SAS URL expires and Meta would later
+    fail to fetch an image it had already accepted.
+    """
+    payload: dict[str, Any] = {"link": image_url}
+    if caption:
+        payload["caption"] = clip(caption, IMAGE_CAPTION)
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "image",
+        "image": payload,
+    }
+
+
+def list_(
+    to: str,
+    header: str,
+    body: str,
+    button: str,
+    sections: list[dict],
+    footer: str | None = None,
+) -> dict:
+    """An interactive list.
+
+    `sections`: [{"title": str, "rows": [{"id", "title", "description"}]}]
+
+    The row budget is across ALL sections, not per section — ten rows total is
+    the limit, and a payload that spends eleven is rejected whole. Sections are
+    filled in order until the budget runs out, and an emptied section is
+    dropped rather than sent with no rows.
+    """
+    clean: list[dict] = []
+    budget = MAX_LIST_ROWS
+    for section in sections:
+        if budget <= 0:
+            break
+        rows = [
+            {
+                "id": row["id"],
+                "title": clip(row["title"], LIST_ROW_TITLE),
+                "description": clip(row.get("description", ""), LIST_ROW_DESC),
+            }
+            for row in section["rows"][:budget]
+        ]
+        if rows:
+            budget -= len(rows)
+            clean.append({"title": clip(section["title"], SECTION_TITLE), "rows": rows})
+
+    interactive: dict[str, Any] = {
+        "type": "list",
+        "header": {"type": "text", "text": clip(header, HEADER_TEXT)},
+        "body": {"text": clip(body, BODY_TEXT)},
+        "action": {"button": clip(button, LIST_BUTTON), "sections": clean},
+    }
+    if footer:
+        interactive["footer"] = {"text": clip(footer, FOOTER_TEXT)}
+
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+
+def buttons(
+    to: str,
+    body: str,
+    buttons: list[dict],
+    header: str | None = None,
+    footer: str | None = None,
+    header_image: str | None = None,
+) -> dict:
+    """Reply buttons. `buttons`: [{"id": str, "title": str}] — maximum of 3."""
+    interactive: dict[str, Any] = {
+        "type": "button",
+        "body": {"text": clip(body, BODY_TEXT)},
+        "action": {
+            "buttons": [
+                {
+                    "type": "reply",
+                    "reply": {"id": b["id"], "title": clip(b["title"], BUTTON_TITLE)},
+                }
+                for b in buttons[:MAX_BUTTONS]
+            ]
+        },
+    }
+    if header:
+        interactive["header"] = {"type": "text", "text": clip(header, HEADER_TEXT)}
+    if header_image:
+        # An image header REPLACES the text one — a dish photo above its own
+        # spice picker is one message instead of two, and WhatsApp renders the
+        # buttons directly under the photo. Applied second on purpose, so a
+        # caller passing both gets the photo.
+        interactive["header"] = {"type": "image", "image": {"link": header_image}}
+    if footer:
+        interactive["footer"] = {"text": clip(footer, FOOTER_TEXT)}
+
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+
+# ----------------------------------------------------------------- catalog
+#
+# Product messages reference a Meta Commerce catalog by id and its products by
+# `retailer_id` — nothing about the dish travels in the payload, so these stay
+# tiny and there is no price here to get wrong. The catalog is the source of
+# what a diner sees; `app/catalog/` is what keeps it true.
+#
+# All three are ordinary Meta `interactive` payloads, so they work on Gupshup's
+# passthrough unchanged, exactly like the builders above.
+
+MAX_PRODUCTS = 30
+MAX_PRODUCT_SECTIONS = 10
+
+
+def catalog_message(
+    to: str,
+    body: str,
+    *,
+    footer: str | None = None,
+    thumbnail_product_retailer_id: str | None = None,
+) -> dict:
+    """The whole catalog, behind a "View catalog" button.
+
+    THIS IS THE ANSWER TO THE TEN-ROW CEILING. `list_()` above caps at ten rows
+    across all sections and truncates silently, so a restaurant with ten or more
+    categories loses its last one (README §35). A catalog message has no such
+    limit — the diner browses the entire menu inside WhatsApp, with photos and
+    prices, and fills a cart themselves.
+
+    `thumbnail_product_retailer_id` picks which product's photo heads the
+    message. Worth setting to something appetising; WhatsApp chooses arbitrarily
+    otherwise.
+    """
+    action: dict[str, Any] = {"name": "catalog_message"}
+    if thumbnail_product_retailer_id:
+        action["parameters"] = {
+            "thumbnail_product_retailer_id": thumbnail_product_retailer_id
+        }
+
+    interactive: dict[str, Any] = {
+        "type": "catalog_message",
+        "body": {"text": clip(body, BODY_TEXT)},
+        "action": action,
+    }
+    if footer:
+        interactive["footer"] = {"text": clip(footer, FOOTER_TEXT)}
+
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+
+def product(
+    to: str,
+    catalog_id: str,
+    retailer_id: str,
+    *,
+    body: str | None = None,
+    footer: str | None = None,
+) -> dict:
+    """A Single Product Message — one dish, with its photo and price."""
+    interactive: dict[str, Any] = {
+        "type": "product",
+        "action": {
+            "catalog_id": catalog_id,
+            "product_retailer_id": retailer_id,
+        },
+    }
+    if body:
+        interactive["body"] = {"text": clip(body, BODY_TEXT)}
+    if footer:
+        interactive["footer"] = {"text": clip(footer, FOOTER_TEXT)}
+
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+
+def product_list(
+    to: str,
+    header: str,
+    body: str,
+    catalog_id: str,
+    sections: list[dict],
+    footer: str | None = None,
+) -> dict:
+    """A Multi-Product Message — a curated selection, shown inline.
+
+    `sections`: [{"title": str, "retailer_ids": [str]}]
+
+    Meta caps this at 30 products across at most 10 sections, and — as with
+    `list_()` — the budget is across ALL sections rather than per section, and
+    an over-budget payload is rejected whole. Same discipline: fill in order,
+    drop an emptied section rather than sending it with no products.
+
+    For "the entire menu" use `catalog_message` instead. This is for a subset a
+    diner asked about, where showing the dishes beats sending them browsing.
+    """
+    clean: list[dict] = []
+    budget = MAX_PRODUCTS
+    for section in sections[:MAX_PRODUCT_SECTIONS]:
+        if budget <= 0:
+            break
+        ids = [
+            {"product_retailer_id": rid}
+            for rid in section["retailer_ids"][:budget]
+        ]
+        if ids:
+            budget -= len(ids)
+            clean.append(
+                {
+                    "title": clip(section["title"], SECTION_TITLE),
+                    "product_items": ids,
+                }
+            )
+
+    interactive: dict[str, Any] = {
+        "type": "product_list",
+        "header": {"type": "text", "text": clip(header, HEADER_TEXT)},
+        "body": {"text": clip(body, BODY_TEXT)},
+        "action": {"catalog_id": catalog_id, "sections": clean},
+    }
+    if footer:
+        interactive["footer"] = {"text": clip(footer, FOOTER_TEXT)}
+
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+
+def mark_read(message_id: str) -> dict:
+    return {
+        "messaging_product": "whatsapp",
+        "status": "read",
+        "message_id": message_id,
+    }
+
+
+# --------------------------------------------------------------- reply bridge
+#
+# `agent.py` and `ReplyComposer` both speak a small internal reply vocabulary —
+# {"kind": "text" | "list" | "buttons" | "image", ...}. `webhook.py:dispatch`
+# switches on it today. Putting that switch here means the FastAPI inbound path
+# and the stdlib one cannot disagree about what a reply renders to, and that a
+# new reply kind is added in one place.
+
+_UNSUPPORTED = object()
+
+
+def from_reply(to: str, reply: dict) -> dict:
+    """Render one composer reply into a Meta payload.
+
+    Raises `ValueError` on an unknown kind rather than dropping it. A reply the
+    agent produced and nobody sent is silence to a diner who asked for food,
+    which README §23 records as the failure mode worth being loud about.
+    """
+    kind = reply.get("kind")
+
+    if kind == "text":
+        return text(to, reply["body"])
+    if kind == "image":
+        return image(to, reply["image"], reply.get("body"))
+    if kind == "list":
+        return list_(
+            to,
+            reply["header"],
+            reply["body"],
+            reply["button"],
+            reply["sections"],
+            reply.get("footer"),
+        )
+    if kind == "buttons":
+        return buttons(
+            to,
+            reply["body"],
+            reply["buttons"],
+            reply.get("header"),
+            reply.get("footer"),
+            reply.get("image"),
+        )
+
+    raise ValueError(f"unknown reply kind {kind!r}")
+
+
+# ------------------------------------------------------------------- flows
+#
+# A Flow is the only WhatsApp surface that escapes the three-button ceiling:
+# a real form, many rows, one submit. `flow_action_payload.data` is what makes
+# a STATIC flow personal — the diner's own cart travels with the message, so no
+# Flow Endpoint and no encryption are needed to show live data.
+
+
+def flow(
+    to: str,
+    *,
+    flow_id: str,
+    flow_token: str,
+    cta: str,
+    body: str,
+    screen: str,
+    data: dict,
+    footer: str | None = None,
+    draft: bool = False,
+) -> dict:
+    """An interactive Flow message.
+
+    `flow_token` comes back untouched in the `nfm_reply`, and is the ONLY thing
+    tying a submitted form to the cart it was rendered from. It must be minted
+    per send and stored, never derived from something guessable.
+
+    `draft=True` sends an unpublished flow. Meta delivers those only to people
+    holding a role on the app, which is what makes a draft testable before
+    publishing clears.
+    """
+    action_payload: dict[str, Any] = {"screen": screen, "data": data}
+
+    interactive: dict[str, Any] = {
+        "type": "flow",
+        "body": {"text": clip(body, BODY_TEXT)},
+        "action": {
+            "name": "flow",
+            "parameters": {
+                "flow_message_version": "3",
+                "flow_token": flow_token,
+                "flow_id": flow_id,
+                "flow_cta": clip(cta, BUTTON_TITLE),
+                "flow_action": "navigate",
+                "flow_action_payload": action_payload,
+                **({"mode": "draft"} if draft else {}),
+            },
+        },
+    }
+    if footer:
+        interactive["footer"] = {"text": clip(footer, FOOTER_TEXT)}
+
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }

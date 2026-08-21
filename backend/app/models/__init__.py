@@ -5,6 +5,7 @@ module must be imported here.
 """
 
 from app.models.cart import Cart, CartItem, CartStatus
+from app.models.catalog import PRESENT, CatalogProduct, ProductState
 from app.models.diner import CONSENT_VERSION, Diner
 from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
 from app.models.menu import MenuCategory, MenuItem
@@ -37,6 +38,15 @@ from app.models.taste import (
     TasteNodeEdge,
 )
 from app.models.user import User, normalize_name
+from app.models.whatsapp import (
+    ACTIVE,
+    POLLED,
+    ChannelProvider,
+    ConnectionStatus,
+    OnboardingMethod,
+    WhatsAppAccount,
+    WhatsAppAccountEvent,
+)
 
 __all__ = [
     "COUNTED",
@@ -50,6 +60,9 @@ __all__ = [
     "CONSENT_VERSION",
     "EMBEDDING_DIM",
     "Cart",
+    "CatalogProduct",
+    "ProductState",
+    "PRESENT",
     "CartItem",
     "CartStatus",
     "Diner",
@@ -76,4 +89,11 @@ __all__ = [
     "TasteNodeEdge",
     "User",
     "normalize_name",
+    "ACTIVE",
+    "POLLED",
+    "ChannelProvider",
+    "ConnectionStatus",
+    "OnboardingMethod",
+    "WhatsAppAccount",
+    "WhatsAppAccountEvent",
 ]

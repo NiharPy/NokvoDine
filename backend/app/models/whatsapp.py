@@ -1,0 +1,319 @@
+"""How a restaurant is connected to WhatsApp, and through whom.
+
+README §7 sketched `whatsapp_accounts` as "restaurant_id, waba_id,
+phone_number_id, access token (encrypted at rest), subscribed_at". This is that
+table, widened by what the BSP interim actually needs.
+
+THE COLUMN THAT MATTERS IS `provider`, AND IT IS PER-TENANT.
+
+NOKVO reaches WhatsApp through Gupshup while Meta App Review is pending, and
+directly afterwards. If the live provider were a process-wide setting, the
+cutover would be a flag day: every restaurant moves at once, on a date chosen
+by whoever is deploying, and a single bad tenant rolls everyone back. As a
+column it is a per-restaurant decision — one kitchen migrates on a quiet
+Tuesday, is watched for a day, and the next follows. Nothing else in this
+module is as load-bearing as that one choice.
+
+`meta_business_id` IS THE PORTABILITY ANCHOR.
+
+It records that the WABA lives in the RESTAURANT's own Meta Business portfolio
+rather than the BSP's. That is the whole difference between a cutover and a
+migration project: a client-owned WABA is moved by adding a second solution
+partner and repointing the webhook, while a BSP-owned one requires a real phone
+number migration — two-factor disabled, coordination with the losing BSP, and
+template re-approval for anything not already APPROVED and GREEN. The migration
+preflight refuses to proceed without this column set, so it cannot be assumed.
+
+TWO SUBSCRIPTION COLUMNS, NOT ONE.
+
+README §2's first trap: registering a callback URL and having the account
+actually deliver to it are separate facts, and the second is the one that
+silently is not true — webhooks failed for hours because the WABA was
+subscribed to Meta's own 1P app rather than to NOKVO Dine, with nothing
+anywhere reporting a problem. `subscribed_at` records that we called the
+subscribe endpoint. `subscription_verified_at` records that we then read the
+list back and saw ourselves in it. They are different claims, so they are
+different columns, and only the second one is allowed to promote an account to
+`live`.
+"""
+
+import enum
+from datetime import UTC, datetime
+
+from sqlalchemy import (
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db import Base, JSONColumn
+
+
+class ChannelProvider(str, enum.Enum):
+    """Who carries the messages for this tenant."""
+
+    gupshup = "gupshup"
+    meta_cloud = "meta_cloud"
+
+
+class OnboardingMethod(str, enum.Enum):
+    """How the WABA came to exist, which decides how it can leave.
+
+    `embedded_signup` — the restaurant's own Meta Business portfolio owns the
+    WABA and the BSP is a connected solution partner. Portable.
+
+    `obo` — "on behalf of": the BSP's portfolio owns it. Recorded honestly
+    rather than assumed away, because an account onboarded this way needs a
+    completely different exit and the preflight must be able to tell.
+    """
+
+    embedded_signup = "embedded_signup"
+    obo = "obo"
+
+
+class ConnectionStatus(str, enum.Enum):
+    """Where onboarding got to.
+
+    `awaiting_meta` is the long one — the restaurant has opened the signup link
+    and is somewhere inside Meta's flow, which can take minutes or days and
+    which Gupshup provides no completion webhook for. The reconciler polls
+    accounts in this state; every other non-terminal state is short.
+    """
+
+    pending = "pending"
+    link_sent = "link_sent"
+    awaiting_meta = "awaiting_meta"
+    live = "live"
+    suspended = "suspended"
+    migrating = "migrating"
+    retired = "retired"
+
+
+# States the reconciler polls. Everything else is terminal or manual.
+POLLED = (ConnectionStatus.link_sent, ConnectionStatus.awaiting_meta)
+
+# States in which the tenant can actually send and receive.
+ACTIVE = (ConnectionStatus.live, ConnectionStatus.migrating)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class WhatsAppAccount(Base):
+    __tablename__ = "whatsapp_accounts"
+    __table_args__ = (
+        # One connection per restaurant. A second one is not a richer setup, it
+        # is an ambiguous answer to "which number does this kitchen use".
+        UniqueConstraint("restaurant_id", name="uq_whatsapp_account_restaurant"),
+        # THE INBOUND ROUTING KEY. Unique because tenant resolution reads it:
+        # two restaurants claiming one phone_number_id would make every message
+        # on that number a coin flip between tenants, which is the cross-tenant
+        # leak README §7 calls the failure that ends a Tech Provider
+        # relationship.
+        UniqueConstraint("phone_number_id", name="uq_whatsapp_account_phone_number_id"),
+        Index("ix_whatsapp_accounts_status", "status"),
+        Index("ix_whatsapp_accounts_provider_app", "provider_app_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurant_id: Mapped[int] = mapped_column(
+        ForeignKey("restaurants.id", ondelete="CASCADE"), index=True
+    )
+
+    provider: Mapped[ChannelProvider] = mapped_column(
+        Enum(ChannelProvider, name="channel_provider", native_enum=False),
+        default=ChannelProvider.gupshup,
+    )
+    onboarding_method: Mapped[OnboardingMethod] = mapped_column(
+        Enum(OnboardingMethod, name="onboarding_method", native_enum=False),
+        default=OnboardingMethod.embedded_signup,
+    )
+    status: Mapped[ConnectionStatus] = mapped_column(
+        Enum(ConnectionStatus, name="connection_status", native_enum=False),
+        default=ConnectionStatus.pending,
+    )
+
+    # ------------------------------------------------------------ Meta identity
+    #
+    # All nullable: a row is created when the restaurant clicks Connect, and
+    # every one of these is only known once Meta's side of signup has finished.
+
+    # The restaurant's OWN business portfolio. See the module docstring.
+    meta_business_id: Mapped[str | None] = mapped_column(String(64))
+    waba_id: Mapped[str | None] = mapped_column(String(64))
+    phone_number_id: Mapped[str | None] = mapped_column(String(64))
+    # Human-readable, for the console. E.164 with the '+', as Meta returns it —
+    # deliberately NOT the same shape as `Restaurant.whatsapp_phone`, which is
+    # digits-only because `wa.me/<number>` wants it that way.
+    display_phone_number: Mapped[str | None] = mapped_column(String(32))
+    verified_name: Mapped[str | None] = mapped_column(String(120))
+
+    # --------------------------------------------------------------- provider
+    # Gupshup's app id. Null on the direct-to-Meta path, which has no such thing.
+    provider_app_id: Mapped[str | None] = mapped_column(String(64))
+
+    # Fernet-encrypted JSON bundle — app token, access token, whatever a future
+    # provider needs. One opaque column rather than one per secret, so adding a
+    # provider costs no migration and there is exactly one place a credential
+    # could be selected into a log line. See `app/core/crypto.py`.
+    credentials_encrypted: Mapped[str | None] = mapped_column(Text)
+
+    # The Gupshup embedded-signup link.
+    #
+    # CACHED ON PURPOSE, and this is not an optimisation. Gupshup caps link
+    # generation at 5 fresh links and 40 regenerations per app; minting one per
+    # page load exhausts that during testing, let alone in production. The
+    # console reuses this until `embed_link_expires_at` passes.
+    embed_link: Mapped[str | None] = mapped_column(Text)
+    embed_link_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    # ---------------------------------------------------------- subscriptions
+    # Two claims, two columns. See the module docstring.
+    subscribed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    subscription_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    # --------------------------------------------------------------- catalog
+    #
+    # One catalog per WABA is Meta's rule, and each restaurant owns its own
+    # WABA (README §36), so this is one catalog per restaurant with no extra
+    # tenancy machinery.
+    #
+    # `catalog_id` is also the TENANCY GUARD on inbound orders: an `order`
+    # payload names the catalog it was assembled from, and accepting one that
+    # names a different catalog would let another restaurant's cart be priced
+    # and cooked here.
+    catalog_id: Mapped[str | None] = mapped_column(String(64))
+    catalog_connected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    # Commerce settings (`is_catalog_visible`, `is_cart_enabled`) are separate
+    # from the catalog being connected — a connected catalog with the cart
+    # switched off renders products a diner cannot order. Two facts, recorded
+    # separately, for the same reason `subscribed_at` and
+    # `subscription_verified_at` are two columns.
+    commerce_enabled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    # The published (or draft) cart Flow for this tenant. Per-account because a
+    # Flow belongs to a WABA, and each restaurant owns its own.
+    cart_flow_id: Mapped[str | None] = mapped_column(String(64))
+
+    # ---------------------------------------------------------------- health
+    # Polled from the provider, surfaced in the console. Advisory only: nothing
+    # in the send path branches on them, because a stale cached rating must
+    # never be the reason a diner's order goes unanswered.
+    quality_rating: Mapped[str | None] = mapped_column(String(24))
+    messaging_limit: Mapped[str | None] = mapped_column(String(32))
+
+    # The provider's last raw status payload, for diagnosing an account stuck
+    # mid-onboarding without re-querying and without reading logs.
+    last_provider_state: Mapped[dict | None] = mapped_column(JSONColumn)
+    last_error: Mapped[str | None] = mapped_column(String(500))
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now
+    )
+    went_live_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    migrated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set when the reconciler last looked, so a poll loop restarting does not
+    # re-hammer every account at once.
+    polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in ACTIVE
+
+    @property
+    def can_send(self) -> bool:
+        """Enough identity and credentials to actually put a message on the wire."""
+        if not self.is_active or not self.phone_number_id:
+            return False
+        if self.provider is ChannelProvider.gupshup:
+            return bool(self.provider_app_id and self.credentials_encrypted)
+        return bool(self.credentials_encrypted)
+
+    @property
+    def catalog_ready(self) -> bool:
+        """Whether a catalog message is worth sending.
+
+        Three independent facts, all required: the connection is live, a
+        catalog is connected, and commerce is switched on. Any of them false
+        means the bot falls back to interactive lists — losing the catalog
+        costs a nicer rendering, never the ability to order.
+        """
+        return (
+            self.is_active
+            and bool(self.catalog_id)
+            and self.commerce_enabled_at is not None
+        )
+
+    @property
+    def is_portable(self) -> bool:
+        """Whether leaving the current provider is a cutover or a migration.
+
+        A client-owned WABA (embedded signup, with the restaurant's portfolio
+        recorded) moves by adding a solution partner. Anything else needs a
+        phone-number migration, which is a different runbook entirely.
+        """
+        return (
+            self.onboarding_method is OnboardingMethod.embedded_signup
+            and bool(self.meta_business_id)
+            and bool(self.waba_id)
+        )
+
+
+class WhatsAppAccountEvent(Base):
+    """Append-only audit of every connection state change.
+
+    Same discipline as `order_event_log`. The reason it exists is specific: a
+    tenant transfer touches a restaurant's ability to talk to its own
+    customers, and "we moved you and it went fine" is not something that can be
+    asserted after the fact from a mutable status column. This is the record
+    that reconstructs what happened, in order, with who asked for it.
+
+    Never updated, never deleted — a retired connection keeps its whole history.
+    """
+
+    __tablename__ = "whatsapp_account_events"
+    __table_args__ = (
+        Index("ix_whatsapp_account_events_account", "account_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("whatsapp_accounts.id", ondelete="CASCADE")
+    )
+    restaurant_id: Mapped[int | None] = mapped_column(
+        ForeignKey("restaurants.id", ondelete="SET NULL"), index=True
+    )
+
+    # Nullable `from_status`: the first event of a connection has no prior state.
+    from_status: Mapped[str | None] = mapped_column(String(24))
+    to_status: Mapped[str] = mapped_column(String(24))
+    from_provider: Mapped[str | None] = mapped_column(String(24))
+    to_provider: Mapped[str | None] = mapped_column(String(24))
+
+    # Who caused it: "reconciler", "console:<user_id>", "migrate-cli", "webhook".
+    # A free string rather than an enum — this table must never fail to record
+    # something because an actor was not anticipated.
+    actor: Mapped[str] = mapped_column(String(64))
+    detail: Mapped[dict | None] = mapped_column(JSONColumn)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now
+    )

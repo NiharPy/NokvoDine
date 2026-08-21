@@ -5,6 +5,7 @@ this module touches os.environ directly.
 """
 
 import secrets
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -81,6 +82,87 @@ class Settings(BaseSettings):
     # never be able to stop a restaurant taking orders.
     event_hubs_connection_string: str = ""
     event_hubs_topic: str = "nokvo.orders"
+
+    # ------------------------------------------------------ WhatsApp provider
+    #
+    # NOKVO reaches WhatsApp through a BSP (Gupshup) until Meta App Review
+    # clears, then directly. See README §36.
+    #
+    # This default applies ONLY to a restaurant onboarding for the first time.
+    # The live provider for an existing tenant is `whatsapp_accounts.provider`,
+    # a per-tenant column — that is what makes the cutover a restaurant-by-
+    # restaurant decision rather than a flag day, and changing this setting
+    # must never move a tenant that is already connected.
+    whatsapp_provider_default: Literal["gupshup", "meta_cloud"] = "gupshup"
+
+    gupshup_partner_base_url: str = "https://partner.gupshup.io"
+    gupshup_partner_email: str = ""
+    gupshup_partner_password: str = ""
+    # Prefix for the per-tenant Gupshup app name. App names are global within a
+    # partner account, so the restaurant slug alone would collide with anyone
+    # else's.
+    gupshup_app_name_prefix: str = "nokvo-dine"
+
+    # Gupshup does NOT sign its callbacks the way Meta does — there is no
+    # X-Hub-Signature-256 to verify. The inbound route is therefore
+    # authenticated by a high-entropy token in the URL path, compared in
+    # constant time, AND by the payload's phone_number_id resolving to a known
+    # tenant. Both must hold.
+    #
+    # Unset means the Gupshup webhook refuses every request. Same reasoning as
+    # `diner_api_key`: an empty secret must never mean "no auth required" on an
+    # endpoint that mutates carts.
+    gupshup_callback_token: str = ""
+
+    # Where this API is reachable from the public internet, e.g.
+    # "https://api.nokvo.dine" or an ngrok URL in development. The inbound
+    # callback URL we register with a provider is built from it.
+    #
+    # It is registered with the PROVIDER, not merely used locally, so getting
+    # it wrong does not fail here — it fails silently at Gupshup, which is the
+    # §2 trap's shape. `ensure_subscription` therefore reads the registered URL
+    # back and compares it to what this produces.
+    public_base_url: str = ""
+
+    # Meta's own webhook credentials, for the direct path. Read here rather
+    # than from os.environ at the route, per this module's rule — `webhook.py`
+    # at the repo root keeps reading them itself because it is stdlib-only and
+    # deliberately frozen (README §6).
+    #
+    # An unset secret means signature verification FAILS CLOSED. It is not
+    # "checking is off", it is "this endpoint is open": that exact confusion
+    # left a live, publicly-tunnelled endpoint accepting forged `messages`
+    # payloads (README §23).
+    whatsapp_app_secret: str = ""
+    whatsapp_verify_token: str = ""
+    # The deliberate local-development escape hatch. Loud at startup, and must
+    # never be set anywhere a provider can reach.
+    allow_unsigned_webhooks: bool = False
+
+    # How often the onboarding reconciler polls Gupshup for accounts that are
+    # mid-signup. Gupshup documents no completion webhook, so polling is the
+    # only way an account ever reaches `live`.
+    onboarding_poll_seconds: float = 30.0
+
+    # Fernet key (or comma-separated keys, newest first) for provider tokens at
+    # rest. From Key Vault: nokvo-dine-kv-82cdcc / whatsapp-credentials-key.
+    #
+    # UNSET MEANS REFUSE. Unlike the event-hubs string, this one cannot degrade
+    # to a no-op: the degraded behaviour would be storing tokens in plaintext,
+    # which looks like it worked.
+    whatsapp_credentials_key: str = ""
+
+    # Whether NOKVO's OWN Meta app can carry production traffic — i.e. Advanced
+    # `whatsapp_business_messaging` and `whatsapp_business_management` have
+    # been APPROVED for app 1380264684311808.
+    #
+    # DEFAULT FALSE, and the migration preflight refuses every Gupshup→Meta
+    # cutover while it is. A flag rather than a live App Review query on
+    # purpose: README §2 records `devtools_app_review` reporting things the
+    # dashboard contradicts, and a migration that destroys a restaurant's
+    # ability to take orders must not be gated on a surface known to be
+    # unreliable. Set it by hand, after checking the dashboard.
+    meta_tech_provider_ready: bool = False
 
     # Cross-restaurant taste sharing. DEFAULT OFF, and it stays off until
     # the privacy policy the App Review submission points at describes

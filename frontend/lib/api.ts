@@ -308,3 +308,84 @@ export const setOrderStatus = (id: number, status: OrderStatus) =>
 
 export const getAnalytics = () =>
   request<AnalyticsSummary>("/api/analytics/summary");
+
+// ---------------------------------------------------------------- whatsapp
+//
+// The console's view of its own WhatsApp connection. Nothing here carries a
+// credential: `waba_id` and `phone_number_id` are identifiers that appear in
+// every webhook payload, but the token they authorise never leaves the server.
+
+export type ConnectionStatus =
+  | "not_connected"
+  | "pending"
+  | "link_sent"
+  | "awaiting_meta"
+  | "live"
+  | "suspended"
+  | "migrating"
+  | "retired";
+
+export type WhatsAppConnection = {
+  connected: boolean;
+  status: ConnectionStatus;
+  provider: string;
+  onboarding_method: string;
+
+  waba_id: string | null;
+  phone_number_id: string | null;
+  display_phone_number: string | null;
+  verified_name: string | null;
+
+  quality_rating: string | null;
+  messaging_limit: string | null;
+
+  signup_url: string | null;
+  subscription_verified: boolean;
+  portable: boolean;
+  last_error: string | null;
+
+  went_live_at: string | null;
+};
+
+/** Statuses where signup is still in flight, so the page should keep polling. */
+export const CONNECTION_IN_PROGRESS: readonly ConnectionStatus[] = [
+  "pending",
+  "link_sent",
+  "awaiting_meta",
+] as const;
+
+export const getWhatsAppConnection = () =>
+  request<WhatsAppConnection>("/api/whatsapp/connection");
+
+export const connectWhatsApp = () =>
+  request<WhatsAppConnection>("/api/whatsapp/connect", { method: "POST" });
+
+export const refreshWhatsApp = () =>
+  request<WhatsAppConnection>("/api/whatsapp/refresh", { method: "POST" });
+
+export const disconnectWhatsApp = () =>
+  request<WhatsAppConnection>("/api/whatsapp/connection", { method: "DELETE" });
+
+// ------------------------------------------------------- whatsapp catalog
+//
+// What is in the restaurant's Meta catalog and — more usefully — what is not.
+// Read from the backend's own `catalog_products` table, so the page does not
+// depend on Meta being reachable.
+
+export type CatalogDish = {
+  retailer_id: string;
+  name: string;
+  state: string;
+  reason: string | null;
+};
+
+export type CatalogState = {
+  connected: boolean;
+  catalog_id: string | null;
+  commerce_enabled: boolean;
+  synced: number;
+  missing: CatalogDish[];
+};
+
+export const getCatalogState = () =>
+  request<CatalogState>("/api/whatsapp/catalog");

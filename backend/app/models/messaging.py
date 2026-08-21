@@ -129,6 +129,17 @@ class DinerSession(Base):
     # The last cart operation applied, for "do that again" style follow-ups.
     last_operation: Mapped[str | None] = mapped_column(String(40))
 
+    # An in-flight WhatsApp Flow: its single-use token and the map from form
+    # slot to cart line. Both are needed to make sense of a submission, and
+    # neither survives it.
+    #
+    # A column rather than a table because the lifetime is one exchange — a
+    # table would be one that needs sweeping. JSON rather than a string because
+    # the slot map is structured, and the first attempt at squeezing it into
+    # `last_operation` (String(40)) failed on the wire, which is the right
+    # place for that to fail but the wrong reason to have tried.
+    pending_flow: Mapped[dict | None] = mapped_column(JSONColumn)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now
     )
