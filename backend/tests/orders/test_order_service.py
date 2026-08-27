@@ -19,6 +19,7 @@ from app.orders.events import (
     EVENT_ORDER_PLACED,
     EVENT_ORDER_STATUS_CHANGED,
 )
+from app.orders import service
 from app.orders.service import (
     BelowMinimum,
     EmptyCart,
@@ -51,7 +52,7 @@ async def test_placing_an_order_persists_it(orders, carts, restaurant, menu):
     await _stock_cart(carts, restaurant, menu)
     order = await orders.place_order(restaurant.id, DINER)
 
-    assert order.code.startswith("ND") and len(order.code) == 8
+    assert order.code.startswith("ND") and len(order.code) == 9
     assert order.status is OrderStatus.new
     assert order.subtotal_paise == 44000
     assert order.tax_paise == 2200
@@ -268,3 +269,103 @@ async def test_orders_are_tenant_scoped(orders, carts, restaurant, other_restaur
         await orders.get(other_restaurant.id, order.code)
     with pytest.raises(OrderNotFound):
         await orders.cancel(other_restaurant.id, order.code)
+
+
+# ------------------------------------------------------------- the code space
+#
+# `_code()` was six digits — 10**6 codes, globally unique, for rows that are
+# never deleted. These pin the properties that made that a bug, so a future
+# "let's shorten the code" change has to argue with a test rather than with a
+# comment.
+
+
+def test_code_space_is_large_enough_to_never_collide_in_practice():
+    """The whole point of the widening: collisions must be negligible at a
+    million orders, not certain.
+
+    10**6 was smaller than the number of orders this table is meant to hold —
+    at a million rows every possible code is taken and no retry can succeed.
+    """
+    assert len(service._ALPHABET) == 32
+    space = len(service._ALPHABET) ** service._CODE_SYMBOLS
+    assert space > 30_000_000_000
+
+    # Collision probability per insert is rows/space. At a million orders the
+    # old space was 100%; this must be under one in ten thousand.
+    assert 1_000_000 / space < 0.0001
+
+
+def test_codes_avoid_symbols_that_are_misread_aloud():
+    """I/1, L/1, O/0 confusions, and U. A diner reads this code down a phone."""
+    for symbol in "ILOU":
+        assert symbol not in service._ALPHABET
+
+
+def test_codes_keep_the_ND_prefix_agent_matches_on():
+    """`agent.py` picks a tapped order code with `startswith("ND")`."""
+    codes = [service._code() for _ in range(200)]
+    assert all(c.startswith("ND") for c in codes)
+    assert all(len(c) == 2 + service._CODE_SYMBOLS for c in codes)
+    # Drawn from the alphabet, and actually varying.
+    assert all(set(c[2:]) <= set(service._ALPHABET) for c in codes)
+    assert len(set(codes)) == len(codes)
+
+
+async def test_a_colliding_code_still_produces_an_order(
+    orders, carts, restaurant, menu, monkeypatch
+):
+    """A collision costs a retry, not the diner's dinner.
+
+    Forced rather than waited for: at 32**7 a natural collision will not happen
+    inside a test suite, which is the point of the widening but would also mean
+    this path was never exercised.
+    """
+    await _stock_cart(carts, restaurant, menu)
+    first = await orders.place_order(restaurant.id, DINER)
+    # Read now, not after. The retry's rollback expires every instance in the
+    # session — including this one, which the retry never touched — and an
+    # expired attribute access does IO. That is the hazard `place_order`
+    # documents for its callers, and this test is one.
+    first_id, first_code = first.id, first.code
+    restaurant_id = restaurant.id
+
+    # The next placement mints the SAME code once, then a fresh one.
+    minted = iter([first_code, "NDZZZZZZZ"])
+    monkeypatch.setattr(service, "_code", lambda: next(minted))
+
+    await _stock_cart(carts, restaurant, menu, diner=OTHER_DINER)
+    second = await orders.place_order(restaurant_id, OTHER_DINER)
+
+    assert second.code == "NDZZZZZZZ"
+    assert second.id != first_id
+
+
+async def test_a_non_collision_integrity_error_is_not_retried(
+    orders, carts, restaurant, menu, monkeypatch
+):
+    """Retrying a real constraint failure hides it behind a recursion error.
+
+    The old handler retried EVERY IntegrityError, so a bad foreign key was
+    re-attempted as though it were a dice roll.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    await _stock_cart(carts, restaurant, menu)
+
+    calls = 0
+    real_commit = orders._db.commit
+
+    async def failing_commit():
+        nonlocal calls
+        calls += 1
+        raise IntegrityError(
+            "INSERT INTO orders", {}, Exception("FOREIGN KEY constraint failed")
+        )
+
+    monkeypatch.setattr(orders._db, "commit", failing_commit)
+
+    with pytest.raises(IntegrityError):
+        await orders.place_order(restaurant.id, DINER)
+
+    # Attempted exactly once — not retried, not recursed.
+    assert calls == 1

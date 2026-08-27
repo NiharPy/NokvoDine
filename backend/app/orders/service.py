@@ -25,8 +25,7 @@ the write, never a precondition for it.
 from __future__ import annotations
 
 import logging
-import random
-import string
+import secrets
 from datetime import UTC, datetime
 
 from sqlalchemy import func, select
@@ -146,9 +145,64 @@ _ALLOWED: dict[OrderStatus, set[OrderStatus]] = {
 }
 
 
+# Crockford's base32: the digits and uppercase letters MINUS I, L, O and U.
+# Excluded on purpose — I/1, L/1 and O/0 are the pairs people confuse when a
+# code is read down a phone or typed from a WhatsApp message, and U is dropped
+# so a random draw cannot spell something unfortunate. 32 symbols, all of them
+# unambiguous out loud.
+_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+# Seven symbols is 32**7 = 34,359,738,368 codes.
+#
+# It was six DIGITS, which is 10**6 — a million codes for a table meant to hold
+# orders forever. That is not a large number and it is not a "someday" problem:
+# collision probability per insert is `rows / space`, so at 100k lifetime orders
+# across the platform one insert in ten already collided, and each collision
+# costs a full retry of `place_order` — the admission checks, the cart re-read,
+# four more queries. At a million rows the space is exhausted and no retry can
+# ever succeed. Order codes are financial records; they are never deleted, so
+# the space only ever fills.
+#
+# 34 billion puts the same platform at a 1-in-34,000 collision rate after a
+# MILLION orders. The retry below stops being a load-bearing part of placing an
+# order and goes back to being what it reads like: a guard against the
+# impossible.
+_CODE_SYMBOLS = 7
+
+
 def _code() -> str:
-    """The ND###### the diner is quoted. Kept identical to agent.py's format."""
-    return "ND" + "".join(random.choices(string.digits, k=6))
+    """The ND-code the diner is quoted, e.g. `ND3F7K2QA`.
+
+    The `ND` prefix is load-bearing, not decoration: `agent.py` recognises a
+    tapped order code by `startswith("ND")` when a diner picks from a list of
+    their cancellable orders. Widening the suffix keeps that test true.
+
+    `secrets` rather than `random`: an order code is a semi-public identifier,
+    and `random` is a Mersenne Twister whose future output is derivable from
+    enough past values. Nothing here depends on codes being unguessable — every
+    lookup is scoped to a restaurant and sits behind `diner_api_key` — but a
+    predictable identifier is a liability that costs nothing to avoid.
+    """
+    return "ND" + "".join(secrets.choice(_ALPHABET) for _ in range(_CODE_SYMBOLS))
+
+
+# Retries of a colliding code before giving up. Three is already generous at
+# 32**7: reaching it means something other than luck is wrong, and looping
+# harder would only bury the evidence.
+_MAX_CODE_ATTEMPTS = 3
+
+
+def _is_code_collision(exc: IntegrityError) -> bool:
+    """Is this the unique index on `orders.code`, and not some other constraint?
+
+    Matched on the constraint name rather than the exception type because
+    `IntegrityError` covers every constraint on the table. Postgres names the
+    index in its message (`ix_orders_code`); SQLite spells the same violation
+    `UNIQUE constraint failed: orders.code`. Both are checked so the offline
+    suite exercises the real path rather than a mocked one.
+    """
+    detail = str(getattr(exc, "orig", exc)).lower()
+    return "ix_orders_code" in detail or "orders.code" in detail
 
 
 class OrderService:
@@ -157,7 +211,12 @@ class OrderService:
         self._carts = CartService(db)
 
     async def place_order(
-        self, restaurant_id: int, diner_wa_id: str, *, allow_below_minimum: bool = False
+        self,
+        restaurant_id: int,
+        diner_wa_id: str,
+        *,
+        allow_below_minimum: bool = False,
+        attempt: int = 0,
     ) -> Order:
         """Convert the active cart into an order. One transaction, or nothing.
 
@@ -240,14 +299,33 @@ class OrderService:
                 ),
             )
             await self._db.commit()
-        except IntegrityError:
-            # Almost certainly the ND###### code colliding. One retry, because
-            # the alternative is telling a diner their order failed over a dice
-            # roll.
+        except IntegrityError as exc:
             await self._db.rollback()
-            log.warning("order code collision, retrying once")
+            # Retry ONLY a code collision. This used to retry every
+            # IntegrityError, which meant a genuine constraint failure — a bad
+            # foreign key, a null where one is required — was re-attempted as
+            # though it were a dice roll, and then surfaced as a recursion
+            # error instead of as itself.
+            if not _is_code_collision(exc):
+                raise
+            if attempt >= _MAX_CODE_ATTEMPTS:
+                # Unreachable short of the code space being exhausted, which is
+                # the failure this widening exists to prevent. Say so plainly
+                # rather than recursing until Python stops us.
+                log.error(
+                    "order code collided %d times for restaurant %s; "
+                    "the code space may be exhausted",
+                    attempt + 1, restaurant_id,
+                )
+                raise
+            log.warning(
+                "order code collision (attempt %d), retrying", attempt + 1
+            )
             return await self.place_order(
-                restaurant_id, diner_wa_id, allow_below_minimum=allow_below_minimum
+                restaurant_id,
+                diner_wa_id,
+                allow_below_minimum=allow_below_minimum,
+                attempt=attempt + 1,
             )
         except Exception:
             # Anything else — a bad event payload, a dropped connection — must

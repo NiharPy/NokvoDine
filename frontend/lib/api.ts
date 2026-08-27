@@ -9,10 +9,21 @@
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
+export type Role = "owner" | "superadmin";
+
 export type User = {
   id: number;
   name: string;
   restaurant_id: number | null;
+  /** Decides which console to render. It never decides what is allowed —
+   *  FastAPI authorises every request regardless. */
+  role: Role;
+  /** Which proofs of identity this account has. Both are needed by the
+   *  account screen: one to offer linking, the other to refuse an unlink that
+   *  would leave nobody able to sign in. The Facebook id itself is never
+   *  sent — there is no reason to publish an account key. */
+  facebook_linked: boolean;
+  has_password: boolean;
   created_at: string;
 };
 
@@ -205,12 +216,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export const signup = (name: string, password: string) =>
-  request<User>("/api/auth/signup", {
-    method: "POST",
-    body: JSON.stringify({ name, password }),
-  });
+// `signup()` was deleted with `POST /api/auth/signup` on 2026-08-27. Nothing
+// self-serve creates a console account: a restaurant's is created by the
+// Embedded Signup that connects it, a NOKVO staff account by
+// `python -m app.promote --create`.
 
+/** NOKVO STAFF ONLY. The server answers 403 for a restaurant account even when
+ *  the password is right — owners sign in with `facebookLogin`. */
 export const login = (name: string, password: string) =>
   request<User>("/api/auth/login", {
     method: "POST",
@@ -220,6 +232,75 @@ export const login = (name: string, password: string) =>
 export const logout = () => request<void>("/api/auth/logout", { method: "POST" });
 
 export const me = () => request<User>("/api/auth/me");
+
+/** Set or change the password. `current` is required by the server whenever
+ *  the account already has one — an account created through Facebook has none
+ *  to supply, which is what makes unlinking possible at all. */
+export const setPassword = (newPassword: string, current?: string) =>
+  request<User>("/api/auth/password", {
+    method: "PUT",
+    body: JSON.stringify({ new_password: newPassword, current_password: current }),
+  });
+
+// ----------------------------------------------------------- whatsapp sign-in
+
+/** Whether a code can actually be delivered on this deployment. False when no
+ *  approved template is configured — the console then says so rather than
+ *  accepting a number and silently sending nothing. */
+export const whatsappLoginConfig = () =>
+  request<{ ready: boolean }>("/api/auth/whatsapp/config");
+
+/** Ask for a code. ALWAYS succeeds, whatever the number — the server answers
+ *  identically for a known number, an unknown one and a delivery failure, so
+ *  this endpoint cannot be used to discover which numbers run restaurants. */
+export const requestWhatsAppCode = (phone: string) =>
+  request<{ sent: boolean; expires_in_minutes: number }>(
+    "/api/auth/whatsapp/request",
+    { method: "POST", body: JSON.stringify({ phone }) },
+  );
+
+export const verifyWhatsAppCode = (phone: string, code: string) =>
+  request<User>("/api/auth/whatsapp/verify", {
+    method: "POST",
+    body: JSON.stringify({ phone, code }),
+  });
+
+// ------------------------------------------------------------ facebook login
+
+/** What the login page needs to open Meta's popup. Public and served rather
+ *  than baked into the build, for the same reason `SignupConfig` is: the test
+ *  app and the production app are different ids. */
+export type FacebookConfig = {
+  app_id: string;
+  graph_version: string;
+  /** `public_profile` — identity only, no business permissions. */
+  scope: string;
+  ready: boolean;
+};
+
+export const getFacebookConfig = () =>
+  request<FacebookConfig>("/api/auth/facebook/config");
+
+/** Sign in with Facebook. The `code` is single-use and worth nothing without
+ *  the app secret; the server mints the token and derives the identity. */
+export const facebookLogin = (code: string) =>
+  request<User>("/api/auth/facebook", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+
+/** Attach Facebook to the account already signed in. Which account is decided
+ *  by the session cookie — it is never named in the body. */
+export const linkFacebook = (code: string) =>
+  request<User>("/api/auth/facebook/link", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+
+/** Refused by the server when the account has no password, since that would
+ *  leave no way to sign in at all. */
+export const unlinkFacebook = () =>
+  request<User>("/api/auth/facebook/link", { method: "DELETE" });
 
 // ---------------------------------------------------------------- menu
 
@@ -347,24 +428,12 @@ export type WhatsAppConnection = {
   went_live_at: string | null;
 };
 
-/** Statuses where signup is still in flight, so the page should keep polling. */
-export const CONNECTION_IN_PROGRESS: readonly ConnectionStatus[] = [
-  "pending",
-  "link_sent",
-  "awaiting_meta",
-] as const;
 
 export const getWhatsAppConnection = () =>
   request<WhatsAppConnection>("/api/whatsapp/connection");
 
-export const connectWhatsApp = () =>
-  request<WhatsAppConnection>("/api/whatsapp/connect", { method: "POST" });
 
-export const refreshWhatsApp = () =>
-  request<WhatsAppConnection>("/api/whatsapp/refresh", { method: "POST" });
 
-export const disconnectWhatsApp = () =>
-  request<WhatsAppConnection>("/api/whatsapp/connection", { method: "DELETE" });
 
 // ------------------------------------------------------- whatsapp catalog
 //
@@ -389,3 +458,266 @@ export type CatalogState = {
 
 export const getCatalogState = () =>
   request<CatalogState>("/api/whatsapp/catalog");
+
+
+// ---------------------------------------------------------------- admin
+//
+// NOKVO staff only. Every function here takes `restaurantId` as its FIRST
+// positional argument, without exception — the merchant client derives its
+// tenant from the session and has no such parameter, so a call site that
+// forgot one becomes a TypeScript error rather than a request against
+// whichever restaurant happened to be in scope.
+//
+// The backend enforces this independently: `/api/admin/*` sits behind a
+// router-level superadmin guard, and a test walks the assembled app to prove
+// no route escaped it.
+
+/** One row of the staff list. Deliberately lean — no owner_phone, no revenue,
+ *  no order data. Every field here is a field that leaks if this surface is
+ *  ever compromised. */
+export type AdminRestaurantRow = {
+  id: number;
+  slug: string;
+  name: string;
+  cuisine: string | null;
+  whatsapp_phone: string | null;
+  accepts_orders: boolean;
+  is_demo: boolean;
+  created_at: string;
+  whatsapp: WhatsAppConnection | null;
+};
+
+export type AdminRestaurantDetail = {
+  id: number;
+  slug: string;
+  name: string;
+  cuisine: string | null;
+  hours: string | null;
+  delivery_area: string | null;
+  delivery_fee_paise: number;
+  min_order_paise: number;
+  tax_rate: number;
+  prep_time_minutes: number;
+  acceptance_sla_minutes: number;
+  opens_at: string | null;
+  closes_at: string | null;
+  timezone: string;
+  accepts_orders: boolean;
+  max_concurrent_orders: number;
+  latitude: number | null;
+  longitude: number | null;
+  whatsapp_phone: string | null;
+  owner_phone: string | null;
+  /** What the kitchen calls itself. Read by discovery, not decoration —
+   *  matched against a diner's words alongside name, cuisine and area. */
+  tags: string[];
+  is_demo: boolean;
+  created_at: string;
+};
+
+/** What a staff member may set. `slug` only on create; `is_demo` never. */
+export type AdminRestaurantInput = {
+  name?: string;
+  slug?: string;
+  cuisine?: string | null;
+  hours?: string | null;
+  delivery_area?: string | null;
+  delivery_fee_paise?: number;
+  min_order_paise?: number;
+  tax_rate?: number;
+  prep_time_minutes?: number;
+  acceptance_sla_minutes?: number;
+  opens_at?: string | null;
+  closes_at?: string | null;
+  timezone?: string;
+  accepts_orders?: boolean;
+  max_concurrent_orders?: number;
+  latitude?: number | null;
+  longitude?: number | null;
+  whatsapp_phone?: string | null;
+  owner_phone?: string | null;
+  /** Sent even when empty: on PATCH an absent field means "leave it alone",
+   *  so omitting an empty list would make clearing the last tag impossible. */
+  tags?: string[];
+};
+
+export type AdminListFilters = {
+  q?: string;
+  connection?: ConnectionStatus;
+  includeDemo?: boolean;
+};
+
+export const listRestaurants = (filters: AdminListFilters = {}) => {
+  const params = new URLSearchParams();
+  if (filters.q) params.set("q", filters.q);
+  if (filters.connection) params.set("connection", filters.connection);
+  if (filters.includeDemo) params.set("include_demo", "true");
+  const query = params.toString();
+  return request<AdminRestaurantRow[]>(
+    `/api/admin/restaurants${query ? `?${query}` : ""}`,
+  );
+};
+
+export const getRestaurant = (restaurantId: number) =>
+  request<AdminRestaurantDetail>(`/api/admin/restaurants/${restaurantId}`);
+
+export const createRestaurant = (body: AdminRestaurantInput) =>
+  request<AdminRestaurantDetail>("/api/admin/restaurants", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const updateRestaurant = (
+  restaurantId: number,
+  body: AdminRestaurantInput,
+) =>
+  request<AdminRestaurantDetail>(`/api/admin/restaurants/${restaurantId}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+/** What the console needs to open Meta's popup. Served, not baked into the
+ *  build — the test app and the production app are different ids. */
+export type SignupConfig = {
+  app_id: string;
+  config_id: string;
+  graph_version: string;
+  ready: boolean;
+};
+
+export const getSignupConfig = () =>
+  request<SignupConfig>("/api/admin/signup-config");
+
+/** The code Meta's popup hands back, plus the restaurant to create with it.
+ *  `waba_id` and `phone_number_id` are HINTS — the server derives the real
+ *  values from the token and only cross-checks these. */
+export type OnboardInput = {
+  restaurant: AdminRestaurantInput & { name: string };
+  code: string;
+  waba_id?: string;
+  phone_number_id?: string;
+};
+
+/** What became of the owner's console account, created by this same call.
+ *
+ *  `can_sign_in` is the only thing to branch on — the outcome strings exist so
+ *  a rep can be told WHY when the answer is no, not so the UI can re-derive
+ *  the answer from them. */
+export type OwnerAccount = {
+  outcome:
+    | "created"
+    | "attached"
+    | "already"
+    | "runs_another"
+    | "is_staff"
+    | "no_user";
+  can_sign_in: boolean;
+  name: string | null;
+};
+
+export type OnboardResult = {
+  restaurant: AdminRestaurantDetail;
+  whatsapp: WhatsAppConnection;
+  owner: OwnerAccount;
+};
+
+export const onboardRestaurant = (body: OnboardInput) =>
+  request<OnboardResult>("/api/admin/restaurants/onboard", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+// ------------------------------------------------------- menu PDF import
+
+/** One dish a machine proposed. Not a menu item until somebody accepts it. */
+export type ImportItem = {
+  id: number;
+  category_title: string;
+  name: string;
+  description: string | null;
+  /** NULL means the extractor could not read a price. Render an empty field
+   *  the reviewer must fill — never a zero, which is a real price. */
+  price_paise: number | null;
+  veg: boolean;
+  spice: string | null;
+  page: number;
+  /** The line this was read from — the reviewer's evidence, and all that
+   *  remains of the PDF once extraction finishes. */
+  source_text: string | null;
+  decision: "pending" | "accepted" | "rejected";
+  sort_order: number;
+};
+
+export type MenuImport = {
+  id: number;
+  status: "uploaded" | "extracting" | "ready" | "published" | "failed";
+  filename: string;
+  page_count: number;
+  last_error: string | null;
+  created_at: string;
+  published_at: string | null;
+  items: ImportItem[];
+};
+
+export type PublishResult = {
+  categories_created: number;
+  items_created: number;
+};
+
+/**
+ * The same six calls against either family of routes.
+ *
+ * A merchant reaches them at `/api/menu/imports`, with the restaurant derived
+ * from their session; a NOKVO rep at
+ * `/api/admin/restaurants/{id}/menu-imports`, with it in the path. The backend
+ * keeps those apart deliberately (`app/core/admin.py`), so the base path is
+ * the one thing this takes as an argument rather than guessing from a role.
+ */
+export function menuImports(base: string) {
+  return {
+    upload(file: File) {
+      const form = new FormData();
+      form.append("file", file);
+      return request<MenuImport>(base, { method: "POST", body: form });
+    },
+    get: (id: number) => request<MenuImport>(`${base}/${id}`),
+    updateItem: (id: number, itemId: number, patch: Partial<ImportItem>) =>
+      request<MenuImport>(`${base}/${id}/items/${itemId}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }),
+    decideAll: (id: number, decision: string, onlyPriced = false) =>
+      request<MenuImport>(`${base}/${id}/decide-all`, {
+        method: "POST",
+        body: JSON.stringify({ decision, only_priced: onlyPriced }),
+      }),
+    publish: (id: number) =>
+      request<PublishResult>(`${base}/${id}/publish`, { method: "POST" }),
+    discard: (id: number) =>
+      request<void>(`${base}/${id}`, { method: "DELETE" }),
+  };
+}
+
+/** The merchant's own console. */
+export const MERCHANT_IMPORTS = "/api/menu/imports";
+
+/** A rep acting on a restaurant they are standing in. */
+export const staffImports = (restaurantId: number) =>
+  `/api/admin/restaurants/${restaurantId}/menu-imports`;
+
+export const getRestaurantConnection = (restaurantId: number) =>
+  request<WhatsAppConnection>(
+    `/api/admin/restaurants/${restaurantId}/whatsapp`,
+  );
+
+export const retryWhatsApp = (restaurantId: number) =>
+  request<WhatsAppConnection>(
+    `/api/admin/restaurants/${restaurantId}/whatsapp/retry`,
+    { method: "POST" },
+  );
+
+export const disconnectRestaurantWhatsApp = (restaurantId: number) =>
+  request<WhatsAppConnection>(
+    `/api/admin/restaurants/${restaurantId}/whatsapp`,
+    { method: "DELETE" },
+  );

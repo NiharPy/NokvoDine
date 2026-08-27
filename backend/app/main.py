@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
+    admin,
     analytics,
     auth,
     discovery,
@@ -156,6 +157,7 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(admin.router)
 app.include_router(menu.router)
 app.include_router(orders.router)
 app.include_router(analytics.router)

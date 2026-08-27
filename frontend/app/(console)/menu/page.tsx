@@ -3,6 +3,7 @@
 import Image from "next/image";
 import { useEffect, useState } from "react";
 
+import MenuImport from "@/components/menu/MenuImport";
 import MenuItemDialog from "@/components/MenuItemDialog";
 import CatalogNotice from "@/components/CatalogNotice";
 import { PageHeader } from "@/components/PageHeader";
@@ -15,6 +16,7 @@ import {
   deleteMenuItem,
   deleteMenuItemImage,
   getMenu,
+  MERCHANT_IMPORTS,
   moveCategory,
   updateCategory,
   updateMenuItem,
@@ -186,6 +188,7 @@ export default function MenuPage() {
   // Section mutations renumber siblings server-side, so they refetch rather
   // than patch local state — a local edit would drift out of sync.
   const [sectionBusy, setSectionBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -208,6 +211,21 @@ export default function MenuPage() {
       active = false;
     };
   }, []);
+
+  /** Re-read the menu after an import published into it.
+   *
+   *  The importer creates categories as well as dishes, so patching the local
+   *  tree would mean re-implementing what the server just did. A refetch of a
+   *  menu the reviewer is already looking at is cheap and cannot disagree. */
+  function refresh() {
+    getMenu()
+      .then(setCategories)
+      .catch((err) =>
+        setError(
+          err instanceof ApiError ? err.message : "Could not load the menu.",
+        ),
+      );
+  }
 
   function replaceItem(updated: MenuItem) {
     setCategories((prev) =>
@@ -348,6 +366,29 @@ export default function MenuPage() {
           missing from it. Placed here rather than on the WhatsApp page because
           the fix — uploading a photo — happens on this screen. */}
       <CatalogNotice />
+
+      {/* Collapsed by default. A menu already in the console does not need
+          importing, and a permanently-open upload box on the page a restaurant
+          uses every day is an invitation to import a second copy of a menu
+          that is already there. */}
+      <div className="mb-8">
+        {importing ? (
+          <MenuImport
+            base={MERCHANT_IMPORTS}
+            onPublished={() => {
+              setImporting(false);
+              refresh();
+            }}
+          />
+        ) : (
+          <button
+            onClick={() => setImporting(true)}
+            className="text-sm text-neutral-600 underline underline-offset-4 dark:text-neutral-400"
+          >
+            Import a menu from PDF
+          </button>
+        )}
+      </div>
 
       {error && (
         <p

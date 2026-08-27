@@ -20,7 +20,9 @@ URL in a dashboard is not evidence that deliveries arrive.
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,15 +54,78 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class PhoneNumberTaken(OnboardingError):
+    """This number is already connected to a different restaurant.
+
+    `whatsapp_accounts.phone_number_id` is UNIQUE because it is the inbound
+    ROUTING KEY — `routing.resolve_tenant` looks a message up by it, so two
+    restaurants sharing one number would mean a diner's order reaching whichever
+    row was found first. Named rather than left to the IntegrityError so the
+    console can say which restaurant already holds it.
+    """
+
+    def __init__(self, phone_number_id: str, restaurant_id: int) -> None:
+        self.phone_number_id = phone_number_id
+        self.restaurant_id = restaurant_id
+        super().__init__(
+            f"WhatsApp number {phone_number_id} is already connected to "
+            f"restaurant {restaurant_id}.",
+            permanent=True,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Grant:
+    """What an Embedded Signup popup actually yielded, once verified.
+
+    Every field here was DERIVED from the token, not read from the browser.
+    The popup hands the console a `waba_id` and a `phone_number_id` too, and
+    those are only ever cross-checks — see `MetaOnboardingProvider.inspect_token`.
+    """
+
+    access_token: str
+    waba_id: str
+    phone_number_id: str
+
+    # The app-scoped id of whoever completed the popup — the restaurant owner,
+    # since the whole flow is a rep handing them the laptop to sign in as
+    # themselves. Read from the SAME `debug_token` reply the WABA came from, so
+    # it costs no extra call and carries the same authority.
+    #
+    # This is what makes the owner's console account possible without inventing
+    # a credential for them: it is the same app-scoped namespace
+    # `app/identity/facebook.py` reads at sign-in, because it is the same Meta
+    # app. Empty when the grant names no user, which is not a person NOKVO can
+    # give a console to.
+    owner_facebook_user_id: str = ""
+
+
 class OnboardingService:
     """Connect a restaurant, and drive it to `live`."""
 
-    def __init__(self, db: AsyncSession, provider: OnboardingProvider | None = None):
+    def __init__(
+        self,
+        db: AsyncSession,
+        provider: OnboardingProvider | None = None,
+        meta: MetaOnboardingProvider | None = None,
+    ):
         self._db = db
         self._override = provider
+        self._meta_override = meta
 
     def _provider(self, account: WhatsAppAccount) -> OnboardingProvider:
         return self._override or provider_for(account.provider)
+
+    def _meta(self) -> MetaOnboardingProvider:
+        """Meta's client, injected separately from `OnboardingProvider`.
+
+        `MetaOnboardingProvider` deliberately does not implement that ABC —
+        the ABC was drawn around Gupshup, where NOKVO creates a per-tenant app
+        and mints a signup link, and Meta has neither. Forcing one interface
+        over both would have meant a `create_tenant_app` that creates nothing.
+        Two fields, two shapes, no pretence.
+        """
+        return self._meta_override or MetaOnboardingProvider()
 
     # ------------------------------------------------------------ transitions
     async def _transition(
@@ -111,100 +176,235 @@ class OnboardingService:
             )
         ).scalar_one_or_none()
 
-    # ---------------------------------------------------------------- connect
-    async def connect(self, restaurant: Restaurant, *, actor: str) -> WhatsAppAccount:
-        """Start or resume onboarding. Idempotent by design.
+    # --------------------------------------------------------------- onboard
+    #
+    # THREE STEPS, SPLIT WHERE THE FAILURES DIFFER.
+    #
+    # `connect()` used to live here: it created a Gupshup app, minted a signup
+    # link and mailed the merchant into a browser. Embedded Signup inverts
+    # that — the owner completes Meta's popup on the rep's screen FIRST, and
+    # the server is handed a short-lived, single-use `code` afterwards.
+    #
+    # Spending that code and then losing the result is not recoverable by
+    # retrying, which is why these are three methods and not one:
+    #
+    #   exchange()  talks to Meta, touches no database
+    #   attach()    writes, commits nothing — the caller owns the transaction
+    #   activate()  subscribes, registers, polls, promotes
+    #
+    # The seam between `attach` and `activate` is the important one. Once
+    # `attach` has been committed the token is durable, so anything that goes
+    # wrong afterwards leaves a RESUMABLE restaurant rather than a consumed
+    # grant with nothing to show for it. `activate` is also what `retry` calls,
+    # with no second popup.
 
-        A restaurant clicking Connect twice, or refreshing the console, must
-        not create a second Gupshup app or burn an embed-link generation. Each
-        step is therefore guarded by whether its result is already on the row.
+    async def exchange(
+        self,
+        code: str,
+        *,
+        waba_hint: str | None = None,
+        phone_hint: str | None = None,
+    ) -> Grant:
+        """Turn a signup code into a verified grant. No database, no writes.
+
+        Nothing is persisted until this has succeeded, so an abandoned popup
+        or a refused grant leaves no restaurant behind at all.
+        """
+        meta = self._meta()
+        if not meta.configured:
+            raise OnboardingError(
+                "Embedded Signup is not configured — set WHATSAPP_APP_ID and "
+                "WHATSAPP_APP_SECRET.",
+                permanent=True,
+            )
+
+        token = await meta.exchange_code(code)
+        # DERIVED from the grant, never taken from the browser. The machine
+        # running the popup belongs to a NOKVO rep and the WABA belongs to
+        # somebody else in the room.
+        #
+        # One `debug_token` call, two answers: which business was granted, and
+        # who granted it. The second is the owner's console identity.
+        described = await meta.inspect_token(token)
+        waba_id = meta.select_waba(described, waba_hint)
+
+        state = await meta.poll_status(waba_id, token)
+        phone_number_id = state.phone_number_id
+        if phone_hint and state.phone_number_id != phone_hint:
+            # The popup named a different number than the WABA reports. Refuse
+            # rather than pick: the unique constraint on `phone_number_id`
+            # would otherwise block the right number later, permanently.
+            raise OnboardingError(
+                f"the signup reported number {phone_hint} but the account "
+                f"carries {state.phone_number_id}",
+                permanent=True,
+            )
+        if not phone_number_id:
+            raise OnboardingError(
+                "this WhatsApp Business Account has no phone number yet",
+                permanent=True,
+            )
+
+        return Grant(
+            access_token=token,
+            waba_id=waba_id,
+            phone_number_id=phone_number_id,
+            owner_facebook_user_id=described.user_id,
+        )
+
+    async def attach(
+        self, restaurant: Restaurant, grant: Grant, *, actor: str
+    ) -> WhatsAppAccount:
+        """Bind the grant to a restaurant. Stages rows; DOES NOT COMMIT.
+
+        The caller owns the transaction so the restaurant and its connection
+        land together — a restaurant with no WABA cannot take an order, and
+        this product has no use for one.
         """
         if not crypto.configured():
             raise OnboardingError(
-                "whatsapp_credentials_key is unset — refusing to onboard, "
-                "because the provider token could not be stored encrypted",
+                "whatsapp_credentials_key is unset — refusing to store a "
+                "provider token in the clear.",
                 permanent=True,
             )
 
-        account = await self.get(restaurant.id)
-        if account is None:
-            account = WhatsAppAccount(
-                restaurant_id=restaurant.id,
-                provider=ChannelProvider(settings.whatsapp_provider_default),
-                status=ConnectionStatus.pending,
+        clash = (
+            await self._db.execute(
+                select(WhatsAppAccount).where(
+                    WhatsAppAccount.phone_number_id == grant.phone_number_id
+                )
             )
-            self._db.add(account)
-            await self._db.flush()
-            await self._transition(
-                account, ConnectionStatus.pending, actor=actor, detail={"created": True}
-            )
+        ).scalar_one_or_none()
+        if clash is not None and clash.restaurant_id != restaurant.id:
+            # Checked before the insert so this is an explainable refusal
+            # rather than an IntegrityError surfacing as a 500.
+            raise PhoneNumberTaken(grant.phone_number_id, clash.restaurant_id)
 
-        if account.status in (ConnectionStatus.live, ConnectionStatus.migrating):
-            # Already connected. Returning it unchanged is the right answer to
-            # "connect" — re-running signup on a live account would put a
-            # working restaurant back into an onboarding state.
-            return account
-
-        provider = self._provider(account)
-        if not provider.configured:
-            raise OnboardingError(
-                f"{provider.name} onboarding is not configured on this deployment",
-                permanent=True,
-            )
-
-        creds = crypto.decrypt_json(account.credentials_encrypted)
-
-        if not account.provider_app_id:
-            app = await provider.create_tenant_app(restaurant.slug, restaurant.name)
-            account.provider_app_id = app.app_id
-            if app.app_token:
-                creds["app_token"] = app.app_token
-                account.credentials_encrypted = crypto.encrypt_json(creds)
-            log.info(
-                "created %s app %s for restaurant %s",
-                provider.name, app.app_id, restaurant.slug,
-            )
-
-        # Registered BEFORE the restaurant is sent to Meta, so that the first
-        # message after signup has somewhere to arrive. Not fatal if it fails
-        # here — the reconciler re-attempts it, and it is re-verified before
-        # anything is promoted to live.
-        try:
-            account.subscribed_at = _now()
-            if await provider.ensure_subscription(account.provider_app_id):
-                account.subscription_verified_at = _now()
-        except OnboardingError as exc:
-            account.last_error = str(exc)[:500]
-            log.warning("subscription not established yet for %s: %s", restaurant.slug, exc)
-
-        if not self._link_is_fresh(account):
-            # THE RATE-LIMITED CALL. Guarded by expiry rather than minted per
-            # request: Gupshup allows 5 fresh links per app, which a console
-            # that regenerated on every page load would exhaust in a morning.
-            link, valid_days = await provider.signup_link(
-                account.provider_app_id, user=restaurant.slug
-            )
-            account.embed_link = link
-            account.embed_link_expires_at = _now() + timedelta(days=valid_days)
+        account = WhatsAppAccount(
+            restaurant_id=restaurant.id,
+            provider=ChannelProvider.meta_cloud,
+            status=ConnectionStatus.pending,
+            waba_id=grant.waba_id,
+            phone_number_id=grant.phone_number_id,
+            credentials_encrypted=crypto.encrypt_json(
+                {
+                    "access_token": grant.access_token,
+                    # The number's two-step PIN. Stored because losing it means
+                    # the number can never be re-registered or moved.
+                    "register_pin": f"{secrets.randbelow(1_000_000):06d}",
+                }
+            ),
+        )
+        self._db.add(account)
+        await self._db.flush()
 
         await self._transition(
             account,
-            ConnectionStatus.link_sent,
+            ConnectionStatus.pending,
             actor=actor,
-            detail={"provider_app_id": account.provider_app_id},
+            detail={"waba_id": grant.waba_id, "signup": "embedded"},
         )
-        await self._db.commit()
-        await self._db.refresh(account)
         return account
 
-    @staticmethod
-    def _link_is_fresh(account: WhatsAppAccount) -> bool:
-        if not account.embed_link or not account.embed_link_expires_at:
-            return False
-        expires = account.embed_link_expires_at
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=UTC)
-        return expires > _now()
+    async def activate(self, account: WhatsAppAccount, *, actor: str):
+        """Subscribe, register, poll, and promote. Commits.
+
+        Also the `retry` path: the token is already stored, so a restaurant
+        stranded by a failure here can be finished without a second popup.
+        """
+        meta = self._meta()
+        creds = crypto.decrypt_json(account.credentials_encrypted)
+        token = creds.get("access_token") or ""
+        if not (token and account.waba_id and account.phone_number_id):
+            raise OnboardingError(
+                "this connection has no stored grant — it needs a fresh signup.",
+                permanent=True,
+            )
+
+        # SUBSCRIBE BEFORE REGISTERING. A registered number can receive
+        # immediately, and Meta does not replay messages delivered while
+        # nobody was subscribed to the WABA.
+        verified = await meta.ensure_subscription(account.waba_id, token)
+        account.subscribed_at = _now()
+        if verified:
+            account.subscription_verified_at = _now()
+
+        # WHICH KIND OF NUMBER IS THIS? Asked BEFORE registering, because the
+        # answer decides whether registering is the right thing to do at all.
+        # Derived from Meta rather than from the popup's flag — the browser is
+        # told which path the owner took and the browser is not evidence.
+        probe = await meta.poll_status(account.waba_id, token)
+        if probe.platform_type:
+            account.platform_type = probe.platform_type
+            await self._db.commit()
+
+        if account.on_business_app:
+            # COEXISTENCE. The number is still live on the restaurant's own
+            # WhatsApp Business app, which means it is ALREADY registered —
+            # `register` would fail on a number the handset still owns, and
+            # succeeding would be worse, since it would take the number away
+            # from the person running their business on it.
+            log.info(
+                "restaurant %s is on the WhatsApp Business app (%s); "
+                "skipping registration",
+                account.restaurant_id, account.platform_type,
+            )
+        else:
+            try:
+                await meta.register_phone(
+                    account.phone_number_id, token,
+                    creds.get("register_pin") or "000000",
+                )
+            except OnboardingError as exc:
+                # A number already carrying a two-step PIN we do not know
+                # cannot be registered by us. Recorded, not fatal — it may
+                # already be registered, which `poll_status` below will show.
+                account.last_error = str(exc)[:500]
+                log.warning(
+                    "restaurant %s: register refused (%s)",
+                    account.restaurant_id, exc,
+                )
+
+        previous_phone_id = account.phone_number_id
+        account.polled_at = _now()
+        state = await meta.poll_status(account.waba_id, token)
+        self._apply(account, state)
+        account.last_provider_state = state.raw or None
+
+        if not (state.complete and state.healthy and verified):
+            # THE PROMOTION RULE, unchanged. Identity is not enough — the
+            # subscription must read back as ours, or this goes live and
+            # silently drops every message a diner sends.
+            if not verified:
+                account.last_error = (
+                    "the WABA is linked but our inbound subscription does not "
+                    "read back as ours — not promoting to live"
+                )
+                log.error(
+                    "restaurant %s: refusing to promote, subscription unverified",
+                    account.restaurant_id,
+                )
+            await self._commit(previous_phone_id, account)
+            return account
+
+        account.last_error = None
+        account.went_live_at = _now()
+        await self._transition(
+            account,
+            ConnectionStatus.live,
+            actor=actor,
+            detail={
+                "waba_id": account.waba_id,
+                "phone_number_id": account.phone_number_id,
+                "portable": account.is_portable,
+            },
+        )
+        log.info(
+            "restaurant %s is live on meta_cloud (%s)",
+            account.restaurant_id, account.display_phone_number,
+        )
+        await self._commit(previous_phone_id, account)
+        return account
 
     # ------------------------------------------------------------------- poll
     async def poll(self, account: WhatsAppAccount, *, actor: str) -> WhatsAppAccount:
@@ -213,6 +413,19 @@ class OnboardingService:
         This is how an account reaches `live`. Gupshup documents no completion
         webhook, so nothing else can move it.
         """
+        # THE GUARD WAS PROVIDER-SHAPED AND ONLY ONE PROVIDER FIT IT.
+        #
+        # It read `if not account.provider_app_id` — Gupshup's per-tenant app
+        # id, which a Meta account never has. So every Meta account returned
+        # here untouched and was never polled: stuck below `live` forever with
+        # nothing anywhere reporting a problem, which is README §2's shape
+        # exactly. Each provider is now asked for the identifier it actually
+        # uses.
+        if account.provider is ChannelProvider.meta_cloud:
+            if not account.waba_id:
+                return account
+            return await self._poll_meta(account, actor=actor)
+
         provider = self._provider(account)
         if not account.provider_app_id:
             return account
@@ -313,12 +526,72 @@ class OnboardingService:
             ("verified_name", state.verified_name),
             ("meta_business_id", state.meta_business_id),
             ("quality_rating", state.quality_rating),
+            ("platform_type", state.platform_type),
             ("messaging_limit", state.messaging_limit),
         ):
             if value:
                 setattr(account, column, value)
 
+    @staticmethod
+    def to_wa_me(display_phone_number: str | None) -> str | None:
+        """Meta's pretty number as `restaurants.whatsapp_phone` wants it.
+
+        `+1 555-484-4639` -> `15554844639`. The column's contract is E.164
+        DIGITS WITH NO '+', because discovery builds `wa.me/<number>` straight
+        from it and a '+' produces a link that looks right and opens nothing —
+        `schemas/admin.py` refuses one on the way in for the same reason.
+
+        Returns None for anything outside 8-15 digits rather than storing it.
+        Meta's test numbers and every real E.164 number sit inside that range,
+        so a value outside it is a parse that went wrong, and a wrong handoff
+        link is worse than no link: discovery falls back cleanly on null and
+        cannot fall back from a number that simply does not answer.
+        """
+        if not display_phone_number:
+            return None
+        digits = "".join(c for c in display_phone_number if c.isdigit())
+        return digits if 8 <= len(digits) <= 15 else None
+
+    async def _mirror_number(self, account: WhatsAppAccount) -> None:
+        """Keep `restaurants.whatsapp_phone` in step with the connected number.
+
+        WITHOUT THIS A LIVE RESTAURANT IS INVISIBLE TO DISCOVERY. `activate()`
+        learns the number from Meta and stores it on `whatsapp_accounts`, and
+        that is the row nothing else reads: `app/api/discovery.py` builds the
+        diner handoff from `restaurants.whatsapp_phone` in five places. Every
+        restaurant onboarded through Embedded Signup reached `live` with that
+        column still NULL — connected, taking messages, and impossible for a
+        diner to be handed off to. Found on 2026-08-27 on the first real
+        onboarding, not in a test.
+
+        THE PROVIDER WINS over a value somebody typed. The WABA's number is the
+        one that actually receives messages, so a staff-entered number that
+        disagrees is not a preference — it is a `wa.me` link to a phone the bot
+        does not answer on. The overwrite is logged, because silently changing
+        a field a human set is the kind of thing that should leave a trace.
+
+        Called from `_commit`, which every path that can change the number goes
+        through — `activate`, `poll`, `_poll_meta` — so a fifth path added later
+        inherits this rather than having to remember it.
+        """
+        number = self.to_wa_me(account.display_phone_number)
+        if not number:
+            return
+
+        restaurant = await self._db.get(Restaurant, account.restaurant_id)
+        if restaurant is None or restaurant.whatsapp_phone == number:
+            return
+
+        if restaurant.whatsapp_phone:
+            log.warning(
+                "restaurant %s: replacing whatsapp_phone %s with the connected "
+                "number %s",
+                restaurant.id, restaurant.whatsapp_phone, number,
+            )
+        restaurant.whatsapp_phone = number
+
     async def _commit(self, previous_phone_id: str | None, account: WhatsAppAccount):
+        await self._mirror_number(account)
         await self._db.commit()
         # The number can APPEAR for the first time on this poll, so the cache
         # has to be cleared for both the old key and the new one. Missing this
@@ -327,6 +600,79 @@ class OnboardingService:
         routing.invalidate(previous_phone_id)
         routing.invalidate(account.phone_number_id)
         registry.invalidate(account.restaurant_id)
+
+    async def _poll_meta(self, account: WhatsAppAccount, *, actor: str):
+        """Health and identity for a Meta account.
+
+        `activate()` is what promotes a NEW connection; this keeps an existing
+        one honest — it demotes a live account Meta has stopped, and finishes
+        one that stalled between subscribe and promote.
+
+        Errors are recorded rather than raised: the reconciler drives this on a
+        timer, and a Graph blip must not park a restaurant.
+        """
+        meta = self._meta()
+        creds = crypto.decrypt_json(account.credentials_encrypted)
+        token = creds.get("access_token") or ""
+        if not token:
+            return account
+
+        account.polled_at = _now()
+        try:
+            state = await meta.poll_status(account.waba_id, token)
+        except OnboardingError as exc:
+            account.last_error = str(exc)[:500]
+            await self._db.commit()
+            log.warning("poll failed for restaurant %s: %s", account.restaurant_id, exc)
+            return account
+
+        previous_phone_id = account.phone_number_id
+        self._apply(account, state)
+        account.last_provider_state = state.raw or None
+
+        # HEALTH BEFORE COMPLETENESS, for the reason the Gupshup path records:
+        # an unhealthy account still reports full identity, so testing
+        # completeness first sends a suspended restaurant down the
+        # still-onboarding branch and it is never suspended at all.
+        if not state.healthy and account.status is ConnectionStatus.live:
+            await self._transition(
+                account,
+                ConnectionStatus.suspended,
+                actor=actor,
+                detail={"reason": "Meta reports the account is not healthy"},
+            )
+            await self._commit(previous_phone_id, account)
+            return account
+
+        if account.status is ConnectionStatus.live or not state.complete:
+            await self._commit(previous_phone_id, account)
+            return account
+
+        # Stalled below live. Re-verify the subscription rather than assume it,
+        # then promote — the same rule `activate()` applies.
+        try:
+            verified = await meta.ensure_subscription(account.waba_id, token)
+        except OnboardingError as exc:
+            account.last_error = str(exc)[:500]
+            await self._commit(previous_phone_id, account)
+            return account
+
+        if not verified:
+            account.last_error = (
+                "identity is ready but our inbound subscription does not read "
+                "back as ours — not promoting to live"
+            )
+            await self._commit(previous_phone_id, account)
+            return account
+
+        account.last_error = None
+        account.subscription_verified_at = _now()
+        account.went_live_at = _now()
+        await self._transition(
+            account, ConnectionStatus.live, actor=actor, detail={"via": "poll"}
+        )
+        await self._commit(previous_phone_id, account)
+        return account
 
     # --------------------------------------------------------------- disconnect
     async def disconnect(self, account: WhatsAppAccount, *, actor: str) -> WhatsAppAccount:

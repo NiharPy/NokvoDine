@@ -1,0 +1,529 @@
+"""The staff console — every restaurant, and the ability to create one.
+
+THIS FILE DOES THE THING THE REST OF THE API FORBIDS. `app/api/whatsapp.py`
+opens by saying it plainly: *"A restaurant id in a request body would let any
+signed-in merchant connect, poll, or retire another restaurant's WhatsApp
+number."* Every route here takes exactly that — `restaurant_id` from the path,
+not from the session.
+
+That is safe only because the authorising question is different. Elsewhere the
+question is "which restaurant is this caller's?", answered by
+`tenancy.RestaurantId` and unanswerable any other way. Here it is "may this
+caller act across all of them?", answered by `admin.require_superadmin`, and
+the restaurant is then an argument like any other.
+
+The two must never blur, so they are kept apart by construction:
+
+  * `require_superadmin` is declared ONCE, on the router, so a route added
+    later inherits it and cannot forget it;
+  * this module must never import `RestaurantId` or `current_restaurant_id`;
+  * `tests/api/test_route_authz.py` walks the assembled app and fails the build
+    if either rule is broken — including a route registered on the wrong
+    router, which no amount of reading this file would catch.
+
+A tenant route binds `rid: RestaurantId`. An admin route binds
+`restaurant_id: int` from the path. Two names for two provenances, so a
+reviewer can see which family a route belongs to without scrolling to the
+decorator.
+
+WHAT THIS FILE DELIBERATELY DOES NOT DO. It does not let staff read a
+restaurant's orders, menu or analytics. `current_restaurant_id` is untouched,
+and a superadmin hitting `/api/orders` still sees only their own restaurant —
+or 409, since staff accounts should have no `restaurant_id` at all. If NOKVO
+ever needs to see a tenant's orders that is an explicit route added
+deliberately, with its own audit trail; never an implicit widening of a route a
+merchant also uses.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Annotated
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.admin import SuperAdmin, require_superadmin
+from app.core.audit import changed_fields, record
+from app.core.db import get_session
+from app.identity.owner import SIGNS_IN, provision_owner
+from app.menu import routes as imports
+from app.models import Restaurant
+from app.models.whatsapp import ConnectionStatus, WhatsAppAccount
+from app.core.config import settings
+from app.onboarding.service import OnboardingError, OnboardingService, PhoneNumberTaken
+from app.schemas.admin import (
+    OnboardIn,
+    OnboardOut,
+    OwnerAccountOut,
+    RestaurantCreate,
+    RestaurantDetail,
+    RestaurantRow,
+    RestaurantUpdate,
+    SignupConfig,
+    derive_slug,
+)
+from app.channels.meta import GRAPH_VERSION
+from app.schemas.menu_import import (
+    BulkDecision,
+    ImportItemUpdate,
+    ImportOut,
+    ImportRow,
+    PublishOut,
+)
+from app.schemas.whatsapp import ConnectionOut, connection_out
+
+# The guard is declared HERE, once, rather than on each route. A per-route
+# `user: SuperAdmin` is opt-in, and the failure mode of forgetting it is a
+# wide-open cross-tenant endpoint.
+router = APIRouter(
+    prefix="/api/admin",
+    tags=["admin"],
+    dependencies=[Depends(require_superadmin)],
+)
+
+log = logging.getLogger("nokvo.api.admin")
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+async def _restaurant(db: AsyncSession, restaurant_id: int) -> Restaurant:
+    """Load it, or 404.
+
+    404 here means "no such restaurant" and nothing else — the caller has
+    already passed the staff gate, which answers with 403. Two questions, two
+    answers; see `app/core/admin.py`.
+    """
+    found = await db.get(Restaurant, restaurant_id)
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such restaurant")
+    return found
+
+
+@router.get("/restaurants", response_model=list[RestaurantRow])
+async def list_restaurants(
+    db: SessionDep,
+    q: Annotated[str | None, Query(max_length=80)] = None,
+    connection: Annotated[ConnectionStatus | None, Query()] = None,
+    include_demo: Annotated[bool, Query()] = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[RestaurantRow]:
+    """Every restaurant, with its WhatsApp connection.
+
+    ONE QUERY, with an outer join — not a per-row `OnboardingService.get()`.
+    The join is the whole reason this reads well at three hundred restaurants
+    and the N+1 version would not.
+
+    `include_demo` defaults to False because `app/seed_discovery.py` marks its
+    fixtures demo, and a staff console that opens on forty fake restaurants is
+    a console nobody trusts.
+    """
+    query = (
+        select(Restaurant, WhatsAppAccount)
+        .outerjoin(WhatsAppAccount, WhatsAppAccount.restaurant_id == Restaurant.id)
+        .order_by(Restaurant.name)
+        .limit(limit)
+        .offset(offset)
+    )
+    if not include_demo:
+        query = query.where(Restaurant.is_demo.is_(False))
+    if q:
+        term = f"%{q.strip().lower()}%"
+        query = query.where(Restaurant.name.ilike(term) | Restaurant.slug.ilike(term))
+    if connection is not None:
+        query = query.where(WhatsAppAccount.status == connection)
+
+    rows = (await db.execute(query)).all()
+    return [
+        RestaurantRow(
+            id=restaurant.id,
+            slug=restaurant.slug,
+            name=restaurant.name,
+            cuisine=restaurant.cuisine,
+            whatsapp_phone=restaurant.whatsapp_phone,
+            accepts_orders=restaurant.accepts_orders,
+            is_demo=restaurant.is_demo,
+            created_at=restaurant.created_at,
+            whatsapp=connection_out(account) if account is not None else None,
+        )
+        for restaurant, account in rows
+    ]
+
+
+# THERE IS NO PLAIN "CREATE RESTAURANT" ROUTE, DELIBERATELY.
+#
+# It existed until Embedded Signup landed, and it let a rep create a restaurant
+# that had no WhatsApp connection — which is a restaurant that cannot take an
+# order, occupying a slug and appearing in the list as though it were real.
+#
+# Creation now happens only through `POST /restaurants/onboard`, in the same
+# call that links the WABA. See that route for why the ordering makes an
+# abandoned popup leave nothing behind.
+
+@router.get("/restaurants/{restaurant_id}", response_model=RestaurantDetail)
+async def get_restaurant(restaurant_id: int, db: SessionDep) -> Restaurant:
+    return await _restaurant(db, restaurant_id)
+
+
+@router.patch("/restaurants/{restaurant_id}", response_model=RestaurantDetail)
+async def update_restaurant(
+    restaurant_id: int, body: RestaurantUpdate, db: SessionDep, actor: SuperAdmin
+) -> Restaurant:
+    """Edit anything except the slug and `is_demo` — see `schemas/admin.py`.
+
+    Only fields the caller actually sent are applied. Without
+    `exclude_unset` every absent field would arrive as None and blank the row,
+    which is the difference between PATCH and PUT and is easy to get wrong.
+    """
+    restaurant = await _restaurant(db, restaurant_id)
+
+    sent = {k: v for k, v in body.model_dump(exclude_unset=True).items()
+            if v is not None}
+    # Read BEFORE writing, and compare values rather than trusting the request
+    # body — a PATCH that sets a field to what it already held is not a change,
+    # and recording it as one makes the log noisier every time somebody saves a
+    # form without editing it.
+    before = {field: getattr(restaurant, field) for field in sent}
+
+    for field, value in sent.items():
+        setattr(restaurant, field, value)
+
+    moved = changed_fields(before, sent)
+    if moved:
+        record(
+            db,
+            actor=actor,
+            action="restaurant.updated",
+            target_type="restaurant",
+            target_id=restaurant.id,
+            detail=moved,
+        )
+
+    await db.commit()
+    await db.refresh(restaurant)
+    return restaurant
+
+
+# ------------------------------------------------------------ embedded signup
+#
+# THE ONLY WAY A RESTAURANT IS ONBOARDED. There is no merchant-facing connect
+# route any more and no NOKVO-minted signup link: the owner completes Meta's
+# popup on the rep's screen, and the code it returns is what creates both the
+# restaurant and its WhatsApp connection.
+
+
+def _fail(exc: OnboardingError) -> HTTPException:
+    """Provider refusals, mapped the way `app/api/whatsapp.py` maps them.
+
+    503 for permanent — a deployment or permission problem an operator has to
+    fix. 502 for anything else — Meta had a moment, try again.
+
+    The message is passed through VERBATIM, unlike the merchant console. Staff
+    are the audience here: `resolve_waba` refuses by naming the exact missing
+    permission, and on this screen that is the answer rather than a support
+    ticket.
+    """
+    if isinstance(exc, PhoneNumberTaken):
+        return HTTPException(status.HTTP_409_CONFLICT, str(exc))
+    code = (
+        status.HTTP_503_SERVICE_UNAVAILABLE
+        if exc.permanent
+        else status.HTTP_502_BAD_GATEWAY
+    )
+    return HTTPException(code, str(exc))
+
+
+@router.get("/signup-config", response_model=SignupConfig)
+async def signup_config() -> SignupConfig:
+    return SignupConfig(
+        app_id=settings.whatsapp_app_id,
+        config_id=settings.whatsapp_signup_config_id,
+        graph_version=GRAPH_VERSION,
+        ready=bool(settings.whatsapp_app_id and settings.whatsapp_signup_config_id),
+    )
+
+
+@router.post(
+    "/restaurants/onboard",
+    response_model=OnboardOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> OnboardOut:
+    """Create a restaurant and link its WhatsApp, or create nothing at all.
+
+    THE ORDER IS THE DESIGN. Meta is called BEFORE anything is written, so an
+    abandoned popup or a refused grant leaves no half-restaurant behind. The
+    token is then committed BEFORE the subscribe and register calls, so a
+    failure after that point leaves a restaurant that can be finished with
+    `retry` rather than a spent, single-use code and nothing to show for it.
+
+    IT ALSO CREATES THE OWNER'S CONSOLE ACCOUNT, and this is the only place
+    that can. Owners cannot sign up — they sign in with Facebook or not at all
+    (README §40) — so the single moment NOKVO holds proof of who the owner is
+    is the popup they just completed on the rep's laptop. `provision_owner`
+    reports rather than raises: a restaurant whose owner account could not be
+    made is still connected and still takes orders, and throwing away a working
+    WABA and a spent code over it would be the worse outcome.
+    """
+    service = OnboardingService(db)
+
+    # 1-3. No database. Nothing exists yet if this refuses.
+    try:
+        grant = await service.exchange(
+            body.code,
+            waba_hint=body.waba_id,
+            phone_hint=body.phone_number_id,
+        )
+    except OnboardingError as exc:
+        raise _fail(exc) from None
+
+    # 4. The restaurant and its connection, one transaction.
+    fields = body.restaurant.model_dump(exclude_unset=True, exclude={"name", "slug"})
+    restaurant = Restaurant(
+        name=body.restaurant.name,
+        slug=body.restaurant.slug or derive_slug(body.restaurant.name),
+        **{k: v for k, v in fields.items() if v is not None},
+    )
+    db.add(restaurant)
+    try:
+        await db.flush()
+        account = await service.attach(restaurant, grant, actor=f"admin:{actor.id}")
+        outcome, owner = await provision_owner(
+            db, restaurant, grant.owner_facebook_user_id
+        )
+        record(
+            db,
+            actor=actor,
+            action="restaurant.onboarded",
+            target_type="restaurant",
+            target_id=restaurant.id,
+            detail={
+                "slug": restaurant.slug,
+                "waba_id": grant.waba_id,
+                # WHICH account, never the Facebook id behind it. The audit log
+                # is read during incidents by people who need to know that an
+                # owner account was made and which one — not to be handed a
+                # durable identifier for a third party's Meta profile.
+                "owner_account": outcome.value,
+                "owner_user_id": owner.id if owner else None,
+            },
+        )
+        await db.commit()
+    except PhoneNumberTaken as exc:
+        await db.rollback()
+        raise _fail(exc) from None
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"A restaurant already uses the slug "
+            f"{body.restaurant.slug or derive_slug(body.restaurant.name)!r}.",
+        ) from None
+    except OnboardingError as exc:
+        await db.rollback()
+        raise _fail(exc) from None
+
+    # 5-8. The grant is durable now; a failure here is recoverable via retry.
+    try:
+        await service.activate(account, actor=f"admin:{actor.id}")
+    except OnboardingError as exc:
+        log.warning(
+            "restaurant %s onboarded but not activated: %s", restaurant.id, exc
+        )
+
+    await db.refresh(restaurant)
+    await db.refresh(account)
+    if owner is not None:
+        await db.refresh(owner)
+    return OnboardOut(
+        restaurant=RestaurantDetail.model_validate(restaurant),
+        whatsapp=connection_out(account),
+        owner=OwnerAccountOut(
+            outcome=outcome.value,
+            can_sign_in=outcome in SIGNS_IN,
+            # Named only when the owner can actually use it. Reading out the
+            # name of a staff account, or of the account that runs somebody
+            # else's restaurant, would be worse than saying nothing.
+            name=owner.name if (owner is not None and outcome in SIGNS_IN) else None,
+        ),
+    )
+
+
+@router.get("/restaurants/{restaurant_id}/whatsapp", response_model=ConnectionOut)
+async def get_connection(restaurant_id: int, db: SessionDep) -> ConnectionOut:
+    """One restaurant's connection.
+
+    Separate from the restaurant detail rather than nested inside it: the two
+    are read at different moments — the details are edited, the connection is
+    watched — and folding them together would refetch a Graph-derived row every
+    time somebody opened an edit form.
+    """
+    await _restaurant(db, restaurant_id)
+    return connection_out(await OnboardingService(db).get(restaurant_id))
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/whatsapp/retry", response_model=ConnectionOut
+)
+async def retry_activation(
+    restaurant_id: int, db: SessionDep, actor: SuperAdmin
+) -> ConnectionOut:
+    """Finish a connection that stalled after the grant was stored.
+
+    No second popup: the token is already encrypted on the row, which is the
+    whole reason `onboard` commits it before subscribing.
+    """
+    await _restaurant(db, restaurant_id)
+    service = OnboardingService(db)
+    account = await service.get(restaurant_id)
+    if account is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "This restaurant has no WhatsApp connection."
+        )
+
+    try:
+        await service.activate(account, actor=f"admin:{actor.id}")
+    except OnboardingError as exc:
+        raise _fail(exc) from None
+
+    await db.refresh(account)
+    return connection_out(account)
+
+
+@router.delete("/restaurants/{restaurant_id}/whatsapp", response_model=ConnectionOut)
+async def disconnect(
+    restaurant_id: int, db: SessionDep, actor: SuperAdmin
+) -> ConnectionOut:
+    """Retire a connection. The row is kept — it is the audit trail."""
+    await _restaurant(db, restaurant_id)
+    service = OnboardingService(db)
+    account = await service.get(restaurant_id)
+    if account is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "This restaurant has no WhatsApp connection."
+        )
+
+    await service.disconnect(account, actor=f"admin:{actor.id}")
+    record(
+        db,
+        actor=actor,
+        action="whatsapp.disconnected",
+        target_type="restaurant",
+        target_id=restaurant_id,
+        detail={"waba_id": account.waba_id},
+    )
+    await db.commit()
+    await db.refresh(account)
+    return connection_out(account)
+
+
+# --------------------------------------------------- importing a PDF menu
+#
+# THE SAME HANDLERS THE MERCHANT ROUTER MOUNTS, reached the other way round: a
+# rep is not the tenant, so `restaurant_id` comes from the path and the staff
+# gate on this router is what authorises it. `app/menu/routes.py` holds the
+# bodies precisely so these two families cannot drift apart in their
+# authorisation.
+#
+# A rep sitting in the restaurant with the menu in hand is the person best
+# placed to do this, which is why it exists on this side at all.
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/menu-imports",
+    response_model=ImportOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def staff_create_menu_import(
+    restaurant_id: int,
+    db: SessionDep,
+    background: BackgroundTasks,
+    actor: SuperAdmin,
+    file: UploadFile = File(...),
+) -> ImportOut:
+    return await imports.create_import(db, restaurant_id, file, background, actor.id)
+
+
+@router.get(
+    "/restaurants/{restaurant_id}/menu-imports", response_model=list[ImportRow]
+)
+async def staff_list_menu_imports(
+    restaurant_id: int, db: SessionDep
+) -> list[ImportRow]:
+    await _restaurant(db, restaurant_id)
+    return await imports.list_imports(db, restaurant_id)
+
+
+@router.get(
+    "/restaurants/{restaurant_id}/menu-imports/{import_id}", response_model=ImportOut
+)
+async def staff_get_menu_import(
+    restaurant_id: int, import_id: int, db: SessionDep
+) -> ImportOut:
+    return await imports.get_import(db, restaurant_id, import_id)
+
+
+@router.patch(
+    "/restaurants/{restaurant_id}/menu-imports/{import_id}/items/{item_id}",
+    response_model=ImportOut,
+)
+async def staff_update_menu_import_item(
+    restaurant_id: int,
+    import_id: int,
+    item_id: int,
+    body: ImportItemUpdate,
+    db: SessionDep,
+) -> ImportOut:
+    return await imports.update_item(db, restaurant_id, import_id, item_id, body)
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/menu-imports/{import_id}/decide-all",
+    response_model=ImportOut,
+)
+async def staff_decide_all_menu_import_items(
+    restaurant_id: int, import_id: int, body: BulkDecision, db: SessionDep
+) -> ImportOut:
+    return await imports.decide_all(db, restaurant_id, import_id, body)
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/menu-imports/{import_id}/publish",
+    response_model=PublishOut,
+)
+async def staff_publish_menu_import(
+    restaurant_id: int, import_id: int, db: SessionDep, actor: SuperAdmin
+) -> PublishOut:
+    result = await imports.publish_import(db, restaurant_id, import_id)
+    record(
+        db,
+        actor=actor,
+        action="menu.imported",
+        target_type="restaurant",
+        target_id=restaurant_id,
+        detail={"import_id": import_id, "items": result.items_created},
+    )
+    await db.commit()
+    return result
+
+
+@router.delete(
+    "/restaurants/{restaurant_id}/menu-imports/{import_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def staff_discard_menu_import(
+    restaurant_id: int, import_id: int, db: SessionDep
+) -> None:
+    await imports.discard_import(db, restaurant_id, import_id)

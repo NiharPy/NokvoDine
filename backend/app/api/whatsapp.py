@@ -20,13 +20,12 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth import CurrentUser
 from app.core.db import get_session
+from app.schemas.whatsapp import ConnectionOut, connection_out
 from app.core.tenancy import RestaurantId
 from app.models.restaurant import Restaurant
 from app.models.catalog import CatalogProduct, ProductState
 from app.models.menu import MenuItem
-from app.models.whatsapp import WhatsAppAccount
 from app.onboarding.provider import OnboardingError
 from app.onboarding.service import OnboardingService
 
@@ -37,142 +36,24 @@ router = APIRouter(prefix="/api/whatsapp", tags=["whatsapp"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
-class ConnectionOut(BaseModel):
-    connected: bool
-    status: str
-    provider: str
-    onboarding_method: str
-
-    # Meta identity, for the console to display. `waba_id` and
-    # `phone_number_id` are identifiers, not secrets — they appear in every
-    # webhook payload — but the access token they authorise never leaves the
-    # server.
-    waba_id: str | None = None
-    phone_number_id: str | None = None
-    display_phone_number: str | None = None
-    verified_name: str | None = None
-
-    quality_rating: str | None = None
-    messaging_limit: str | None = None
-
-    signup_url: str | None = None
-    subscription_verified: bool = False
-    portable: bool = False
-    last_error: str | None = None
-
-    went_live_at: str | None = None
-
-
-def _out(account: WhatsAppAccount | None) -> ConnectionOut:
-    if account is None:
-        return ConnectionOut(
-            connected=False,
-            status="not_connected",
-            provider="",
-            onboarding_method="",
-        )
-    return ConnectionOut(
-        connected=account.is_active,
-        status=account.status.value,
-        provider=account.provider.value,
-        onboarding_method=account.onboarding_method.value,
-        waba_id=account.waba_id,
-        phone_number_id=account.phone_number_id,
-        display_phone_number=account.display_phone_number,
-        verified_name=account.verified_name,
-        quality_rating=account.quality_rating,
-        messaging_limit=account.messaging_limit,
-        # Only offered while it is still usable. A dead link presented as a
-        # working one is worse than none: the restaurant clicks it, lands on an
-        # error, and concludes the product is broken.
-        signup_url=(
-            account.embed_link
-            if account.embed_link and not account.is_active
-            else None
-        ),
-        subscription_verified=account.subscription_verified_at is not None,
-        portable=account.is_portable,
-        last_error=account.last_error,
-        went_live_at=account.went_live_at.isoformat() if account.went_live_at else None,
-    )
-
-
-async def _restaurant(db: AsyncSession, restaurant_id: int) -> Restaurant:
-    found = (
-        await db.execute(select(Restaurant).where(Restaurant.id == restaurant_id))
-    ).scalar_one_or_none()
-    if found is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown restaurant.")
-    return found
-
-
 @router.get("/connection", response_model=ConnectionOut)
 async def get_connection(db: SessionDep, restaurant_id: RestaurantId) -> ConnectionOut:
     """Current state. The console polls this while signup is in flight."""
-    return _out(await OnboardingService(db).get(restaurant_id))
+    return connection_out(await OnboardingService(db).get(restaurant_id))
 
 
-@router.post("/connect", response_model=ConnectionOut)
-async def connect(
-    db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
-) -> ConnectionOut:
-    """Start or resume embedded signup.
-
-    Idempotent: a second call reuses the existing app and the unexpired link
-    rather than creating another. That is not politeness — Gupshup caps embed
-    links at five generations per app, so a console that minted one per click
-    would exhaust a restaurant's quota during onboarding.
-    """
-    restaurant = await _restaurant(db, restaurant_id)
-    try:
-        account = await OnboardingService(db).connect(
-            restaurant, actor=f"console:{user.id}"
-        )
-    except OnboardingError as exc:
-        # 503 for a deployment that is not configured, 502 for a provider that
-        # would not cooperate. Different problems, different people to call.
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE
-            if exc.permanent
-            else status.HTTP_502_BAD_GATEWAY,
-            str(exc),
-        ) from exc
-    return _out(account)
-
-
-@router.post("/refresh", response_model=ConnectionOut)
-async def refresh(
-    db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
-) -> ConnectionOut:
-    """Poll the provider now, rather than waiting for the reconciler.
-
-    The reconciler is what guarantees an account eventually goes live. This
-    exists so a restaurant that has just finished signup sees it within seconds
-    instead of watching a spinner for a poll interval.
-    """
-    account = await OnboardingService(db).get(restaurant_id)
-    if account is None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "This restaurant has no WhatsApp connection yet."
-        )
-    return _out(
-        await OnboardingService(db).poll(account, actor=f"console:{user.id}")
-    )
-
-
-@router.delete("/connection", response_model=ConnectionOut)
-async def disconnect(
-    db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
-) -> ConnectionOut:
-    """Retire the connection. The row and its history are kept, never deleted."""
-    account = await OnboardingService(db).get(restaurant_id)
-    if account is None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "This restaurant has no WhatsApp connection yet."
-        )
-    return _out(
-        await OnboardingService(db).disconnect(account, actor=f"console:{user.id}")
-    )
+# THE MERCHANT CANNOT CONNECT, REFRESH OR DISCONNECT. Those three routes lived
+# here and are gone.
+#
+# Onboarding happens in exactly one place now: a NOKVO rep runs Meta's Embedded
+# Signup with the owner, at `POST /api/admin/restaurants/onboard`. Leaving a
+# second path into the same state machine would have meant an owner could
+# retire their own connection mid-service, or start a signup the rep is already
+# running — and "only through Embedded Signup" is not a claim you can make with
+# two doors.
+#
+# What survives is READ. An owner is entitled to know whether their number is
+# live, which is what `GET /connection` above answers.
 
 
 # ---------------------------------------------------------------- catalog

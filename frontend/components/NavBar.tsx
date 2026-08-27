@@ -52,7 +52,15 @@ export default function NavBar() {
         </nav>
 
         <div className="flex items-center gap-3">
-          <span className="text-sm text-neutral-500">{user.name}</span>
+          {/* The name is the way into `/account`, which is where a password
+              is set and Facebook is linked. A separate nav item would have to
+              live in both shells and belongs to neither. */}
+          <Link
+            href="/account"
+            className="text-sm text-neutral-500 underline-offset-4 transition hover:text-neutral-800 hover:underline dark:hover:text-neutral-200"
+          >
+            {user.name}
+          </Link>
           <button
             onClick={signOut}
             className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"

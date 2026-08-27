@@ -68,6 +68,16 @@ class MetaChannel(Channel):
 
         detail = response.text[:300]
         permanent = 400 <= response.status_code < 500 and response.status_code != 429
+        # 401 is a revoked, expired or rotated access token. Not permanent: the
+        # tenant can re-consent and the notification retried. Parking it would
+        # silently discard every queued message in the window between a
+        # customer revoking access and granting it again.
+        #
+        # `GupshupChannel` has carried this carve-out since it was written and
+        # this channel never did — harmless while Gupshup carried the traffic,
+        # and a live bug the moment Meta is the only provider.
+        if response.status_code == 401:
+            permanent = False
         raise SendError(
             f"meta send failed HTTP {response.status_code}: {detail}",
             permanent=permanent,

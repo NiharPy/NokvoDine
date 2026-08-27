@@ -1,0 +1,317 @@
+"""HTTP-level fixtures for authorisation tests.
+
+WHY THIS PACKAGE EXISTS. Until now nothing in the suite exercised authorisation
+over HTTP. Tenant isolation was tested at the SERVICE layer
+(`tests/cart/test_service.py`, `tests/taste/test_no_cross_tenant_leak.py`) and
+rested, above that, entirely on the `RestaurantId` dependency chain being
+correct — untested end to end. When `_sole_restaurant_id` was deleted on
+2026-08-26, closing a proven vulnerability, **not one test failed**. That is the
+gap this package closes.
+
+AUTHENTICATION USES A REAL COOKIE, not a `dependency_overrides` entry for
+`current_user`. Overriding the thing under test proves nothing: these tests have
+to walk the same path a browser does — cookie, JWT decode, database load.
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import StaticPool
+
+from app.core.db import Base
+
+from app.core.config import settings
+from app.core.db import get_session
+from app.core.security import create_session_token
+from app.models import Restaurant, User, UserRole
+from app.models.user import normalize_name
+
+SECRET = "test-secret-long-enough-for-hs256-signing"
+
+# Only what authorisation touches. Deliberately small — a wide table list hides
+# which tables a test genuinely depends on.
+_TABLES = [
+    Base.metadata.tables[name]
+    for name in (
+        "restaurants",
+        "users",
+        # The admin list outer-joins it, so the table has to exist even when
+        # no test creates a connection.
+        "whatsapp_accounts",
+        "whatsapp_account_events",
+        # Every admin mutation writes here in the same transaction, so the
+        # table is a genuine dependency of the routes, not just of its tests.
+        "admin_audit_log",
+        # The menu-import routes are mounted on BOTH routers, so the
+        # authorisation sweep walks them and they must be queryable — a
+        # missing table would surface as a 500 and read as "past the gate".
+        "menu_imports",
+        "menu_import_items",
+        # Publishing an import writes real menu rows.
+        "menu_categories",
+        "menu_items",
+        # WhatsApp sign-in issues and verifies codes against this.
+        "login_codes",
+    )
+]
+
+
+@pytest_asyncio.fixture
+async def sessions():
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    # SQLite ignores foreign keys unless asked per connection, and `users.
+    # restaurant_id` is one. Without this an isolation test could pass for the
+    # wrong reason.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _fk_on(dbapi_connection, _record):  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
+
+    yield async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(sessions) -> AsyncSession:
+    async with sessions() as session:
+        yield session
+
+
+@pytest_asyncio.fixture
+async def restaurant(db: AsyncSession) -> Restaurant:
+    r = Restaurant(slug="victim", name="Victim Biryani House")
+    db.add(r)
+    await db.commit()
+    await db.refresh(r)
+    return r
+
+
+@pytest.fixture(autouse=True)
+def _credentials_key(monkeypatch):
+    """`attach()` refuses to store a provider token without one, by design."""
+    from app.core import crypto
+
+    monkeypatch.setattr(settings, "whatsapp_credentials_key", crypto.generate_key())
+    crypto.reset_cache()
+    yield
+    crypto.reset_cache()
+
+
+@pytest.fixture(autouse=True)
+def _stable_secret(monkeypatch):
+    """A fixed signing key, so a token minted here decodes in the app."""
+    monkeypatch.setattr(settings, "secret_key", SECRET)
+
+
+@pytest_asyncio.fixture
+async def app(db: AsyncSession):
+    """The real routers, with this test's session."""
+    from fastapi import FastAPI
+
+    from app.api.admin import router as admin_router
+    from app.api.auth import router as auth_router
+    # The menu router is here for the import routes, which are mounted on BOTH
+    # families — the tenancy half of that arrangement is only testable with the
+    # merchant router present.
+    from app.api.menu import router as menu_router
+
+    application = FastAPI()
+    application.include_router(auth_router)
+    application.include_router(admin_router)
+    application.include_router(menu_router)
+    application.dependency_overrides[get_session] = lambda: db
+    return application
+
+
+@pytest_asyncio.fixture
+async def client(app):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://t") as c:
+        yield c
+
+
+@pytest_asyncio.fixture
+async def make_user(db: AsyncSession):
+    async def _make(
+        name: str,
+        *,
+        role: UserRole = UserRole.owner,
+        restaurant: Restaurant | None = None,
+        password_hash: str | None = "x",  # never verified in most tests
+        facebook_user_id: str | None = None,
+    ) -> User:
+        """`password_hash=None` models an account made through Facebook alone,
+        which is the only kind that can be locked out by an unlink."""
+        user = User(
+            name=normalize_name(name),
+            password_hash=password_hash,
+            role=role,
+            restaurant_id=restaurant.id if restaurant else None,
+            facebook_user_id=facebook_user_id,
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+        return user
+
+    return _make
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    """Route every httpx call through a handler the test controls.
+
+    The REAL `MetaOnboardingProvider` runs against this, rather than a fake
+    object standing in for it. That matters: the thing most likely to be wrong
+    in this flow is request construction — the app secret in the wrong query
+    parameter, the app-token form on `debug_token`, the app id read from the
+    wrong nesting level of `subscribed_apps` — and a mock asserting on recorded
+    kwargs would pass through every one of those.
+
+    Same shape as `tests/channels/conftest.py:http`, duplicated rather than
+    imported because pytest does not share fixtures across sibling conftests.
+    """
+
+    class Graph:
+        def __init__(self) -> None:
+            self.requests: list[httpx.Request] = []
+            self.handler = lambda request: httpx.Response(200, json={})
+            # Every leg answers happily unless a test says otherwise.
+            self.token = "business-token"
+            self.waba = "waba-1"
+            self.pnid = "pnid-1"
+            # Facebook Login's legs share `oauth/access_token` and
+            # `debug_token` with onboarding, so they are answered by the same
+            # handler rather than a second fixture that could drift from it.
+            # `CLOUD_API`, or `SMB_APP` for a coexistence number the
+            # restaurant still runs on its own handset.
+            self.platform_type = "CLOUD_API"
+            self.fb_user_id = "fb-user-1"
+            self.fb_name = "Nihar Meelala"
+            # The app a token was minted for. A test sets this to somebody
+            # else's app id to model the confused-deputy case.
+            self.token_app_id = None
+            # Whether the POST actually takes. False models README §2: Meta
+            # accepts the subscription and the list still does not name us.
+            self.subscribed = True
+            self.healthy = True
+            self._posted = False
+
+        def respond(self, handler) -> None:
+            self.handler = handler
+
+        def happy(self):
+            """The whole flow succeeding, leg by leg."""
+
+            def handle(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if "oauth/access_token" in url:
+                    return httpx.Response(200, json={"access_token": self.token})
+                if "debug_token" in url:
+                    return httpx.Response(200, json={"data": {
+                        "app_id": self.token_app_id or settings.whatsapp_app_id,
+                        "is_valid": True,
+                        # Facebook Login reads this; onboarding ignores it.
+                        "user_id": self.fb_user_id,
+                        "granular_scopes": [{
+                            "scope": "whatsapp_business_management",
+                            "target_ids": [self.waba],
+                        }],
+                    }})
+                if request.url.path.endswith("/me"):
+                    return httpx.Response(
+                        200, json={"id": self.fb_user_id, "name": self.fb_name}
+                    )
+                if "subscribed_apps" in url:
+                    if request.method == "POST":
+                        self._posted = True
+                        return httpx.Response(200, json={"success": True})
+                    # A FRESH WABA IS NOT SUBSCRIBED YET. Answering "already
+                    # subscribed" on the first read would make every test
+                    # short-circuit past the POST, and the subscribe leg would
+                    # never actually be exercised.
+                    listed = (
+                        [{"whatsapp_business_api_data": {
+                            "id": settings.whatsapp_app_id, "name": "NOKVO Dine"}}]
+                        if (self._posted and self.subscribed) else []
+                    )
+                    return httpx.Response(200, json={"data": listed})
+                if "/register" in url:
+                    return httpx.Response(200, json={"success": True})
+                if "phone_numbers" in url:
+                    return httpx.Response(200, json={"data": [{
+                        "id": self.pnid,
+                        "display_phone_number": "+91 90000 00001",
+                        "verified_name": "Test Kitchen",
+                        "quality_rating": "GREEN",
+                        # Meta reports this on every number, and it is what
+                        # tells a Meta-hosted number from one still living on
+                        # the restaurant's own WhatsApp Business app. A test
+                        # that omitted it would exercise the null path while
+                        # claiming to be the ordinary one.
+                        "platform_type": self.platform_type,
+                    }]})
+                # the WABA node itself
+                return httpx.Response(200, json={
+                    "id": self.waba,
+                    "status": "ACTIVE" if self.healthy else "RESTRICTED",
+                    "on_behalf_of_business_info": {"id": "biz-1"},
+                })
+
+            self.handler = handle
+            return self
+
+    graph = Graph()
+    real_client = httpx.AsyncClient
+
+    def _factory(*args, **kwargs):
+        def _handle(request: httpx.Request) -> httpx.Response:
+            graph.requests.append(request)
+            return graph.handler(request)
+
+        kwargs["transport"] = httpx.MockTransport(_handle)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _factory)
+    monkeypatch.setattr(settings, "whatsapp_app_id", "1380264684311808")
+    monkeypatch.setattr(settings, "whatsapp_app_secret", "app-secret")
+    monkeypatch.setattr(settings, "whatsapp_signup_config_id", "config-1")
+    return graph
+
+
+@pytest.fixture
+def sign_in():
+    """Authenticate the client AS a user, the way a browser is authenticated.
+
+    Sets the cookie on the client rather than passing it per request: httpx
+    deprecates per-request cookies because persistence semantics are ambiguous,
+    and a browser holds the cookie anyway — which is the thing being modelled.
+    """
+
+    def _sign_in(client: AsyncClient, user: User) -> AsyncClient:
+        client.cookies.set(
+            settings.session_cookie_name, create_session_token(user.id)
+        )
+        return client
+
+    return _sign_in

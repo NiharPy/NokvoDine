@@ -4,11 +4,19 @@ Alembic's autogenerate and `create_all` both depend on that, so any new model
 module must be imported here.
 """
 
+from app.models.audit import AdminAuditEvent
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.catalog import PRESENT, CatalogProduct, ProductState
 from app.models.diner import CONSENT_VERSION, Diner
 from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
+from app.models.login_code import LoginCode
 from app.models.menu import MenuCategory, MenuItem
+from app.models.menu_import import (
+    ImportStatus,
+    ItemDecision,
+    MenuImport,
+    MenuImportItem,
+)
 from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
 from app.models.notification import (
     Notification,
@@ -37,7 +45,7 @@ from app.models.taste import (
     TasteNode,
     TasteNodeEdge,
 )
-from app.models.user import User, normalize_name
+from app.models.user import User, UserRole, normalize_name
 from app.models.whatsapp import (
     ACTIVE,
     POLLED,
@@ -49,6 +57,11 @@ from app.models.whatsapp import (
 )
 
 __all__ = [
+    "LoginCode",
+    "ImportStatus",
+    "ItemDecision",
+    "MenuImport",
+    "MenuImportItem",
     "COUNTED",
     "STATUS_LABELS",
     "RejectionReason",
@@ -59,6 +72,7 @@ __all__ = [
     "CancelledBy",
     "CONSENT_VERSION",
     "EMBEDDING_DIM",
+    "AdminAuditEvent",
     "Cart",
     "CatalogProduct",
     "ProductState",
@@ -88,6 +102,7 @@ __all__ = [
     "TasteNode",
     "TasteNodeEdge",
     "User",
+    "UserRole",
     "normalize_name",
     "ACTIVE",
     "POLLED",

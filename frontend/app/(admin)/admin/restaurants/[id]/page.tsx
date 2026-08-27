@@ -1,0 +1,148 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+
+import RestaurantForm from "@/components/admin/RestaurantForm";
+import WhatsAppCard from "@/components/admin/WhatsAppCard";
+import { PageHeader } from "@/components/PageHeader";
+import {
+  ApiError,
+  getRestaurant,
+  updateRestaurant,
+  type AdminRestaurantDetail,
+  type AdminRestaurantInput,
+} from "@/lib/api";
+
+/**
+ * One restaurant, as staff see it.
+ *
+ * THE WHATSAPP CARD IS READ-ONLY, and deliberately says why rather than
+ * offering a button. Connecting needs the Embedded Signup flow, which is not
+ * wired yet — a "Connect" button that fails in front of an owner costs more
+ * trust than an honest sentence saying it is coming.
+ */
+function Field({ label, value }: { label: string; value: string | null }) {
+  if (!value) return null;
+  return (
+    <div>
+      <p className="text-xs uppercase tracking-wide text-neutral-500">{label}</p>
+      <p className="mt-1 text-sm tabular-nums">{value}</p>
+    </div>
+  );
+}
+
+export default function RestaurantDetailPage() {
+  const params = useParams<{ id: string }>();
+  const id = Number(params.id);
+
+  const [restaurant, setRestaurant] = useState<AdminRestaurantDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+
+  const load = useCallback(() => {
+    let active = true;
+    getRestaurant(id)
+      .then((next) => {
+        if (!active) return;
+        setRestaurant(next);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(
+          err instanceof ApiError ? err.message : "Could not load the restaurant.",
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [id]);
+
+  useEffect(() => load(), [load]);
+
+  async function save(input: AdminRestaurantInput) {
+    const updated = await updateRestaurant(id, input);
+    setRestaurant(updated);
+    setEditing(false);
+  }
+
+  if (error) {
+    return (
+      <>
+        <PageHeader title="Restaurant" />
+        <p
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300"
+        >
+          {error}
+        </p>
+        <Link
+          href="/admin/restaurants"
+          className="mt-4 inline-block text-sm text-neutral-600 underline underline-offset-4 dark:text-neutral-400"
+        >
+          Back to all restaurants
+        </Link>
+      </>
+    );
+  }
+
+  if (!restaurant) {
+    return <p className="text-sm text-neutral-500">Loading…</p>;
+  }
+
+  if (editing) {
+    return (
+      <>
+        <PageHeader title={`Edit ${restaurant.name}`} />
+        <RestaurantForm
+          restaurant={restaurant}
+          onSubmit={save}
+          onCancel={() => setEditing(false)}
+          submitLabel="Save changes"
+        />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <PageHeader
+        title={restaurant.name}
+        subtitle={restaurant.slug}
+        action={
+          <button
+            onClick={() => setEditing(true)}
+            className="rounded-lg border border-black/15 px-4 py-2 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
+          >
+            Edit
+          </button>
+        }
+      />
+
+      <section className="rounded-xl border border-black/10 bg-white p-5 dark:border-white/10 dark:bg-neutral-900">
+        <h2 className="mb-4 text-sm font-semibold uppercase tracking-wide text-neutral-500">
+          Details
+        </h2>
+        <dl className="grid gap-5 sm:grid-cols-3">
+          <Field label="Cuisine" value={restaurant.cuisine} />
+          <Field label="Hours" value={restaurant.hours} />
+          <Field label="Delivery area" value={restaurant.delivery_area} />
+          <Field label="Timezone" value={restaurant.timezone} />
+          <Field label="Shop's number" value={restaurant.whatsapp_phone} />
+          <Field label="Owner's number" value={restaurant.owner_phone} />
+        </dl>
+      </section>
+
+      <WhatsAppCard restaurantId={id} />
+
+      <Link
+        href="/admin/restaurants"
+        className="mt-6 inline-block text-sm text-neutral-600 underline underline-offset-4 dark:text-neutral-400"
+      >
+        Back to all restaurants
+      </Link>
+    </>
+  );
+}

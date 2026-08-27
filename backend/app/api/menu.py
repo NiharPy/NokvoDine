@@ -1,18 +1,34 @@
 """Menu CRUD, scoped to the caller's restaurant."""
 
-import re
-from itertools import count
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.db import get_session
 from app.core.storage import delete_blob, upload_image
+from app.api.auth import CurrentUser
+from app.menu import routes as imports
+from app.menu.slugs import unique_slug as _unique_slug
 from app.core.tenancy import RestaurantId
 from app.models import MenuCategory, MenuItem
+from app.schemas.menu_import import (
+    BulkDecision,
+    ImportItemUpdate,
+    ImportOut,
+    ImportRow,
+    PublishOut,
+)
 from app.schemas.menu import (
     SPICE_LEVELS,
     CategoryMove,
@@ -27,34 +43,6 @@ from app.schemas.menu import (
 router = APIRouter(prefix="/api/menu", tags=["menu"])
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
-
-
-async def _unique_slug(
-    db: AsyncSession,
-    model: type[MenuItem] | type[MenuCategory],
-    name: str,
-    rid: int,
-) -> str:
-    """A stable, URL-safe id for a console-created row.
-
-    Seeded rows take their slug from `menu.json`; anything created here has to
-    generate one. Both tables carry the same `(restaurant_id, slug)` unique
-    constraint, so collisions get a numeric suffix rather than a 500.
-    """
-    base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:48] or "item"
-
-    taken = set(
-        (
-            await db.execute(
-                select(model.slug).where(
-                    model.restaurant_id == rid, model.slug.like(f"{base}%")
-                )
-            )
-        ).scalars()
-    )
-    if base not in taken:
-        return base
-    return next(f"{base}_{n}" for n in count(2) if f"{base}_{n}" not in taken)
 
 
 async def _get_owned_category(
@@ -317,3 +305,69 @@ async def delete_item_image(
         await delete_blob(blob)
 
     return item
+
+
+# ------------------------------------------------------- importing a PDF menu
+#
+# THE HANDLERS LIVE IN `app/menu/routes.py`, mounted here and again on the
+# staff router. These wrappers exist to bind `rid` from the SESSION and nowhere
+# else — `RestaurantId` is the whole tenancy guarantee on this router, and
+# `tests/api/test_route_authz.py` fails the build if a route here ever takes a
+# `restaurant_id` parameter instead.
+
+
+@router.post(
+    "/imports", response_model=ImportOut, status_code=status.HTTP_201_CREATED
+)
+async def create_menu_import(
+    db: SessionDep,
+    rid: RestaurantId,
+    background: BackgroundTasks,
+    user: CurrentUser,
+    file: UploadFile = File(...),
+) -> ImportOut:
+    return await imports.create_import(db, rid, file, background, user.id)
+
+
+@router.get("/imports", response_model=list[ImportRow])
+async def list_menu_imports(db: SessionDep, rid: RestaurantId) -> list[ImportRow]:
+    return await imports.list_imports(db, rid)
+
+
+@router.get("/imports/{import_id}", response_model=ImportOut)
+async def get_menu_import(
+    import_id: int, db: SessionDep, rid: RestaurantId
+) -> ImportOut:
+    return await imports.get_import(db, rid, import_id)
+
+
+@router.patch("/imports/{import_id}/items/{item_id}", response_model=ImportOut)
+async def update_menu_import_item(
+    import_id: int,
+    item_id: int,
+    body: ImportItemUpdate,
+    db: SessionDep,
+    rid: RestaurantId,
+) -> ImportOut:
+    return await imports.update_item(db, rid, import_id, item_id, body)
+
+
+@router.post("/imports/{import_id}/decide-all", response_model=ImportOut)
+async def decide_all_menu_import_items(
+    import_id: int, body: BulkDecision, db: SessionDep, rid: RestaurantId
+) -> ImportOut:
+    return await imports.decide_all(db, rid, import_id, body)
+
+
+@router.post("/imports/{import_id}/publish", response_model=PublishOut)
+async def publish_menu_import(
+    import_id: int, db: SessionDep, rid: RestaurantId
+) -> PublishOut:
+    return await imports.publish_import(db, rid, import_id)
+
+
+@router.delete("/imports/{import_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def discard_menu_import(
+    import_id: int, db: SessionDep, rid: RestaurantId
+) -> None:
+    await imports.discard_import(db, rid, import_id)

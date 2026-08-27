@@ -1,0 +1,149 @@
+"""The route surface, asserted against the assembled app.
+
+WHY THIS IS A TEST AND NOT A CONVENTION. The rule that keeps this codebase's
+multi-tenancy sound is written in prose in three places — `app/core/tenancy.py`,
+`app/api/whatsapp.py`, `app/api/admin.py` — and prose does not fail a build.
+The specific mistakes it has to catch are ones no amount of reading the admin
+module would find:
+
+  * a route registered on the wrong router, so it inherits no guard;
+  * a router included somewhere without its `dependencies=[...]`;
+  * a tenant-scoped route quietly growing a `restaurant_id` parameter, which is
+    the exact shape `app/api/whatsapp.py`'s docstring forbids.
+
+So these walk `app.routes` and read FastAPI's RESOLVED dependency tree, which is
+strictly stronger than grepping source text: it sees what the running
+application actually enforces.
+
+A ruff rule was the obvious alternative and is weaker — it matches text, so it
+would miss all three cases above.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.routing import APIRoute
+
+from app.main import app
+
+# Surfaces that are unauthenticated ON PURPOSE, each with a reason recorded
+# where it is defined. Adding a router without adding it here fails
+# `test_every_route_is_accounted_for` — which is the point: a new unguarded
+# surface has to be argued for in review, not merged quietly.
+PUBLIC_PREFIXES = (
+    "/api/auth",       # signup, login, logout, me — the way in
+    "/api/discovery",  # a diner searching is a stranger (README §29)
+    "/api/chat",       # the /dine surface, rate-limited instead
+    "/api/diner",      # server-to-server, guarded by diner_api_key
+    "/api/webhooks",   # guarded by Meta's HMAC / a path token
+    "/health",
+)
+
+TENANT_GUARDS = ("current_restaurant_id", "current_user")
+
+
+def _flatten(routes, seen=None):
+    """Every APIRoute in the app, including those nested in included routers."""
+    seen = seen if seen is not None else set()
+    for route in routes:
+        if id(route) in seen:
+            continue
+        seen.add(id(route))
+        if isinstance(route, APIRoute):
+            yield route
+        original = getattr(route, "original_router", None)
+        if original is not None:
+            yield from _flatten(getattr(original, "routes", []), seen)
+        for sub in getattr(route, "routes", []) or []:
+            yield from _flatten([sub], seen)
+
+
+def _dependency_names(route: APIRoute) -> set[str]:
+    """Every dependency FastAPI will actually run for this route."""
+    found: set[str] = set()
+
+    def walk(dependant, depth=0):
+        if depth > 6:
+            return
+        for sub in dependant.dependencies:
+            name = getattr(sub.call, "__name__", "")
+            if name:
+                found.add(name)
+            walk(sub, depth + 1)
+
+    walk(route.dependant)
+    return found
+
+
+def _parameter_names(route: APIRoute) -> set[str]:
+    """Path and query parameter names the route accepts."""
+    dependant = route.dependant
+    return {
+        p.name
+        for p in (*dependant.path_params, *dependant.query_params)
+    }
+
+
+ROUTES = sorted(_flatten(app.routes), key=lambda r: r.path)
+ADMIN = [r for r in ROUTES if r.path.startswith("/api/admin")]
+PUBLIC = [r for r in ROUTES if r.path.startswith(PUBLIC_PREFIXES)]
+TENANT = [r for r in ROUTES if r not in ADMIN and r not in PUBLIC]
+
+
+def test_there_are_admin_routes_to_check():
+    """Guard against the suite passing because the walk found nothing."""
+    assert ADMIN, "no /api/admin routes discovered — the walk is broken"
+    assert TENANT, "no tenant-scoped routes discovered — the walk is broken"
+
+
+@pytest.mark.parametrize("route", ADMIN, ids=lambda r: r.path)
+def test_every_admin_route_requires_a_superadmin(route):
+    """The router-level dependency, verified on the assembled app.
+
+    Declared once on the router in `app/api/admin.py`. This asserts it actually
+    reaches every route — including one added to the wrong router, which is the
+    failure reading the file would not catch.
+    """
+    assert "require_superadmin" in _dependency_names(route)
+
+
+@pytest.mark.parametrize("route", ADMIN, ids=lambda r: r.path)
+def test_no_admin_route_falls_back_to_the_callers_own_restaurant(route):
+    """The worst available outcome, made impossible.
+
+    An admin route that depended on `current_restaurant_id` would silently act
+    on whichever restaurant the staff member happened to be attached to, while
+    appearing to work — and for a rep onboarding somebody else's business, the
+    wrong restaurant is a real one.
+    """
+    assert "current_restaurant_id" not in _dependency_names(route)
+
+
+@pytest.mark.parametrize("route", TENANT, ids=lambda r: r.path)
+def test_no_tenant_route_accepts_a_restaurant_id(route):
+    """`app/api/whatsapp.py`'s docstring, turned into an assertion.
+
+    *"A restaurant id in a request body would let any signed-in merchant
+    connect, poll, or retire another restaurant's WhatsApp number."* A
+    tenant-scoped route derives its tenant from the session and must offer no
+    parameter to tamper with.
+    """
+    offending = _parameter_names(route) & {"restaurant_id", "rid"}
+    assert not offending, (
+        f"{route.path} accepts {offending} — a tenant-scoped route must take "
+        "its restaurant from the session, never from the caller"
+    )
+
+
+@pytest.mark.parametrize("route", TENANT, ids=lambda r: r.path)
+def test_every_tenant_route_is_authenticated(route):
+    assert _dependency_names(route) & set(TENANT_GUARDS), (
+        f"{route.path} is neither public, admin, nor authenticated"
+    )
+
+
+def test_every_route_is_accounted_for():
+    """No route may be none of public, admin, or tenant-scoped."""
+    classified = {id(r) for r in (*ADMIN, *PUBLIC, *TENANT)}
+    missing = [r.path for r in ROUTES if id(r) not in classified]
+    assert not missing, f"unclassified routes: {missing}"

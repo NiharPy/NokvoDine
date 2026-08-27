@@ -135,6 +135,64 @@ class Settings(BaseSettings):
     # payloads (README §23).
     whatsapp_app_secret: str = ""
     whatsapp_verify_token: str = ""
+
+    # NOKVO Dine's own Meta app id (1380264684311808). Needed alongside the
+    # secret above to exchange an Embedded Signup `code` for a business access
+    # token, and to recognise NOKVO in a WABA's subscribed_apps read-back.
+    #
+    # Not a secret — an app id is public — but it belongs here rather than
+    # hard-coded, because the test app and the production app are different
+    # numbers and a subscription read-back that asserts against the wrong one
+    # passes while inbound messages go nowhere. That is README §2's trap with
+    # the constant baked in instead of configured.
+    whatsapp_app_id: str = ""
+
+    # The Embedded Signup configuration id from the App Dashboard. It carries
+    # the permission set and the pre-filled business details the popup shows.
+    #
+    # Served to the console by `/api/admin/signup-config` rather than baked in
+    # as a NEXT_PUBLIC_* build-time value, so moving from the test app to the
+    # production app is a backend deploy and not a frontend rebuild.
+    #
+    # THERE IS DELIBERATELY NO SECOND APP SECRET. `whatsapp_app_secret` above
+    # belongs to this same app and is already used for the inbound webhook
+    # HMAC; it is also the `client_secret` for the code exchange. Two settings
+    # that must always be equal is a bug factory.
+    whatsapp_signup_config_id: str = ""
+
+    # The approved authentication template a sign-in code is sent with.
+    #
+    # A TEMPLATE AND NOT PLAIN TEXT because free-form messages are confined to
+    # the 24-hour customer service window, and somebody signing in has by
+    # definition not just messaged us. See `payloads.authentication_template`.
+    #
+    # It has to be created and approved on each sending WABA, which nothing
+    # here can do — an unset value therefore REFUSES to send rather than
+    # falling back to text that would deliver for the few owners inside the
+    # window and vanish for everyone else. A login that works for some people
+    # is harder to diagnose than one that works for nobody.
+    whatsapp_login_template: str = ""
+    whatsapp_login_template_language: str = "en"
+
+    # NOKVO'S OWN WhatsApp number, which sends every sign-in code.
+    #
+    # NOT the restaurant's. Sending from the restaurant's own WABA was the
+    # first design and carried a circular dependency that only shows up on the
+    # worst day: an owner whose WhatsApp connection is broken could not receive
+    # the code that would let them sign in and see that it was broken. One
+    # sender removes that, and removes 300 per-restaurant template approvals
+    # with it — a template is a WABA-scoped asset and cannot be shared, so
+    # per-restaurant sending means per-restaurant templates.
+    #
+    # It is also the more honest sender. An authentication code arriving from
+    # the restaurant's own business number is a strange thing to receive; one
+    # from NOKVO Dine is what it actually is.
+    #
+    # UNSET MEANS REFUSE, like `whatsapp_credentials_key`. The degraded
+    # behaviour would be silence — a code accepted and never delivered — which
+    # is the failure that costs the most to diagnose.
+    platform_phone_number_id: str = ""
+    platform_access_token: str = ""
     # The deliberate local-development escape hatch. Loud at startup, and must
     # never be set anywhere a provider can reach.
     allow_unsigned_webhooks: bool = False

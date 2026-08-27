@@ -18,7 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.core.db import Base
+from app.core.db import Base, JSONColumn
 
 
 class Restaurant(Base):
@@ -103,6 +103,38 @@ class Restaurant(Base):
     # This flag is a correctness requirement, not bookkeeping: a demo listing
     # presented to a diner as a real business is a restaurant that cannot fill
     # the order.
+    # The OWNER's personal number, not the shop's.
+    #
+    # `whatsapp_phone` above is the business line: discovery turns it into a
+    # `wa.me` handoff, and anyone working the counter can read it. This is the
+    # person who may eventually sign in and see the restaurant's revenue, so
+    # the two must not be conflated even when a one-person shop uses the same
+    # digits for both.
+    #
+    # Captured by the rep during onboarding, ahead of the login flow that will
+    # use it, because the rep visits once. Chasing three hundred owners for a
+    # phone number afterwards costs more than the column does.
+    owner_phone: Mapped[str | None] = mapped_column(String(20))
+
+    # What this kitchen calls itself, in its own words: "hyderabadi", "tiffin",
+    # "late-night", "pure-veg".
+    #
+    # `cuisine` above is ONE string, and a restaurant is rarely one thing. A
+    # place that does Hyderabadi biryani, morning tiffin and stays open past
+    # midnight has three facts and one field to put them in — so two of them go
+    # unsaid, and a diner searching for either never finds it.
+    #
+    # THESE ARE READ BY DISCOVERY, not decoration. `app/api/discovery.py`
+    # matches a craving against name, cuisine and delivery area; tags widen
+    # that surface with words the restaurant chose rather than words a form
+    # offered. Same shape and same cast-to-String matching as `MenuItem.tags`,
+    # which has done this job for dishes since README §29.
+    #
+    # Bounded in `schemas/admin.py` rather than here — an unbounded array on
+    # this column is an unbounded `ilike` haystack on the diner's search path,
+    # which is a performance problem wearing a product's clothes.
+    tags: Mapped[list[str]] = mapped_column(JSONColumn, default=list)
+
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     created_at: Mapped[datetime] = mapped_column(

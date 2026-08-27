@@ -700,6 +700,52 @@ refusing preflight, not a flag day).
 | 2026-08-21 | **Dishes without a photo are excluded, not placeholdered**, and the console names them on `/menu` where the photo is uploaded. |
 | 2026-08-21 | Gupshup catalog management left as a **refusing stub** pending Phase 0 — the Partner Solution permissions granted do not mention catalogs. |
 | 2026-08-21 | **The menu is the only source of truth for the catalog — permanently.** No catalog editor will be built; sync is one-way, and products the menu does not account for are deleted on reconcile however they got there. |
+| 2026-08-27 | **Facebook Login added to console sign-in**, reversing the 2026-08-17 decision above. That entry's reason — "avoids adding a permission to a pending review" — does not apply: `public_profile` is granted to every app by default, so this needs no App Review and does not touch the pending `whatsapp_business_management` submission. |
+| 2026-08-27 | **The same Meta app as Embedded Signup**, and no new setting. Meta user ids are app-scoped, so a second app would give one person two identities and two console accounts. |
+| 2026-08-27 | **An account is matched on the Facebook id and nothing else** — never a matching name, and no email is requested so there can never be a second key to match on. A name collision renames the new account; it never merges two. |
+| 2026-08-27 | **Facebook never grants a role or a restaurant.** A first sign-in creates an `owner` with `restaurant_id = NULL`, exactly what `signup()` creates. Otherwise Meta's account recovery would be NOKVO's staff-access recovery. |
+| 2026-08-27 | **`users.password_hash` is nullable**, not a placeholder hash — and `verify_password` was fixed in the same commit to refuse a null rather than fall through to its timing dummy, whose plaintext is in this repository. |
+| 2026-08-27 | **Unlinking the last way into an account is refused**, and `PUT /api/auth/password` exists so that refusal is an instruction rather than a dead end. |
+| 2026-08-27 | **Restaurant owners sign in with Facebook only.** `login` refuses a non-staff account even when the password is correct — checked AFTER verification, so the form cannot be used to enumerate which accounts are NOKVO staff. |
+| 2026-08-27 | **NOKVO staff keep passwords**, deliberately. They are who fixes a broken deployment, and a wrong `WHATSAPP_APP_SECRET` that locks every human out — including whoever would repair it — is not worth one login method. |
+| 2026-08-27 | **The owner's console account is created by Embedded Signup**, from the `user_id` already in the `debug_token` reply the WABA is read from. It is the only moment NOKVO holds proof of who the owner is. |
+| 2026-08-27 | **`provision_owner` reports, never raises.** A restaurant whose owner account could not be made still takes orders; failing the onboarding would discard a live WABA and a spent single-use code. |
+| 2026-08-27 | **It never touches a staff account and never moves an owner between restaurants** — the two ways a completed popup could change somebody else's access. |
+| 2026-08-27 | **Facebook sign-in finds accounts and never creates one**, reversing §39. Its premise was that signup was open anyway; signup was then deleted, so creating here would reinstate the open endpoint through another door. |
+| 2026-08-27 | **`POST /api/auth/signup` deleted**, replaced by `python -m app.promote --create` for staff. It was the surface the 2026-08-23 vulnerability needed. |
+| 2026-08-27 | **Account self-service is staff-only** — password, link and unlink all 403 for owners. Otherwise an owner could set a password `login` refuses, then unlink Facebook, and hold two proofs and no way in. |
+| 2026-08-27 | **`restaurants.whatsapp_phone` is mirrored from the connected WABA**, in `OnboardingService._commit` — the one seam every promotion path goes through. Onboarding wrote the number only to `whatsapp_accounts.display_phone_number`, which nothing reads; discovery builds the diner handoff from the restaurant column, so every Embedded Signup restaurant went live with no way to hand a diner off. Found on the first real onboarding, not by a test. |
+| 2026-08-27 | **The provider's number wins over one a human typed**, and the overwrite is logged. A staff-entered number that disagrees with the WABA is a `wa.me` link to a phone the bot never receives on. |
+| 2026-08-27 | **An unparseable number is stored as NULL, never as a guess** — discovery falls back cleanly on null and cannot fall back from a number that simply does not answer. |
+| 2026-08-27 | **The Embedded Signup config id is not interchangeable between two identical-looking configs.** Of two configs with the same name, variation, token type and permissions, `1892100831768379` returned Meta's generic error and `2579006432543145` worked. Deleted the broken one; nothing in the code could have distinguished them. |
+| 2026-08-27 | **Testing Embedded Signup locally needs `allowedDevOrigins`.** Next 16 blocks cross-origin `/_next/*` by default, so a tunnelled console loses chunks, never hydrates, and runs no effects — with nothing in the browser console. Only the dev server logs the refusal. |
+| 2026-08-27 | **`restaurants.tags` — what a kitchen calls itself, in its own words.** `cuisine` is one string and a restaurant is rarely one thing; a place doing Hyderabadi biryani, morning tiffin and late hours has three facts and one column, so two go unsaid and a diner searching for either never finds it. |
+| 2026-08-27 | **The column ships with its consumer**, not ahead of it. `app/api/discovery.py` reads tags in all three matching paths — substring, fuzzy fallback and the craving search — so it is a search surface from the first commit rather than a text field waiting for a use. |
+| 2026-08-27 | **A tag match is attributed to `cuisine`, not a fourth `matched_on` value.** A tag is the kitchen describing what it cooks, which is the claim `cuisine` makes; widening the union would mean teaching every consumer a distinction the diner cannot see. A real `cuisine` still wins when both hit. |
+| 2026-08-27 | **Tags are bounded in the schema (12 × 24 chars), not at the column** — every tag becomes another `ilike` term on the path a diner waits on, so an unbounded array is a performance problem wearing a product's clothes. Lowercased and de-duplicated rather than refused; insertion order kept, because the first tag is the one a kitchen leads with. |
+| 2026-08-27 | **A restaurant's menu is imported from its own PDF.** An Embedded Signup restaurant arrives connected and with an empty menu, and cannot take an order until every dish is typed in. `app/menu/` reads the PDF, proposes dishes, and a human accepts them. |
+| 2026-08-27 | **Extraction proposes; it never writes a menu row.** `menu_imports` and `menu_import_items` are invisible to diners, discovery, the catalog and orders. `MenuImporter.publish()` is the only writer of a `MenuItem`, and it is README §5's pricing rule expressed as code rather than described. |
+| 2026-08-27 | **An unreadable price is stored NULL, never guessed**, and publishing refuses an accepted dish that still has one — by name. A null forces the reviewer to look; a plausible wrong number does not, and that number would reach a diner as a real order at a real price. |
+| 2026-08-27 | **`pypdf`, not PyMuPDF.** PyMuPDF is the obvious pick and is AGPL — a licensing problem for a commercial product, far cheaper to avoid than to unpick. `pypdfium2` is the permissive renderer if scanned menus are ever added. |
+| 2026-08-27 | **The PDF is never stored.** The blob container is public-blob-read by design (§14) because WhatsApp fetches media by URL, and a menu PDF routinely carries the owner's phone number and address. What survives is `source_text` — the line each dish was read from, which is what a reviewer needs. The cost is honest: an interrupted extraction is re-uploaded, not resumed. |
+| 2026-08-27 | **One service, two routers.** `app/menu/routes.py` holds the handlers; the merchant router binds the tenant from the session and the staff router takes it from the path. Copying the bodies would be twelve handlers drifting apart in *authorisation* code. |
+| 2026-08-27 | **Text-layer menus only, for now.** The configured deployments are all text models, so a scanned or flattened menu fails with "it looks like a scan" rather than succeeding emptily. Vision is gated on a vision deployment existing. |
+| 2026-08-27 | **There is no identity-only Facebook login on this app, and there cannot be.** Its Facebook Login for Business configurations may only request business permissions — `public_profile` is not selectable in the wizard, confirmed against the App Dashboard. `FB.login` with `scope` returns "this app needs at least one supported permission". |
+| 2026-08-27 | **Restaurant owners sign in with a code sent to their WhatsApp**, replacing the Facebook sign-in built earlier the same day. `restaurants.owner_phone` was captured for exactly this — its own model comment says so — and it needs no Facebook account, no popup and no business permission. |
+| 2026-08-27 | **Requesting a code says nothing about whether the number is known.** Same 202, same body, for a known number, an unknown one and a delivery failure — otherwise the endpoint is an oracle for which phone numbers run restaurants on NOKVO. Verification refuses with one sentence for the same reason. |
+| 2026-08-27 | **Expiry and an attempt limit are what make six digits safe**, not the hash. `code_hash` is an HMAC so a leaked backup is not a leaked login; the attempt is spent BEFORE the comparison and committed, so hanging up mid-request still costs one. |
+| 2026-08-27 | **The code is sent as an approved authentication template, never as text.** Free-form messages are confined to the 24-hour window and somebody signing in has by definition not just messaged us. An unset template REFUSES to send rather than falling back to text that works only for owners who happened to chat recently. |
+| 2026-08-27 | **Every sign-in code is sent from NOKVO's own WhatsApp number**, not the restaurant's. Sending from the restaurant's WABA is circular on the day it matters — an owner whose WhatsApp has broken cannot receive the code that would let them sign in and see it. |
+| 2026-08-27 | **A template is a WABA-scoped asset and cannot be shared** (Meta's own words), so per-restaurant sending would mean the same authentication template created and maintained on every WABA NOKVO onboards. One sender, one template. Meta's Template Library carries pre-categorised authentication templates; a hand-written one takes up to 24h of review per WABA. |
+| 2026-08-27 | **`accepted` and `delivered` are different claims, and `login_codes` now records both.** A WABA with no currency configured accepted every login code with an HTTP 200 and delivered none; `delivered_at` was set from that 200, so the database showed a green tick for codes nobody received. README §2's lesson again: an acknowledgement is not evidence. |
+| 2026-08-27 | **`routing.iter_statuses` had no caller.** It was written with the other envelope walkers and never wired up, so Meta reported `failed` with the exact reason on every dropped message and nothing read it — the truth existed only in ngrok's request inspector. Now handled in `webhooks.handle_statuses`. |
+| 2026-08-27 | **Meta's failure text is stored verbatim.** "your WhatsApp Business account currency is not configured" is an instruction addressed to whoever must fix it; a paraphrase loses the specificity and the link. |
+| 2026-08-27 | **A failed delivery does not burn the code.** The owner may have received it another way, and invalidating a valid code on our own delivery telemetry would be a second failure on top of the first. |
+| 2026-08-27 | **Coexistence enabled: a restaurant keeps the WhatsApp it already runs on.** A number belongs to one WhatsApp account at a time, so the plain Cloud API flow asks an owner to DELETE the account their kitchen runs on — a conversation no rep wins. `featureType: whatsapp_business_app_onboarding` adds a first screen offering "connect the account you already have". |
+| 2026-08-27 | **`featureType: ""` was not a placeholder, it was the setting that shut out every already-on-WhatsApp restaurant** — which is nearly all of them. Found only because the same wall was hit personally. |
+| 2026-08-27 | **Which path was taken is derived from Meta's `platform_type`, never from the popup.** The browser is told, and the browser is not evidence — the same rule as `waba_id`. A request claiming coexistence while Meta reports Cloud API is still registered. |
+| 2026-08-27 | **A coexistence number is never registered.** It is already registered to the handset; `register` would fail, and succeeding would be worse — it would take the number away from the person running their business on it. |
+| 2026-08-27 | **A null `platform_type` reads as Cloud API, not as coexistence.** Every account onboarded before the field existed has one, and defaulting them the other way would silently stop registering new numbers. |
 
 ---
 
@@ -4316,3 +4362,333 @@ on submission.
 - **The 30-product MPM cap** still needs a subset rule for a restaurant with
   more than 30 matching dishes. The full catalog message has no such limit,
   which is why it is the primary surface.
+
+## 38. The order code space was a million (2026-08-23)
+
+### Why
+
+`_code()` minted the diner's order reference as `"ND" + 6 random digits`, and
+`orders.code` is `unique=True` **globally** — not per restaurant. That is a
+space of 10<sup>6</sup> codes, total, for a table that holds every order the
+platform will ever take.
+
+The number is not merely finite, it is *smaller than the product's first-year
+target*. Three consequences, in the order they arrive:
+
+- **Collisions are not rare, they are routine.** Probability per insert is
+  `rows / 10^6`. At 50,000 lifetime orders one insert in twenty collides; at
+  100,000 it is one in ten; at 500,000 it is every other order.
+- **Each collision costs a full retry** of `place_order` — the admission
+  checks, the cart re-read, the menu-name lookup, four more queries. The retry
+  reads like a guard against the impossible and had quietly become part of the
+  cost of placing an order.
+- **At a million rows the space is exhausted** and no retry can ever succeed.
+  Order codes are financial records. They are never deleted, so the space only
+  ever fills — this is a wall, not a slope.
+
+At 50 restaurants doing 20 orders a day, the 10%-collision point arrives about
+100 days in, and exhaustion inside three years. This was not a scale problem
+for later; it was a correctness bug already running.
+
+### What changed
+
+`_code()` now draws **seven symbols from Crockford's base32** — 32<sup>7</sup> =
+34,359,738,368 codes, some 34,000× the old space. A million orders leaves the
+collision rate at roughly 1 in 34,000.
+
+The alphabet excludes **I, L, O and U** on purpose. I/1, L/1 and O/0 are the
+pairs people confuse when a code is read down a phone or copied out of a
+WhatsApp message, and U is dropped so a random draw cannot spell something
+unfortunate. What a diner quotes back has to survive being said out loud.
+
+`secrets` replaces `random`. Nothing depends on a code being unguessable —
+every lookup is restaurant-scoped and sits behind `diner_api_key` — but
+`random` is a Mersenne Twister whose future output follows from enough past
+values, and a predictable public identifier is a liability that costs nothing
+to avoid.
+
+### Three things this deliberately did NOT do
+
+- **It did not scope the code per restaurant.** That is the obvious fix, and it
+  is wrong here: `Notification.event_key` is `f"{order_code}:{kind}"` under a
+  **global** unique constraint (§28). Codes unique only within a restaurant
+  would let two restaurants mint `ND072622`, whose `ND072622:order_preparing`
+  keys collide — and the second restaurant's message would be *silently
+  suppressed as a duplicate*. Global uniqueness keeps that constraint honest
+  with no changes. It buys nothing elsewhere either: the one real lookup
+  (`service.py`) is already scoped by `restaurant_id`.
+- **It did not need a migration.** `code` is already `String(16)` and the new
+  code is 9 characters. Old 8-character codes stay valid and cannot collide
+  with new 9-character ones.
+- **It did not use a sequence.** No collisions ever, but sequential codes are
+  enumerable and leak order volume to anyone who places two orders a week
+  apart.
+
+### The retry, separately
+
+The handler caught `IntegrityError` and retried — **any** `IntegrityError`, by
+recursing into `place_order` with no bound. A genuine constraint failure (a bad
+foreign key, a missing NOT NULL) was therefore re-attempted as though it were a
+dice roll, and would eventually surface as a recursion error rather than as
+itself.
+
+It now matches the constraint (`ix_orders_code` on Postgres,
+`UNIQUE constraint failed: orders.code` on SQLite) and re-raises anything else
+immediately, with retries bounded at three. Reaching three means something
+other than luck is wrong, and it says so at ERROR rather than looping harder.
+
+### Tests
+
+`tests/orders/test_order_service.py` pins the properties rather than the
+implementation, so a future "let's shorten the code" has to argue with a test:
+the space is over 30 billion, the alphabet omits `ILOU`, the `ND` prefix
+survives (`agent.py` matches a tapped code with `startswith("ND")`), a forced
+collision still produces an order, and a non-collision `IntegrityError` is
+attempted exactly once.
+
+The collision test had to be *forced* — at 32<sup>7</sup> a natural one will
+not occur inside a suite, which is the point of the widening and would also
+mean the path was never exercised. Writing it re-taught §28's lesson from the
+other side: the test read `first.id` *after* the retry, and the retry's
+rollback had expired every instance in the session, including the one it never
+touched. An expired attribute access does IO, and outside an await that is a
+`MissingGreenlet`. Read what you need before the rollback, not after.
+
+### What this does not fix
+
+The three other limits found in the same review, none of which are urgent yet
+and all of which are gated on load rather than on calendar time:
+
+- **`pool_size` is unset** — SQLAlchemy's default 5 + 10 overflow, shared
+  between request handlers and the six background loops. Saturates around
+  400–600 restaurants at dinner peak, and PgBouncer belongs in front before
+  replicas scale out.
+- **Inbound WhatsApp work runs in `BackgroundTasks`** (`api/webhooks.py`) — in
+  RAM, unbounded, and dropped on every deploy. Roughly one conversation lost
+  per deploy at 50 restaurants; a hundred at 5,000. `aiokafka` is already a
+  dependency.
+- **`/api/analytics/summary` is an unbounded aggregate** over every order a
+  restaurant has ever taken, on each console page load. A year-3 problem for a
+  median restaurant, but under a year for a cloud kitchen at 300/day — the
+  best customers hit it first.
+
+Also worth recording: `chat_ceiling_per_hour` guards `/api/chat` only
+(`chat/api.py`). The WhatsApp path — `webhooks.py` → `api/diner.py` — has **no
+rate limit and no spend ceiling at all**, and it is the primary order channel.
+
+---
+
+## 39. Facebook Login for the console (2026-08-27)
+
+Console sign-in was name + password. It now also accepts Facebook, on the same
+Meta app Embedded Signup uses, with no new environment variable to set.
+
+> **Partly superseded the same day by [§40](#40-restaurants-sign-in-with-facebook-or-not-at-all-2026-08-27).**
+> Everything below about how an identity is *verified* still holds exactly.
+> What changed is who may use a password and where an account comes from: a
+> Facebook sign-in no longer creates one, and `POST /api/auth/signup` is gone.
+> The paragraph headed "What a sign-in grants" is the part to read against §40.
+
+### Why this is not the thing §3 ruled out
+
+The decision log says, on 2026-08-17: *"Console auth: email + password (argon2,
+httpOnly cookie JWT). Not Facebook Login — avoids adding a permission to a
+pending review."* That reasoning was right and no longer applies. Embedded
+Signup needs **Advanced `whatsapp_business_management`**, which is what §7's P2
+still waits on. Sign-in needs **`public_profile`**, which every Meta app has by
+default and no reviewer ever sees. The two flows share an app and share
+nothing else.
+
+That is also why the app is shared rather than split. **Meta user ids are
+app-scoped**: the id Facebook reports is a function of the app that asked, so
+signing in through a second app would hand one human a different id — and a
+different console account — from the one Embedded Signup already knows.
+
+### The three ways this could have handed out an account
+
+**Matching on anything but the id.** Facebook display names are free text,
+changeable at will. An implementation that looked up "a NOKVO account with this
+name" — or with this email, which is why `identity/facebook.py` does not ask
+for one — would let anyone rename themselves `nokvo-staff` on Facebook and sign
+in as the superadmin of that name. Matching is on `users.facebook_user_id` and
+only there. A name collision renames the *new* account; it never merges two.
+`test_a_facebook_name_never_adopts_an_existing_account` is that case.
+
+**Trusting the browser.** The SDK will happily tell the page who signed in, and
+the page could post it. What the browser sends is a single-use `code` worth
+nothing without the app secret; the token is minted server-side, and the
+identity comes out of `debug_token` — including an app-id check, so a token
+minted for somebody else's app cannot resolve to a NOKVO session. Same
+confused-deputy shape as `resolve_waba`, one step more serious: the output here
+is a session rather than a stored credential.
+
+**A placeholder password.** An account made through Facebook has no password,
+and `users.password_hash` became nullable rather than holding a sentinel. That
+turned out to matter more than expected. `verify_password` verified against
+`_DUMMY_HASH` — a real argon2 hash of `"nokvo-timing-equalizer"`, a string
+written in `core/security.py` in this repository — whenever the stored hash was
+falsy. With every row holding a hash that was unreachable, and `login()`'s
+assert turned the impossible case into a 500. **With nullable hashes it would
+have been a working password on every Facebook-only account.** The function now
+returns False for a null hash and still runs the dummy verify, so the timing
+property it was written for is unchanged.
+
+### What a sign-in grants
+
+Nothing. A first arrival creates `role=owner`, `restaurant_id=NULL` — exactly
+what `signup()` creates, and `/api/auth/signup` is already open to the world,
+so refusing to create here would protect nothing while stranding every rep
+whose first visit is through the button. Tenant routes answer 409 for such an
+account and admin routes 403. Role still comes only from
+`python -m app.promote`.
+
+> **Reversed by §40 within hours.** The reasoning above rests entirely on
+> "signup is already open to the world", and that premise was removed rather
+> than defended: signup was deleted, so leaving creation here would have
+> reinstated an open account-minting endpoint through a different door.
+> Sign-in now finds accounts and never makes them. The rest of the paragraph —
+> that a session grants nothing, and role comes only from `app.promote` — is
+> unchanged and is the part that mattered.
+
+### Linking, and why the button is a trap without it
+
+A rep whose account was made with a password and then promoted would press
+"Continue with Facebook", land in a brand-new unattached `owner`, and
+reasonably conclude their staff access had been revoked. `POST
+/api/auth/facebook/link` attaches Facebook to the account already signed in —
+the session decides which one, so there is no parameter pointing at somebody
+else's row.
+
+Unlinking refuses when the account has no password, because the alternative is
+a row nobody can authenticate as, recoverable only by someone with database
+access. That refusal says "set a password first", so `PUT /api/auth/password`
+exists to make it an instruction rather than a dead end. It requires the
+current password whenever there is one: a borrowed cookie expires, a changed
+password locks the owner out.
+
+### Where it lives
+
+| | |
+|---|---|
+| Graph client | `backend/app/identity/facebook.py` — no database, mirrors `onboarding/meta.py`'s shape |
+| Routes | `backend/app/api/auth.py` — `/facebook`, `/facebook/link`, `/facebook/config`, `/password` |
+| Migration | `39abd1e38b90` — `facebook_user_id` UNIQUE, `password_hash` nullable |
+| Popup mechanics | `frontend/lib/fb.ts`, shared with `EmbeddedSignup` so the "call `FB.login` synchronously" rule has one copy |
+| Account screen | `frontend/app/account/page.tsx`, outside both route groups — it is about the account, not a restaurant |
+| Tests | `backend/tests/api/test_facebook_login.py`, 36 cases |
+
+### The one thing to verify against live Meta
+
+The code exchange sends an **empty `redirect_uri`**, which is Meta's contract
+for a code minted by the JS SDK and the single line that differs from
+`onboarding/meta.py:exchange_code`. Nothing local can prove that — the test
+suite drives a `MockTransport`. The first real sign-in either works or returns
+`(#100) Missing redirect_uri`, and the fix is one parameter either way.
+
+The login page also needs its domain in the app's **Allowed Domains** and
+**Valid OAuth Redirect URIs**, HTTPS only — the same App Dashboard requirement
+Embedded Signup has, and the same reason `localhost` will not do.
+
+---
+
+## 40. Restaurants sign in with Facebook, or not at all (2026-08-27)
+
+§39 added Facebook alongside passwords. This removes the alternative for
+restaurant owners, and closes the last route by which a console account could
+be created by whoever asked.
+
+    restaurant owners  ->  Facebook only
+    NOKVO staff        ->  name and password
+
+### The rule needed a way for owners to have accounts at all
+
+An owner cannot sign up and cannot choose a password, so the account has to
+come from somewhere. There is exactly one moment when NOKVO holds proof of who
+a restaurant's owner is: Embedded Signup, where they sign into their own
+Facebook account on the rep's laptop.
+
+That proof was already on the wire and being thrown away. `resolve_waba` calls
+`debug_token`, whose reply carries `user_id` — the owner's app-scoped id —
+beside the `granular_scopes` the WABA is read from. The same app-scoped
+namespace `identity/facebook.py` reads at sign-in, because it is the same Meta
+app. So the call was split (`inspect_token` + `select_waba`, one round trip,
+`resolve_waba` kept as their composition for the tests that pin it) and the id
+carried into `Grant.owner_facebook_user_id`.
+
+`POST /api/admin/restaurants/onboard` now creates the owner's console account
+in the same transaction as the restaurant and its WhatsApp connection. **The
+rep never types or communicates a credential**: the owner walks away, opens the
+console later, presses "Continue with Facebook", and is in.
+
+### Four things `provision_owner` refuses to do
+
+Each is a version of "somebody else's account changed because a popup was
+completed on a rep's laptop". Each **reports rather than raises** — a
+restaurant whose owner account could not be made is still connected and still
+takes orders, and failing the whole onboarding would throw away a live WABA and
+a spent, single-use code over a fixable problem.
+
+| Outcome | When | Why not just do it |
+|---|---|---|
+| `is_staff` | the Facebook account belongs to NOKVO staff | The rep finished their own popup — a real mistake when a laptop comes back early. Attaching would make a staff account into a merchant, and `require_superadmin` would then answer for somebody who also holds a tenant. |
+| `runs_another` | it already runs a different restaurant | Moving them strips the first restaurant of its only console account. |
+| `no_user` | the grant names no person | An app or system-user token authorises things without being anybody. |
+| name taken | a restaurant of the same name was onboarded before | Suffixed, inside a **SAVEPOINT** — a name collision must not roll back the brand-new restaurant and WABA sharing the transaction. |
+
+The rep is told which, on a completion screen that replaced the redirect to the
+restaurant page. That redirect discarded the one fact only that response
+carries, at the one moment it is useful: the owner is still sitting there.
+
+### Why staff keep passwords
+
+Asked and answered deliberately, not by default. Staff are the people who fix a
+broken deployment, and a wrong `WHATSAPP_APP_SECRET` that locked every human
+out of the platform — including whoever would repair it — is not a failure mode
+worth the tidiness of one login method.
+
+`login` therefore refuses non-staff **after** verifying the password, never
+before. Refusing on the name alone would answer "is this account staff?" to
+anyone who typed a name, turning the login form into a directory of NOKVO
+employees. Whoever gets far enough to be refused already knew the password to
+an account they own.
+
+### The lockout this opened, and how it was closed
+
+§39 gave every account a `PUT /api/auth/password` so that `unlink_facebook`'s
+"set a password first" was an instruction rather than a dead end. Under this
+section's rule that becomes a trap: an owner who set a password would hold a
+credential `login` refuses, and could then unlink Facebook — `unlink` only
+checks that *a* password exists — ending with two proofs and no way in,
+recoverable only from the database.
+
+Drawing the line at each operation would have meant three guards that must all
+stay correct. It is drawn one level up instead: **account self-service is a
+staff feature**. `password`, `facebook/link` and `facebook/unlink` all answer
+403 for a non-staff account, and `/account` renders an explanation for owners
+instead of controls that could never be enabled.
+
+### `POST /api/auth/signup` is deleted
+
+Once owners come from onboarding and staff from the CLI, an unauthenticated
+endpoint that creates `users` rows serves nobody — and it was the surface the
+2026-08-23 vulnerability needed. `python -m app.promote <name> --create`
+replaces it, prompting for the password rather than taking it as an argument,
+because an argument lives in `~/.zsh_history` and in `ps` output.
+
+`tests/api/test_auth_role.py` was rewritten rather than deleted: "that endpoint
+does not exist" is a far stronger guarantee than "that endpoint is careful",
+and the cheapest way to reintroduce the 2026 hole is to add a convenient signup
+route back.
+
+### Where it lives
+
+| | |
+|---|---|
+| Owner provisioning | `backend/app/identity/owner.py` |
+| The id, carried | `onboarding/meta.py:inspect_token` → `Grant.owner_facebook_user_id` |
+| The rule | `api/auth.py:login` (staff only) and `_staff_only` (self-service) |
+| Staff accounts | `python -m app.promote <name> --create --superadmin` |
+| Tests | `tests/api/test_owner_provisioning.py` (12), `test_facebook_login.py` (39), `test_auth_role.py` (10) |
+
+No migration. `users.facebook_user_id` from §39 is the whole of the schema this
+needs.

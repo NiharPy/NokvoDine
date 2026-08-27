@@ -64,6 +64,7 @@ async def add_restaurant(
     timezone: str = "Asia/Kolkata",
     accepts_orders: bool = True,
     prep_time_minutes: int = 30,
+    tags: list[str] | None = None,
 ) -> Restaurant:
     restaurant = Restaurant(
         slug=slug,
@@ -80,6 +81,7 @@ async def add_restaurant(
         timezone=timezone,
         accepts_orders=accepts_orders,
         prep_time_minutes=prep_time_minutes,
+        tags=tags or [],
     )
     db.add(restaurant)
     await db.commit()

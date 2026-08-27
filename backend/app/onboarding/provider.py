@@ -53,6 +53,17 @@ class ProviderState:
     meta_business_id: str | None = None
     quality_rating: str | None = None
     messaging_limit: str | None = None
+
+    # `CLOUD_API` for a number Meta hosts for us, or a value naming the
+    # WhatsApp Business APP when the restaurant kept its number on the handset
+    # and connected it through Coexistence.
+    #
+    # ASKED FOR SINCE THE FIRST VERSION AND DISCARDED UNTIL 2026-08-27. It is
+    # the only server-side way to tell the two apart: the browser is told which
+    # path the owner took, and the browser is not evidence — the same rule that
+    # governs `waba_id` two fields up.
+    platform_type: str | None = None
+
     healthy: bool = True
     raw: dict = field(default_factory=dict)
 

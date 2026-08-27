@@ -11,14 +11,91 @@ from pydantic import BaseModel, ConfigDict, Field
 NAME_PATTERN = r"^[A-Za-z0-9._-]+$"
 
 
-class SignupRequest(BaseModel):
-    name: str = Field(min_length=3, max_length=32, pattern=NAME_PATTERN)
-    password: str = Field(min_length=8, max_length=128)
+# `SignupRequest` was deleted with `POST /api/auth/signup` on 2026-08-27.
+# Nothing self-serve creates a console account any more: owners get one from
+# Embedded Signup, staff from `python -m app.promote --create`. `NAME_PATTERN`
+# above outlives it — `app/identity/owner.py` derives names against the same
+# alphabet, and `promote.py` validates against it.
 
 
 class LoginRequest(BaseModel):
     name: str = Field(min_length=1, max_length=32)
     password: str = Field(min_length=1, max_length=128)
+
+
+class FacebookCodeRequest(BaseModel):
+    """What Meta's popup hands the browser, and the whole of what we accept.
+
+    ONE FIELD, AND IT IS NOT AN ACCESS TOKEN. The `code` is short-lived,
+    single-use, and worthless without the app secret, so the token is minted
+    server-side where the browser never sees it.
+
+    There is deliberately no `user_id` or `name` alongside it. Meta's SDK will
+    happily tell the page who signed in, and accepting that would mean the
+    claim "I am this person" arriving from the same machine as the request —
+    which is not a claim, it is a wish. Everything about the identity is
+    derived from the code: `app/identity/facebook.py`.
+    """
+
+    code: str = Field(min_length=1, max_length=1024)
+
+
+class PasswordRequest(BaseModel):
+    """Set or change the password on the account already signed in.
+
+    `current_password` is OPTIONAL IN THE SCHEMA AND REQUIRED BY THE ROUTE
+    whenever the account has one. The rule cannot live here, because it depends
+    on the caller's own row rather than on the request: an account created
+    through Facebook has no current password to supply, and demanding one would
+    make the "set a password first" that `unlink_facebook` asks for impossible
+    to satisfy.
+    """
+
+    current_password: str | None = Field(default=None, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class WhatsAppCodeRequest(BaseModel):
+    """A phone number asking for a sign-in code.
+
+    Loose on purpose — people type their own number with spaces, a `+`, or
+    brackets, and `normalize_phone` strips all of it. Refusing the format would
+    be correct and would help nobody.
+    """
+
+    phone: str = Field(min_length=6, max_length=32)
+
+
+class WhatsAppVerifyRequest(BaseModel):
+    phone: str = Field(min_length=6, max_length=32)
+    code: str = Field(min_length=4, max_length=10)
+
+
+class WhatsAppLoginConfig(BaseModel):
+    """Whether WhatsApp sign-in can work on this deployment.
+
+    Public and unauthenticated, like `FacebookConfig` — the page that needs it
+    is the one nobody has signed into yet.
+    """
+
+    ready: bool
+
+
+class FacebookConfig(BaseModel):
+    """What the login page needs to open Meta's popup.
+
+    PUBLIC AND UNAUTHENTICATED, unlike `/api/admin/signup-config`, because the
+    page that needs it is the one nobody has signed into yet. Nothing here is a
+    secret: an app id is public by design, and the app secret it pairs with
+    never leaves the server.
+    """
+
+    app_id: str
+    graph_version: str
+    scope: str
+    # False when the app id or secret is unset. The console hides the button
+    # rather than offering one that opens a popup Meta will refuse.
+    ready: bool
 
 
 class UserOut(BaseModel):
@@ -27,4 +104,14 @@ class UserOut(BaseModel):
     id: int
     name: str
     restaurant_id: int | None
+    # Whether each proof of identity exists — never the proofs themselves. The
+    # account screen needs both: to offer linking, and to refuse an unlink that
+    # would leave nobody able to sign in. The Facebook id itself stays server
+    # side; there is no reason to publish an account key.
+    facebook_linked: bool
+    has_password: bool
+    # Returned so the console knows which surfaces to render. It is not what
+    # authorises anything — every request is checked server-side regardless —
+    # and a user only ever sees their OWN role, via /api/auth/me.
+    role: str
     created_at: datetime

@@ -217,6 +217,13 @@ class WhatsAppAccount(Base):
     quality_rating: Mapped[str | None] = mapped_column(String(24))
     messaging_limit: Mapped[str | None] = mapped_column(String(32))
 
+    # `CLOUD_API`, or a value naming the WhatsApp Business APP when the number
+    # stayed on the restaurant's handset and was connected through Coexistence.
+    # Reported by Meta on the phone number; see `on_business_app` below for
+    # what it changes. Nullable because every account onboarded before
+    # 2026-08-27 predates it, and a null must read as "we never asked".
+    platform_type: Mapped[str | None] = mapped_column(String(32))
+
     # The provider's last raw status payload, for diagnosing an account stuck
     # mid-onboarding without re-querying and without reading logs.
     last_provider_state: Mapped[dict | None] = mapped_column(JSONColumn)
@@ -261,6 +268,28 @@ class WhatsAppAccount(Base):
             and bool(self.catalog_id)
             and self.commerce_enabled_at is not None
         )
+
+    @property
+    def on_business_app(self) -> bool:
+        """Whether the restaurant kept its number on the WhatsApp Business app.
+
+        COEXISTENCE. A working kitchen already has WhatsApp on the counter
+        phone, and a number can belong to one WhatsApp account at a time — so
+        the ordinary Cloud API path asks them to delete the account they run
+        their business on, which is not a conversation a rep can win. Meta's
+        answer is to connect the number without freeing it: the owner keeps
+        replying by hand in the app, and NOKVO messages at scale on the same
+        number.
+
+        DERIVED FROM `platform_type`, WHICH META REPORTS, not from the flag the
+        popup hands the browser. Same rule as `waba_id`: the browser is told
+        which path the owner took, and the browser is not evidence.
+
+        The practical consequence is one call: a coexistence number is ALREADY
+        registered, so `register_phone` must be skipped — it fails on a number
+        the handset still owns.
+        """
+        return bool(self.platform_type) and self.platform_type.upper() != "CLOUD_API"
 
     @property
     def is_portable(self) -> bool:

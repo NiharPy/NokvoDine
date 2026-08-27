@@ -26,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from app.channels.base import Channel, SendError  # noqa: E402
 from app.core.db import Base  # noqa: E402
 from app.models.messaging import ProcessedMessage  # noqa: E402,F401
 from app.models.notification import Notification  # noqa: E402,F401
@@ -240,3 +241,85 @@ def http(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", _factory)
     return recorder
+
+
+# ---------------------------------------------------------------- fake channel
+
+
+class FakeChannel(Channel):
+    """A `Channel` that records instead of sending.
+
+    ONE fake, not five. This replaces the ad-hoc recorders that had grown up
+    independently in `tests/catalog/test_webhook_order.py`,
+    `tests/channels/test_notifier_per_tenant.py` and two anonymous classes
+    inside `tests/channels/test_webhooks.py` — four hand-written stubs of the
+    same three-method interface, each subtly different and none of them
+    actually subclassing `Channel`, so none of them would notice if the ABC
+    grew a method.
+
+    Subclassing is the point: add a member to `Channel` and every test using
+    this fails loudly at construction rather than quietly exercising an
+    interface that no longer exists. Same reasoning as
+    `FakeProvider(OnboardingProvider)` in `test_onboarding.py`.
+
+    For wire-format assertions use the `http` fixture instead — that exercises
+    the real channel against a mock transport, which is a different and
+    complementary claim: this one is about what the CALLER sent, that one is
+    about what goes on the socket.
+    """
+
+    name = "fake"
+
+    def __init__(
+        self,
+        *,
+        configured: bool = True,
+        fail_with: SendError | None = None,
+        prefix: str = "wamid.fake",
+    ) -> None:
+        self._configured = configured
+        self._fail_with = fail_with
+        self._prefix = prefix
+        self.sent: list[dict] = []
+        self.read: list[str] = []
+
+    @property
+    def configured(self) -> bool:
+        return self._configured
+
+    async def send(self, payload: dict) -> str:
+        if self._fail_with is not None:
+            raise self._fail_with
+        self.sent.append(payload)
+        # A DISTINCT id per send, because a real channel returns one and
+        # `Notification.provider_message_id` stores it. A fake handing back a
+        # constant lets "every row got its own id" pass while being false.
+        return f"{self._prefix}{len(self.sent)}"
+
+    async def mark_read(self, message_id: str) -> None:
+        self.read.append(message_id)
+
+    # ------------------------------------------------------------- assertions
+    #
+    # Reading a recorded payload means walking Meta's envelope, and every test
+    # that did it inline got it slightly wrong at least once.
+
+    def texts(self) -> list[str]:
+        """Every body text sent, in order."""
+        return [
+            p["text"]["body"]
+            for p in self.sent
+            if p.get("type") == "text" and "text" in p
+        ]
+
+    def recipients(self) -> list[str]:
+        return [p.get("to", "") for p in self.sent]
+
+    @property
+    def last(self) -> dict:
+        return self.sent[-1]
+
+
+@pytest.fixture
+def fake_channel() -> FakeChannel:
+    return FakeChannel()

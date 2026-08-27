@@ -1,0 +1,275 @@
+"""Request and response models for the staff console.
+
+Validation lives here rather than in the routes, matching `schemas/auth.py`, so
+the rules appear in the OpenAPI schema and the console can mirror them.
+
+TWO FIELDS ARE DELIBERATELY ABSENT FROM EVERY WRITE MODEL.
+
+`is_demo` — seeded discovery listings carry it (`app/seed_discovery.py` forces
+it True on every row it touches) and `app/api/discovery.py` surfaces it so a
+diner is never shown a demo kitchen as though it could cook. An API that can
+flip it either way is an API that can hide a real restaurant from search, or
+offer a diner a restaurant that does not exist. It stays a seed concept.
+
+`slug` on UPDATE — it is an identity, not a label. It names the provider app
+during onboarding, it is the `user` parameter on the embed link, and it scopes
+every menu and category slug beneath it. Renaming it after onboarding orphans
+the provider-side object from the tenant it belongs to. Settable once, at
+create, then frozen.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, time
+from zoneinfo import available_timezones
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.schemas.whatsapp import ConnectionOut
+
+SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
+
+# Bounds on `restaurants.tags`. See `_RestaurantFields._clean_tags` for why
+# these exist at all rather than being left to the column.
+MAX_TAGS = 12
+MAX_TAG_LENGTH = 24
+
+
+def derive_slug(name: str) -> str:
+    """A URL-safe id from a restaurant's name.
+
+    Same shape as `app/api/menu.py:_unique_slug` so console-created menu rows
+    and admin-created restaurants read alike. Uniqueness is the database's job
+    — the unique constraint on `restaurants.slug` is what actually decides it.
+    """
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:48] or "restaurant"
+
+
+class _RestaurantFields(BaseModel):
+    """Everything a staff member may set, on create or update."""
+
+    cuisine: str | None = Field(default=None, max_length=80)
+    hours: str | None = Field(default=None, max_length=80)
+    delivery_area: str | None = Field(default=None, max_length=200)
+
+    delivery_fee_paise: int | None = Field(default=None, ge=0)
+    min_order_paise: int | None = Field(default=None, ge=0)
+
+    # The column is Numeric(5, 4) — a rate, not a percentage. 0.05, not 5.
+    tax_rate: float | None = Field(default=None, ge=0, le=1)
+    prep_time_minutes: int | None = Field(default=None, ge=0, le=600)
+    acceptance_sla_minutes: int | None = Field(default=None, ge=1, le=240)
+
+    opens_at: time | None = None
+    closes_at: time | None = None
+    timezone: str | None = Field(default=None, max_length=48)
+
+    accepts_orders: bool | None = None
+    max_concurrent_orders: int | None = Field(default=None, ge=0)
+
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    whatsapp_phone: str | None = Field(default=None, max_length=20)
+    owner_phone: str | None = Field(default=None, max_length=20)
+
+    # What the kitchen calls itself. Read by discovery — see the model column.
+    tags: list[str] | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _clean_tags(cls, value: list[str] | None) -> list[str] | None:
+        """Lowercase, de-duplicate, and bound.
+
+        BOUNDED BECAUSE DISCOVERY READS THIS. Every tag becomes another term in
+        an `ilike` over the craving-search path, so an unbounded array here is
+        an unbounded scan on the surface a diner waits on. `MAX_TAGS` is
+        generous for a real kitchen and cheap for the query planner.
+
+        Lowercased and de-duplicated rather than refused, because "Biryani" and
+        "biryani" are the same claim about the same restaurant and telling
+        somebody off for capitalising is not worth a 422. Order is preserved:
+        the first tag a restaurant types is the one it leads with, and a `set`
+        would shuffle that for no reason.
+        """
+        if value is None:
+            return None
+
+        seen: dict[str, None] = {}
+        for raw in value:
+            tag = " ".join(raw.lower().split())[:MAX_TAG_LENGTH].strip()
+            if tag:
+                seen.setdefault(tag, None)
+
+        if len(seen) > MAX_TAGS:
+            raise ValueError(f"at most {MAX_TAGS} tags")
+        return list(seen)
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str | None) -> str | None:
+        """Refuse a timezone name Python cannot resolve.
+
+        This is NOT belt-and-braces. `app/orders/admission.py:local_now` falls
+        back to UTC on an unknown name rather than raising — deliberately, so a
+        misconfigured timezone cannot stop a restaurant taking orders. The
+        consequence is that a typo here does not fail anywhere: it silently
+        puts a Hyderabad kitchen on UTC, and "is it open?" then answers for the
+        wrong half of the day. A kitchen accepting orders at 3am local is the
+        exact failure `admission.py` was written to prevent.
+        """
+        if value is None:
+            return None
+        if value not in available_timezones():
+            raise ValueError(f"unknown timezone {value!r}")
+        return value
+
+    @field_validator("whatsapp_phone", "owner_phone")
+    @classmethod
+    def _digits_only(cls, value: str | None) -> str | None:
+        """E.164 digits, no '+' — the form `wa.me/<number>` wants.
+
+        Stripping rather than refusing a leading '+' would be friendlier and
+        wrong: the model comment pins the format because discovery builds a
+        handoff link straight from this column, and a '+' produces a link that
+        looks right and opens nothing.
+        """
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned.isdigit():
+            raise ValueError("must be digits only, with no '+' or spaces")
+        if not 8 <= len(cleaned) <= 15:
+            raise ValueError("must be between 8 and 15 digits")
+        return cleaned
+
+
+class RestaurantCreate(_RestaurantFields):
+    name: str = Field(min_length=1, max_length=120)
+    # Optional: derived from the name when absent, so a rep sitting with an
+    # owner can type one field and press save.
+    slug: str | None = Field(default=None, min_length=1, max_length=64,
+                             pattern=SLUG_PATTERN)
+
+
+class RestaurantUpdate(_RestaurantFields):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class RestaurantDetail(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    slug: str
+    name: str
+    cuisine: str | None
+    hours: str | None
+    delivery_area: str | None
+    delivery_fee_paise: int
+    min_order_paise: int
+    tax_rate: float
+    prep_time_minutes: int
+    acceptance_sla_minutes: int
+    opens_at: time | None
+    closes_at: time | None
+    timezone: str
+    accepts_orders: bool
+    max_concurrent_orders: int
+    latitude: float | None
+    longitude: float | None
+    whatsapp_phone: str | None
+    owner_phone: str | None
+    tags: list[str]
+    is_demo: bool
+    created_at: datetime
+
+
+class RestaurantRow(BaseModel):
+    """One line of the staff list.
+
+    LEAN ON PURPOSE. Every field here is a field that leaks if this surface is
+    ever compromised, and a staff list is for finding a restaurant and seeing
+    whether its WhatsApp works — not for reading its business. No order counts,
+    no revenue, no diner data, no owner identity, and nothing from
+    `last_provider_state` (raw Graph payloads carry third-party business names).
+
+    The WhatsApp half is a `ConnectionOut`, the same serializer the merchant
+    console uses. One connection serializer in the codebase, not two — a second
+    is a second place to forget that a credential must not be in it.
+    """
+
+    id: int
+    slug: str
+    name: str
+    cuisine: str | None
+    whatsapp_phone: str | None
+    accepts_orders: bool
+    is_demo: bool
+    created_at: datetime
+    whatsapp: ConnectionOut | None = None
+
+
+# ------------------------------------------------------------ embedded signup
+
+
+class SignupConfig(BaseModel):
+    """What the console needs to open Meta's popup.
+
+    Served rather than baked into the frontend build: the test app and the
+    production app are different ids, and a rebuild is a worse way to switch
+    between them than a deploy.
+    """
+
+    app_id: str
+    config_id: str
+    graph_version: str
+    # False when either id is unset. The console shows why instead of opening a
+    # popup that cannot return a code.
+    ready: bool
+
+
+class OnboardIn(BaseModel):
+    """Create a restaurant and link its WABA, in one call.
+
+    ONE CALL BECAUSE IT IS ONE ACT. A restaurant with no WhatsApp connection
+    cannot take an order, and the rep is standing in the shop with the owner —
+    there is no useful state between "nothing" and "connected".
+    """
+
+    restaurant: RestaurantCreate
+
+    # Meta's authorization code from the popup. Single-use and short-lived:
+    # never logged, never put in a query string, never persisted.
+    code: str = Field(min_length=1, max_length=1024)
+
+    # HINTS, NOT INPUTS. The popup hands the browser these alongside the code
+    # and they are only ever cross-checked against what the token itself
+    # grants — see `MetaOnboardingProvider.resolve_waba`. Trusting them would
+    # let a rep's machine claim a WABA the owner never consented to share.
+    waba_id: str | None = Field(default=None, max_length=64)
+    phone_number_id: str | None = Field(default=None, max_length=64)
+
+
+class OwnerAccountOut(BaseModel):
+    """What became of the owner's console account, for the rep's screen.
+
+    REPORTED RATHER THAN RAISED. Every refusal in `identity/owner.py` leaves a
+    restaurant that is connected and can take orders — only its owner cannot
+    sign in yet. Failing the whole onboarding over that would throw away a
+    working WhatsApp connection and a spent, single-use signup code, so the
+    rep is told instead and the restaurant stands.
+
+    `name` is the console name to read out to the owner. `can_sign_in` is the
+    one thing the screen actually branches on, so it is computed here rather
+    than by comparing outcome strings in TypeScript.
+    """
+
+    outcome: str
+    can_sign_in: bool
+    name: str | None = None
+
+
+class OnboardOut(BaseModel):
+    restaurant: RestaurantDetail
+    whatsapp: ConnectionOut
+    owner: OwnerAccountOut

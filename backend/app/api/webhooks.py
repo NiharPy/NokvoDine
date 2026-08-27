@@ -52,6 +52,7 @@ from app.catalog.intake import (
     is_catalog_button,
 )
 from app.channels import payloads, registry, routing
+from app.identity.whatsapp import WhatsAppLogin
 from app.chat import navigation, render
 from app.channels.base import SendError
 from app.cart.idempotency import IdempotencyGuard
@@ -228,6 +229,57 @@ async def _record_unroutable(
         "dropped %s: no active tenant for phone_number_id %s",
         provider_message_id, phone_number_id,
     )
+
+
+async def handle_statuses(payload: dict) -> None:
+    """Delivery statuses for messages WE sent. Runs after the 200 has gone out.
+
+    `routing.iter_statuses` was written when the envelope walkers were and had
+    NO CALLER until 2026-08-27, which is how a WABA with no currency configured
+    came to accept every login code with a 200 and drop all of them while the
+    database showed a green tick. Meta reported `failed` with the reason on this
+    webhook the whole time; nothing read it.
+
+    THE STATUS IS THE ONLY HONEST EVIDENCE. A 200 from Graph means "queued".
+    Whether a message reached a handset is a question only the provider can
+    answer, and this is where it answers.
+
+    Never raises. Meta has its acknowledgement already, so there is no retry —
+    an exception here would just lose the information a second way.
+    """
+    async with SessionLocal() as db:
+        login = WhatsAppLogin(db)
+        for _phone_number_id, status in routing.iter_statuses(payload):
+            message_id = status.get("id") or ""
+            state = status.get("status") or ""
+            if not message_id:
+                continue
+
+            # Meta's own words, kept verbatim. They are addressed to whoever
+            # has to fix it — "your WhatsApp Business account currency is not
+            # configured" is an instruction, and any paraphrase loses the link
+            # and the specificity.
+            reason = None
+            for err in status.get("errors") or []:
+                detail = (err.get("error_data") or {}).get("details")
+                reason = detail or err.get("title") or err.get("message")
+                if reason:
+                    reason = f"{err.get('code')}: {reason}"
+                    break
+
+            try:
+                if await login.record_status(message_id, state, reason):
+                    continue
+            except Exception:  # noqa: BLE001 - one status must not lose the rest
+                log.exception("failed to record status for %s", message_id)
+
+            # Not a login code. Logged at warning only when it failed, because
+            # a failed outbound message to a diner is worth knowing about and
+            # a successful one is noise.
+            if state == "failed":
+                log.warning(
+                    "outbound message %s failed: %s", message_id, reason or "unknown"
+                )
 
 
 async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
@@ -602,6 +654,9 @@ async def meta_inbound(
 
     payload = _parse(raw)
     background.add_task(handle_inbound, payload, ChannelProvider.meta_cloud)
+    # Separate task: a status envelope carries no messages and vice versa, and
+    # a failure in one must not cost the other.
+    background.add_task(handle_statuses, payload)
     return PlainTextResponse("EVENT_RECEIVED")
 
 

@@ -86,92 +86,25 @@ def public_url(monkeypatch):
     monkeypatch.setattr(settings, "gupshup_callback_token", "tok-abc")
 
 
-# ------------------------------------------------------------------- connect
+async def _gupshup_account(db, restaurant) -> WhatsAppAccount:
+    """A Gupshup account mid-onboarding, ready to be polled.
 
-
-async def test_connect_creates_app_subscription_and_link(
-    db, restaurant, crypto_key, public_url
-):
-    provider = FakeProvider()
-    account = await OnboardingService(db, provider).connect(restaurant, actor="console:1")
-
-    assert account.status is ConnectionStatus.link_sent
-    assert account.provider_app_id == "gs-app-1"
-    assert account.embed_link.endswith("/spice_route")
-    assert provider.apps_created == 1
-    assert provider.links_minted == 1
-
-
-async def test_connect_stores_the_app_token_encrypted(
-    db, restaurant, crypto_key, public_url
-):
-    """The token must never be readable from the column itself."""
-    from app.core import crypto
-
-    account = await OnboardingService(db, FakeProvider()).connect(
-        restaurant, actor="console:1"
-    )
-    assert "app-tok" not in (account.credentials_encrypted or "")
-    assert crypto.decrypt_json(account.credentials_encrypted)["app_token"] == "app-tok"
-
-
-async def test_connect_is_idempotent_and_does_not_burn_a_link(
-    db, restaurant, crypto_key, public_url
-):
-    """The rate limit is 5 fresh links per app.
-
-    A console that re-mints on every page load exhausts that in a morning, so
-    a second Connect must reuse the unexpired link rather than ask for another.
+    This used to be `service.connect(...)`. Embedded Signup is now the only way
+    a connection is created (there is no NOKVO-minted signup link any more), so
+    the setup is a row rather than a call — but everything BELOW still tests
+    `poll()`, whose promotion rule is the thing that actually matters and which
+    is unchanged.
     """
-    provider = FakeProvider()
-    service = OnboardingService(db, provider)
-
-    first = await service.connect(restaurant, actor="console:1")
-    second = await service.connect(restaurant, actor="console:1")
-
-    assert first.id == second.id
-    assert provider.apps_created == 1
-    assert provider.links_minted == 1
-    assert second.embed_link == first.embed_link
-
-
-async def test_expired_link_is_replaced(db, restaurant, crypto_key, public_url):
-    provider = FakeProvider()
-    service = OnboardingService(db, provider)
-
-    account = await service.connect(restaurant, actor="console:1")
-    account.embed_link_expires_at = datetime.now(UTC) - timedelta(days=1)
+    account = WhatsAppAccount(
+        restaurant_id=restaurant.id,
+        provider=ChannelProvider.gupshup,
+        status=ConnectionStatus.link_sent,
+        provider_app_id="gs-app-1",
+    )
+    db.add(account)
     await db.commit()
-
-    await service.connect(restaurant, actor="console:1")
-    assert provider.links_minted == 2
-
-
-async def test_connect_on_a_live_account_leaves_it_alone(
-    db, restaurant, make_account, crypto_key, public_url
-):
-    """Re-running signup on a working restaurant would take it off the air."""
-    await make_account(restaurant, status=ConnectionStatus.live)
-    provider = FakeProvider()
-
-    account = await OnboardingService(db, provider).connect(restaurant, actor="console:1")
-
-    assert account.status is ConnectionStatus.live
-    assert provider.apps_created == 0
-    assert provider.links_minted == 0
-
-
-async def test_connect_refuses_without_a_credentials_key(
-    db, restaurant, public_url, monkeypatch
-):
-    """No key must mean no onboarding, not a token stored in the clear."""
-    from app.core import crypto
-
-    monkeypatch.setattr(settings, "whatsapp_credentials_key", "")
-    crypto.reset_cache()
-    with pytest.raises(OnboardingError, match="whatsapp_credentials_key"):
-        await OnboardingService(db, FakeProvider()).connect(restaurant, actor="console:1")
-    crypto.reset_cache()
+    await db.refresh(account)
+    return account
 
 
 async def test_callback_url_refuses_when_unconfigured(monkeypatch):
@@ -202,7 +135,7 @@ async def test_incomplete_state_moves_to_awaiting_meta_not_live(
     provider = FakeProvider(ProviderState(waba_id="waba-77"))  # no phone number yet
     service = OnboardingService(db, provider)
 
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
 
     assert account.status is ConnectionStatus.awaiting_meta
@@ -222,7 +155,7 @@ async def test_promotion_requires_identity_and_a_verified_subscription(
     provider = FakeProvider(READY, verified=True)
     service = OnboardingService(db, provider)
 
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
 
     assert account.status is ConnectionStatus.live
@@ -246,7 +179,7 @@ async def test_does_not_promote_when_the_subscription_does_not_verify(
     provider = FakeProvider(READY, verified=False)
     service = OnboardingService(db, provider)
 
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
 
     assert account.status is not ConnectionStatus.live
@@ -261,7 +194,7 @@ async def test_it_recovers_once_the_subscription_verifies(
     provider = FakeProvider(READY, verified=False)
     service = OnboardingService(db, provider)
 
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
     assert account.status is not ConnectionStatus.live
 
@@ -279,7 +212,7 @@ async def test_a_sparse_poll_does_not_erase_known_identity(
     provider = FakeProvider(READY)
     service = OnboardingService(db, provider)
 
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
     assert account.waba_id == "waba-77"
 
@@ -295,7 +228,7 @@ async def test_an_unhealthy_live_account_is_suspended(
 ):
     provider = FakeProvider(READY)
     service = OnboardingService(db, provider)
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
     assert account.status is ConnectionStatus.live
 
@@ -317,7 +250,7 @@ async def test_a_suspended_account_recovers_when_health_returns(
     """
     provider = FakeProvider(READY)
     service = OnboardingService(db, provider)
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
 
     provider.state = ProviderState(
@@ -339,7 +272,7 @@ async def test_an_unhealthy_incomplete_account_is_not_promoted(
         ProviderState(waba_id="w", phone_number_id="p", healthy=False)
     )
     service = OnboardingService(db, provider)
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
 
     assert account.status is ConnectionStatus.awaiting_meta
@@ -350,7 +283,7 @@ async def test_a_provider_error_is_recorded_and_does_not_change_status(
 ):
     provider = FakeProvider(READY)
     service = OnboardingService(db, provider)
-    account = await service.connect(restaurant, actor="console:1")
+    account = await _gupshup_account(db, restaurant)
 
     provider.fail_with = OnboardingError("gupshup unreachable")
     await service.poll(account, actor="reconciler")
@@ -365,7 +298,7 @@ async def test_a_provider_error_is_recorded_and_does_not_change_status(
 async def test_every_transition_writes_an_event(db, restaurant, crypto_key, public_url):
     """A transfer that cannot be reconstructed is not one you can defend."""
     service = OnboardingService(db, FakeProvider(READY))
-    account = await service.connect(restaurant, actor="console:7")
+    account = await _gupshup_account(db, restaurant)
     await service.poll(account, actor="reconciler")
 
     events = (
@@ -380,9 +313,13 @@ async def test_every_transition_writes_an_event(db, restaurant, crypto_key, publ
         .all()
     )
 
-    assert [e.to_status for e in events] == ["pending", "link_sent", "live"]
-    assert [e.actor for e in events] == ["console:7", "console:7", "reconciler"]
+    # One transition happened here — the promotion — and it is recorded with
+    # BOTH ends of the move plus who asked for it. That pairing is the whole
+    # claim: a status column alone cannot say what a connection came FROM, and
+    # "we moved you and it went fine" is not defensible after the fact.
+    assert [e.to_status for e in events] == ["live"]
     assert events[-1].from_status == "link_sent"
+    assert events[-1].actor == "reconciler"
     assert events[-1].detail["phone_number_id"] == "pnid-77"
 
 
@@ -410,7 +347,7 @@ async def test_reconciler_promotes_a_ready_account(
     sessions, db, restaurant, crypto_key, public_url
 ):
     provider = FakeProvider(READY)
-    await OnboardingService(db, provider).connect(restaurant, actor="console:1")
+    await _gupshup_account(db, restaurant)
 
     reconciler = OnboardingReconciler(sessions, provider, idle_seconds=0.01)
     assert await reconciler.drain_once() == 1
@@ -443,8 +380,8 @@ async def test_reconciler_survives_one_tenant_failing(
 ):
     """A single bad tenant must not stop the batch."""
     provider = FakeProvider(READY)
-    await OnboardingService(db, provider).connect(restaurant, actor="console:1")
-    await OnboardingService(db, provider).connect(other_restaurant, actor="console:2")
+    await _gupshup_account(db, restaurant)
+    await _gupshup_account(db, other_restaurant)
 
     calls = {"n": 0}
     original = provider.poll_status
@@ -474,7 +411,7 @@ async def test_reconciler_respects_the_minimum_interval(
     API, so an account just polled is skipped until its interval elapses.
     """
     provider = FakeProvider(ProviderState(waba_id="waba-77"))
-    await OnboardingService(db, provider).connect(restaurant, actor="console:1")
+    await _gupshup_account(db, restaurant)
 
     reconciler = OnboardingReconciler(sessions, provider, idle_seconds=0.01)
     assert await reconciler.drain_once() == 1

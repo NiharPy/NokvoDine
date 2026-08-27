@@ -60,6 +60,48 @@ def text(to: str, body: str) -> dict:
     }
 
 
+def authentication_template(
+    to: str, name: str, code: str, language: str = "en"
+) -> dict:
+    """A one-time sign-in code, as Meta's authentication category requires.
+
+    NOT `text()`, AND THAT IS NOT A STYLE CHOICE. Free-form messages are only
+    permitted inside the 24-hour customer service window (`app/messaging/
+    notifier.py` explains it at length), and somebody signing in has by
+    definition not just messaged us — that is what signing in means. Outside
+    the window Meta accepts templates and nothing else, so a login code sent as
+    text is a login code that arrives for the few owners who happen to have
+    chatted recently and silently fails for everyone else.
+
+    The authentication category has a fixed shape: the code goes in the body
+    AND again in the button, where it becomes WhatsApp's one-tap copy. Both
+    carry the same value; sending only one renders a button that copies
+    nothing.
+
+    The template itself must exist and be APPROVED on the sending WABA. Nothing
+    in code can create that — see README §42.
+    """
+    parameter = {"type": "text", "text": clip(code, 32)}
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": name,
+            "language": {"code": language},
+            "components": [
+                {"type": "body", "parameters": [parameter]},
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [parameter],
+                },
+            ],
+        },
+    }
+
+
 def image(to: str, image_url: str, caption: str | None = None) -> dict:
     """A photo of a dish, with an optional caption.
 

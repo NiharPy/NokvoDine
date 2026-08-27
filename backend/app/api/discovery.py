@@ -244,6 +244,11 @@ async def _search(
                         Restaurant.name.ilike(pattern, escape="\\"),
                         Restaurant.cuisine.ilike(pattern, escape="\\"),
                         Restaurant.delivery_area.ilike(pattern, escape="\\"),
+                        # The words the kitchen chose for itself. Cast to text
+                        # and matched as one blob, the same way `MenuItem.tags`
+                        # is below — a JSON array has no `ilike`, and the
+                        # alternative is a join per term for no better answer.
+                        cast(Restaurant.tags, String).ilike(pattern, escape="\\"),
                     )
                 )
                 .limit(SCAN_CAP)
@@ -291,7 +296,9 @@ async def _search(
                 is_demo=r.is_demo,
             )
             for r in rows
-            if _fuzzy_hit(tokens, f"{r.name} {r.cuisine or ''}")
+            if _fuzzy_hit(
+                tokens, f"{r.name} {r.cuisine or ''} {' '.join(r.tags or [])}"
+            )
         ]
 
     # Rank: what the diner literally started typing first, then what is
@@ -600,7 +607,12 @@ async def _find_places(
     requiring both terms of one column finds nothing a diner would accept.
     """
     dish_columns = (MenuItem.name, MenuItem.description, cast(MenuItem.tags, String))
-    place_columns = (Restaurant.name, Restaurant.cuisine, Restaurant.delivery_area)
+    place_columns = (
+        Restaurant.name,
+        Restaurant.cuisine,
+        Restaurant.delivery_area,
+        cast(Restaurant.tags, String),
+    )
 
     where = _dish_filters(craving)
     where += [
@@ -724,11 +736,24 @@ def _matched_on(
 def _identity_field(
     restaurant: Restaurant, terms: tuple[str, ...]
 ) -> Literal["name", "cuisine", "area"]:
-    """Which part of the kitchen the diner's words actually hit."""
+    """Which part of the kitchen the diner's words actually hit.
+
+    TAGS ANSWER "cuisine", deliberately, rather than widening the return type.
+    A tag is the kitchen describing what it cooks, which is the same claim
+    `cuisine` makes with fewer words — and to a diner reading "matched on
+    cuisine" the sentence is true either way. Adding a fourth value would mean
+    touching every consumer of `matched_on` to teach them a distinction the
+    diner cannot see.
+
+    Tags are checked LAST so a real `cuisine` still wins the attribution: if
+    both hit, the column the restaurant filled in deliberately is the better
+    answer.
+    """
     for field, value in (
         ("name", restaurant.name),
         ("cuisine", restaurant.cuisine),
         ("area", restaurant.delivery_area),
+        ("cuisine", " ".join(restaurant.tags or [])),
     ):
         folded = fold(value or "")
         if any(term in folded for term in terms):

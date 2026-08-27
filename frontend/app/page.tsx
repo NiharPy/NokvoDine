@@ -7,7 +7,12 @@ import { ApiError, me } from "@/lib/api";
 
 /**
  * Entry point. There is no signed-out landing page yet, so `/` is purely a
- * fork: into the console if the session is good, to /login if it isn't.
+ * fork: into a console if the session is good, to /login if it isn't.
+ *
+ * WHICH console is decided here rather than in either layout, because this is
+ * the single funnel every sign-in passes through — `AuthForm` pushes to `/`
+ * after both the Facebook and the staff-password paths. Putting the branch in
+ * two layouts instead would mean two places for the rule to drift.
  */
 export default function Home() {
   const router = useRouter();
@@ -16,7 +21,13 @@ export default function Home() {
     let active = true;
 
     me()
-      .then(() => active && router.replace("/orders"))
+      .then(
+        (user) =>
+          active &&
+          router.replace(
+            user.role === "superadmin" ? "/admin/restaurants" : "/orders",
+          ),
+      )
       .catch((err) => {
         if (!active) return;
         // Anything that isn't a clean 401 (backend down, CORS) also belongs at

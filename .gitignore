@@ -1,4 +1,13 @@
+# Every .env variant, not just the bare name.
+#
+# `.gitignore` used to list `.env` and `backend/.env` exactly, which is why
+# `.env.bak` — carrying a live WhatsApp access token, a WABA id and a personal
+# phone number — was committed on 2026-08-18 while its own first line said
+# "LOCAL ONLY, gitignored". A pattern that matches only the name you thought of
+# is not a pattern.
 .env
+.env.*
+!.env.example
 __pycache__/
 
 # backend

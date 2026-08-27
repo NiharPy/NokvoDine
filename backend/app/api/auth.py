@@ -1,5 +1,31 @@
-"""Signup, login, logout, and the current-user probe."""
+"""Login, logout, Facebook sign-in, and the current-user probe.
 
+TWO PROOFS, ONE CLAIM, AND THEY ARE NOT OFFERED TO THE SAME PEOPLE.
+
+    restaurant owners  ->  Facebook only
+    NOKVO staff        ->  name and password
+
+A restaurant's account is created by the Embedded Signup that connects them
+(`app/identity/owner.py`), from the Facebook identity the owner proved at the
+table. They never chose a password, there is no route that would let them, and
+`login` refuses one even when it is correct. What a merchant can prove about
+themselves is exactly what they proved to Meta.
+
+Staff keep passwords deliberately. They are the people who fix a broken
+deployment, and a wrong `WHATSAPP_APP_SECRET` that locked every human out of
+the platform — including whoever would repair it — is not a failure mode worth
+the tidiness of one login method.
+
+THERE IS NO SIGNUP ROUTE. Owners get an account from onboarding; staff get one
+from `python -m app.promote <name> --create`, which needs database access. An
+open endpoint that mints console accounts serves neither and was, until this
+file changed, the way anyone on the internet could create a row in `users`.
+
+Neither proof establishes anything beyond identity. `role` and `restaurant_id`
+decide what a session can do, and no route in this file writes either.
+"""
+
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
@@ -7,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.channels.meta import GRAPH_VERSION
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.security import (
@@ -16,8 +43,31 @@ from app.core.security import (
     read_session_token,
     verify_password,
 )
-from app.models import Restaurant, User, normalize_name
-from app.schemas.auth import LoginRequest, SignupRequest, UserOut
+from app.identity.facebook import (
+    LOGIN_SCOPE,
+    FacebookIdentity,
+    FacebookIdentityError,
+    FacebookIdentityProvider,
+    FacebookNotConfigured,
+)
+from app.models import User, normalize_name
+from app.identity.whatsapp import (
+    CODE_TTL,
+    WhatsAppLogin,
+    WhatsAppLoginError,
+)
+from app.schemas.auth import (
+    FacebookCodeRequest,
+    FacebookConfig,
+    LoginRequest,
+    PasswordRequest,
+    UserOut,
+    WhatsAppCodeRequest,
+    WhatsAppLoginConfig,
+    WhatsAppVerifyRequest,
+)
+
+log = logging.getLogger("nokvo.api.auth")
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -59,40 +109,29 @@ async def current_user(
 CurrentUser = Annotated[User, Depends(current_user)]
 
 
-async def _sole_restaurant_id(db: AsyncSession) -> int | None:
-    """The restaurant to attach a new account to, while there is only one.
-
-    Embedded Signup is what will eventually decide this per-merchant, and it is
-    blocked on App Review (README §7). Until then a new account with no
-    restaurant can't use the console at all, so attach it to the single seeded
-    restaurant. Returns None the moment there is more than one — guessing
-    between tenants is exactly the mistake this must never make.
-    """
-    ids = (await db.execute(select(Restaurant.id).limit(2))).scalars().all()
-    return ids[0] if len(ids) == 1 else None
-
-
-@router.post("/signup", response_model=UserOut, status_code=status.HTTP_201_CREATED)
-async def signup(body: SignupRequest, response: Response, db: SessionDep) -> User:
-    user = User(
-        name=normalize_name(body.name),
-        password_hash=hash_password(body.password),
-        restaurant_id=await _sole_restaurant_id(db),
-    )
-    db.add(user)
-    try:
-        await db.commit()
-    except IntegrityError:
-        # Two concurrent signups can both pass a pre-check, so the unique
-        # constraint is what actually decides it.
-        await db.rollback()
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "That name is already taken"
-        ) from None
-
-    await db.refresh(user)
-    _set_session_cookie(response, user.id)
-    return user
+# THERE IS NO SIGNUP ROUTE, SINCE 2026-08-27.
+#
+# It created a name-and-password account for anyone who asked, and its comment
+# recorded the vulnerability that had already been closed inside it: attaching
+# a stranger to the only restaurant. What remained afterwards was an
+# unauthenticated endpoint that could create `users` rows which — now that
+# owners sign in with Facebook and staff are minted by `app.promote` — nobody
+# could ever sign into.
+#
+# Owners:  created by `POST /api/admin/restaurants/onboard`, from the Facebook
+#          identity proved during Embedded Signup. See `app/identity/owner.py`.
+# Staff:   `python -m app.promote <name> --create --superadmin`, which requires
+#          database access — the same trust boundary that mints the first one.
+#
+# The deleted route's real lesson is kept because it is still true of every
+# route here: signup used to call `_sole_restaurant_id()`, attaching each new
+# account to the only restaurant whenever exactly one existed. On a
+# one-restaurant deployment — which is every deployment before the first sales
+# week — any stranger who knew the hostname received a working session for a
+# real restaurant: its orders, and with them every diner's phone number; its
+# menu and prices; its WhatsApp connection. Demonstrated against this
+# application on 2026-08-23, not theorised. Attaching an account is an explicit
+# act by somebody who already has authority, and nothing in this file does it.
 
 
 @router.post("/login", response_model=UserOut)
@@ -105,6 +144,23 @@ async def login(body: LoginRequest, response: Response, db: SessionDep) -> User:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Incorrect name or password")
 
     assert user is not None  # verify_password can only pass with a real user
+
+    # THE PASSWORD WAS RIGHT AND THIS STILL REFUSES, for a restaurant account.
+    #
+    # Checked AFTER verification on purpose. Refusing earlier — on the name
+    # alone — would answer "is this account staff?" to anyone who typed a name,
+    # turning the login form into a directory of NOKVO employees. Whoever gets
+    # this far already knew the password to an account they own.
+    #
+    # In practice an owner will not see this at all: accounts made by
+    # onboarding have no password, so they fail verification above. It catches
+    # the accounts that predate the rule, which is exactly what it is for.
+    if not user.is_superadmin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Restaurant accounts sign in with Facebook. Use the "
+            "\u201cContinue with Facebook\u201d button.",
+        )
 
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(body.password)
@@ -127,4 +183,397 @@ async def logout(response: Response) -> None:
 
 @router.get("/me", response_model=UserOut)
 async def me(user: CurrentUser) -> User:
+    return user
+
+
+def _staff_only(user: User) -> None:
+    """Account self-service is a staff feature. Owners have nothing to manage.
+
+    THIS CLOSES A LOCKOUT I OPENED. Owners sign in with Facebook and `login`
+    refuses them a password, so an owner allowed to set one would gain a
+    credential nothing accepts — and then be allowed to unlink Facebook,
+    because `unlink` only checks that *a* password exists. The result is an
+    account with one unusable proof and no way in at all, recoverable only from
+    the database.
+
+    So the rule is drawn one level up, at who may manage an account rather than
+    at each operation: a restaurant's identity is managed by the Embedded
+    Signup that created it, and by nothing else. Staff keep every control,
+    since a password is genuinely their way in.
+    """
+    if not user.is_superadmin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Restaurant accounts sign in with Facebook, and it is managed by "
+            "your NOKVO rep. There is nothing to change here.",
+        )
+
+
+@router.put("/password", response_model=UserOut)
+async def set_password(
+    body: PasswordRequest, user: CurrentUser, db: SessionDep
+) -> User:
+    """Set or change this account's password.
+
+    EXISTS BECAUSE `unlink_facebook` PROMISES IT. That route refuses to remove
+    the last way into an account and tells the caller to set a password first;
+    without somewhere to do that, the refusal would be a dead end rather than
+    an instruction, and a Facebook-only account could never leave Facebook.
+
+    THE CURRENT PASSWORD IS REQUIRED WHENEVER THERE IS ONE. A session alone
+    must not be enough to overwrite a password that exists: a borrowed cookie
+    expires, while a changed password locks the owner out of their own console.
+    An account with no password has nothing to re-prove, and its session was
+    itself minted by Facebook a moment ago, so it may simply set one.
+    """
+    _staff_only(user)
+
+    if user.has_password:
+        if not body.current_password:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "Enter your current password."
+            )
+        if not verify_password(body.current_password, user.password_hash):
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED, "That current password is not right."
+            )
+
+    user.password_hash = hash_password(body.new_password)
+    await db.commit()
+    await db.refresh(user)
+    log.info("user %s set a password", user.id)
+    return user
+
+
+# ------------------------------------------------------------ facebook login
+#
+# THE SECOND PROOF, AND NOTHING MORE. A verified Facebook identity resolves to
+# a `users` row and mints the same session cookie a password would. It never
+# sets `role` and never sets `restaurant_id`: a Facebook account that could
+# grant either would make Meta's account-recovery flow into NOKVO's, and staff
+# access would be one recovered profile away. Privilege stays where it was —
+# `python -m app.promote`, or a superadmin in the admin console.
+
+
+def _fail(exc: FacebookIdentityError) -> HTTPException:
+    """Meta's refusals, translated for a page anyone can reach.
+
+    DELIBERATELY UNLIKE `app/api/admin.py:_fail`, which passes Graph's message
+    through verbatim. That console has an audience of NOKVO staff, where the
+    exact refusal is the answer. This one is the public login page: the detail
+    goes to the log, and the visitor gets a sentence that tells them what to do
+    without telling an attacker which leg refused or whether an account exists.
+    """
+    log.warning("facebook sign-in refused: %s", exc)
+
+    if isinstance(exc, FacebookNotConfigured):
+        return HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Facebook sign-in isn't available right now.",
+        )
+    if exc.permanent:
+        # A spent or expired code, a token for another app, a grant with no
+        # user behind it. Retrying the same code cannot help; a fresh popup can.
+        return HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "That Facebook sign-in didn't work. Please try again.",
+        )
+    return HTTPException(
+        status.HTTP_502_BAD_GATEWAY,
+        "Facebook didn't respond. Please try again in a moment.",
+    )
+
+
+async def _identify(code: str) -> FacebookIdentity:
+    try:
+        return await FacebookIdentityProvider().identify(code)
+    except FacebookIdentityError as exc:
+        raise _fail(exc) from None
+
+
+async def _by_facebook_id(db: AsyncSession, facebook_user_id: str) -> User | None:
+    result = await db.execute(
+        select(User).where(User.facebook_user_id == facebook_user_id)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _account_for(db: AsyncSession, identity: FacebookIdentity) -> User:
+    """The account this Facebook identity signs into. NEVER CREATES ONE.
+
+    THIS USED TO CREATE ACCOUNTS AND MUST NOT AGAIN. When Facebook sign-in
+    landed it made an unattached `owner` for any unrecognised id, on the
+    reasoning that `/api/auth/signup` was already open to the world so refusing
+    would protect nothing. That premise is gone: signup is deleted, and a
+    restaurant's account is created only by the Embedded Signup that connects
+    it (`app/identity/owner.py`). Re-adding creation here would quietly
+    reinstate the open endpoint through a different door — anyone with a
+    Facebook account could mint a `users` row again.
+
+    THE MATCH IS ON THE ID AND ONLY THE ID. Falling back to "a NOKVO account
+    with a similar name" — or to an email address, which is why
+    `identity/facebook.py` does not even ask for one — is account takeover
+    dressed as convenience: display names are chosen freely and changed at
+    will, so anyone could call themselves "nokvo-staff" on Facebook and sign in
+    as the superadmin of that name.
+
+    THE REFUSAL NAMES NO ACCOUNT. It says this Facebook account is not linked
+    to anything, which is true and useful, and stops there — whether some OTHER
+    NOKVO account exists is not something a stranger gets to probe for.
+    """
+    found = await _by_facebook_id(db, identity.user_id)
+    if found is None:
+        log.info("facebook sign-in refused: unknown identity")
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "This Facebook account isn\u2019t linked to NOKVO Dine. Restaurant "
+            "accounts are set up by your NOKVO rep when your WhatsApp is "
+            "connected.",
+        )
+    return found
+
+
+@router.get("/facebook/config", response_model=FacebookConfig)
+async def facebook_config() -> FacebookConfig:
+    """Served rather than baked into the frontend build.
+
+    Same reasoning as `/api/admin/signup-config`: the test app and the
+    production app are different ids, and moving between them should be a
+    backend deploy, not a frontend rebuild with a NEXT_PUBLIC_* value in it.
+    """
+    return FacebookConfig(
+        app_id=settings.whatsapp_app_id,
+        graph_version=GRAPH_VERSION,
+        scope=LOGIN_SCOPE,
+        ready=bool(settings.whatsapp_app_id and settings.whatsapp_app_secret),
+    )
+
+
+@router.post("/facebook", response_model=UserOut)
+async def facebook_login(
+    body: FacebookCodeRequest, response: Response, db: SessionDep
+) -> User:
+    """Sign in with Facebook, creating the account on first arrival."""
+    user = await _account_for(db, await _identify(body.code))
+    _set_session_cookie(response, user.id)
+    return user
+
+
+@router.post("/facebook/link", response_model=UserOut)
+async def link_facebook(
+    body: FacebookCodeRequest, user: CurrentUser, db: SessionDep
+) -> User:
+    """Attach a Facebook account to the one already signed in.
+
+    WITHOUT THIS, THE BUTTON IS A TRAP for exactly the people most likely to
+    press it. A rep whose account was made with a password and then promoted
+    with `app.promote` would click "Continue with Facebook", land in a
+    brand-new unattached `owner` row, and reasonably conclude that their staff
+    access had been revoked. Linking is how an existing account — with its role
+    and its restaurant — gains the second proof.
+
+    The session is the authority for WHICH account: it is never named in the
+    body, so there is no parameter to point at somebody else's row.
+    """
+    _staff_only(user)
+
+    identity = await _identify(body.code)
+
+    if user.facebook_user_id == identity.user_id:
+        return user  # Idempotent: linking what is already linked is not an error.
+
+    if user.facebook_user_id is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This account is already linked to a different Facebook account. "
+            "Unlink that one first.",
+        )
+
+    holder = await _by_facebook_id(db, identity.user_id)
+    if holder is not None:
+        # Which account holds it is deliberately not named. The caller has
+        # proved they control the Facebook account, not that they should be
+        # told about a NOKVO account they are not signed into.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "That Facebook account is already linked to another NOKVO account.",
+        )
+
+    user.facebook_user_id = identity.user_id
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "That Facebook account is already linked to another NOKVO account.",
+        ) from None
+
+    await db.refresh(user)
+    log.info("user %s linked a facebook account", user.id)
+    return user
+
+
+@router.delete("/facebook/link", response_model=UserOut)
+async def unlink_facebook(user: CurrentUser, db: SessionDep) -> User:
+    """Detach Facebook, provided something is left to sign in with.
+
+    REFUSING THE LAST PROOF IS THE POINT. An account created through the button
+    has no password, and unlinking it would leave a row nobody can ever
+    authenticate as — recoverable only by somebody with database access, which
+    is not a support flow, it is an incident. The console offers to set a
+    password first; until then this says no.
+    """
+    _staff_only(user)
+
+    if user.facebook_user_id is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "This account has no Facebook account linked."
+        )
+    if not user.has_password:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Set a password first — unlinking now would leave no way to sign in.",
+        )
+
+    user.facebook_user_id = None
+    await db.commit()
+    await db.refresh(user)
+    log.info("user %s unlinked their facebook account", user.id)
+    return user
+
+
+# ------------------------------------------------------- whatsapp sign-in
+#
+# HOW A RESTAURANT OWNER SIGNS IN. `restaurants.owner_phone` was captured for
+# exactly this — its model comment says so — and it became the only option when
+# the App Dashboard showed that this app's Facebook Login for Business
+# configurations may only request business permissions. There is no
+# identity-only Facebook login to build here (README §42).
+#
+# The code goes to the owner's own WhatsApp, on the platform the product
+# already lives on. No Facebook account, no popup, no business permission, and
+# it works on the phone in their hand.
+
+
+@router.get("/whatsapp/config", response_model=WhatsAppLoginConfig)
+async def whatsapp_login_config() -> WhatsAppLoginConfig:
+    """Whether a code can actually be delivered on this deployment.
+
+    False when no approved template is configured. The console then says so
+    instead of offering a form that silently sends nothing — a sign-in that
+    accepts a number and never arrives is the worst of the available failures.
+    """
+    return WhatsAppLoginConfig(
+        ready=bool(
+            settings.whatsapp_login_template
+            and settings.platform_phone_number_id
+            and settings.platform_access_token
+        )
+    )
+
+
+@router.post("/whatsapp/request", status_code=status.HTTP_202_ACCEPTED)
+async def request_whatsapp_code(
+    body: WhatsAppCodeRequest, db: SessionDep
+) -> dict[str, object]:
+    """Send a sign-in code, or quietly do nothing.
+
+    THE RESPONSE IS IDENTICAL EITHER WAY, and that is the point. A 404 for an
+    unknown number — or a different message, or a faster answer — turns this
+    into an oracle for "which phone numbers run restaurants on NOKVO", which is
+    precisely the list somebody would want in order to target them. Unknown
+    number, rate-limited number, delivery failure: same 202, same body.
+
+    202 rather than 200 because it is literally true: the code has been
+    accepted for sending and the outcome is not known yet.
+    """
+    login = WhatsAppLogin(db)
+    issued = await login.request(body.phone)
+
+    if issued is not None:
+        try:
+            message_id = await _send_login_code(db, issued)
+        except Exception as exc:  # noqa: BLE001 - never leaks to the caller
+            # Recorded on the row, not raised. A refusal to send must not
+            # become a different response from an unknown number.
+            log.warning("whatsapp login: send refused: %s", exc)
+            await login.accepted(issued.record, None, error=str(exc))
+        else:
+            # ACCEPTED, NOT DELIVERED. Graph returning 200 means queued; the
+            # `statuses` webhook is what knows whether it arrived.
+            await login.accepted(issued.record, message_id)
+
+    return {
+        "sent": True,
+        "expires_in_minutes": int(CODE_TTL.total_seconds() // 60),
+    }
+
+
+async def _send_login_code(db: AsyncSession, issued) -> str:
+    """Deliver the code from NOKVO's own WhatsApp number.
+
+    NOT THE RESTAURANT'S, and the reason is the worst day rather than the
+    normal one. Sending from the restaurant's own WABA was the first design and
+    it is circular: an owner whose WhatsApp connection has broken cannot
+    receive the code that would let them sign in and see that it has broken.
+    One sender that NOKVO controls has no such dependency.
+
+    It also collapses the template problem. A template is a WABA-scoped asset —
+    Meta's own words — so it cannot be shared between accounts; sending from
+    each restaurant's number would mean creating and maintaining the same
+    authentication template on every WABA NOKVO ever onboards. One sender means
+    one template.
+
+    Sent as an APPROVED TEMPLATE, never as text. Free-form messages are
+    confined to the 24-hour customer service window and somebody signing in has
+    by definition not just messaged us. Unconfigured, this REFUSES rather than
+    falling back to text, because a login that works only for the few owners
+    who happened to chat recently is harder to diagnose than one that works for
+    nobody.
+    """
+    from app.channels import payloads
+    from app.channels.meta import MetaChannel
+
+    missing = [
+        name
+        for name, value in (
+            ("whatsapp_login_template", settings.whatsapp_login_template),
+            ("platform_phone_number_id", settings.platform_phone_number_id),
+            ("platform_access_token", settings.platform_access_token),
+        )
+        if not value
+    ]
+    if missing:
+        raise RuntimeError(f"whatsapp sign-in is not configured: {', '.join(missing)}")
+
+    channel = MetaChannel(
+        settings.platform_access_token, settings.platform_phone_number_id
+    )
+    return await channel.send(
+        payloads.authentication_template(
+            issued.record.phone,
+            settings.whatsapp_login_template,
+            issued.code,
+            settings.whatsapp_login_template_language,
+        )
+    )
+
+
+@router.post("/whatsapp/verify", response_model=UserOut)
+async def verify_whatsapp_code(
+    body: WhatsAppVerifyRequest, response: Response, db: SessionDep
+) -> User:
+    """Check a code and sign the owner in.
+
+    Every refusal carries the same sentence. A caller learning that the code
+    was wrong but the number was right has learned the number runs a
+    restaurant, which is the thing `request` refuses to tell them.
+    """
+    try:
+        user = await WhatsAppLogin(db).verify(body.phone, body.code)
+    except WhatsAppLoginError as exc:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from None
+
+    _set_session_cookie(response, user.id)
     return user
