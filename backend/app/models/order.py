@@ -16,13 +16,14 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Integer,
     String,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.core.db import Base
+from app.core.db import Base, JSONColumn
 
 
 class OrderStatus(str, enum.Enum):
@@ -170,6 +171,36 @@ class Order(Base):
     delivery_paise: Mapped[int] = mapped_column(BigInteger)
     total_paise: Mapped[int] = mapped_column(BigInteger)
 
+    # ------------------------------------------------------ where it is going
+    #
+    # SNAPSHOTTED, NOT JOINED, for the same reason `OrderItem` copies `name` and
+    # `price_paise` instead of reading them back off `menu_items`: a diner who
+    # edits "Home" next month must not silently rewrite where last month's order
+    # went. `diner_address_id` is kept for provenance and is deliberately
+    # nullable and deliberately not read for display.
+    #
+    # NULLABLE THROUGHOUT, because orders placed before this existed have no
+    # address and inventing one would be worse than admitting it. The stdlib
+    # demo agent (README §5/§6) also still places orders without one; the
+    # WhatsApp navigation path is what requires an address, not this column.
+    delivery_address_text: Mapped[str | None] = mapped_column(String(300))
+
+    # The structured parts, when something authoritative supplied them. Same
+    # shape as `DinerAddress`'s columns and the same idiom as
+    # `CartItem.customizations` — a small, read-mostly bag that the console
+    # renders and nothing queries by.
+    delivery_address: Mapped[dict | None] = mapped_column(JSONColumn)
+
+    # Written only from a geocoded address. Null is the normal state for an
+    # address a diner typed and nothing resolved, and every consumer must treat
+    # it as "no distance check possible" rather than as an error.
+    delivery_lat: Mapped[float | None] = mapped_column(Float)
+    delivery_lng: Mapped[float | None] = mapped_column(Float)
+
+    diner_address_id: Mapped[int | None] = mapped_column(
+        ForeignKey("diner_addresses.id", ondelete="SET NULL")
+    )
+
     # Lets seeded rows be cleared with one DELETE once real orders arrive.
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -197,6 +228,39 @@ class Order(Base):
         back_populates="order", cascade="all, delete-orphan"
     )
 
+    #: Every dispatch attempt, oldest first. A LIST because a second courier
+    #: after a failed one is a second attempt, not a correction of the first —
+    #: `app/models/delivery.py` keeps the history and a partial unique index
+    #: stops two of them being live at once.
+    #:
+    #: String-named on purpose: `order.py` must not import `delivery.py`, or
+    #: the enum this file derives `COUNTED` from would gain a courier-shaped
+    #: import cycle. SQLAlchemy resolves the name at mapper configuration.
+    deliveries: Mapped[list["Delivery"]] = relationship(
+        "Delivery",
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="Delivery.created_at",
+    )
+
+    @property
+    def delivery(self):
+        """The current dispatch attempt — the last one — or None.
+
+        ⚠️ RETURNS None WHEN THE COLLECTION WAS NOT EAGERLY LOADED, rather than
+        lazy-loading it. Every session here is async, and a lazy load reached
+        during Pydantic serialisation raises `MissingGreenlet` from inside the
+        response encoder, where the traceback names neither the query nor the
+        endpoint. The console's queries carry `selectinload(Order.deliveries)`;
+        the many other places that load an `Order` — the cart pipeline, the
+        notifier, the SLA sweeper — neither ask for this nor pay for it.
+        """
+        from sqlalchemy import inspect
+
+        if "deliveries" in inspect(self).unloaded:
+            return None
+        return self.deliveries[-1] if self.deliveries else None
+
 
 class OrderItem(Base):
     __tablename__ = "order_items"
@@ -216,10 +280,40 @@ class OrderItem(Base):
     name: Mapped[str] = mapped_column(String(120))
     price_paise: Mapped[int] = mapped_column(BigInteger)
     qty: Mapped[int] = mapped_column(Integer, default=1)
+
+    # KEPT, THOUGH GROUPS SUBSUME IT. `spice` was the only customization this
+    # column could ever hold, and it is read by the `order.placed` outbox
+    # payload (`app/orders/events.py`, SCHEMA_VERSION 1), by reorder
+    # (`app/orders/lifecycle.py`), by the console, by the diner API, and by the
+    # stdlib demo agent at the repo root — which README §5/§6 freeze. It is now
+    # written FROM the spice group rather than instead of it, so all five keep
+    # working while the general mechanism carries everything else.
     spice: Mapped[str | None] = mapped_column(String(16))
+
+    # The chosen options, copied at order time — the same snapshot
+    # `cart_items.options` holds:
+    #   [{"group": "Sauces", "name": "Peri peri", "price_paise": 4000}, …]
+    #
+    # THIS COLUMN IS WHY THE ORDER STOPPED BEING LOSSY. Until it existed,
+    # `app/orders/service.py` projected the cart's whole customization dict down
+    # to one `spice` string, and every other choice a diner made was silently
+    # dropped between paying for it and the kitchen reading the ticket.
+    options: Mapped[list | None] = mapped_column(JSONColumn)
+
+    # What those options added, per unit. Separate from `price_paise` for the
+    # same reason `CartItem` keeps them apart: the dish price and the add-on
+    # price are different facts, and a bill that cannot tell them apart cannot
+    # be explained to a diner who asks.
+    options_paise: Mapped[int] = mapped_column(BigInteger, default=0)
 
     order: Mapped["Order"] = relationship(back_populates="items")
 
     @property
     def line_total_paise(self) -> int:
-        return self.price_paise * self.qty
+        """What this line cost, options included. Mirrors `CartItem`.
+
+        The two must agree exactly — this is the bill for the cart the diner
+        was shown, and a line that totals differently after checkout is the
+        worst possible place to find a rounding or an omission.
+        """
+        return (self.price_paise + (self.options_paise or 0)) * self.qty

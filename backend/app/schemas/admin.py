@@ -26,6 +26,7 @@ from zoneinfo import available_timezones
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.identity.phone import to_e164
 from app.schemas.whatsapp import ConnectionOut
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
@@ -70,6 +71,13 @@ class _RestaurantFields(BaseModel):
 
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
+
+    # How far this kitchen will deliver. Unset means no check at all, which is
+    # what every restaurant had before the field existed — see the model
+    # comment. Bounded at 100km because a radius larger than that is a typo, not
+    # a business decision, and it would silently disable the check it looks like
+    # it is configuring.
+    delivery_radius_km: float | None = Field(default=None, gt=0, le=100)
     whatsapp_phone: str | None = Field(default=None, max_length=20)
     owner_phone: str | None = Field(default=None, max_length=20)
 
@@ -133,6 +141,15 @@ class _RestaurantFields(BaseModel):
         wrong: the model comment pins the format because discovery builds a
         handoff link straight from this column, and a '+' produces a link that
         looks right and opens nothing.
+
+        THE COUNTRY CODE IS ADDED, NOT DEMANDED, and that is the fix for a real
+        outage. This validator used to accept any 8-15 digits, so a rep typing
+        a ten-digit Indian number and a rep typing the same number with its
+        country code produced two different values for one human. Both are in
+        the production database as of 2026-08-28, on two restaurants owned by
+        the same person, and sign-in matched neither reliably. Refusing the
+        short form instead would push the problem onto whoever is standing in a
+        restaurant with a phone in their hand; `to_e164` completes it.
         """
         if value is None:
             return None
@@ -141,7 +158,7 @@ class _RestaurantFields(BaseModel):
             raise ValueError("must be digits only, with no '+' or spaces")
         if not 8 <= len(cleaned) <= 15:
             raise ValueError("must be between 8 and 15 digits")
-        return cleaned
+        return to_e164(cleaned) or cleaned
 
 
 class RestaurantCreate(_RestaurantFields):
@@ -177,6 +194,7 @@ class RestaurantDetail(BaseModel):
     max_concurrent_orders: int
     latitude: float | None
     longitude: float | None
+    delivery_radius_km: float | None
     whatsapp_phone: str | None
     owner_phone: str | None
     tags: list[str]

@@ -31,6 +31,12 @@ export const STATUS_LABEL: Record<ConnectionStatus, { label: string; tone: Tone 
   link_sent: { label: "Waiting for you", tone: "busy" },
   awaiting_meta: { label: "Waiting on Meta", tone: "busy" },
   live: { label: "Live", tone: "good" },
+  // Coexistence: the owner changed phone or reinstalled the WhatsApp Business
+  // app, so Meta detached the Cloud API companion and is reattaching it. Busy
+  // rather than bad — nobody has to do anything, and it usually clears in
+  // minutes. Calling it "Suspended" would send a rep to a restaurant that is
+  // fine.
+  reconnecting: { label: "Reconnecting", tone: "busy" },
   suspended: { label: "Suspended", tone: "bad" },
   migrating: { label: "Moving providers", tone: "busy" },
   retired: { label: "Disconnected", tone: "idle" },

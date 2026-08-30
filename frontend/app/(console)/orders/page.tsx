@@ -12,6 +12,8 @@ import {
   isCancellable,
   nextStatus,
   setOrderStatus,
+  type Delivery,
+  type DeliveryStatus,
   type Order,
   type OrderStatus,
 } from "@/lib/api";
@@ -47,6 +49,82 @@ function StatusPill({ status }: { status: OrderStatus }) {
   );
 }
 
+const COURIER_LABELS: Record<DeliveryStatus, string> = {
+  pending: "Finding a courier",
+  quoted: "Finding a courier",
+  booked: "Courier booked",
+  assigned: "Driver on the way to you",
+  picked_up: "Picked up",
+  delivered: "Delivered",
+  cancelled: "Courier cancelled",
+  failed: "No courier",
+};
+
+/**
+ * The courier for one order.
+ *
+ * ⚠️ THE TRACKING LINK IS HERE AND NOT ON THE DINER'S PHONE, deliberately. A
+ * courier is assigned hours after the diner last typed anything, and outside
+ * Meta's 24-hour customer-service window a free-form message is never
+ * attempted — so the restaurant reads this out until an approved template
+ * exists. That is a Meta review cycle, not a code change.
+ *
+ * `failed` is shown as loudly as the rest, because a delivery nobody can carry
+ * is a decision waiting for a human: the food is still cooking and the order is
+ * deliberately untouched.
+ */
+function CourierRow({ delivery }: { delivery: Delivery }) {
+  const failed = delivery.status === "failed" || delivery.status === "cancelled";
+
+  return (
+    <div
+      className={`mt-3 rounded-lg border px-3 py-2 text-sm ${
+        failed
+          ? "border-red-500/30 bg-red-500/5 text-red-700 dark:text-red-400"
+          : "border-black/10 bg-black/[0.02] dark:border-white/10 dark:bg-white/[0.03]"
+      }`}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <span className="font-medium">
+          {COURIER_LABELS[delivery.status]}
+          {delivery.courier_name && (
+            <span className="font-normal text-neutral-500">
+              {" "}
+              · {delivery.courier_name}
+            </span>
+          )}
+        </span>
+        {delivery.tracking_url && (
+          <a
+            href={delivery.tracking_url}
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-2 hover:no-underline"
+          >
+            Track
+          </a>
+        )}
+      </div>
+
+      {delivery.courier_phone && (
+        <a
+          href={`tel:${delivery.courier_phone}`}
+          className="mt-0.5 block text-neutral-500 underline underline-offset-2 hover:no-underline"
+        >
+          {delivery.courier_phone}
+        </a>
+      )}
+
+      {failed && delivery.last_error && (
+        <p className="mt-1 text-xs opacity-80">
+          {delivery.last_error}
+          {delivery.attempts > 1 && ` · ${delivery.attempts} attempts`}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function OrderCard({
   order,
   onMove,
@@ -76,6 +154,27 @@ function OrderCard({
           {order.status === "cancelled" && <StatusPill status={order.status} />}
         </div>
       </div>
+
+      {/* Where it goes, directly under who it is for — this is the line a
+          rider gets read out, so it sits above the food rather than below the
+          bill where it would be scrolled past. */}
+      {order.delivery_address_text && (
+        <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
+          <span className="text-neutral-500">Deliver to </span>
+          {order.delivery_address_text}
+          {order.delivery_address?.landmark && (
+            <span className="text-neutral-500">
+              {" "}
+              · near {order.delivery_address.landmark}
+            </span>
+          )}
+        </p>
+      )}
+
+      {/* The courier, under the address it is going to. Only rendered when one
+          was asked for — a restaurant with no courier connected sees nothing
+          here rather than an empty row. */}
+      {order.delivery && <CourierRow delivery={order.delivery} />}
 
       <ul className="mt-4 space-y-1.5 border-t border-black/5 pt-3 text-sm dark:border-white/5">
         {order.items.map((item) => (

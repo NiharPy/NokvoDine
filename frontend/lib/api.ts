@@ -30,6 +30,45 @@ export type User = {
 // All *_paise fields are integer paise. Format with lib/money.ts at the point
 // of display only — never round-trip a formatted string back into a number.
 
+/** One answer a diner may choose, and what choosing it costs.
+ *  `price_delta_paise` is signed — "small, −₹30" is a real menu line. */
+export type MenuOption = {
+  id: number;
+  name: string;
+  price_delta_paise: number;
+  available: boolean;
+  is_default: boolean;
+  sort_order: number;
+};
+
+/** One question asked about a dish. `min_select >= 1` IS "required" — there is
+ *  no separate flag, here or in the database, because two fields that must
+ *  agree drift apart. */
+export type MenuOptionGroup = {
+  id: number;
+  title: string;
+  min_select: number;
+  max_select: number;
+  sort_order: number;
+  options: MenuOption[];
+};
+
+export type MenuOptionInput = {
+  id?: number | null;
+  name: string;
+  price_delta_paise?: number;
+  available?: boolean;
+  is_default?: boolean;
+};
+
+export type MenuOptionGroupInput = {
+  id?: number | null;
+  title: string;
+  min_select?: number;
+  max_select?: number;
+  options: MenuOptionInput[];
+};
+
 export type MenuItem = {
   id: number;
   category_id: number;
@@ -41,6 +80,7 @@ export type MenuItem = {
   popular: boolean;
   available: boolean;
   customizable: string[];
+  option_groups: MenuOptionGroup[];
   sort_order: number;
 
   image_url: string | null;
@@ -129,6 +169,33 @@ export type OrderItem = {
   line_total_paise: number;
 };
 
+export type DeliveryStatus =
+  | "pending"
+  | "quoted"
+  | "booked"
+  | "assigned"
+  | "picked_up"
+  | "delivered"
+  | "cancelled"
+  | "failed";
+
+// The courier carrying an order. A SEPARATE lifecycle from OrderStatus, and
+// the console shows both because they answer different questions: how the
+// kitchen is doing, and where the driver is.
+export type Delivery = {
+  provider: string | null;
+  status: DeliveryStatus;
+  tracking_url: string | null;
+  courier_name: string | null;
+  courier_phone: string | null;
+  pickup_eta: string | null;
+  dropoff_eta: string | null;
+  quoted_fee_paise: number | null;
+  booked_fee_paise: number | null;
+  last_error: string | null;
+  attempts: number;
+};
+
 export type Order = {
   id: number;
   code: string;
@@ -139,6 +206,24 @@ export type Order = {
   tax_paise: number;
   delivery_paise: number;
   total_paise: number;
+
+  // Null on every order placed before delivery addresses existed, and on
+  // anything the stdlib demo agent places. The card renders the absence.
+  delivery_address_text: string | null;
+  delivery_address: Record<string, string> | null;
+  delivery_lat: number | null;
+  delivery_lng: number | null;
+
+  // Null unless a courier was asked for — which is every order on a restaurant
+  // that has not connected one. The card renders the absence, not an empty
+  // courier row.
+  //
+  // This is also where the tracking link lives, and the reason it is not sent
+  // to the diner: a courier is assigned hours after they last typed anything,
+  // and outside Meta's 24-hour window a free-form message is never attempted.
+  // The restaurant reads it out until an approved template exists.
+  delivery: Delivery | null;
+
   is_demo: boolean;
   created_at: string;
   completed_at: string | null;
@@ -344,6 +429,13 @@ export type MenuItemInput = {
   fat_g?: string | null;
   ingredients?: string[];
   tags?: string[];
+  /** Replaced wholesale when present, left alone when absent — the dialog holds
+   *  the whole list locally and sends it back on save. `[]` clears them.
+   *
+   *  Note this type deliberately still omits `customizable`: that field is the
+   *  legacy spice flag, now mirrored by a real group, and nothing in the console
+   *  should be writing it. */
+  option_groups?: MenuOptionGroupInput[];
 };
 
 export const createMenuItem = (body: MenuItemInput & { category_id: number }) =>
@@ -402,6 +494,10 @@ export type ConnectionStatus =
   | "link_sent"
   | "awaiting_meta"
   | "live"
+  // Coexistence: Meta detached the Cloud API companion because the owner
+  // changed phone or reinstalled the app, and is reattaching it. Sends are
+  // paused meanwhile; nobody needs to do anything.
+  | "reconnecting"
   | "suspended"
   | "migrating"
   | "retired";
@@ -506,6 +602,9 @@ export type AdminRestaurantDetail = {
   max_concurrent_orders: number;
   latitude: number | null;
   longitude: number | null;
+  /** How far this kitchen delivers, in km. Null means no check — which is what
+   *  every restaurant had before the field existed. */
+  delivery_radius_km: number | null;
   whatsapp_phone: string | null;
   owner_phone: string | null;
   /** What the kitchen calls itself. Read by discovery, not decoration —
@@ -534,6 +633,7 @@ export type AdminRestaurantInput = {
   max_concurrent_orders?: number;
   latitude?: number | null;
   longitude?: number | null;
+  delivery_radius_km?: number | null;
   whatsapp_phone?: string | null;
   owner_phone?: string | null;
   /** Sent even when empty: on PATCH an absent field means "leave it alone",

@@ -11,15 +11,36 @@ from __future__ import annotations
 from app.cart.service import CartService
 from app.catalog.intake import (
     AWAIT_CONFIRM,
-    AWAIT_SPICE,
+    AWAIT_OPTIONS,
     CANCEL_ID,
     CONFIRM_ID,
     CatalogOrderIntake,
-    parse_spice_button,
-    spice_button_id,
+    OPTION_PREFIX,
+    parse_option_button,
 )
 from app.models.messaging import DinerSession
 from sqlalchemy import select
+
+async def make_group(db, restaurant, item, title, *, min_select=0, max_select=1, options=()):
+    """A group and its options, eagerly re-read so `.options` is safe to touch."""
+    from app.cart.options import groups_for
+    from app.models.menu_option import MenuOption, MenuOptionGroup
+
+    group = MenuOptionGroup(
+        restaurant_id=restaurant.id, menu_item_id=item.id, title=title,
+        min_select=min_select, max_select=max_select,
+    )
+    db.add(group)
+    await db.commit()
+    await db.refresh(group)
+    for order_, (name, delta) in enumerate(options):
+        db.add(MenuOption(
+            restaurant_id=restaurant.id, group_id=group.id, name=name,
+            price_delta_paise=delta, sort_order=order_,
+        ))
+    await db.commit()
+    return next(g for g in await groups_for(db, item.id) if g.id == group.id)
+
 
 DINER = "919000000001"
 CATALOG = "cat-spice-route"
@@ -229,12 +250,20 @@ async def test_a_cart_with_too_many_lines_is_refused_whole(
 # ------------------------------------------------------------------- follow-up
 
 
-async def test_a_customizable_dish_triggers_the_spice_picker(
+async def test_a_dish_with_a_required_group_triggers_the_picker(
     db, restaurant, make_item
 ):
-    """The catalog cannot carry "medium", so the bot has to ask."""
-    await make_item(
-        "chicken_biryani", "Chicken Biryani", 32000, customizable=["spice"]
+    """A Meta catalog product is one price with no variations, so anything the
+    dish asks about has to be collected after intake.
+
+    This used to ask only about spice, from a hardcoded three-button list. It
+    now asks whatever the dish carries, through the same renderer the chat path
+    falls back to.
+    """
+    item = await make_item("chicken_biryani", "Chicken Biryani", 32000)
+    group = await make_group(
+        db, restaurant, item, "Spice level", min_select=1,
+        options=(("mild", 0), ("medium", 0), ("hot", 0)),
     )
 
     outcome = await CatalogOrderIntake(db).handle(
@@ -243,11 +272,9 @@ async def test_a_customizable_dish_triggers_the_spice_picker(
     )
 
     buttons = outcome.replies[-1]["interactive"]["action"]["buttons"]
-    assert [b["reply"]["title"] for b in buttons] == ["Mild", "Medium", "Hot"]
+    assert [b["reply"]["title"] for b in buttons] == ["mild", "medium", "hot"]
     assert [b["reply"]["id"] for b in buttons] == [
-        "cat_spice:chicken_biryani:mild",
-        "cat_spice:chicken_biryani:medium",
-        "cat_spice:chicken_biryani:hot",
+        f"{OPTION_PREFIX}:pick:{group.id}:{o.id}" for o in group.options
     ]
 
     session = (
@@ -255,7 +282,7 @@ async def test_a_customizable_dish_triggers_the_spice_picker(
             select(DinerSession).where(DinerSession.diner_wa_id == DINER)
         )
     ).scalar_one()
-    assert session.stage == AWAIT_SPICE
+    assert session.stage == AWAIT_OPTIONS
 
 
 async def test_a_plain_dish_goes_straight_to_confirmation(db, restaurant, make_item):
@@ -315,13 +342,17 @@ async def test_below_minimum_is_explained_rather_than_offered(
 # -------------------------------------------------------------- button ids
 
 
-def test_spice_button_ids_round_trip():
-    assert parse_spice_button(spice_button_id("chicken_biryani", "medium")) == (
-        "chicken_biryani",
-        "medium",
-    )
+def test_option_button_ids_round_trip():
+    assert parse_option_button(f"{OPTION_PREFIX}:pick:12:34") == (12, 34)
 
 
 def test_a_malformed_button_id_is_rejected():
-    for bad in ("", "cat_spice", "cat_spice:x", "cat_spice:x:nuclear", "other:x:mild"):
-        assert parse_spice_button(bad) is None
+    for bad in (
+        "",
+        OPTION_PREFIX,
+        f"{OPTION_PREFIX}:pick",
+        f"{OPTION_PREFIX}:pick:x:1",       # not an id
+        f"{OPTION_PREFIX}:other:1:2",      # not the pick verb
+        "opt:pick:1:2",                    # the CHAT prefix; a different handler
+    ):
+        assert parse_option_button(bad) is None

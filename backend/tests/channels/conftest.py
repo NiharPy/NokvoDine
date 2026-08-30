@@ -28,8 +28,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.channels.base import Channel, SendError  # noqa: E402
 from app.core.db import Base  # noqa: E402
-from app.models.messaging import ProcessedMessage  # noqa: E402,F401
+from app.models.messaging import DinerSession, ProcessedMessage  # noqa: E402,F401
 from app.models.notification import Notification  # noqa: E402,F401
+from app.models.address import DinerAddress  # noqa: E402,F401
 from app.models.order import Order, OrderItem  # noqa: E402,F401
 from app.models.restaurant import Restaurant  # noqa: E402
 from app.models.whatsapp import (  # noqa: E402
@@ -48,8 +49,13 @@ _TABLES = [
         "whatsapp_account_events",
         "processed_messages",
         "notifications",
+        # Read before the router on every inbound text, to decide whether the
+        # message is a delivery address rather than a question.
+        "diner_sessions",
         # The migration preflight refuses while a kitchen still has orders in
-        # it, so that check needs a real table to count.
+        # it, so that check needs a real table to count. `orders` carries a
+        # foreign key to `diner_addresses`, so the two are created together.
+        "diner_addresses",
         "orders",
         "order_items",
     )

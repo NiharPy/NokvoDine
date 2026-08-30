@@ -24,8 +24,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.db import Base
 from app.models.cart import Cart, CartItem  # noqa: F401  (register mappers)
 from app.models.diner import Diner  # noqa: F401
+from app.models.menu_option import MenuOption, MenuOptionGroup  # noqa: F401
 from app.models.menu import MenuCategory, MenuItem
 from app.models.messaging import DinerSession, ProcessedMessage  # noqa: F401
+from app.models.address import DinerAddress  # noqa: F401
+from app.models.delivery import (  # noqa: F401
+    CourierAccount,
+    CourierStat,
+    Delivery,
+)
 from app.models.order import Order, OrderItem  # noqa: F401
 from app.models.outbox import OrderEventLog, OutboxEvent  # noqa: F401
 from app.models.restaurant import Restaurant
@@ -38,10 +45,13 @@ _TABLES = [
         "restaurants",
         "menu_categories",
         "menu_items",
+        "menu_option_groups",
+        "menu_options",
         "carts",
         "cart_items",
         "processed_messages",
         "diner_sessions",
+        "diner_addresses",
         "orders",
         "order_items",
         "outbox_events",
@@ -57,6 +67,15 @@ _TABLES = [
         # transaction as the status change, so the order path
         # depends on this table exactly as it depends on the outbox.
         "notifications",
+        # And, since the delivery router, `set_status` also asks whether this
+        # restaurant has a courier and writes a `pending` dispatch row — again
+        # in the same transaction. The console's order query eager-loads the
+        # deliveries beside it. Same rule as everything above: the order path
+        # genuinely depends on these, so the fixture creates them rather than
+        # failing on a missing table.
+        "courier_accounts",
+        "deliveries",
+        "courier_stats",
     )
 ]
 

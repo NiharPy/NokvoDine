@@ -4,13 +4,24 @@ Alembic's autogenerate and `create_all` both depend on that, so any new model
 module must be imported here.
 """
 
+from app.models.address import MAX_ADDRESS, DinerAddress
 from app.models.audit import AdminAuditEvent
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.catalog import PRESENT, CatalogProduct, ProductState
+from app.models.delivery import (
+    LIVE,
+    TERMINAL,
+    CourierAccount,
+    CourierProvider,
+    CourierStat,
+    Delivery,
+    DeliveryStatus,
+)
 from app.models.diner import CONSENT_VERSION, Diner
 from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
 from app.models.login_code import LoginCode
 from app.models.menu import MenuCategory, MenuItem
+from app.models.menu_option import MAX_GROUPS, MAX_OPTIONS, MenuOption, MenuOptionGroup
 from app.models.menu_import import (
     ImportStatus,
     ItemDecision,
@@ -57,6 +68,17 @@ from app.models.whatsapp import (
 )
 
 __all__ = [
+    "CourierAccount",
+    "CourierProvider",
+    "CourierStat",
+    "Delivery",
+    "DeliveryStatus",
+    "DinerAddress",
+    "MenuOption",
+    "MenuOptionGroup",
+    "MAX_GROUPS",
+    "MAX_OPTIONS",
+    "MAX_ADDRESS",
     "LoginCode",
     "ImportStatus",
     "ItemDecision",

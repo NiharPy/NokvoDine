@@ -15,7 +15,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api import webhooks
 from app.cart.service import CartService
-from app.catalog.intake import CONFIRM_ID, spice_button_id
+from app.catalog.intake import CONFIRM_ID, OPTION_PREFIX
 from app.models.messaging import MessageStatus, ProcessedMessage
 from app.models.order import Order
 from app.models.whatsapp import (
@@ -23,6 +23,26 @@ from app.models.whatsapp import (
     ConnectionStatus,
     WhatsAppAccount,
 )
+
+async def _make_group(db, restaurant, item):
+    """A required spice-level group, the shape the migration creates."""
+    from app.cart.options import groups_for
+    from app.models.menu_option import MenuOption, MenuOptionGroup
+
+    group = MenuOptionGroup(
+        restaurant_id=restaurant.id, menu_item_id=item.id,
+        title="Spice level", min_select=1, max_select=1,
+    )
+    db.add(group)
+    await db.commit()
+    await db.refresh(group)
+    for order_, name in enumerate(("mild", "medium", "hot")):
+        db.add(MenuOption(
+            restaurant_id=restaurant.id, group_id=group.id, name=name, sort_order=order_
+        ))
+    await db.commit()
+    return next(g for g in await groups_for(db, item.id) if g.id == group.id)
+
 
 DINER = "919000000001"
 PNID = "pnid-catalog"
@@ -236,9 +256,8 @@ async def test_catalog_cart_to_placed_order(
     The point of the cart-first design: the catalog cannot carry "medium", and
     `OrderService` still runs admission control on the way out.
     """
-    await make_item(
-        "chicken_biryani", "Chicken Biryani", 32000, customizable=["spice"]
-    )
+    item = await make_item("chicken_biryani", "Chicken Biryani", 32000)
+    group = await _make_group(db, restaurant, item)
     await make_item("coke", "Coke", 4000)
 
     # 1. the diner submits a cart from the catalog
@@ -246,21 +265,25 @@ async def test_catalog_cart_to_placed_order(
         envelope(order_message(("chicken_biryani", 2, "320.00"), ("coke", 1, "40.00"))),
         ChannelProvider.gupshup,
     )
-    spice_buttons = channel.sent[-1]["interactive"]["action"]["buttons"]
-    assert [b["reply"]["title"] for b in spice_buttons] == ["Mild", "Medium", "Hot"]
+    option_buttons = channel.sent[-1]["interactive"]["action"]["buttons"]
+    assert [b["reply"]["title"] for b in option_buttons] == ["mild", "medium", "hot"]
 
-    # 2. they pick a spice level
+    # 2. they answer the dish's question
+    medium = group.options[1]
     await webhooks.handle_inbound(
         envelope(
             button_message(
-                spice_button_id("chicken_biryani", "medium"), "Medium", "wamid.SPICE"
+                f"{OPTION_PREFIX}:pick:{group.id}:{medium.id}", "medium", "wamid.OPT"
             )
         ),
         ChannelProvider.gupshup,
     )
     cart = await CartService(db).get_cart(restaurant.id, DINER)
     biryani = [line for line in cart.items if line.quantity == 2][0]
-    assert biryani.customizations == {"spice": "medium"}
+    # The answer is recorded against the GROUP, by id — the vocabulary
+    # `price_options` reads. A free option still costs nothing.
+    assert biryani.customizations == {str(group.id): str(medium.id)}
+    assert biryani.options_paise == 0
 
     confirm = channel.sent[-1]["interactive"]["action"]["buttons"]
     assert confirm[0]["reply"]["id"] == CONFIRM_ID

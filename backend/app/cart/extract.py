@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 
 from app.cart.commands import MAX_QUANTITY, CartOperation, CartProposal
+from app.cart.infer import split_modifiers
 
 # Number words across the three languages the router supports, romanised and in
 # script. Only 1-10 plus a few round numbers: beyond that diners type digits.
@@ -146,6 +147,15 @@ def propose(
         # unset so the pipeline asks rather than inventing a target quantity.
         quantity = None
 
+    # "peri peri burrito with extra cheese" is a dish AND a request about it.
+    # The resolver requires every reference token to appear in the item's name,
+    # so the tail would make the whole thing match nothing — the dish would be
+    # unresolvable rather than merely uncustomized.
+    head, modifiers = split_modifiers(reference)
+
     return CartProposal(
-        operation=operation, item_reference=reference, quantity=quantity
+        operation=operation,
+        item_reference=head or reference,
+        quantity=quantity,
+        modifier_text=modifiers[:200],
     )

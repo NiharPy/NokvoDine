@@ -44,6 +44,10 @@ from app.cart.errors import CartError
 from app.cart.service import CartService
 from app.channels import payloads
 from app.core.money import rupees
+from app.cart.errors import CartError
+from app.cart.options import needs_customization
+from app.models.menu_option import MenuOptionGroup
+from app.chat import render
 from app.models.menu import MenuItem
 from app.models.messaging import DinerSession
 from app.models.restaurant import Restaurant
@@ -52,16 +56,22 @@ log = logging.getLogger("nokvo.catalog.intake")
 
 # `DinerSession.stage` values this flow owns. The column is free-form by design
 # — "the agent owns its own flow" — so no migration is needed to add a step.
-AWAIT_SPICE = "await_catalog_spice"
+# Kept its stored value so a session mid-flight across the deploy is not
+# stranded in a stage nothing recognises. The name generalised; the string
+# did not.
+AWAIT_OPTIONS = "await_catalog_spice"
 AWAIT_CONFIRM = "await_catalog_confirm"
 
 # Reply-button ids. Parsed back on the way in, so the separator must not appear
 # in a slug; menu slugs are `[a-z0-9_]` (see `app/api/menu.py:_unique_slug`).
-SPICE_PREFIX = "cat_spice"
+# Was `cat_spice` and asked only about heat. Renamed with the vocabulary it
+# now carries: `cat_opt:<group id>:<option id>`, answering whatever the dish
+# asks. Its own prefix rather than the chat path's `opt:` because these taps
+# answer a line ALREADY in the cart — see `_apply_option`.
+OPTION_PREFIX = "cat_opt"
 CONFIRM_ID = "cat_confirm"
 CANCEL_ID = "cat_cancel"
 
-SPICE_LEVELS = ("mild", "medium", "hot")
 
 # A catalog cart with more lines than this is almost certainly a mistake or an
 # abuse attempt rather than dinner. Refused whole rather than partially applied.
@@ -78,16 +88,21 @@ class Outcome:
     rejected: list[str] = field(default_factory=list)
 
 
-def spice_button_id(slug: str, level: str) -> str:
-    return f"{SPICE_PREFIX}:{slug}:{level}"
+def parse_option_button(button_id: str) -> tuple[int, int] | None:
+    """`cat_opt:pick:12:34` -> (12, 34). None when it is not ours.
 
-
-def parse_spice_button(button_id: str) -> tuple[str, str] | None:
-    """`cat_spice:chicken_biryani:medium` -> ("chicken_biryani", "medium")."""
+    Built by `render.option_picker(prefix=OPTION_PREFIX)`, so the shape is the
+    chat path's with a different first segment — one renderer, two prefixes.
+    Ids only: what the option costs is read from the database by
+    `price_options`, never from the tap.
+    """
     parts = (button_id or "").split(":")
-    if len(parts) != 3 or parts[0] != SPICE_PREFIX or parts[2] not in SPICE_LEVELS:
+    if len(parts) != 4 or parts[0] != OPTION_PREFIX or parts[1] != render.OPT_PICK:
         return None
-    return parts[1], parts[2]
+    try:
+        return int(parts[2]), int(parts[3])
+    except ValueError:
+        return None
 
 
 def _quantity(raw) -> int:
@@ -219,8 +234,16 @@ class CatalogOrderIntake:
                 continue
 
             try:
+                # INCOMPLETE ON PURPOSE. The payload carried the dish; its
+                # questions are asked in the next turn, because a Meta catalog
+                # product is one price with no variations. `place_order` is
+                # where "every required question is answered" is enforced.
                 await self._carts.add_item(
-                    restaurant.id, diner_wa_id, item.id, quantity
+                    restaurant.id,
+                    diner_wa_id,
+                    item.id,
+                    quantity,
+                    require_complete=False,
                 )
             except CartError as exc:
                 unavailable.append(item.name)
@@ -235,25 +258,25 @@ class CatalogOrderIntake:
             )
 
         # ---- one turn to collect what the catalog could not carry
-        needs_spice = [item for item, _ in added if "spice" in (item.customizable or [])]
+        #
+        # A Meta catalog product is one price with no variations, so anything a
+        # dish asks about has to be collected here, after intake. This asked
+        # only about spice until 2026-08-29; it now asks whatever the dish
+        # actually carries, through the same picker the chat path falls back to.
         preamble = _preamble(added, unavailable)
+        cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
+        pending = await next_uncustomized(self._db, restaurant.id, cart)
 
-        if needs_spice:
-            await self._set_stage(restaurant.id, diner_wa_id, AWAIT_SPICE)
-            dish = needs_spice[0]
+        if pending is not None:
+            dish, group = pending
+            await self._set_stage(restaurant.id, diner_wa_id, AWAIT_OPTIONS)
             return Outcome(
                 replies=[
                     payloads.text(diner_wa_id, preamble),
-                    payloads.buttons(
+                    render.addressed(
+                        [render.option_picker(dish, group, prefix=OPTION_PREFIX)],
                         diner_wa_id,
-                        f"How spicy would you like the {dish.name}?",
-                        [
-                            {"id": spice_button_id(dish.slug, level), "title": title}
-                            for level, title in zip(
-                                SPICE_LEVELS, ("Mild", "Medium", "Hot"), strict=True
-                            )
-                        ],
-                    ),
+                    )[0],
                 ],
                 added=[item.slug for item, _ in added],
                 rejected=unavailable,
@@ -364,6 +387,43 @@ def _join(names: list[str]) -> str:
 # commitment than porting the agent, and it does not pre-empt that port.
 
 
+async def next_uncustomized(
+    db, restaurant_id: int, cart
+) -> tuple[MenuItem, object] | None:
+    """The next cart line still missing a required answer, and the group.
+
+    ⚠️ THIS USED TO ASK "IS `customizations` EMPTY?" — a proxy for "have we
+    asked yet" that was true only while spice was the sole customization
+    and every dish with one was required to answer it. It breaks the moment
+    a group is optional: a diner who was asked and declined leaves the dict
+    exactly as empty as one who was never asked, so the chain would ask them
+    again forever.
+
+    `needs_customization` compares the line against the dish's REQUIRED
+    groups instead, which is the question that was always meant.
+    """
+    if cart is None or not cart.items:
+        return None
+
+    for line in cart.items:
+        item = (
+            await db.execute(
+                select(MenuItem).where(
+                    MenuItem.restaurant_id == restaurant_id,
+                    MenuItem.id == line.menu_item_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if item is None:
+            continue
+        group = await needs_customization(
+            db, item.id, line.customizations
+        )
+        if group is not None:
+            return item, group
+    return None
+
+
 def is_catalog_button(button_id: str | None) -> bool:
     """Does this reply belong to the catalog flow?
 
@@ -373,7 +433,7 @@ def is_catalog_button(button_id: str | None) -> bool:
     if not button_id:
         return False
     return button_id in (CONFIRM_ID, CANCEL_ID) or button_id.startswith(
-        f"{SPICE_PREFIX}:"
+        f"{OPTION_PREFIX}:"
     )
 
 
@@ -403,19 +463,30 @@ class CatalogFollowUp:
         if button_id == CONFIRM_ID:
             return await self._place(restaurant, diner_wa_id)
 
-        parsed = parse_spice_button(button_id)
+        parsed = parse_option_button(button_id)
         if parsed is None:
             return Outcome()
-        return await self._apply_spice(restaurant, diner_wa_id, *parsed)
+        return await self._apply_option(restaurant, diner_wa_id, *parsed)
 
-    # ---------------------------------------------------------------- spice
-    async def _apply_spice(
-        self, restaurant: Restaurant, diner_wa_id: str, slug: str, level: str
+    # -------------------------------------------------------- customization
+    async def _apply_option(
+        self, restaurant: Restaurant, diner_wa_id: str, group_id: int, option_id: int
     ) -> Outcome:
+        """Record one answer against a line that is already in the cart.
+
+        THE CATALOG'S CASE IS THE OTHER WAY ROUND FROM THE CHAT'S. A tapped dish
+        is asked about and then added; a catalog dish is already in the cart
+        when the questions start, because the payload carried it. So this
+        updates a line rather than creating one.
+        """
+        group = await self._db.get(MenuOptionGroup, group_id)
+        if group is None or group.restaurant_id != restaurant.id:
+            return Outcome()
         item = (
             await self._db.execute(
                 select(MenuItem).where(
-                    MenuItem.restaurant_id == restaurant.id, MenuItem.slug == slug
+                    MenuItem.restaurant_id == restaurant.id,
+                    MenuItem.id == group.menu_item_id,
                 )
             )
         ).scalar_one_or_none()
@@ -427,42 +498,57 @@ class CatalogFollowUp:
             return Outcome(
                 replies=[
                     payloads.text(
-                        diner_wa_id, "Your cart is empty now — nothing to season."
+                        diner_wa_id, "Your cart is empty now — nothing to change."
                     )
                 ]
             )
 
-        # Remove the un-customized line and re-add it WITH the spice, rather
-        # than mutating `variant_key` in place. `add_item` already owns variant
-        # folding and the concurrent-insert savepoint; reimplementing that here
-        # would be a second cart implementation in all but name.
+        # Remove the line and re-add it WITH the answer, rather than mutating
+        # `variant_key` in place. `add_item` already owns variant folding, the
+        # option pricing and the concurrent-insert savepoint; reimplementing
+        # that here would be a second cart implementation in all but name.
         quantity = 0
+        answers: dict = {}
         for line in list(cart.items):
-            if line.menu_item_id == item.id and not (line.customizations or {}):
+            if line.menu_item_id != item.id:
+                continue
+            if await needs_customization(self._db, item.id, line.customizations):
                 quantity += line.quantity
+                answers.update(line.customizations or {})
                 await self._carts.remove_item(restaurant.id, diner_wa_id, line.id)
 
         if quantity:
-            await self._carts.add_item(
-                restaurant.id, diner_wa_id, item.id, quantity, {"spice": level}
-            )
+            answers[str(group_id)] = str(option_id)
+            try:
+                # Still incomplete if the dish asks more than one question —
+                # the chain below asks the next one.
+                await self._carts.add_item(
+                    restaurant.id,
+                    diner_wa_id,
+                    item.id,
+                    quantity,
+                    answers,
+                    require_complete=False,
+                )
+            except CartError as exc:
+                # `price_options` refused — a sold-out option, or a group whose
+                # shape changed since the buttons went out. Say which.
+                return Outcome(replies=[payloads.text(diner_wa_id, str(exc))])
 
-        # Another customizable dish still waiting? Ask for that one next.
         cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
-        pending = await self._next_uncustomized(restaurant.id, cart)
+        pending = await next_uncustomized(self._db, restaurant.id, cart)
         if pending is not None:
+            dish, next_group = pending
             return Outcome(
                 replies=[
-                    payloads.buttons(
-                        diner_wa_id,
-                        f"And the {pending.name}?",
+                    render.addressed(
                         [
-                            {"id": spice_button_id(pending.slug, lvl), "title": title}
-                            for lvl, title in zip(
-                                SPICE_LEVELS, ("Mild", "Medium", "Hot"), strict=True
+                            render.option_picker(
+                                dish, next_group, prefix=OPTION_PREFIX
                             )
                         ],
-                    )
+                        diner_wa_id,
+                    )[0]
                 ]
             )
 
@@ -471,27 +557,6 @@ class CatalogFollowUp:
             replies=[await self._intake._confirm_prompt(restaurant, diner_wa_id)]  # noqa: SLF001
         )
 
-    async def _next_uncustomized(self, restaurant_id: int, cart) -> MenuItem | None:
-        if cart is None or not cart.items:
-            return None
-        waiting = [
-            line.menu_item_id
-            for line in cart.items
-            if not (line.customizations or {})
-        ]
-        if not waiting:
-            return None
-        for item in (
-            await self._db.execute(
-                select(MenuItem).where(
-                    MenuItem.restaurant_id == restaurant_id,
-                    MenuItem.id.in_(waiting),
-                )
-            )
-        ).scalars():
-            if "spice" in (item.customizable or []):
-                return item
-        return None
 
     # ---------------------------------------------------------------- place
     async def _place(self, restaurant: Restaurant, diner_wa_id: str) -> Outcome:

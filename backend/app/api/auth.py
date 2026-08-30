@@ -50,7 +50,9 @@ from app.identity.facebook import (
     FacebookIdentityProvider,
     FacebookNotConfigured,
 )
+from app.identity.sender import deliver
 from app.models import User, normalize_name
+from app.models.whatsapp import ACTIVE, ChannelProvider, WhatsAppAccount
 from app.identity.whatsapp import (
     CODE_TTL,
     WhatsAppLogin,
@@ -457,20 +459,44 @@ async def unlink_facebook(user: CurrentUser, db: SessionDep) -> User:
 
 
 @router.get("/whatsapp/config", response_model=WhatsAppLoginConfig)
-async def whatsapp_login_config() -> WhatsAppLoginConfig:
+async def whatsapp_login_config(db: SessionDep) -> WhatsAppLoginConfig:
     """Whether a code can actually be delivered on this deployment.
 
-    False when no approved template is configured. The console then says so
-    instead of offering a form that silently sends nothing — a sign-in that
-    accepts a number and never arrives is the worst of the available failures.
+    False when the console should say so rather than offer a form that
+    silently sends nothing — a sign-in that accepts a number and never arrives
+    is the worst of the available failures.
+
+    IT USED TO REQUIRE THE PLATFORM NUMBER and now does not, because sign-in no
+    longer does: `app/identity/sender.py` falls back to the restaurant's own
+    connected number, so a deployment with no NOKVO number of its own — which
+    is every deployment so far — can still sign owners in.
+
+    DELIBERATELY NOT AN ORACLE. Every fact here is about the deployment, not
+    about any particular person: whether a template is named, and whether ANY
+    restaurant has a live connection. Nothing a caller sends changes the
+    answer, so this cannot be used to probe for a phone number. Whether the
+    sender that eventually gets picked will succeed is not knowable without
+    sending, and `request_whatsapp_code` deliberately keeps that outcome to
+    itself.
     """
-    return WhatsAppLoginConfig(
-        ready=bool(
-            settings.whatsapp_login_template
-            and settings.platform_phone_number_id
-            and settings.platform_access_token
+    if not settings.whatsapp_login_template:
+        return WhatsAppLoginConfig(ready=False)
+
+    if settings.platform_phone_number_id and settings.platform_access_token:
+        return WhatsAppLoginConfig(ready=True)
+
+    live = (
+        await db.execute(
+            select(WhatsAppAccount.id)
+            .where(
+                WhatsAppAccount.provider == ChannelProvider.meta_cloud,
+                WhatsAppAccount.status.in_(ACTIVE),
+                WhatsAppAccount.phone_number_id.is_not(None),
+            )
+            .limit(1)
         )
-    )
+    ).first()
+    return WhatsAppLoginConfig(ready=live is not None)
 
 
 @router.post("/whatsapp/request", status_code=status.HTTP_202_ACCEPTED)
@@ -493,7 +519,9 @@ async def request_whatsapp_code(
 
     if issued is not None:
         try:
-            message_id = await _send_login_code(db, issued)
+            message_id, origin = await deliver(
+                db, issued.record.restaurant_id, issued.record.phone, issued.code
+            )
         except Exception as exc:  # noqa: BLE001 - never leaks to the caller
             # Recorded on the row, not raised. A refusal to send must not
             # become a different response from an unknown number.
@@ -502,7 +530,7 @@ async def request_whatsapp_code(
         else:
             # ACCEPTED, NOT DELIVERED. Graph returning 200 means queued; the
             # `statuses` webhook is what knows whether it arrived.
-            await login.accepted(issued.record, message_id)
+            await login.accepted(issued.record, message_id, sent_from=origin)
 
     return {
         "sent": True,
@@ -510,54 +538,19 @@ async def request_whatsapp_code(
     }
 
 
-async def _send_login_code(db: AsyncSession, issued) -> str:
-    """Deliver the code from NOKVO's own WhatsApp number.
-
-    NOT THE RESTAURANT'S, and the reason is the worst day rather than the
-    normal one. Sending from the restaurant's own WABA was the first design and
-    it is circular: an owner whose WhatsApp connection has broken cannot
-    receive the code that would let them sign in and see that it has broken.
-    One sender that NOKVO controls has no such dependency.
-
-    It also collapses the template problem. A template is a WABA-scoped asset —
-    Meta's own words — so it cannot be shared between accounts; sending from
-    each restaurant's number would mean creating and maintaining the same
-    authentication template on every WABA NOKVO ever onboards. One sender means
-    one template.
-
-    Sent as an APPROVED TEMPLATE, never as text. Free-form messages are
-    confined to the 24-hour customer service window and somebody signing in has
-    by definition not just messaged us. Unconfigured, this REFUSES rather than
-    falling back to text, because a login that works only for the few owners
-    who happened to chat recently is harder to diagnose than one that works for
-    nobody.
-    """
-    from app.channels import payloads
-    from app.channels.meta import MetaChannel
-
-    missing = [
-        name
-        for name, value in (
-            ("whatsapp_login_template", settings.whatsapp_login_template),
-            ("platform_phone_number_id", settings.platform_phone_number_id),
-            ("platform_access_token", settings.platform_access_token),
-        )
-        if not value
-    ]
-    if missing:
-        raise RuntimeError(f"whatsapp sign-in is not configured: {', '.join(missing)}")
-
-    channel = MetaChannel(
-        settings.platform_access_token, settings.platform_phone_number_id
-    )
-    return await channel.send(
-        payloads.authentication_template(
-            issued.record.phone,
-            settings.whatsapp_login_template,
-            issued.code,
-            settings.whatsapp_login_template_language,
-        )
-    )
+# THE SENDER CHAIN LIVES IN `app/identity/sender.py`, and `_send_login_code`
+# that used to stand here is gone with it.
+#
+# It hard-coded NOKVO's platform number as the only possible sender and its
+# docstring argued the case well: one sender means one template, and a code
+# sent from the restaurant's own broken connection cannot report that the
+# connection is broken. Both arguments survive — `senders_for` still tries the
+# platform number first.
+#
+# What did not survive is the assumption underneath them, that NOKVO HAS a
+# number. It does not. The value configured here was a Meta test number stuck
+# at `name_status: PENDING_REVIEW`, so every code this route ever issued was
+# refused with 131037 and no owner has ever received one.
 
 
 @router.post("/whatsapp/verify", response_model=UserOut)

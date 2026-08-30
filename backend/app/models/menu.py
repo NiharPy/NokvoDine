@@ -111,3 +111,14 @@ class MenuItem(Base):
     )
 
     category: Mapped["MenuCategory"] = relationship(back_populates="items")
+
+    # The questions this dish asks a diner. Cascaded, because a group belongs to
+    # its dish and nothing else — deleting the dish must not strand priced
+    # options that no menu can reach.
+    #
+    # Ordered here so every reader — the console, the Flow, the button fallback
+    # — shows the same questions in the same order without sorting again.
+    option_groups: Mapped[list["MenuOptionGroup"]] = relationship(  # noqa: F821
+        cascade="all, delete-orphan",
+        order_by="MenuOptionGroup.sort_order, MenuOptionGroup.id",
+    )

@@ -30,6 +30,17 @@ class MenuItemUnavailable(CartError):
     """The item exists but is marked unavailable, so it cannot be added."""
 
 
+class InvalidOptions(CartError):
+    """The chosen customizations are not something this dish permits.
+
+    A `CartError` rather than its own hierarchy so that every caller which
+    already relays a cart refusal — `MenuNavigation._add`, the catalog intake,
+    `POST /api/diner/cart/items` — relays this one too, with its sentence
+    intact. The message always names the group, because "that isn't valid" is
+    useless on a dish that asks three questions.
+    """
+
+
 class CartItemNotFound(CartError):
     """The cart line does not exist, or is not in this diner's cart."""
 

@@ -116,6 +116,8 @@ class MetaOnboardingProvider:
         token: str | None = None,
         params: dict | None = None,
         json: dict | None = None,
+        data: dict | None = None,
+        files: dict | None = None,
     ) -> dict:
         """One place where Graph errors become `OnboardingError`.
 
@@ -125,6 +127,11 @@ class MetaOnboardingProvider:
         Graph also self-declares with `error.is_transient`, and that is trusted
         over the status code when present — it is the only signal that
         distinguishes an overloaded Graph from a genuinely bad request.
+
+        `data`/`files` exist for exactly one endpoint. Updating a Flow's JSON is
+        `POST /<FLOW_ID>/assets` and Meta requires the document as multipart
+        form-data — "the file must be attached as form-data", in their words —
+        so it cannot go through the `json` path like everything else here.
         """
         if not self.configured:
             raise OnboardingError(
@@ -136,7 +143,13 @@ class MetaOnboardingProvider:
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 response = await client.request(
-                    method, self._url(path), headers=headers, params=params, json=json
+                    method,
+                    self._url(path),
+                    headers=headers,
+                    params=params,
+                    json=json,
+                    data=data,
+                    files=files,
                 )
         except httpx.HTTPError as exc:
             raise OnboardingError(f"graph unreachable: {exc}", permanent=False) from exc
@@ -321,6 +334,218 @@ class MetaOnboardingProvider:
         `debug_token` round trip also tells it who the owner is.
         """
         return self.select_waba(await self.inspect_token(token), hint)
+
+    # ------------------------------------------------ 1b. the login template
+    async def find_template(
+        self, waba_id: str, token: str, name: str
+    ) -> dict | None:
+        """The named template on this WABA, or None. Never raises for absence.
+
+        Filtered server-side by name: a busy WABA carries dozens of templates
+        and paging through them to find one is a round trip per page for an
+        answer Graph will give directly.
+        """
+        found = await self._request(
+            "GET",
+            f"{waba_id}/message_templates",
+            token=token,
+            params={"name": name, "fields": "name,status,category,language"},
+        )
+        for row in found.get("data") or []:
+            if row.get("name") == name:
+                return row
+        return None
+
+    async def ensure_login_template(
+        self, waba_id: str, token: str, name: str, language: str = "en_US"
+    ) -> str:
+        """Create the sign-in template on this WABA if absent. Returns its status.
+
+        WHY THIS IS ALLOWED TO EXIST. `app/channels/payloads.py` says of the
+        login template that "nothing in code can create that", and until
+        2026-08-28 that was true of the only sender NOKVO had. It stopped being
+        true the moment sign-in had to fall back to the restaurant's own WABA
+        (`app/identity/sender.py`), because a template is a WABA-scoped asset —
+        Meta's own words — and cannot be shared between accounts. One sender
+        per restaurant means one template per restaurant, and 300 of those are
+        not something a human is going to click through.
+
+        AUTHENTICATION IS THE CATEGORY THAT MAKES THIS PRACTICAL. Meta reviews
+        marketing and utility templates by hand; authentication templates built
+        from the fixed shape below carry no free text to review and come back
+        APPROVED without a human in the loop. The caller still checks the
+        status it gets back rather than assuming — see README §2 on reading a
+        write back, and the currency incident on 2026-08-27 for what assuming
+        costs.
+
+        IDEMPOTENT, because it runs on a sign-in path that a person may retry.
+        An existing template is reported, not recreated: Graph answers a
+        duplicate name with a 400 that would otherwise abort a sign-in for a
+        template that was already there and already working.
+        """
+        existing = await self.find_template(waba_id, token, name)
+        if existing is not None:
+            return str(existing.get("status") or "UNKNOWN").upper()
+
+        created = await self._request(
+            "POST",
+            f"{waba_id}/message_templates",
+            token=token,
+            json={
+                "name": name,
+                "language": language,
+                "category": "AUTHENTICATION",
+                # Meta drops an undelivered authentication message after this
+                # rather than delivering a code that expired while queued. Kept
+                # in step with `identity/whatsapp.py:CODE_TTL` — a code that
+                # arrives after it stops working is worse than one that never
+                # arrives, because the owner blames themselves for it.
+                "message_send_ttl_seconds": 600,
+                "components": [
+                    # No body text of our own: the authentication category has a
+                    # fixed, localised body that Meta supplies and renders in
+                    # the recipient's own language. Supplying our own English
+                    # sentence would be worse for every owner who does not read
+                    # English, and would put the template into human review.
+                    {"type": "BODY", "add_security_recommendation": True},
+                    {"type": "FOOTER", "code_expiration_minutes": 10},
+                    {
+                        "type": "BUTTONS",
+                        "buttons": [
+                            # COPY_CODE, not one-tap. One-tap autofill needs the
+                            # Android package name and signing hash of an app
+                            # NOKVO does not ship — the console is a web page.
+                            {
+                                "type": "OTP",
+                                "otp_type": "COPY_CODE",
+                                "text": "Copy code",
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        status = str(created.get("status") or "UNKNOWN").upper()
+        log.info(
+            "created login template %r on waba %s: %s", name, waba_id, status
+        )
+        return status
+
+    # ------------------------------------------------- 1c. the order flow
+    #
+    # WHY THIS EXISTS. `whatsapp_accounts.cart_flow_id` was set by hand exactly
+    # once, on restaurant 1, which is why 97 and 98 were null and why the flow
+    # reached nobody. A per-tenant asset that only a human can create is a
+    # per-tenant asset that will not exist.
+
+    async def find_flow(self, waba_id: str, token: str, name: str) -> dict | None:
+        """The named flow on this WABA, or None. Never raises for absence.
+
+        Listed rather than filtered, because `/flows` takes no name filter. A
+        WABA holds a handful of flows, not a page of them.
+        """
+        found = await self._request(
+            "GET",
+            f"{waba_id}/flows",
+            token=token,
+            params={"fields": "id,name,status,validation_errors"},
+        )
+        for row in found.get("data") or []:
+            if row.get("name") == name:
+                return row
+        return None
+
+    async def ensure_order_flow(
+        self, waba_id: str, token: str, name: str, flow_json: dict
+    ) -> dict:
+        """Create or update NOKVO's order flow on this WABA. Returns its state.
+
+        Returns `{"id", "status", "validation_errors"}`. THE CALLER MUST READ
+        `validation_errors` — Meta accepts the request and reports the problem
+        in the body rather than failing it, so a flow with a broken layout is a
+        200 that silently never renders. Same trap as the subscription read-back
+        in README §2.
+
+        IDEMPOTENT, and asymmetric because Meta is. A flow is created with its
+        JSON inline (`POST /<WABA>/flows` has taken `flow_json` since January
+        2025), but an existing one is updated through `POST /<FLOW_ID>/assets`
+        as multipart form-data, which is the only documented way to replace a
+        flow's JSON.
+
+        NOT PUBLISHED HERE. Publishing is one-way — Meta's own words are that a
+        published flow "cannot be deleted or updated afterwards" — and it needs
+        a verified business and healthy messaging quality that are not this
+        function's to assert. `publish_flow` below is separate and deliberate.
+
+        NO `endpoint_uri` AND NO `application_id`. Both are only needed by a
+        flow with a data-exchange endpoint, and this one has none by design —
+        see `app/chat/flow.py`. Sending them would attach an endpoint contract
+        nothing implements.
+        """
+        import json as _json
+
+        existing = await self.find_flow(waba_id, token, name)
+
+        if existing is None:
+            created = await self._request(
+                "POST",
+                f"{waba_id}/flows",
+                token=token,
+                json={
+                    "name": name,
+                    "categories": ["OTHER"],
+                    "flow_json": _json.dumps(flow_json),
+                },
+            )
+            flow_id = str(created.get("id") or "")
+            errors = created.get("validation_errors") or []
+            log.info(
+                "created order flow %r on waba %s: id=%s errors=%d",
+                name, waba_id, flow_id, len(errors),
+            )
+            return {"id": flow_id, "status": "DRAFT", "validation_errors": errors}
+
+        flow_id = str(existing.get("id") or "")
+        status = str(existing.get("status") or "").upper()
+        if status == "PUBLISHED":
+            # Refused rather than attempted. Meta rejects the update anyway, and
+            # a caller that silently swallowed that would leave the tenant on an
+            # old layout while reporting success.
+            raise OnboardingError(
+                f"flow {flow_id} is PUBLISHED and cannot be updated; "
+                "clone or deprecate it instead",
+                permanent=True,
+            )
+
+        updated = await self._request(
+            "POST",
+            f"{flow_id}/assets",
+            token=token,
+            data={"name": "flow.json", "asset_type": "FLOW_JSON"},
+            files={
+                "file": (
+                    "flow.json",
+                    _json.dumps(flow_json).encode(),
+                    "application/json",
+                )
+            },
+        )
+        errors = updated.get("validation_errors") or []
+        log.info(
+            "updated order flow %s on waba %s: errors=%d",
+            flow_id, waba_id, len(errors),
+        )
+        return {"id": flow_id, "status": status, "validation_errors": errors}
+
+    async def publish_flow(self, flow_id: str, token: str) -> bool:
+        """Move a draft flow to PUBLISHED. One way — see `ensure_order_flow`.
+
+        Separate from provisioning on purpose. A draft flow reaches only people
+        holding a role on the app, which is exactly what you want while it is
+        being tested, and publishing is the irreversible step that ends that.
+        """
+        result = await self._request("POST", f"{flow_id}/publish", token=token)
+        return bool(result.get("success"))
 
     # ------------------------------------------------------ 2. register number
     async def register_phone(self, phone_number_id: str, token: str, pin: str) -> bool:

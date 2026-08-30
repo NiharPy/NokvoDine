@@ -33,6 +33,7 @@ from app.core.config import settings
 from app.core.db import get_session
 from app.core.security import create_session_token
 from app.models import Restaurant, User, UserRole
+from app.models.menu_option import MenuOption, MenuOptionGroup  # noqa: F401
 from app.models.user import normalize_name
 
 SECRET = "test-secret-long-enough-for-hs256-signing"
@@ -59,6 +60,10 @@ _TABLES = [
         # Publishing an import writes real menu rows.
         "menu_categories",
         "menu_items",
+        # A dish's customization groups serialise with it on every menu
+        # read, so the routes cannot answer without them.
+        "menu_option_groups",
+        "menu_options",
         # WhatsApp sign-in issues and verifies codes against this.
         "login_codes",
     )

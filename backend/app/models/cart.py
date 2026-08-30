@@ -46,12 +46,25 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base, JSONColumn
+from app.models.menu_option import MAX_GROUPS, MAX_OPTIONS
 
 
 class CartStatus(str, enum.Enum):
     active = "active"
     ordered = "ordered"
     abandoned = "abandoned"
+
+
+#: Widest `variant_key` a legal selection can produce, with headroom.
+#:
+#: `MAX_GROUPS` groups, each `<group id>=<up to MAX_OPTIONS ids joined by +>`,
+#: joined by `;`. Computed from the caps rather than typed, so raising either
+#: cap cannot leave a column that silently truncates.
+_ID_WIDTH = 9  # a Postgres `serial` at its ceiling
+MAX_VARIANT_KEY = (
+    (_ID_WIDTH + 1 + MAX_OPTIONS * _ID_WIDTH + (MAX_OPTIONS - 1)) * MAX_GROUPS
+    + (MAX_GROUPS - 1)
+)
 
 
 def _now() -> datetime:
@@ -131,10 +144,42 @@ class CartItem(Base):
     quantity: Mapped[int] = mapped_column(Integer, default=1)
     unit_price_paise: Mapped[int] = mapped_column(BigInteger)
 
+    # What the chosen options add to this line, per unit, in paise.
+    #
+    # A SEPARATE COLUMN RATHER THAN FOLDED INTO `unit_price_paise`, so that the
+    # sentence in this module's docstring stays literally true: the unit price
+    # is always the menu price and never anything else. It also keeps the
+    # add-on total auditable — "what did the extras cost" is a column, not a
+    # subtraction — and it is what `line_total_paise` adds in.
+    #
+    # Written only by `app/cart/options.py:price_options`, from
+    # `menu_options.price_delta_paise`. No caller supplies it, for the same
+    # reason no caller supplies `unit_price_paise`.
+    options_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+
+    # The chosen options, frozen for display:
+    #   [{"group": "Sauces", "name": "Peri peri", "price_paise": 4000}, …]
+    #
+    # A snapshot, like `unit_price_paise` — renaming an option next month must
+    # not rewrite what a diner is looking at in their cart right now. Read by
+    # the console and the kitchen; never queried by.
+    options: Mapped[list] = mapped_column(JSONColumn, default=list)
+
     # Canonical form of `customizations`, e.g. "spice=hot". Empty string for a
     # plain line — NULL would make the unique constraint stop working, since
     # NULL is not equal to NULL in either dialect.
-    variant_key: Mapped[str] = mapped_column(String(200), default="")
+    #
+    # WIDENED FROM 200 when options arrived, and the number is derived rather
+    # than picked. A dish may carry `MAX_GROUPS` (6) groups of up to
+    # `MAX_OPTIONS` (10) options; a multi-select group's value is a `+`-joined
+    # list of ids, so one group costs `id + '=' + 10 ids + 9 joins` and the
+    # whole key costs six of those plus five `;`. At nine-digit ids — what a
+    # Postgres `serial` reaches — that is 659 characters. 400 was the first
+    # guess and `tests/cart/test_options.py` refused it.
+    #
+    # Overflowing would not raise: `String` truncates, and two different orders
+    # would silently fold into one cart line. So the headroom is deliberate.
+    variant_key: Mapped[str] = mapped_column(String(MAX_VARIANT_KEY), default="")
     customizations: Mapped[dict] = mapped_column(JSONColumn, default=dict)
 
     created_at: Mapped[datetime] = mapped_column(
@@ -148,4 +193,11 @@ class CartItem(Base):
 
     @property
     def line_total_paise(self) -> int:
-        return self.unit_price_paise * self.quantity
+        """What this line costs, options included.
+
+        The one place the two price columns are combined. Everything that shows
+        a diner a number — `calculate_totals`, the cart renderer, the Flow's
+        line labels — goes through here, so an add-on cannot be charged in one
+        view and forgotten in another.
+        """
+        return (self.unit_price_paise + self.options_paise) * self.quantity

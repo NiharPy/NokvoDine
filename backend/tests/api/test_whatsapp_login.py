@@ -28,6 +28,7 @@ from app.identity.whatsapp import (
     hash_code,
     normalize_phone,
 )
+from app.core.crypto import encrypt_json
 from app.models import Restaurant, User, UserRole
 from app.models.login_code import LoginCode
 
@@ -50,13 +51,14 @@ def _no_sending(monkeypatch):
 
     from app.api import auth
 
-    real = auth._send_login_code
+    real = auth.deliver
     sent: list = []
 
-    async def fake(db, issued):
-        sent.append(issued)
+    async def fake(db, restaurant_id, to, code):
+        sent.append(SimpleNamespace(restaurant_id=restaurant_id, to=to, code=code))
+        return "wamid.test", "platform"
 
-    monkeypatch.setattr(auth, "_send_login_code", fake)
+    monkeypatch.setattr(auth, "deliver", fake)
     return SimpleNamespace(sent=sent, real=real)
 
 
@@ -112,10 +114,10 @@ async def test_an_unknown_number_gets_the_same_answer_as_a_known_one(
 
 async def test_a_delivery_failure_looks_the_same_too(client, owned, monkeypatch):
     """A restaurant whose WhatsApp is down must not be identifiable from here."""
-    async def explode(db, issued):
+    async def explode(db, restaurant_id, to, code):
         raise RuntimeError("no channel")
 
-    monkeypatch.setattr("app.api.auth._send_login_code", explode)
+    monkeypatch.setattr("app.api.auth.deliver", explode)
 
     response = await client.post(
         "/api/auth/whatsapp/request", json={"phone": PHONE}
@@ -129,10 +131,10 @@ async def test_the_failure_is_recorded_even_though_it_is_not_reported(
     client, db, owned, monkeypatch
 ):
     """Silent to the caller, visible to an operator."""
-    async def explode(db_, issued):
+    async def explode(db_, restaurant_id, to, code):
         raise RuntimeError("channel unreachable")
 
-    monkeypatch.setattr("app.api.auth._send_login_code", explode)
+    monkeypatch.setattr("app.api.auth.deliver", explode)
 
     await client.post("/api/auth/whatsapp/request", json={"phone": PHONE})
 
@@ -344,66 +346,244 @@ async def test_normalize_phone_keeps_only_digits():
     assert normalize_phone("+91 (75696) 72503") == "917569672503"
 
 
-@pytest.mark.parametrize(
-    "missing",
-    ["whatsapp_login_template", "platform_phone_number_id", "platform_access_token"],
-)
-async def test_config_is_not_ready_while_anything_is_missing(
-    client, monkeypatch, missing
-):
-    """All three are required, and the console must say so rather than accept
-    a number and silently send nothing.
+# ---------------------------------------------------------- the sender chain
+#
+# WHAT CHANGED ON 2026-08-28, AND WHY THESE TESTS LOOK DIFFERENT NOW.
+#
+# Sign-in used to require NOKVO's own platform number and refuse without it.
+# The reasoning was sound and the premise was false: NOKVO owns no number. What
+# `PLATFORM_PHONE_NUMBER_ID` actually held was a Meta TEST number stuck at
+# `name_status: PENDING_REVIEW`, so Meta refused every code with 131037 and not
+# one owner ever received one. The production `login_codes` table had four rows
+# and no successful delivery.
+#
+# So the platform number became PREFERRED rather than required, and the
+# restaurant's own connected number became the fallback. These tests pin the
+# new contract: the template is still mandatory (nothing can be sent without
+# one), the platform number is not, and a dead sender must hand off rather than
+# swallow the sign-in.
 
-    Parametrised because the failure this guards against is one of the three
-    being forgotten — a check that only tested the template would pass on a
-    deployment that can generate codes and has nowhere to send them from.
+
+async def test_config_needs_a_template_even_with_a_sender(client, monkeypatch):
+    """No template is still fatal, and still says so.
+
+    A code can be generated with no template and delivered with none, which is
+    the failure that costs the most to diagnose: a form that accepts a number
+    and sends nothing.
     """
     from app.core.config import settings
 
-    for name, value in (
-        ("whatsapp_login_template", "nokvo_login_code"),
-        ("platform_phone_number_id", "1342343178954784"),
-        ("platform_access_token", "a-token"),
-    ):
-        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(settings, "platform_phone_number_id", "1342343178954784")
+    monkeypatch.setattr(settings, "platform_access_token", "a-token")
+    monkeypatch.setattr(settings, "whatsapp_login_template", "")
 
-    assert (await client.get("/api/auth/whatsapp/config")).json()["ready"] is True
-
-    monkeypatch.setattr(settings, missing, "")
     assert (await client.get("/api/auth/whatsapp/config")).json()["ready"] is False
 
 
-@pytest.mark.parametrize(
-    "missing",
-    ["whatsapp_login_template", "platform_phone_number_id", "platform_access_token"],
-)
-async def test_delivery_refuses_rather_than_falling_back_to_text(
-    db, owned, monkeypatch, _no_sending, missing
-):
-    """An unconfigured sender must fail loudly, not send a free-form message.
+async def test_config_is_ready_without_a_platform_number(client, db, monkeypatch):
+    """THE REGRESSION THIS FILE EXISTS TO PREVENT REPEATING.
 
-    Text would reach the few owners inside the 24-hour window and vanish for
-    everyone else — a login that works for some people is harder to diagnose
-    than one that works for nobody. And it names what is missing, because the
-    person reading that log is the one who has to set it.
+    With a live restaurant connection and no NOKVO number, sign-in works — so
+    the console must not tell an owner it is unavailable. The old check
+    required the platform number and would have answered `false` here, on a
+    deployment where every single restaurant could in fact be signed in.
     """
+    from app.models.whatsapp import (
+        ChannelProvider,
+        ConnectionStatus,
+        WhatsAppAccount,
+    )
     from app.core.config import settings
 
-    for name, value in (
-        ("whatsapp_login_template", "nokvo_login_code"),
-        ("platform_phone_number_id", "1342343178954784"),
-        ("platform_access_token", "a-token"),
-    ):
-        monkeypatch.setattr(settings, name, value)
-    monkeypatch.setattr(settings, missing, "")
+    monkeypatch.setattr(settings, "whatsapp_login_template", "nokvo_login_code")
+    monkeypatch.setattr(settings, "platform_phone_number_id", "")
+    monkeypatch.setattr(settings, "platform_access_token", "")
 
-    issued = await WhatsAppLogin(db).request(PHONE)
+    restaurant = Restaurant(slug="live-one", name="Live One", owner_phone=PHONE)
+    db.add(restaurant)
+    await db.commit()
+    await db.refresh(restaurant)
+    db.add(
+        WhatsAppAccount(
+            restaurant_id=restaurant.id,
+            provider=ChannelProvider.meta_cloud,
+            status=ConnectionStatus.live,
+            phone_number_id="1272600789272160",
+            waba_id="4399441257052944",
+        )
+    )
+    await db.commit()
 
-    with pytest.raises(RuntimeError) as caught:
-        await _no_sending.real(db, issued)
+    assert (await client.get("/api/auth/whatsapp/config")).json()["ready"] is True
 
-    assert "not configured" in str(caught.value)
-    assert missing in str(caught.value)
+
+async def test_config_is_not_ready_with_no_sender_anywhere(client, monkeypatch):
+    """A template and nowhere to send from is still not ready."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "whatsapp_login_template", "nokvo_login_code")
+    monkeypatch.setattr(settings, "platform_phone_number_id", "")
+    monkeypatch.setattr(settings, "platform_access_token", "")
+
+    assert (await client.get("/api/auth/whatsapp/config")).json()["ready"] is False
+
+
+async def test_a_missing_template_refuses_rather_than_sending_text(db, owned, monkeypatch):
+    """Never fall back to a free-form message.
+
+    Text reaches only the owners inside the 24-hour customer service window and
+    vanishes for everyone else, and a login that works for some people is
+    harder to diagnose than one that works for nobody.
+    """
+    from app.core.config import settings
+    from app.identity.sender import NoSender, deliver
+
+    monkeypatch.setattr(settings, "whatsapp_login_template", "")
+
+    with pytest.raises(NoSender) as caught:
+        await deliver(db, owned.id, PHONE, "123456")
+
+    assert "WHATSAPP_LOGIN_TEMPLATE" in str(caught.value)
+
+
+async def test_no_sender_at_all_refuses_and_names_why(db, owned, monkeypatch):
+    """A restaurant with no connection and no platform number cannot be sent to.
+
+    It must raise rather than return, because the caller records the reason on
+    the `login_codes` row and a silent success would leave the row claiming a
+    code was sent.
+    """
+    from app.core.config import settings
+    from app.identity.sender import NoSender, deliver
+
+    monkeypatch.setattr(settings, "whatsapp_login_template", "nokvo_login_code")
+    monkeypatch.setattr(settings, "platform_phone_number_id", "")
+    monkeypatch.setattr(settings, "platform_access_token", "")
+
+    with pytest.raises(NoSender) as caught:
+        await deliver(db, owned.id, PHONE, "123456")
+
+    assert "no live connection" in str(caught.value)
+
+
+async def test_a_dead_platform_number_falls_through_to_the_restaurant(
+    db, owned, monkeypatch
+):
+    """131037 ON THE PLATFORM NUMBER MUST NOT END THE SIGN-IN.
+
+    This is the exact production failure, reproduced: the platform number is a
+    test number with no approved display name, Meta refuses with 131037, and
+    before 2026-08-28 that was the end of it. Now the restaurant's own number
+    takes the message.
+    """
+    from app.channels.meta import SendError
+    from app.core.config import settings
+    from app.identity import sender as sender_mod
+    from app.models.whatsapp import (
+        ChannelProvider,
+        ConnectionStatus,
+        WhatsAppAccount,
+    )
+
+    monkeypatch.setattr(settings, "whatsapp_login_template", "nokvo_login_code")
+    monkeypatch.setattr(settings, "platform_phone_number_id", "platform-pnid")
+    monkeypatch.setattr(settings, "platform_access_token", "platform-token")
+
+    db.add(
+        WhatsAppAccount(
+            restaurant_id=owned.id,
+            provider=ChannelProvider.meta_cloud,
+            status=ConnectionStatus.live,
+            phone_number_id="restaurant-pnid",
+            waba_id="restaurant-waba",
+            credentials_encrypted=encrypt_json({"access_token": "restaurant-token"}),
+        )
+    )
+    await db.commit()
+
+    tried: list[str] = []
+
+    async def attempt(sender, to, code, template, language):
+        tried.append(sender.phone_number_id)
+        if sender.origin == "platform":
+            raise SendError(
+                'meta send failed HTTP 400: {"error":{"message":"(#131037) '
+                'WhatsApp provided number needs display name approval before '
+                'message can be sent.","code":131037}}',
+                permanent=True,
+            )
+        return "wamid.from-restaurant"
+
+    monkeypatch.setattr(sender_mod, "_attempt", attempt)
+
+    message_id, origin = await sender_mod.deliver(db, owned.id, PHONE, "123456")
+
+    assert tried == ["platform-pnid", "restaurant-pnid"]
+    assert message_id == "wamid.from-restaurant"
+    assert origin == "restaurant"
+
+
+async def test_a_missing_template_on_the_restaurant_waba_is_created_once(
+    db, owned, monkeypatch
+):
+    """132000 is the one sender failure worth recovering from in place.
+
+    A template is a WABA-scoped asset, so a restaurant's own WABA has never
+    heard of NOKVO's login template until we put it there. Creating it and
+    retrying beats failing a sign-in over an asset we can make.
+    """
+    from app.channels.meta import SendError
+    from app.core.config import settings
+    from app.identity import sender as sender_mod
+    from app.models.whatsapp import (
+        ChannelProvider,
+        ConnectionStatus,
+        WhatsAppAccount,
+    )
+
+    monkeypatch.setattr(settings, "whatsapp_login_template", "nokvo_login_code")
+    monkeypatch.setattr(settings, "platform_phone_number_id", "")
+    monkeypatch.setattr(settings, "platform_access_token", "")
+
+    db.add(
+        WhatsAppAccount(
+            restaurant_id=owned.id,
+            provider=ChannelProvider.meta_cloud,
+            status=ConnectionStatus.live,
+            phone_number_id="restaurant-pnid",
+            waba_id="restaurant-waba",
+            credentials_encrypted=encrypt_json({"access_token": "restaurant-token"}),
+        )
+    )
+    await db.commit()
+
+    attempts: list[int] = []
+    provisioned: list[str] = []
+
+    async def attempt(sender, to, code, template, language):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise SendError(
+                'meta send failed HTTP 400: {"error":{"message":"template name '
+                'does not exist","code":132000}}',
+                permanent=True,
+            )
+        return "wamid.after-provisioning"
+
+    async def provision(sender, template, language):
+        provisioned.append(sender.waba_id)
+        return True
+
+    monkeypatch.setattr(sender_mod, "_attempt", attempt)
+    monkeypatch.setattr(sender_mod, "_provision", provision)
+
+    message_id, origin = await sender_mod.deliver(db, owned.id, PHONE, "123456")
+
+    assert provisioned == ["restaurant-waba"]
+    assert message_id == "wamid.after-provisioning"
+    # Exactly twice: once to discover the template is missing, once after
+    # creating it. A third would mean the retry guard leaked.
+    assert len(attempts) == 2
 
 
 # ------------------------------------------------- delivery is not acceptance

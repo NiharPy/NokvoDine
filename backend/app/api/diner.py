@@ -25,7 +25,7 @@ import secrets
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
@@ -728,6 +728,20 @@ class AddItemIn(BaseModel):
     item_slug: str = Field(min_length=1, max_length=64)
     quantity: int = Field(default=1, ge=1, le=99)
     customizations: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("customizations")
+    @classmethod
+    def _bounded(cls, value: dict[str, str]) -> dict[str, str]:
+        """THIS SURFACE HAD NO BOUND AT ALL.
+
+        `CartProposal` — what a model may emit — has been bounded since it was
+        written, but this is the caller-facing body, and an unbounded dict
+        reached `variant_key_for` and a fixed-width column directly. Same
+        function, so the two cannot drift again.
+        """
+        from app.cart.options import bound_customizations
+
+        return bound_customizations(value)
 
 
 @router.post("/cart/items", response_model=CartOut, dependencies=[AgentAuth])

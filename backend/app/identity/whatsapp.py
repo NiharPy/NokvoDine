@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.identity.owner import suggest_name
+from app.identity.phone import candidates, to_e164
 from app.models import Restaurant, User, UserRole, normalize_name
 from app.models.login_code import LoginCode
 
@@ -60,13 +61,16 @@ def _now() -> datetime:
 
 
 def normalize_phone(raw: str) -> str:
-    """Digits only, as `restaurants.owner_phone` stores them.
+    """Canonical E.164 digits, no '+'. See `app/identity/phone.py`.
 
-    A person typing their own number will include spaces, a `+`, maybe
-    brackets. Refusing that would be correct and useless; the column's contract
-    is digits, so this meets it rather than lecturing.
+    THIS USED TO BE `"".join(c for c in raw if c.isdigit())` AND THAT WAS THE
+    BUG. Stripping punctuation is necessary and was never sufficient: it left
+    `7569672503` and `917569672503` as different numbers, so whether an owner
+    could sign in — and which of their restaurants they reached — depended on
+    whether they typed their country code. Both forms were in the production
+    database on 2026-08-28, for the same human.
     """
-    return "".join(c for c in str(raw) if c.isdigit())
+    return to_e164(raw)
 
 
 def hash_code(code: str) -> str:
@@ -113,11 +117,7 @@ class WhatsAppLogin:
         if len(phone) < 8:
             return None
 
-        restaurant = (
-            await self._db.execute(
-                select(Restaurant).where(Restaurant.owner_phone == phone)
-            )
-        ).scalar_one_or_none()
+        restaurant = await self._restaurant_for(phone_raw)
         if restaurant is None:
             log.info("whatsapp login requested for an unknown number")
             return None
@@ -141,6 +141,48 @@ class WhatsAppLogin:
         await self._db.refresh(record)
         return Issued(record=record, code=code)
 
+    async def _restaurant_for(self, phone_raw: str) -> Restaurant | None:
+        """The restaurant this number owns, matching legacy spellings too.
+
+        IT USED TO BE `scalar_one_or_none()` AND THAT WAS A CRASH WAITING. One
+        person owning two restaurants is an ordinary thing — the production
+        database had exactly that on 2026-08-28 — and the moment both rows
+        carried the same canonical number, `scalar_one_or_none` would raise
+        `MultipleResultsFound`, turning `/whatsapp/request` into a 500. Which
+        is worse than it looks: the route answers an identical 202 for every
+        other outcome precisely so that nobody can use it to discover which
+        numbers run restaurants, and a 500 for duplicated numbers only would
+        have handed that back.
+
+        WHEN THERE ARE SEVERAL, the most recently connected wins, preferring
+        one with a live WhatsApp account. A code is bound to a single
+        restaurant by `LoginCode.restaurant_id`, so somebody has to choose, and
+        an arbitrary-but-stable choice beats an error. An owner with two
+        restaurants who lands in the wrong one is a real gap; letting them pick
+        needs a screen after verification and is noted in README §43 rather
+        than smuggled in here.
+        """
+        forms = candidates(phone_raw)
+        if not forms:
+            return None
+
+        matches = (
+            await self._db.execute(
+                select(Restaurant)
+                .where(Restaurant.owner_phone.in_(forms))
+                .order_by(Restaurant.id.desc())
+            )
+        ).scalars().all()
+
+        if not matches:
+            return None
+        if len(matches) > 1:
+            log.warning(
+                "phone matches %d restaurants %s; signing in to %s",
+                len(matches), [r.id for r in matches], matches[0].id,
+            )
+        return matches[0]
+
     async def _too_many(self, phone: str) -> bool:
         recent = (
             await self._db.execute(
@@ -153,7 +195,11 @@ class WhatsAppLogin:
         return len(list(recent)) >= MAX_ACTIVE_CODES
 
     async def accepted(
-        self, record: LoginCode, message_id: str | None, error: str | None = None
+        self,
+        record: LoginCode,
+        message_id: str | None,
+        error: str | None = None,
+        sent_from: str | None = None,
     ) -> None:
         """Record that Graph took the message — NOT that it arrived.
 
@@ -170,6 +216,11 @@ class WhatsAppLogin:
             record.accepted_at = _now()
             record.message_id = message_id
             record.last_error = None
+            # WHICH NUMBER IT CAME FROM, because there is now more than one
+            # possible answer and the difference matters to whoever debugs a
+            # missing code. "platform" and "restaurant" fail for completely
+            # different reasons — see `app/identity/sender.py`.
+            record.sent_from = sent_from
         else:
             record.failed_at = _now()
             record.last_error = error[:500]

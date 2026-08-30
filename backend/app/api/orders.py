@@ -36,7 +36,11 @@ async def _get_owned_order(db: AsyncSession, order_id: int, rid: int) -> Order:
     result = await db.execute(
         select(Order)
         .where(Order.id == order_id, Order.restaurant_id == rid)
-        .options(selectinload(Order.items))
+        .options(selectinload(Order.items), selectinload(Order.deliveries))
+        # After a PATCH the identity map still holds this order with its old
+        # collections, and returning those makes a change that landed look like
+        # one that did not. The same flag `app/api/menu.py` needed.
+        .execution_options(populate_existing=True)
     )
     order = result.scalar_one_or_none()
     if order is None:
@@ -54,7 +58,7 @@ async def list_orders(
     query = (
         select(Order)
         .where(Order.restaurant_id == rid)
-        .options(selectinload(Order.items))
+        .options(selectinload(Order.items), selectinload(Order.deliveries))
         .order_by(Order.created_at.desc())
         .limit(limit)
     )
@@ -92,7 +96,7 @@ async def update_status(
         # `set_status` owns the transition table, the `completed_at` stamp and
         # the outbox event, all in one transaction. Reaching around it is what
         # left the event stream empty.
-        return await OrderService(db).set_status(
+        await OrderService(db).set_status(
             rid, order.code, body.status, reason=body.reason
         )
     except InvalidTransition as exc:
@@ -102,3 +106,8 @@ async def update_status(
         # stale tab can still send one, and it must be refused rather than
         # silently applied.
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    # Re-read rather than return the service's object: accepting an order now
+    # also writes a `deliveries` row, and the courier card would be missing
+    # from the very response that caused it.
+    return await _get_owned_order(db, order_id, rid)

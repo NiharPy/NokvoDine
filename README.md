@@ -746,6 +746,10 @@ refusing preflight, not a flag day).
 | 2026-08-27 | **Which path was taken is derived from Meta's `platform_type`, never from the popup.** The browser is told, and the browser is not evidence — the same rule as `waba_id`. A request claiming coexistence while Meta reports Cloud API is still registered. |
 | 2026-08-27 | **A coexistence number is never registered.** It is already registered to the handset; `register` would fail, and succeeding would be worse — it would take the number away from the person running their business on it. |
 | 2026-08-27 | **A null `platform_type` reads as Cloud API, not as coexistence.** Every account onboarded before the field existed has one, and defaulting them the other way would silently stop registering new numbers. |
+| 2026-08-28 | **`ACCOUNT_OFFBOARDED` / `ACCOUNT_RECONNECTED` are handled.** A coexistence restaurant that changes phone or reinstalls the app is detached from Cloud API by Meta and reattached minutes later. Sends fail throughout, so without this the window is a burst of errors with no state explaining them — for an owner who did nothing wrong. |
+| 2026-08-28 | **`reconnecting` is its own status, not `suspended`.** They need opposite responses: `suspended` means Meta stopped the account and a human must look; this means wait. Collapsing them would queue a restaurant whose owner merely bought a new phone for manual review. |
+| 2026-08-28 | **Pausing sends needed no new check.** `reconnecting` is simply absent from `ACTIVE`, so `can_send` is False and `registry.build_channel` returns a `NullChannel`. The status vocabulary was already the right mechanism. |
+| 2026-08-28 | **`RECONNECTED` only promotes an account we ourselves paused.** Restoring a suspended or retired account on the strength of one webhook would be inventing a recovery. |
 
 ---
 
@@ -4692,3 +4696,1201 @@ route back.
 
 No migration. `users.facebook_user_id` from §39 is the whole of the schema this
 needs.
+
+## 41. No owner had ever signed in (2026-08-28)
+
+Onboarding became reliable and sign-in did not, so we looked at the four rows
+that sign-in had ever produced:
+
+```
+id 4  failed_at 19:25:57  (#131037) WhatsApp provided number needs display
+                          name approval before message can be sent
+id 3  failed_at 15:37:53  (#131037) ...
+id 2  delivered_at 15:28:29
+id 1  delivered_at 15:25:16
+```
+
+Rows 1 and 2 are not the good news they look like. They predate §36's
+accepted/delivered split and their `delivered_at` was written from an HTTP 200,
+which is the exact conflation that section exists to prevent. **Nobody has ever
+received a sign-in code from this system.**
+
+Three independent defects, which is why it took a database read to see it.
+
+### The sender was a test number
+
+`PLATFORM_PHONE_NUMBER_ID` was documented as "NOKVO'S OWN WhatsApp number" and
+was in fact `1321833801007549` — restaurant 97's, a Meta-issued **test** number,
+`+1 555-484-4639`:
+
+```json
+{"display_phone_number":"+1 555-484-4639","name_status":"PENDING_REVIEW",
+ "code_verification_status":"VERIFIED","quality_rating":"GREEN"}
+```
+
+`PENDING_REVIEW` is 131037, and a test number stays there — display-name review
+is for numbers a business owns. So the single sender the design depended on had
+never worked and could not begin to.
+
+The design's reasoning was good and its premise was false. It argued that one
+sender means one template — a template is a WABA-scoped asset and cannot be
+shared — and that a code sent from a restaurant's own broken connection cannot
+report that the connection is broken. Both still hold, and the platform number
+is still *tried first*. What could not hold is the assumption underneath them:
+**NOKVO owns no WhatsApp number**, and will not until a real one clears
+business verification and display-name review.
+
+Meanwhile every onboarded restaurant has a live, verified number sitting in
+`whatsapp_accounts`. `app/identity/sender.py` spends it:
+
+```
+1. NOKVO's platform number, when configured
+2. the restaurant's own connected number
+```
+
+and **"can this number send?" is answered by sending**, not by predicting. A
+sender that refuses with a permanent sender-level error — 131037, 133010, 190,
+200, 100 — is dropped and the next is tried inside the same request. Same
+principle as §2's subscription read-back and §36's currency incident: an
+acknowledgement is not evidence, and the only evidence about a number is a
+send.
+
+`payloads.py` said of the login template that "nothing in code can create
+that". True of one sender, false of many, so `ensure_login_template` now
+creates it on a restaurant's WABA on first use. **Authentication** is the
+category that makes this practical: its body is Meta's own localised text with
+no free copy to review, so it returns APPROVED without a human — and the caller
+reads the status back rather than assuming it.
+
+### One human, two spellings
+
+```
+id 97  Deccan Dum         owner_phone = '917569672503'
+id 98  Nihar's biriyani   owner_phone = '7569672503'
+```
+
+The same person, twice, in two shapes. Both passed the validator, which asked
+for 8–15 digits and got them. Sign-in compared the column against the digits
+the caller typed, so **whether an owner could sign in, and which of their
+restaurants they reached, depended on whether they typed their country code.**
+
+`app/identity/phone.py` is now the only thing that decides what a number means:
+E.164 without the `+`, the shape `whatsapp_phone` already uses and `wa.me`
+requires. More than `NATIONAL_DIGITS` means a country code is already present
+and the number is left alone — without that half, `14085551234` becomes
+`9114085551234`, the same bug from the other side. Writes canonicalise; reads
+also match legacy spellings, so no owner is locked out while the migration
+lands.
+
+### The 500 that would have been an oracle
+
+The lookup was `scalar_one_or_none()`. One person owning two restaurants is
+ordinary, and the moment both rows agreed on a canonical number — which the
+migration above guarantees — it would raise `MultipleResultsFound`. A route
+whose entire design is to answer an identical 202 to everything would have
+answered 500 to exactly one case: a number that owns more than one restaurant.
+The endpoint's own oracle, delivered by a crash.
+
+It now picks the most recently connected and logs the ambiguity. An owner
+reaching the wrong one of their two restaurants is a real gap and wants a
+picker after verification; it is not a reason to fail every owner who has one.
+
+### `ready: true` was a lie
+
+`GET /api/auth/whatsapp/config` checked that three settings were non-empty and
+answered `true` while nothing could ever be delivered. It now asks whether a
+template is named and whether *any* sender exists — the platform number, or any
+live connection. Both facts are about the deployment, not about the caller, so
+it stays useless as an enumeration oracle.
+
+`login_codes.sent_from` records `'platform'` or `'restaurant'`, because the two
+fail for unrelated reasons: the platform number fails for every restaurant at
+once, a restaurant's own number for one.
+
+### What this does not fix
+
+**A withdrawn Meta grant is invisible.** Restaurant 98's stored token cannot
+read its own WABA — `(#100) does not exist, cannot be loaded due to missing
+permissions` — while `whatsapp_accounts.status` still reads `live`.
+`OnboardingReconciler` polls `POLLED = (link_sent, awaiting_meta)` only, so
+once an account goes live nothing ever checks it again, and the first thing to
+notice is a real send failing. Sign-in now survives it by moving to the next
+sender; nothing yet *reports* it. A health sweep over live accounts is the
+obvious next piece.
+
+| | |
+|---|---|
+| The chain | `backend/app/identity/sender.py` |
+| Canonical numbers | `backend/app/identity/phone.py` |
+| Template creation | `onboarding/meta.py:ensure_login_template` |
+| Migration | `b3d17c904e55_canonical_owner_phone` |
+| Tests | `tests/api/test_owner_phone.py` (19), `test_whatsapp_login.py` (35) |
+
+---
+
+## 42. The wrong test number (2026-08-29)
+
+§41 fixed the sign-in code path and left it still not delivering. This is the
+part §41 got wrong, and it is a smaller and more embarrassing bug than the one
+it was hiding behind.
+
+**The chain was two dead numbers.** `app/identity/sender.py` tries NOKVO's
+platform number, then the restaurant's own. On 2026-08-29 both refused:
+
+| sender | id | Meta says |
+|---|---|---|
+| platform | `1321833801007549` (+1 555-484-4639) | `131037` — `name_status: PENDING_REVIEW` |
+| restaurant 98 | `1272600789272160` (+91 75696 72503) | `(#100)` — object does not exist or no permission |
+
+A fallback chain survives *a* dead sender. It cannot survive every sender being
+dead, and §41 shipped believing the second entry was healthy because
+`whatsapp_accounts.status` said `live`. Nothing had re-read it since signup.
+
+**There was a third number the whole time.** The same platform system-user
+token can read WABA `1883338595976435`, owned by NOKVO AI LLP, whose phone
+`1342343178954784` (+1 555-197-4355) reports:
+
+```
+name_status: APPROVED     status: CONNECTED     nokvo_login_code: APPROVED
+```
+
+`PLATFORM_PHONE_NUMBER_ID` was pointed at the wrong one of two test numbers.
+The entire outage — every 131037, the whole of §41's sender chain, the
+migration, the two-spellings investigation — sat on top of one wrong id in
+`.env`. The fix is that id.
+
+```
+PLATFORM_PHONE_NUMBER_ID='1342343178954784'
+```
+
+`login_codes` id 5 is the first row this system has ever written with a
+`message_id` and no `failed_at`, `sent_from: platform`.
+
+**The check that would have caught it on day one**, now recorded in
+`app/core/config.py` and `.env.example`:
+
+```
+GET /v23.0/<PLATFORM_PHONE_NUMBER_ID>?fields=display_phone_number,name_status
+```
+
+Only `APPROVED` and `AVAILABLE_WITHOUT_REVIEW` can send. Everything else
+refuses with 131037 and produces no other symptom: the route still answers
+202, the console still says the code was sent, and nothing arrives. It is a
+one-field GET and it was never made.
+
+**A display name under review is spent.** `POST /<PNID>?new_display_name=…`
+answers `(#2015347) Display name can't be edited while it is being reviewed`.
+Review completes automatically only on reaching a higher messaging limit, and
+the number cannot earn one because 131037 blocks the sending that would. There
+is no way out of that loop — pick a different number rather than trying.
+
+**This is not a deployment.** A Meta test number reaches only the five
+recipients on its API Setup allow list. Sign-in now works for the developers on
+that list, and for a real restaurant owner it will fail in a way that looks
+exactly like the outage above: 202, no message, `failed_at` set. NOKVO still
+needs a real number on a verified business before an owner who is not us can
+sign in.
+
+**Still true and still unfixed.** Restaurant 98's grant on WABA
+`4399441257052944` is withdrawn — its stored token's `granular_scopes` now name
+`2898149430536395` instead — while its row still reads `live`.
+`OnboardingReconciler` polls `link_sent` and `awaiting_meta` only, so a live
+account is never re-checked and nothing in the product notices a withdrawn
+grant. That is what let §41 mistake a dead fallback for a healthy one.
+
+| What | Where |
+|---|---|
+| The id that was wrong | `backend/.env` `PLATFORM_PHONE_NUMBER_ID` |
+| The check | `backend/app/core/config.py`, `.env.example` |
+| The chain | `backend/app/identity/sender.py` |
+| Evidence | `login_codes` id 5, `sent_from: platform` |
+
+---
+
+## 43. An order can finally say where it is going (2026-08-29)
+
+Phase A of the cart-and-address plan. Before this, **no NOKVO order carried a
+delivery address** — `orders` held four money columns, the diner's WhatsApp id
+and its lines, and nothing about the destination. The kitchen found out by
+telephone, or did not.
+
+The schema had already noticed. `RejectionReason.cannot_deliver` renders as
+*"they can't deliver to that address"* — a rejection reason for something
+nothing had ever asked for.
+
+### Taken once, remembered, changeable
+
+Three requirements, and the third is the one that gets dropped. An address book
+with no escape hatch is a diner permanently delivering to the office because
+that is where they were the first time they ordered.
+
+```
+tap "Place order"  ->  nothing saved   ->  "Where should we deliver this?"
+                       one saved       ->  [Yes, deliver here] [Somewhere else]
+                       several saved   ->  a list, newest first, + "Somewhere else"
+```
+
+Asked at checkout and **nowhere earlier**: everything before that point is a
+diner browsing, and asking a stranger for their home address to look at a menu
+is how you lose them.
+
+### Two tables, on purpose
+
+`diner_addresses` is the book. **Tenant-scoped**, which is a refusal rather than
+a default: the obvious home for a person's address is `diners`, deliberately the
+only table in this schema with no `restaurant_id`, whose docstring says why that
+exception is narrow — *"nothing tenant-owned lands in this table"*. A home
+address is not a taste vector. A diner who gave it to one kitchen has not given
+it to every kitchen on the platform, and making it platform-wide would be a
+privacy decision taken by a schema choice instead of by a person.
+
+`orders.delivery_*` is a **snapshot**, exactly as `order_items.name` and
+`price_paise` are. A diner who edits "Home" next month must not silently rewrite
+where last month's order went. `diner_address_id` is provenance only,
+`ON DELETE SET NULL`, and deletion is soft.
+
+### Verbatim, not parsed
+
+Nothing calls Google yet — that is Phase C. A typed address is stored exactly as
+written and `latitude`/`longitude` stay null. It is tempting to pull a six-digit
+PIN out with a regex and it would be right most of the time; most of the time is
+the problem, because a wrong PIN in a column that looks authoritative is worse
+than an empty one. Same rule `app/menu/importer.py` applies to a price it cannot
+read: a null makes somebody look, a guess does not.
+
+### The stage, and why it exists
+
+`DinerSession.stage = "await_address"` is read in `app/api/webhooks.py` **before
+the router**, for the same reason menu taps are. "Flat 402, Sai Residency, Road
+No 5" is not a question about food; the classifier scores it `unknown` and the
+composer answers it with prose about the menu. The stage is only set while a
+diner has actually been asked, so it cannot swallow an ordinary message — and it
+is deliberately *not* cleared when an answer is too short, so a second attempt is
+still read as an address.
+
+### Two bugs found while building it
+
+**`remember()` was going to hold the address inside the order's transaction**, so
+a refused order left no address behind. Tidy, and wrong: a diner whose order was
+refused because the kitchen had closed still told us where they live. It also
+hid a trap — `place_order` rolls back and retries on an order-code collision, and
+an address flushed but uncommitted inside that transaction would vanish under the
+retry, leaving `diner_address_id` pointing at nothing. One order in 34,000; never
+reproducible. It commits independently now.
+
+**The code-collision retry dropped the new argument.** `place_order` recurses on
+collision and the recursive call did not forward `address=`, so the retried order
+would have been placed with no destination.
+
+### What was untested and now is not
+
+`CartNavigation` — the entire tap-to-checkout path — had **no tests at all**.
+Changing checkout's behaviour broke nothing, which is how that was discovered.
+`tests/cart/test_delivery_address.py` (24) covers the address behaviour and the
+checkout behaviour underneath it, including the tenancy case: tapping
+`addr:use:<another diner's id>` orders nothing.
+
+| What | Where |
+|---|---|
+| The book | `backend/app/models/address.py`, `app/chat/address.py` |
+| The snapshot | `Order.delivery_*`, `DinerAddress.snapshot()` |
+| Asking | `app/chat/render.py:ask_for_address`, `navigation.AddressNavigation` |
+| Dispatch | `app/api/webhooks.py` — `addr:` taps and `ADDRESS_STAGE` text |
+| Migration | `c7e21a4f9d30_delivery_address` (upgrade and downgrade both run) |
+| Tests | `tests/cart/test_delivery_address.py` (24) |
+
+**Not in this phase.** Google Places and the disambiguation list (C);
+`delivery_radius_km` and the distance check, which were listed under A in the
+plan but have no reader until coordinates exist — a column with no reader and a
+console field that changes nothing is worse than a deferred one. The stdlib demo
+agent and `POST /api/diner/order` still place addressless orders; `address` is
+optional in `OrderService` and required by the conversation, which is where the
+rule belongs.
+
+---
+
+## 44. The address moves into the Flow (2026-08-29)
+
+Phase B. The cart Flow becomes an **order** Flow: quantities on one screen,
+delivery address on the next, one submit. Still **static** — no data-exchange
+endpoint, no RSA keypair, no encryption, and no new route in the application.
+
+### Two screens, and no `If`
+
+```
+CART  ──navigate──▶  ADDRESS  ──complete──▶  nfm_reply
+8 qty slots          saved picker (visible)
+notes                new-address fields
+                     "save this address"
+```
+
+The obvious way to show the new-address fields only when they are wanted is
+`{"type": "If", "condition": "${form.choice == 'new'}"}`. **Not used.** Meta's
+error catalogue says a condition's operand must be a boolean — *"Expected single
+operand to be a boolean"* — and gives no example of a comparison inside one.
+This JSON is validated by Meta on upload and nowhere else, so an unproven
+construct is a deployment that fails at the last step.
+
+Instead: `visible` bound to a plain boolean from `data`, which is the construct
+this codebase has already had Meta accept (`validation_errors: []` on flow
+`1529431942288376`). Both controls are always present; the picker is hidden when
+there is nothing saved.
+
+**Which means typed text has to win.** The radio arrives pre-selected and nothing
+unselects it, so a diner who picked "Home" and then typed something else would
+have their typing silently ignored if the selection were authoritative.
+`read_address` encodes that rule in one place.
+
+### The bridge between screens is the only one there is
+
+With no endpoint, a `navigate` payload is the *only* way data reaches the second
+screen. So everything ADDRESS renders is declared on CART as well, and forwarded.
+`_CARRIED` and `_address_data()` exist so the three copies — CART's data model,
+the payload, ADDRESS's data model — are generated from one source rather than
+maintained by hand.
+
+Practical consequence: the saved-address list travels in the send payload, so it
+is capped at five.
+
+### Flow provisioning, at last
+
+`cart_flow_id` had been set by hand exactly once, on restaurant 1 — which is why
+97 and 98 were null and the flow reached nobody. `ensure_order_flow` is
+idempotent **by name**, because a stored id changes when a WABA is replaced and
+matching on it is how a WABA ends up with two flows called the same thing.
+
+Meta's API is asymmetric and so is the code: create takes `flow_json` inline,
+update takes multipart form-data at `POST /<FLOW_ID>/assets` — *"the file must
+be attached as form-data"*. `_request` gained `data`/`files` for that one
+endpoint.
+
+**Read the write back.** A flow with a broken layout comes back as HTTP 200 with
+`validation_errors` in the body. A caller that checked the status code would
+store the id of a form that renders blank on a diner's phone. Provisioning
+refuses to save the id when errors are present, and never publishes — publishing
+is one-way, Meta's words being that a published flow *"cannot be deleted or
+updated afterwards"*.
+
+### A bug the new tests caught immediately
+
+`CartFlow.offer` still passed `flowmod.SCREEN`, renamed to `CART` when the second
+screen arrived. **The whole suite passed with it broken**, because — like
+`CartNavigation` before it — the Flow had *no tests at all*. Every flow send
+would have raised `AttributeError`.
+
+### Testing Flow JSON without a network
+
+`tests/cart/test_order_flow.py` walks the generated JSON and asserts the
+invariants Meta's own error catalogue describes: every `${data.x}` resolves on
+its screen (`INVALID_SCREEN_DYNAMIC_DATA`), every `${form.x}` names a component
+on it, the navigate payload fills every field the next screen declares, no
+component property is an empty string (invalid since 6.0), no duplicate names in
+a Form, and — guarding the architecture itself — no `data_api_version` or
+`data_exchange` anywhere.
+
+It is not a substitute for uploading. It is the part that can be checked on
+every commit for free.
+
+| What | Where |
+|---|---|
+| The JSON | `backend/app/chat/flow.py` |
+| Submission | `navigation.CartFlow.submitted` / `_address` |
+| Provisioning | `onboarding/meta.py:ensure_order_flow`, `service.py:_provision_order_flow` |
+| Tests | `tests/cart/test_order_flow.py` (23), `tests/channels/test_order_flow_provisioning.py` (9) |
+
+### Verified against Meta
+
+Uploaded to WABA `1883338595976435` and accepted:
+
+```
+1977972403160010   DRAFT   NOKVO Dine order   json_version 7.0   validation_errors 0
+```
+
+No `data_api_version` and no `endpoint_uri` in the read-back, which is the
+architecture confirming itself. Running provisioning a second time took the
+multipart `/assets` update branch, returned the same id and created no duplicate
+— so both halves of `ensure_order_flow` are exercised against the real API, not
+only against a fake.
+
+`whatsapp_accounts.cart_flow_id` for that WABA now points at it. Restaurants 97
+and 98 are still null: 97's WABA has never been provisioned, and 98's grant is
+still withdrawn, so nothing can reach it.
+
+### A draft flow is delivered to almost nobody
+
+The first send of the flow was accepted — HTTP 200, a `wamid` — and never
+appeared on the recipient's phone. Nothing was wrong with the number: this WABA
+had delivered **137 of its last 137** messages, and the two login codes sent the
+night before show `delivered=2` in the same analytics bucket.
+
+**A flow in DRAFT is delivered only to a recipient whose WhatsApp number belongs
+to a Meta account holding a role on the app.** `GET /<APP_ID>/roles` returns
+exactly one — a single administrator. Every other recipient gets an accepted
+response, a message id, and silence.
+
+Meta states the same constraint from the other side. Sending an unpublished flow
+without the flag is refused outright:
+
+```
+(#131009) Sending a flow in a draft state requires setting the mode to 'draft'.
+```
+
+So `mode: draft` is not a testing convenience — it is a declaration that this
+message is for insiders only, and the API gives no hint that anyone else was
+excluded.
+
+**`navigation.py` had it backwards in a comment**, claiming publishing was
+"blocked by Meta integrity on this WABA". It was not: the business is verified,
+the flow validated clean, and `POST /<FLOW_ID>/publish` succeeded first try.
+Flow `1977972403160010` is now `PUBLISHED`, its FLOW health entity `AVAILABLE`,
+and `CartFlow.offer` sends `draft=False`.
+
+**The consequence to remember.** `ensure_order_flow` creates flows as DRAFT and
+never publishes — publishing is a decision, not a side effect. A newly
+provisioned tenant therefore has a flow that cannot be sent until somebody
+publishes it, and provisioning is now a two-step operation. The failure mode is
+at least honest: Meta refuses with 131009 rather than swallowing the message.
+
+**Accepted is still not delivered.** Twice in one day a send was reported as
+working on the strength of a 200 and a message id. The `statuses` webhook is the
+only thing that knows, and with no tunnel running it is not being received —
+`analytics` lags by hours, so it does not close the gap either.
+
+Suite: 1656 passed, 21 skipped.
+
+---
+
+## 45. Google, and the refusal that happens first (2026-08-29)
+
+Phase C, the last of the three. An address a diner types now gets looked up on a
+map, and a restaurant can say how far it will drive.
+
+### Google is a dependency of a nicety, never of ordering
+
+This is the rule the whole phase is built around, and roughly half of
+`tests/cart/test_address_resolution.py` is that one sentence in its various
+disguises. Every way Google can fail — no key configured, a timeout, a 429, a
+lane it has never heard of, a details call that comes back without coordinates —
+ends the same way: **the address is stored exactly as the diner typed it and the
+order is placed.** A mapping API having a bad afternoon may not stop somebody
+buying dinner.
+
+`app/chat/places.py` therefore never raises. Every failure returns `[]` or
+`None`, and `configured is False` is deliberately indistinguishable from "Google
+found nothing" — which is what lets this ship before the key exists.
+
+### Type, then confirm — never auto-pick
+
+```
+typed address ──▶ Places autocomplete ──▶ list message ──▶ tap ──▶ Place Details
+                  (biased to the kitchen)                          coordinates
+```
+
+Even a single confident-looking match is confirmed. A tap is cheap; food at the
+wrong address is not. And **"Use what I typed" is always the last row** — not a
+courtesy: Google does not know every lane in Hyderabad, and its tidy version is
+sometimes worse than the diner's own directions to the gate.
+
+`locationBias`, not `locationRestriction` — a restriction hides an address the
+diner genuinely means and leaves them stuck.
+
+**The diner's words stay the address.** `raw` is never overwritten with Google's
+`formattedAddress`; the two sit side by side, because they disagreeing is
+information and the diner's version is what matches the name on the building.
+
+### The session token is a billing mechanism
+
+Autocomplete calls sharing a session token, plus the Details call that closes
+it, are billed by Google as **one** session. The token is minted when the search
+starts, carried on `DinerSession.pending_flow`, and passed to the Details call
+after the tap. Get it wrong and the results are identical and the bill is not —
+which is why there is a test asserting the two calls share a token.
+
+### The radius, on the one path every order takes
+
+`too_far` is checked in `CartNavigation.place`, which is the single choke point
+for all four routes in: flow submission, saved-address tap, typed address, and a
+Google-resolved pick. One check covers them all, and none of them can be added
+later without it.
+
+**Three ways to answer "deliver it", and they are the same answer on purpose:**
+no radius set, no restaurant coordinates, or no address coordinates. A missing
+input must never become a refusal — that would turn "we have not geocoded you
+yet" into "we do not deliver to you", which is the failure this check exists to
+prevent, arriving from the other direction. Zero is read as unset too; a
+restaurant that wants to stop delivering turns off `accepts_orders`.
+
+The refusal names both numbers — *"about 19 km away, and Spice Route Kitchen
+delivers up to 8 km"* — because "we don't deliver there" invites an argument and
+a fact does not. No order row is created and the cart survives.
+
+This is `RejectionReason.cannot_deliver`, which has existed since long before an
+address did, finally arriving as a refusal instead of as a kitchen's discovery
+an hour into a delivery window.
+
+### A legacy address gets geocoded on next use
+
+An address saved before this existed has null coordinates. Re-typing it now
+resolves it and **updates the row rather than duplicating it**, so a diner who
+has been ordering for months starts being radius-checked without retyping
+anything.
+
+### What was extracted rather than copied
+
+`_distance_km` moved out of `app/api/discovery.py` into `app/core/geo.py`.
+Discovery answers "how far is this kitchen from me"; delivery asks the same
+question backwards. Two haversines in one codebase agree until somebody tunes
+one of them.
+
+| What | Where |
+|---|---|
+| Google client | `backend/app/chat/places.py` |
+| Resolver + radius | `app/chat/address.py` — `AddressResolver`, `too_far` |
+| Shared distance | `app/core/geo.py` (moved from `api/discovery.py:166`) |
+| Confirmation list | `render.confirm_address`, `render.too_far_to_deliver` |
+| Dispatch | `navigation.AddressNavigation._picked`, `addr:pick:` |
+| Radius gate | `navigation.CartNavigation.place` |
+| Migration | `d4f83b1c6e27_delivery_radius` (upgrade and downgrade both run) |
+| Console | `delivery_radius_km` on `RestaurantForm` |
+| Tests | `test_address_resolution.py` (17), `test_places_client.py` (15) |
+
+**Not yet configured.** `GOOGLE_PLACES_API_KEY` is unset and every restaurant's
+`delivery_radius_km` is null — 15 of 15 — so today this behaves exactly as Phase
+A did. Both are switches, not deployments.
+
+Suite: 1688 passed, 21 skipped.
+
+---
+
+## 46. A dish can finally say how it varies (2026-08-29)
+
+Phase A of the customizations plan: the data model, the pricing, and the console
+editor. No WhatsApp change yet — options are settable through the API, priced by
+the cart, and visible in the console.
+
+### What could not be described before
+
+`MenuItem.customizable` is a `list[str]`, and in the whole history of this
+codebase the only member anyone ever put in it is the literal `"spice"`, tested
+by five expressions of the form `"spice" in (item.customizable or [])`. No
+option list, no price, no required flag, no cardinality. The three spice levels
+were hardcoded in **four** places in two different value sets, behind four
+different reply-id grammars, none derived from the others.
+
+A Peri Peri Chicken Burrito with a choice of sauce, extra fillings at +₹40, and
+a spice level was one row with a flag. The sauces did not exist.
+
+### ⚠️ The compliance boundary
+
+Options are the first thing in this system that can change what a line costs,
+and they arrive from a device the restaurant does not control.
+`app/models/cart.py` states the property they had to be built without breaking:
+
+> `unit_price_paise` … is always written from `menu_items.price_paise` and never
+> from a caller, which is why no command object in `app.cart.commands` carries a
+> price field at all: an invented price is unrepresentable rather than merely
+> rejected.
+
+So **the wire carries option ids and the server does the arithmetic.**
+`app/cart/options.py:price_options` loads `menu_options.price_delta_paise`,
+refuses an id that does not belong to the dish, refuses an unavailable option,
+and refuses a group outside its own min/max. `tests/cart/test_options.py` is
+mostly one question asked several ways: can a client make this cart cost
+something the restaurant did not set?
+
+A test asserts directly that `CartService` still exposes no `price` parameter on
+any write.
+
+### The shape
+
+Two tables rather than JSON on `customizable` — an option needs a stable id to
+be priced by, and a price belongs in a queryable column.
+
+```
+menu_option_groups   title, min_select, max_select, sort_order
+menu_options         name, price_delta_paise, available, is_default
+```
+
+**`min_select >= 1` IS "required".** There is no separate flag, because two
+fields that must agree are a bug factory. Deltas are **signed** — "small, −₹30"
+is a real menu line — and the line total is floored at zero, because nobody is
+paid to eat.
+
+`cart_items` and `order_items` each gain `options_paise` and an `options`
+snapshot. Keeping the add-on total in its own column is what lets
+`unit_price_paise` keep meaning exactly what its docstring says, and it closes
+`app/orders/service.py:289` — the one line that projected the cart's whole
+customization dict down to a single `spice` string, dropping every other choice
+a diner made and paid for between the cart and the kitchen ticket.
+
+### Four bugs found by writing the tests
+
+**`variant_key` was widened to the wrong number.** 400 looked generous next to
+the old 200 and is 259 characters short: six groups of ten options at nine-digit
+ids is 659. Overflowing would not raise — `String` truncates — and two different
+orders would have folded into one cart line. The width is now *derived* from the
+caps (`MAX_VARIANT_KEY`), not chosen.
+
+**The existing customizations bound would have refused a legitimate order.**
+`CartProposal._bounded` capped a value at 64 characters, correct when the only
+value was `"hot"` and wrong the moment a multi-select group's value became ten
+joined ids (99 chars). Meanwhile `AddItemIn.customizations` — the caller-facing
+body — had **no bound at all** and reached `variant_key_for` unchecked. One
+derived `bound_customizations` now serves both.
+
+**PATCH dropped nested defaults.** `model_dump(exclude_unset=True)` is
+recursive, so a group sent without `min_select` arrived missing the key and
+raised `KeyError` on a payload the schema had already accepted.
+
+**PATCH answered with a stale read.** Deleting every group and re-reading
+returned the identity-mapped item with its old collection — a stale read that
+looks exactly like a failed delete. `populate_existing=True`.
+
+And in the console, a `useRef` read during render for the invalid-price border:
+it would never have re-rendered, so the error state would have appeared only on
+some later unrelated update.
+
+### Spice, migrated
+
+72 dishes converted. `menu_items.spice` is untouched — that column is the dish's
+own heat, which discovery filters on and the taste graph maps; it merely shares
+a word with the question asked of a diner. `customizable` keeps its `["spice"]`
+value as a legacy mirror so the stdlib demo agent (README §5/§6) keeps working,
+and `OrderItem.spice` is still written, now via `_spice_of`, which reads
+whichever vocabulary the line actually used.
+
+### The console
+
+`components/menu/OptionGroupEditor.tsx` is **the first repeatable-row editor in
+this console** — `ChipInput` is the only other add/remove list and its element
+type is a bare string, keyed and removed by value, so it cannot survive two rows
+that are blank or identical. Which is the normal state of a half-typed option
+list. Every row carries a client-side `uid` that never reaches the API.
+
+| What | Where |
+|---|---|
+| Model | `backend/app/models/menu_option.py` |
+| Pricing | `app/cart/options.py` — `price_options`, `needs_customization` |
+| Spice vocabulary | `app/cart/spice.py` (was four copies) |
+| Migration | `e9c4a17b52d8` (upgrade, downgrade and re-upgrade all run; 72 groups) |
+| Console | `components/menu/OptionGroupEditor.tsx`, `MenuItemDialog.tsx` |
+| Tests | `tests/cart/test_options.py` (31), `tests/api/test_menu_options.py` (12) |
+
+`POST`/`PATCH /api/menu/items` had **no tests at all** before this — the
+console's only write path to the menu, unexercised.
+
+Suite: 1732 passed, 21 skipped.
+
+**Next.** Phase B puts a CUSTOMIZE flow in front of the diner; Phase C teaches
+the extractor to pre-tick options from language and replaces the catalog's
+"empty customizations means unasked" proxy with `needs_customization`.
+
+---
+
+## 47. The dish asks its own questions (2026-08-29)
+
+Phase B. A dish with customization groups now shows a card, and a diner chooses
+in a WhatsApp Flow — or in reply buttons when a Flow cannot be sent.
+
+```
+tap a dish ──▶ has groups? ──no──▶ added, as before
+                   │
+                  yes
+                   ▼
+    [Choose options] [As it comes] [See menu]
+          │                └──▶ the restaurant's defaults, priced and validated
+          ▼
+    CUSTOMIZE flow ──▶ nfm_reply ──▶ price_options ──▶ added
+          │
+          └── no flow id / too many groups / (#139000) at send
+                       └──▶ reply-button picker, one question per turn
+```
+
+**"As it comes" is withheld when any group is required.** That is what required
+was chosen to mean: there is nothing coherent to default to, so the diner has to
+look.
+
+### A second flow, not a second screen
+
+The order flow is `PUBLISHED`, and `ensure_order_flow` refuses to update a
+published flow because Meta says one "cannot be deleted or updated afterwards".
+Adding a CUSTOMIZE screen would have meant minting a replacement order flow and
+repointing `cart_flow_id` — for a screen reached when a dish is *added* rather
+than when a cart is checked out, with its own lifecycle and a far higher change
+rate. `whatsapp_accounts.customize_flow_id` is its own column, published
+independently.
+
+One `nfm_reply` handler now serves two flows, and a submission carries nothing
+saying which form it came from. So the `kind` is recorded beside the token when
+the flow is **sent**, and `_flow_submission` routes on it.
+
+### ⚠️ Two slot pools, because a component is one kind or the other
+
+A group is single- or multi-select; a `RadioButtonsGroup` cannot become a
+`CheckboxGroup`. The tempting fix is one CheckboxGroup pool with
+`min-selected-items`/`max-selected-items` bound to `${data.*}` — and binding a
+cardinality to dynamic data is **unproven**, in a file whose only validator is
+Meta's uploader. Same bet `flow.py` refused to make on `If`.
+
+So the screen declares `MAX_GROUPS` of each and hides the twin. Twelve
+components, at most six visible.
+
+**Meta accepted it first try** — flow `1549752520286379`, `validation_errors: 0`
+— which also proves the array-typed `init-values` for CheckboxGroup and
+`data-source` bound to dynamic data, both of which were guesses until uploaded.
+
+### A required group is not pre-answered for the diner
+
+Pre-selecting the first option would make "required" mean *you got Regular
+because you did not look* — the behaviour explicitly rejected when this was
+planned. Only an option the **restaurant** marked `is_default` is pre-ticked;
+that is their choice, not ours. A required group left empty is refused by
+`price_options`, which names the group.
+
+### Prices ride the labels and nothing else
+
+`"Peri peri  +₹40"` is built server-side from `menu_options.price_delta_paise`.
+The submission carries ids; `price_options` re-reads the price. A free option
+says nothing, because "+₹0" reads as a charge that did not happen. Sold-out
+options are dropped rather than greyed out — a Flow cannot say *why* a choice is
+disabled, and offering one that will be refused is worse than not offering it.
+
+### The spice picker is gone
+
+`render.SPICE`, `render.SPICE_LEVELS` and `dish_card(ask_spice=)` are deleted.
+They were one of **four** copies of the same three strings, behind four
+different reply-id grammars, none derived from any other. What survives is
+`app/cart/spice.py`, which exists solely to keep `OrderItem.spice` populated for
+the five readers that predate groups. The catalog's copy goes in Phase C.
+
+### A bug the tests caught immediately
+
+`render.offer_customization` returned a bare payload where every other
+navigation handler returns `list[dict]`, so `replies[0]` indexed a dict and
+raised `KeyError: 0` — on the first tap of every customizable dish.
+
+| What | Where |
+|---|---|
+| Flow JSON | `backend/app/chat/customize.py` |
+| Entry + fallback | `app/chat/render.py` — `offer_customization`, `option_picker` |
+| Orchestration | `navigation.CustomizeFlow` |
+| Two-flow routing | `app/api/webhooks.py` — `_flow_submission`, `_send_customization` |
+| Provisioning | `onboarding/service.py:_provision_customize_flow` |
+| Migration | `f2b6d09e3a41` (upgrade and downgrade both run) |
+| Tests | `tests/cart/test_customize_flow.py` (26) |
+
+Suite: 1758 passed, 21 skipped.
+
+**The flow is DRAFT.** `ensure_order_flow` never publishes — publishing is a
+decision, not a side effect — so it currently reaches only accounts holding a
+role on the app, and `_send_customization` falls back to buttons for everyone
+else. Publishing is one `POST /<FLOW_ID>/publish` when wanted.
+
+---
+
+## 48. Language, and the catalog's broken proxy (2026-08-29)
+
+Phase C, the last of the customizations plan. A typed order now reaches the same
+questions a tap does, with the diner's own words already ticked, and the catalog
+stops asking about spice specifically.
+
+### "peri peri burrito with extra cheese" did not resolve at all
+
+`ReferentResolver._match` requires **every** reference token to appear in the
+item's name, so the trailing words made the whole thing match nothing — the dish
+was unresolvable, not merely uncustomized. `split_modifiers` cuts at the first
+of `with / without / add / plus / extra / no / hold / minus`, sends the head to
+the resolver and carries the tail as `CartProposal.modifier_text`.
+
+Still words. A proposal has never carried an id or a price and still does not;
+turning the tail into option ids happens after resolution, because an option
+name means nothing without a dish.
+
+### ⚠️ Negation is the expensive direction
+
+"no onions" **names onions**. A naive match pre-ticks an *Onions* option in an
+"Extra fillings" group and charges for the exact thing the diner asked to leave
+out. Negated segments are consumed first and dropped entirely —
+`app/discovery/query.py` records the same rule for spice, where getting it
+backwards "serves a chilli dish to someone who asked to avoid one".
+
+Matching is a token-subset test in one direction only: every word of the
+**option** must appear in what the diner said. So "cheese" selects *Cheese* and
+not *Cheddar cheese* — the other direction charges for something more specific
+than they named.
+
+Sold-out options are never inferred, and an inference is clipped to the group's
+own `max_select`, because a guess that builds a selection `price_options` will
+refuse produces a refusal the diner cannot explain.
+
+### Infer, but confirm before pricing
+
+`Effect.needs_options` is a new pipeline outcome: the dish was resolved and
+**nothing was added**. The diner gets the card a tap produces, or the flow with
+their words pre-ticked and editable. What they said beats the restaurant's
+default, because a default is a guess about everyone and their words are about
+this order.
+
+This also closes a hole Phase B left: a typed order for a dish with a *required*
+group used to walk past the questions and get refused by `price_options`, so the
+diner saw an error instead of the choice they were entitled to.
+
+### The catalog proxy, and where the invariant actually lives
+
+`_next_uncustomized` found work by asking **"is `customizations` empty?"** — a
+proxy for "have we asked yet" that was true only while spice was the sole
+customization and every dish with one had to answer. It breaks the moment a
+group is optional: a diner who was asked and declined leaves the dict exactly as
+empty as one who was never asked, so the chain would ask forever.
+`needs_customization` compares against the dish's **required** groups instead.
+
+Building that surfaced a genuine collision. Phase A made `price_options` refuse
+a required group at **add** time — correct for the chat path, which asks before
+adding — and the catalog does the opposite: the payload already carried the
+dishes, so it adds first and asks after. Enforcing at add made that flow
+impossible.
+
+The invariant was in the wrong place. It is not "no cart line is incomplete" but
+**"no order is placed with a required question unanswered"**, so
+`add_item(require_complete=False)` exists for that one caller and
+`OrderService.place_order` raises `IncompleteOptions`, naming the question and
+the dish. A cart may be incomplete; an order may not.
+
+`cat_spice:<slug>:<level>` became `cat_opt:pick:<group>:<option>`, rendered by
+the same `render.option_picker` the chat fallback uses — one renderer, two
+prefixes, because the catalog answers a line **already in the cart** and has to
+remove-and-re-add rather than add. `AWAIT_OPTIONS` keeps its stored string value
+so a session mid-flight across the deploy is not stranded in a stage nothing
+recognises.
+
+| What | Where |
+|---|---|
+| Language → ids | `backend/app/cart/infer.py` |
+| The diversion | `app/cart/pipeline.py` — `Effect.needs_options` |
+| Pre-ticking | `customize.screen_data(..., inferred)`, `CustomizeFlow.from_outcome` |
+| Catalog | `app/catalog/intake.py` — `next_uncustomized`, `_apply_option` |
+| The invariant | `OrderService.place_order` — `IncompleteOptions` |
+| Tests | `tests/cart/test_infer_options.py` (21) |
+
+Suite: 1779 passed, 21 skipped.
+
+**Still not done.** Editing a line's options after adding — `CartUpdate` carries
+no customizations and `resolver._names_for` returns bare item names, so two
+variants of one dish are indistinguishable to "make the biryani hot". Remove and
+re-add is the answer for now; it was named out of scope when this was planned
+and still is.
+
+---
+
+## 49. A delivery router, and two ways of getting scoring wrong (2026-08-29)
+
+Phase A of the delivery plan: the courier seam and the router, with no network
+in it. Nothing dispatches yet — this is the part that decides.
+
+### What did not exist
+
+Grep the backend for *courier*, *rider*, *dispatch* or *driver* and the only hit
+was `app/chat/dispatcher.py`, which picks an LLM. `OrderStatus.out_for_delivery`
+meant "a human pressed a button", and the diner was told *"🛵 Order ND… is on
+its way to you"* — a sentence naming no courier, no ETA and no tracking link,
+because there was nothing to name.
+
+### The third provider seam
+
+`app/delivery/` follows `app/channels/` and `app/catalog/`: an `abc.ABC` with
+`name` and `configured`, an exception carrying `permanent`, and no database
+inside a provider. One difference shapes everything — those registries answer
+*which* provider serves a tenant, and this one answers *which of several should
+carry this order*, so `couriers_for` returns a **list** and there is a router
+above it.
+
+Returns `[]` rather than a null object, following the catalog rather than the
+channel: an unsendable message must wait, an undispatchable order should fall
+back to the restaurant's own rider and the flat fee.
+
+⚠️ **`DeliveryStatus` is not `OrderStatus`.** `COUNTED`
+(`app/models/order.py:72`) derives revenue and analytics *from* the order enum,
+so a courier state added there would silently rewrite the books.
+
+### ⚠️ Two ways the scoring was wrong, both found by writing the tests
+
+**A weighted sum of ratios is unstable.** The first formulation was
+`w_cost·(fee/best) + w_eta·(eta/best) + w_rel·(1/reliability)`. Every term is
+relative to the winner, so **adding a third courier can reorder the first two** —
+a ranking that changes because somebody else turned up is one nobody can reason
+about. `1/reliability` also explodes toward infinity as reliability falls, making
+two equally-broken couriers unrankable against each other. And three weights is
+three numbers nobody will ever set correctly.
+
+Everything is now **expected cost in paise**:
+
+```
+expected = fee + P(fail) × FAILURE_COST + eta_minutes × LATENESS_PER_MINUTE
+```
+
+One unit, no weights, and the two constants are questions a restaurant can
+answer: what does a failed delivery cost, and what is a minute of waiting worth.
+`test_adding_a_candidate_never_reorders_the_others` keeps it absolute.
+
+**A prior cannot carry a cold start.** `PRIOR = 8/10` was meant to put a
+brand-new courier at ≈0.8 reliability. It puts it at **0.49** — because Wilson is
+*supposed* to be unconfident with ten observations — and no tuning fixes it: a
+prior big enough to give 0.8 (≈71/80) also drowns real evidence, so a courier
+that lost half of its next twenty deliveries still scored 0.72.
+
+"What we know" and "what we do about not knowing" are two questions and one
+number cannot answer both. The prior stays small and honest; the cold start is
+an explicit rule above it — below `MIN_SAMPLE` bookings a courier is
+`UNPROVEN_P_FAIL` and ranked on price and proximity alone, which is the correct
+thing to do about a courier nobody has evidence on. Without it a new provider
+scores badly for having no record, is never chosen, and therefore never earns
+one: **a lockout that looks exactly like a reasoned decision.**
+
+`UNPROVEN_P_FAIL = 0.20` is pinned by monotonicity — at 25 bookings a perfect
+record scores 0.186 and two losses score 0.260, so an unknown sits between them
+and a courier is never punished for *having* a record.
+
+### What "optimized" comes down to
+
+Three filters, cheapest first, and each is a test:
+
+| | costs |
+|---|---|
+| disabled account, or open circuit | no network call |
+| `covers()` says no | no network call |
+| `quote()` misses the budget | scored unavailable, **does not delay the order** |
+
+The deadline is the one that matters. A fan-out is only as fast as its slowest
+member unless something stops waiting, and a diner is waiting inside a WhatsApp
+turn — so `asyncio.gather` with a per-courier `wait_for`, and total latency is
+the budget rather than the sum.
+
+**The circuit breaker lives in the database, not in process memory.** There are
+several replicas; an in-process breaker is one each worker learns separately, so
+a courier that is down gets rediscovered once per process per cooling window.
+
+**Coverage is three-state.** `app/chat/address.py:too_far` deliberately answers
+"deliverable" when coordinates are missing, so "we have not geocoded you yet"
+never becomes "we do not deliver to you". For coverage that degradation is
+backwards — an ungeocoded address cannot be quoted by anyone — so `covers()`
+returns `yes` / `no` / **`unquotable`**, and the third takes the flat-fee path
+rather than a fan-out guaranteed to come back empty, slowly.
+
+### Two more bugs the tests caught
+
+**A duplicate index name.** `index=True` on `deliveries.status` auto-generates
+`ix_deliveries_status`, which is the name the composite `(status, created_at)`
+index already used. SQLite refused it at create time; the composite covers
+status-only lookups on its leftmost column anyway.
+
+**`circuit_open` broke on SQLite.** Postgres returns an aware datetime for a
+`timestamptz`, SQLite returns a naive one, and comparing them raises
+`TypeError` — so the breaker would have worked in production and exploded in
+tests. `app/catalog/syncer.py` coerces for the same reason.
+
+| What | Where |
+|---|---|
+| The seam | `backend/app/delivery/base.py` |
+| Registry + breaker | `app/delivery/registry.py` |
+| Scoring (pure) | `app/delivery/router.py`, `reliability.py` |
+| Fan-out + deadline | `app/delivery/dispatch.py` |
+| A courier for tests | `app/delivery/fake.py` |
+| Models | `app/models/delivery.py`; migration `a3e17f4c82b9` (round-tripped) |
+| Tests | `tests/delivery/test_router.py` (18), `test_dispatch.py` (14) |
+
+Suite: 1811 passed, 21 skipped.
+
+**Next.** Phase B is the real Uber Direct client — cached OAuth (their token
+lasts 30 days and their docs warn against per-call fetching), the webhook, and
+the dispatcher loop. Phase C is the money: quoting at checkout and
+`calculate_totals(delivery_paise_override=…)`.
+
+---
+
+## 50. Uber Direct, and the mistake that would never have shown up (2026-08-30)
+
+Phase B of §49. The router had nobody to route to; now it has Uber Direct, a
+loop that books, a callback that reports back, and a poll for when the callback
+does not arrive. A delivery is bookable end to end.
+
+**The bug this phase was really about.** Uber's access token is valid for
+**thirty days**, and their authentication guide says it "should be cached and
+re-used across requests until (or shortly before) expiration". Fetching one per
+call is the obvious mistake because the OAuth exchange *looks* like part of the
+request — and it would have worked. Every response correct, every order
+dispatched, every test green, and every quote paying for a second round trip
+forever. `test_the_token_is_fetched_once_and_reused` counts the auth calls,
+because counting them is the only way anything would ever have noticed.
+
+The cache lives in `courier_accounts.credentials_encrypted`, not in process
+memory, for the same reason the circuit breaker does: **an in-process cache is
+one every replica fills separately.** But `app/delivery/uber.py` may not touch
+the database — no provider may (`app/onboarding/provider.py:9-13`) — so it
+mutates its own *copy* of the credentials and raises `credentials_changed`;
+`registry.persist_credentials` writes it back encrypted. Without that call the
+token is refetched every time, invisibly. It is commented as such in three
+places, which is two more than usual and still probably right.
+
+**A permanent error means two different things, and only one is a fault.**
+`quote()` treats a permanent `CourierError` — Uber refusing an address — as a
+**decline**, returning `None`. Counting it as a failure would open a circuit
+over one bad postcode and retire a working courier. A 5xx or a timeout is still
+a fault and still feeds the breaker. The same split as `app/channels/meta.py`,
+applied to a different question.
+
+**The dispatch hook fires on the transition, not the call, and not on
+`preparing`.** `_ALLOWED` permits forward skips, so a small kitchen tapping
+straight to `out_for_delivery` is a real transition — hooking `preparing` alone
+would have dispatched nothing for exactly those restaurants, and it would have
+read as "the router doesn't work sometimes". The trigger is **the first
+transition out of `new` that is not a cancellation**, and because `set_status`
+returns early when the status is unchanged, a double-tapped accept books once.
+
+Booking is **not** in that transaction. `set_status` runs synchronously behind
+the console's accept button; an inline Uber call would put a third party's
+latency there and could fail *after* the diner has been told the kitchen is
+cooking. The transaction writes a `deliveries` row at `pending` beside the
+status change and the event, and `DeliveryDispatcher` — the sixth background
+loop of the established shape, advisory-lock namespace `0x4E4B5302`, first to
+stop because it now writes orders too — books it.
+
+**Two cheap guards keep the platform quiet.** `set_status` writes no dispatch
+row for an order with no address (two of the three placement paths never
+collect one) and none for a restaurant with no enabled courier account — which
+is *every* restaurant today. Without the second, each of them would accumulate
+a failed delivery per order for a router nobody switched on.
+
+**Idempotency is by rank, not by a seen-set.** The callback acks first and
+processes after, which is the only way to survive a provider that retries
+anything slower than a fast 200 — so a redelivered callback is the normal case.
+`app/delivery/status.py` answers it from the row's own status: anything not
+further along changes nothing, and nothing follows a terminal state. Three
+`delivered` callbacks, one delivery in the books.
+
+**What a courier is allowed to change.** Pickup advances the order to
+`out_for_delivery` — the food is demonstrably on a bike, and that is what the
+word means — through `set_status`, never a direct write. `delivered` does
+**not** complete the order: `COUNTED` (`app/models/order.py:72`) derives
+revenue, order counts and popularity from `OrderStatus`, so a third party
+saying "dropped off" must not close a restaurant's revenue line, and there is
+no settlement behind it either. A cancelled *delivery* never cancels the
+*order*: `app/orders/sla.py:39-41` — food mid-cook is flagged and never
+touched, and cancelling would make `notify.py` tell the diner "You haven't been
+charged" about a meal that exists.
+
+**The reconciler is what makes the webhook allowed to be best-effort.** Live
+deliveries quiet for five minutes get one `track()` call, applied through the
+same path a callback uses. Without it a dropped webhook strands an order at
+`booked` forever and nothing ever notices — the reasoning `OnboardingReconciler`
+was built on, and it bites harder here.
+
+**The tracking link goes to the console, not the diner.**
+`app/messaging/notifier.py:15-16` never attempts a message outside Meta's
+24-hour customer-service window, and a courier is assigned hours after a diner
+last typed anything — so a free-form "here's your driver" is undeliverable by
+design. It needs an approved template, which is a Meta review cycle. The
+restaurant reads it out; `CourierRow` on the orders board shows the status, the
+driver, the phone number and, when a dispatch fails, the reason in red.
+
+**Verified.** 1864 passing (74 delivery, of which 16 pin Uber's wire format
+against `httpx.MockTransport` and 14 the callback's auth and idempotency; 11
+pin the `set_status` hook). Frontend typechecks.
+
+**Not done.** `DELIVERY_CALLBACK_TOKEN`, `UBER_WEBHOOK_SECRET` and the
+per-restaurant Uber credentials are all unset, so nothing dispatches yet — no
+`courier_accounts` row exists on any of the 15 restaurants. There is no console
+UI for connecting a courier account; credentials go in by hand for now.
+
+**Next.** Phase C is the money: quoting at checkout on the address-bearing
+path, `calculate_totals(delivery_paise_override=…)`, and the confirm-only-when-
+higher rule. It lands last on purpose — it is the only part that changes what a
+diner is billed, and it should land on a router already known to work.
+
+---
+
+## 51. The money: quoting at checkout, and the one time it interrupts you (2026-08-30)
+
+Phase C of §49, and the last of it. A courier now prices the journey before the
+order exists, and the diner is billed what the courier said.
+
+**The rule, and it is deliberately asymmetric.** A diner is never billed more
+than the number they last saw without saying yes to it. Billed *less* needs no
+permission — interrupting somebody to tell them they are paying less is worse
+service, not better. So:
+
+    no quote            flat fee, order placed, diner never re-asked
+    quoted ≤ shown      the quote, silently
+    quoted > shown      one confirmation, then the quote
+
+That does mean that when quotes land below `delivery_fee_paise`, the flat fee
+the cart showed was never real. That is a pricing decision surfacing, not a
+routing one, and charging the higher of the two to avoid admitting it would be
+the actually dishonest option.
+
+**`calculate_totals` is still the only place a bill is produced.** It gained
+`delivery_paise_override`, and §5's "no method accepts a price argument" is
+intact: the rule is about numbers a *caller* could invent, and this one is a
+courier's quote that `app/delivery/pricing.py` fetched and nothing in the
+conversation could influence. One caller passes it. Every test on this path
+asserts `total == subtotal + tax + fee` on the order row rather than trusting
+the sentence.
+
+**No quote columns on `carts`, and that was the first design.** A quote is a
+third party's non-deterministic number with a TTL keyed on (address, time); a
+cart is keyed on (restaurant, diner). Storing one on the other makes the cart
+summary, `place_order` and the diner API each return a different total
+depending on when the quote last ran, and a diner who changed address keeps a
+stale fee. Passed as a parameter, it exists only for the call that has a reason
+to know it.
+
+**Quoting is asked once, at checkout, and never on a cart view.** A cart is
+looked at far more often than it is ordered, and a quote is a billable call.
+
+**Where the confirmation lives.** `diner_sessions.pending_quote` — a column,
+not a table, for `pending_flow`'s reason two lines above it: the lifetime is one
+exchange, so a table would be one that needs sweeping. It carries the address as
+well as the number, because a diner who unticked "save this address" has an
+object with **no row behind it** (`id is None`), and an id alone would lose
+their address between the question and the answer. A saved id is still re-read
+through `AddressBook.get`, which scopes by restaurant and diner — the button
+itself (`addr:fee_ok`) carries nothing a client could alter.
+
+The two new ids sit under the `addr:` prefix, so `is_address_action` already
+routes them and no webhook learns a fourth button family. The address stage is
+left *set* while the question is on screen, so "somewhere else" works typed as
+well as tapped.
+
+**A stale quote is re-quoted, not billed.** Couriers price against live supply.
+A fee accepted an hour later is a different fee, and charging the old one
+because it happened to be the one we asked about is the quiet version of the
+thing the confirmation exists to prevent. Held fifteen minutes; past that,
+`place` runs again with no override and asks again if the answer is again
+higher.
+
+**A correction to §50.** `deliveries.quoted_fee_paise` was being written with
+the *booking-time* quote, which made the variance against `booked_fee_paise`
+zero by construction — the one thing those two columns exist to measure. It now
+records `orders.delivery_paise`: what the diner was actually shown, which is
+what the model docstring said all along.
+
+**Still two of three placement paths, unchanged and named as such.**
+`app/catalog/intake.py` and `POST /api/diner/order` both call
+`place_order(restaurant_id, diner_wa_id)` with no address. A diner who was never
+asked where they live cannot be quoted, so those keep the flat fee. That is the
+honest v1 answer, not an oversight.
+
+**Verified.** 1881 passing (17 new), including: quoting failing soft on a
+courier that raises; an ungeocoded address taking the flat-fee path rather than
+passing the coverage filter; a cheaper quote applied silently; a dearer one
+placing nothing until confirmed; a double-tapped confirmation producing one
+order; an unsaved address surviving the round trip; and a forged
+`address_id` in the held quote reaching nobody's home.
+
+**Not done, and unchanged from §50.** No courier account exists on any
+restaurant and `DELIVERY_CALLBACK_TOKEN` is unset, so every order today takes
+the flat-fee path after one indexed query and no network. There is still no
+console UI for connecting a courier. And the standing caveat from §49: **there
+is no payment system in this codebase** — "billed" means the number on the bill
+the diner settles at the door, and fee variance between the quote shown and
+what Uber invoices has no settlement path. That is worth deciding before this
+feature earns its keep.

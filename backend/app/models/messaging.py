@@ -140,6 +140,16 @@ class DinerSession(Base):
     # place for that to fail but the wrong reason to have tried.
     pending_flow: Mapped[dict | None] = mapped_column(JSONColumn)
 
+    # A courier's price, waiting to be accepted. Set only when a quote came
+    # back HIGHER than the fee the cart showed, which is the one case worth
+    # interrupting a diner for — see `app/chat/navigation.py:place`.
+    #
+    # It carries the address as well as the number, because the address may be
+    # a transient one the diner asked us not to save (`id is None`) and there
+    # would otherwise be nothing to re-resolve it from on the way back. Same
+    # column-not-table reasoning as `pending_flow` above: one exchange.
+    pending_quote: Mapped[dict | None] = mapped_column(JSONColumn)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now
     )

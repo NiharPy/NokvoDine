@@ -17,15 +17,27 @@ second one.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.cart.errors import CartError
+from app.cart.errors import CartError, InvalidOptions
+from app.cart.options import default_selection, groups_for
 from app.cart.service import CartService
 from app.channels import payloads
 from app.chat import render
+from app.chat.address import (
+    AddressBook,
+    AddressResolver,
+    from_json as address_from_json,
+    looks_like_an_address,
+    to_json as address_json,
+    too_far,
+)
+from app.delivery.pricing import quote_at_checkout
 from app.core.money import rupees
 from app.models.menu import MenuCategory, MenuItem
 from app.models.restaurant import Restaurant
@@ -83,9 +95,6 @@ class MenuNavigation:
         if action == render.ITEM and args:
             return await self._item(restaurant, diner_wa_id, args[0])
 
-        if action == render.SPICE and len(args) >= 2:
-            return await self._spice(restaurant, diner_wa_id, args[0], args[1])
-
         return None
 
     # ----------------------------------------------------------------- steps
@@ -131,45 +140,53 @@ class MenuNavigation:
             return [render.unavailable(item)]
 
         # A customizable dish is SHOWN and asked about; it is not added until
-        # the spice is known, so a diner who abandons the question does not end
+        # the questions are answered, so a diner who abandons them does not end
         # up with a line they never confirmed.
-        if "spice" in (item.customizable or []):
-            return render.dish_card(item, ask_spice=True)
+        #
+        # This used to read `if "spice" in (item.customizable or [])` and offer
+        # three hardcoded buttons. The rule survives the generalisation; the
+        # vocabulary does not.
+        groups = await groups_for(self._db, item.id)
+        if groups:
+            return render.offer_customization(
+                item,
+                groups,
+                # No "as it comes" when a group is required — there would be
+                # nothing coherent to add, which is what required means.
+                can_skip=not any(g.required for g in groups),
+            )
 
         return await self._add(restaurant, diner_wa_id, item, None)
-
-    async def _spice(
-        self, restaurant: Restaurant, diner_wa_id: str, slug: str, level: str
-    ) -> list[dict]:
-        if level not in render.SPICE_LEVELS:
-            return []
-        item = await self._owned(restaurant.id, slug)
-        if item is None:
-            return await menu(self._db, restaurant)
-        return await self._add(restaurant, diner_wa_id, item, level)
 
     async def _add(
         self,
         restaurant: Restaurant,
         diner_wa_id: str,
         item: MenuItem,
-        spice: str | None,
+        selection: dict | None = None,
     ) -> list[dict]:
+        """Add one of this dish, with whatever was chosen.
+
+        `selection` is `{group_id: option_ids}` and is priced inside
+        `CartService.add_item` — nothing here computes money. A refusal from
+        `price_options` arrives as a `CartError` like any other and carries a
+        sentence naming the group, so it is relayed rather than swallowed.
+        """
         try:
             await self._carts.add_item(
-                restaurant.id,
-                diner_wa_id,
-                item.id,
-                1,
-                {"spice": spice} if spice else None,
+                restaurant.id, diner_wa_id, item.id, 1, selection or None
             )
+        except InvalidOptions as exc:
+            # Names the group. "That isn't available" would be useless on a dish
+            # that asks three questions.
+            return [payloads.text("", str(exc))]
         except CartError as exc:
             log.info("tap-add refused: %s", exc)
             return [render.unavailable(item)]
 
         cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
         totals = await self._carts.calculate_totals(cart, restaurant.id)
-        label = item.name + (f" ({spice})" if spice else "")
+        label = item.name
 
         confirmation = payloads.buttons(
             "",
@@ -182,11 +199,30 @@ class MenuNavigation:
             ],
         )
 
-        # The photo goes out AHEAD of the confirmation when there was no spice
-        # step, because the spice card already carried it.
-        if spice is None and item.image_url:
-            return render.dish_card(item, ask_spice=False) + [confirmation]
+        # The photo goes out AHEAD of the confirmation when there was no
+        # customization step, because that card already carried it.
+        if not selection and item.image_url:
+            return render.dish_card(item) + [confirmation]
         return [confirmation]
+
+
+#: How long a quoted delivery fee is held while the diner decides. Couriers
+#: quote against live supply, so a price accepted an hour later is a different
+#: price; past this the confirmation is discarded and the journey re-quoted
+#: rather than billed at a stale number.
+_QUOTE_HOLD = timedelta(minutes=15)
+
+
+@dataclass(frozen=True, slots=True)
+class _Priced:
+    """What quoting concluded: a fee to use, or a question to ask.
+
+    Both empty is the ordinary answer — no courier could price it, so the flat
+    fee stands and nothing about the checkout changes.
+    """
+
+    fee_paise: int | None = None
+    ask: list[dict] | None = None
 
 
 class CartNavigation:
@@ -284,7 +320,81 @@ class CartNavigation:
         # navigating back each time.
         return await self._show_line(restaurant.id, diner_wa_id, line_id)
 
+    # ------------------------------------------------- refusals, said once
+    #
+    # Both of these are reachable twice: once from the cheap pre-check in
+    # `_checkout`, and once from `OrderService` raising during `place`. Two
+    # copies of a sentence is two sentences that drift.
+
+    @staticmethod
+    def _empty_cart() -> dict:
+        return payloads.text("", "Your cart is empty.")
+
+    @staticmethod
+    def _below_minimum(short_paise: int) -> dict:
+        return payloads.text(
+            "",
+            f"You're {rupees(short_paise)} short of the minimum order — "
+            "add a little more and I'll send it through.",
+        )
+
     async def _checkout(self, restaurant: Restaurant, diner_wa_id: str) -> list[dict]:
+        """Ask where it goes. Placing happens in `place`, once we know.
+
+        THE ADDRESS IS ASKED FOR HERE AND NOWHERE EARLIER, because everything
+        before this point is a diner browsing. Asking a stranger for their home
+        address to look at a menu is how you lose them.
+
+        The cart is re-checked first, cheaply, so that a diner whose cart went
+        empty in another window is told that instead of being asked where to
+        send nothing. `cart_summary` only offers the checkout button above the
+        minimum, so both branches are defensive rather than routine — but the
+        flow submission path reaches this too, and it has no such gate.
+        """
+        lines, totals = await self._view(restaurant.id, diner_wa_id)
+        if not lines:
+            return [self._empty_cart()]
+        if not totals.meets_minimum:
+            return [self._below_minimum(totals.minimum_paise - totals.subtotal_paise)]
+
+        saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
+
+        # The stage is what lets a TYPED address be understood as an address.
+        # Without it "Flat 402, Sai Residency" reaches the classifier, which has
+        # no intent for it and will answer it as though it were a question about
+        # the menu.
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        session.stage = ADDRESS_STAGE
+        await self._db.commit()
+
+        return [render.ask_for_address(saved)]
+
+    async def place(
+        self,
+        restaurant: Restaurant,
+        diner_wa_id: str,
+        address,
+        *,
+        delivery_paise_override: int | None = None,
+    ) -> list[dict]:
+        """Send the order to the kitchen, with the address it is going to.
+
+        Separate from `_checkout` because they are separate moments now: one
+        asks a question, this one acts on the answer. Every exit clears the
+        address stage — a diner left waiting to be interpreted as an address
+        after their order was refused would have their next message swallowed.
+
+        THE ONLY PLACE A DELIVERY IS QUOTED, and the reason all four address
+        controls converge here rather than each doing their own checkout: the
+        flow submission, the saved-address tap, the typed address and the
+        Google-resolved pick all get the same price for the same journey.
+
+        `delivery_paise_override` means "already quoted, already confirmed" and
+        is set on exactly one path — a diner tapping through
+        `render.confirm_higher_delivery`. It suppresses the re-quote, because
+        asking a courier a second time would produce a second number and bill
+        something other than what was just agreed to.
+        """
         from app.orders.service import (
             BelowMinimum,
             EmptyCart,
@@ -293,40 +403,172 @@ class CartNavigation:
             OrderService,
         )
 
-        try:
-            order = await OrderService(self._db).place_order(restaurant.id, diner_wa_id)
-        except EmptyCart:
-            return [payloads.text("", "Your cart is empty.")]
-        except BelowMinimum as exc:
-            short = getattr(exc, "short_paise", 0)
-            return [
-                payloads.text(
-                    "",
-                    f"You're {rupees(short)} short of the minimum order — "
-                    "add a little more and I'll send it through.",
+        # CAN WE ACTUALLY GET THERE? Checked here because this is the single
+        # choke point every order passes through — flow submission, saved-address
+        # tap, typed address, Google-resolved pick — so one check covers all four
+        # and none of them can be added later without it.
+        #
+        # Before the order exists, not after. `RejectionReason.cannot_deliver`
+        # has existed since long before an address did, describing a kitchen
+        # discovering this an hour into a delivery window.
+        if address is not None:
+            distance = too_far(restaurant, address)
+            if distance is not None:
+                return await self._done(
+                    restaurant.id,
+                    diner_wa_id,
+                    [render.too_far_to_deliver(restaurant, distance)],
                 )
-            ]
+
+        # WHAT WILL THIS ACTUALLY COST TO DELIVER? Asked here, once, after the
+        # radius check and before anything is written.
+        if delivery_paise_override is None and address is not None:
+            outcome = await self._price_delivery(restaurant, diner_wa_id, address)
+            if outcome.ask is not None:
+                # Higher than the cart showed. The cart is intact, nothing is
+                # ordered, and the address stage stays set so "somewhere else"
+                # can be typed as well as tapped.
+                return outcome.ask
+            delivery_paise_override = outcome.fee_paise
+
+        try:
+            order = await OrderService(self._db).place_order(
+                restaurant.id,
+                diner_wa_id,
+                address=address,
+                delivery_paise_override=delivery_paise_override,
+            )
+        except EmptyCart:
+            return await self._done(restaurant.id, diner_wa_id, [self._empty_cart()])
+        except BelowMinimum as exc:
+            return await self._done(
+                restaurant.id,
+                diner_wa_id,
+                [self._below_minimum(getattr(exc, "short_paise", 0))],
+            )
         except NotAdmissible as exc:
             # Relayed verbatim: the specific reason is the value of a refusal.
-            return [payloads.text("", str(exc))]
+            return await self._done(
+                restaurant.id, diner_wa_id, [payloads.text("", str(exc))]
+            )
         except OrderError:
             log.exception("tap checkout failed")
-            return [
+            return await self._done(
+                restaurant.id,
+                diner_wa_id,
+                [
+                    payloads.text(
+                        "",
+                        "Something went wrong sending that to the kitchen — "
+                        "nothing has been ordered. Please try again.",
+                    )
+                ],
+            )
+
+        if address is not None:
+            await AddressBook(self._db).touch(address)
+
+        return await self._done(
+            restaurant.id,
+            diner_wa_id,
+            [
                 payloads.text(
                     "",
-                    "Something went wrong sending that to the kitchen — nothing "
-                    "has been ordered. Please try again.",
+                    f"Order *{order.code}* is with the kitchen — "
+                    f"{rupees(order.total_paise)}, going to {address.line}. "
+                    "I'll let you know as soon as they start cooking."
+                    if address is not None
+                    else f"Order *{order.code}* is with the kitchen — "
+                    f"{rupees(order.total_paise)}. I'll let you know as soon "
+                    "as they start cooking.",
+                )
+            ],
+        )
+
+    async def _price_delivery(
+        self, restaurant: Restaurant, diner_wa_id: str, address
+    ) -> "_Priced":
+        """Quote this journey and decide whether it needs a word with the diner.
+
+        THREE OUTCOMES, AND ONLY ONE INTERRUPTS ANYBODY:
+
+            no quote            flat fee, place. The diner is never re-asked.
+            quoted <= shown     use the quote, place. Silently, and cheaper.
+            quoted >  shown     one confirmation, then place.
+
+        ⚠️ THE ASYMMETRY IS THE RULE. A diner is never billed more than the
+        number they last saw without saying yes to it; being billed LESS needs
+        no permission and interrupting them for it would be worse service.
+
+        It does mean that when quotes come in below `delivery_fee_paise`, the
+        flat fee the cart showed was never real — but that is a pricing
+        decision surfacing, not a routing one, and hiding it by charging the
+        higher of the two would be the actually dishonest option.
+        """
+        cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
+        totals = await self._carts.calculate_totals(cart, restaurant.id)
+        if totals.item_count == 0 or not totals.meets_minimum:
+            # `place_order` is about to refuse this anyway. Spending a billable
+            # courier call to price an order that will not exist is the kind of
+            # waste nobody would ever see in a log.
+            return _Priced()
+
+        quote = await quote_at_checkout(
+            self._db,
+            restaurant,
+            diner_wa_id,
+            address,
+            order_value_paise=totals.total_paise,
+        )
+        if quote is None:
+            # No courier, no coverage, every quote past the deadline, or the
+            # whole subsystem unconfigured — which is today. Flat fee, and the
+            # order goes through: `app/chat/places.py`'s rule for Google,
+            # applied to something a diner is waiting on.
+            return _Priced()
+
+        if quote.fee_paise <= totals.delivery_paise:
+            return _Priced(fee_paise=quote.fee_paise)
+
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        session.pending_quote = {
+            "fee_paise": quote.fee_paise,
+            "shown_paise": totals.delivery_paise,
+            "provider": quote.provider,
+            "minutes": quote.minutes,
+            "expires_at": (
+                datetime.now(UTC) + _QUOTE_HOLD
+            ).isoformat(),
+            # The id when there is one, the fields when there is not. A diner
+            # who unticked "save this address" has no row to point at, and an
+            # id alone would lose their address between the question and the
+            # answer.
+            "address_id": address.id,
+            "address": None if address.id else address_json(address),
+        }
+        # Left in place, not cleared: "somewhere else" should work typed as
+        # well as tapped, and a free-text reply is only read as an address
+        # while this stage is set.
+        session.stage = ADDRESS_STAGE
+        await self._db.commit()
+
+        return _Priced(
+            ask=[
+                render.confirm_higher_delivery(
+                    totals.delivery_paise, quote.fee_paise, quote.minutes
                 )
             ]
+        )
 
-        return [
-            payloads.text(
-                "",
-                f"Order *{order.code}* is with the kitchen — "
-                f"{rupees(order.total_paise)}. I'll let you know as soon as they "
-                "start cooking.",
-            )
-        ]
+    async def _done(
+        self, restaurant_id: int, diner_wa_id: str, replies: list[dict]
+    ) -> list[dict]:
+        """Leave the address stage, whatever happened, and answer."""
+        session = await _session(self._db, restaurant_id, diner_wa_id)
+        if session.stage == ADDRESS_STAGE:
+            session.stage = "new"
+            await self._db.commit()
+        return replies
 
 
 # ------------------------------------------------------- "show me my cart"
@@ -379,6 +621,7 @@ def looks_like_cart_view(text: str | None) -> bool:
 
 import secrets as _secrets  # noqa: E402
 
+from app.chat import customize as customizemod  # noqa: E402
 from app.chat import flow as flowmod  # noqa: E402
 from app.models.messaging import DinerSession  # noqa: E402
 
@@ -387,6 +630,31 @@ from app.models.messaging import DinerSession  # noqa: E402
 # short-lived conversational state it was built for — a separate table for one
 # in-flight form would be a table that has to be cleaned up.
 FLOW_STAGE = "cart_flow"
+
+# The diner has been asked where to deliver and has not answered yet. Read by
+# `app/api/webhooks.py` BEFORE the router, for the same reason menu taps are:
+# "Flat 402, Sai Residency, Road No 5" is not a question about food, and the
+# classifier has no intent that fits it. Without this stage the address reaches
+# the pipeline and comes back as an apology about the menu.
+ADDRESS_STAGE = "await_address"
+
+
+def _expired(raw) -> bool:
+    """Whether a held quote has aged out. Unparseable counts as expired.
+
+    Fail toward re-quoting: the cost of asking a courier again is one call, and
+    the cost of trusting a timestamp we cannot read is billing somebody a price
+    that no longer exists.
+    """
+    if not raw:
+        return True
+    try:
+        when = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return True
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when <= datetime.now(UTC)
 
 
 async def _session(db: AsyncSession, restaurant_id: int, diner_wa_id: str):
@@ -426,7 +694,12 @@ class CartFlow:
         if not flowmod.fits(lines):
             return None
 
-        built = flowmod.screen_data(lines, totals)
+        # THE ADDRESSES TRAVEL WITH THE MESSAGE. There is no endpoint, so this
+        # is the only moment the flow can learn where this diner has ordered
+        # before — a saved address that is not in this payload does not exist as
+        # far as the form is concerned.
+        saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
+        built = flowmod.screen_data(lines, totals, saved)
         # Unguessable, and minted per send. It is the ONLY thing tying a
         # submitted form back to the cart it was rendered from, so a predictable
         # value would let one diner's submission be replayed against another's.
@@ -434,7 +707,14 @@ class CartFlow:
 
         session = await _session(self._db, restaurant.id, diner_wa_id)
         session.stage = FLOW_STAGE
-        session.pending_flow = {"flow_token": token, "slots": built["slots"]}
+        # `kind` is what tells two flows apart on the way back in — one
+        # `nfm_reply` handler now serves the cart flow and the customize
+        # flow, and the submission itself carries no hint of which.
+        session.pending_flow = {
+            "kind": CART_KIND,
+            "flow_token": token,
+            "slots": built["slots"],
+        }
         await self._db.commit()
 
         return payloads.flow(
@@ -444,14 +724,38 @@ class CartFlow:
             cta="Review & order",
             body=(
                 f"*Your order* — {rupees(totals.total_paise)}\n\n"
-                "Tap below to set quantities and place your order."
+                "Tap below to set quantities, choose where to deliver, and "
+                "place your order."
             ),
-            screen=flowmod.SCREEN,
+            # The screen the flow OPENS on, which is the cart. The address
+            # screen is reached by `navigate` from inside the form and is never
+            # named in the send payload.
+            screen=flowmod.CART,
             data=built["data"],
-            # Draft flows deliver only to people holding a role on the app.
-            # Publishing is blocked by Meta integrity on this WABA, so draft is
-            # what makes it testable at all today.
-            draft=True,
+            # PUBLISHED, NOT DRAFT, and the difference is who receives it.
+            #
+            # A draft flow is delivered ONLY to a recipient whose WhatsApp
+            # number belongs to a Meta account holding a role on the app. Every
+            # other recipient gets an accepted API response, a message id, and
+            # silence — which is exactly how 2026-08-29 was spent: the send was
+            # 200, the WABA had delivered 137 of its last 137 messages, and
+            # nothing appeared on the phone. Meta names the constraint from the
+            # other side, refusing an unpublished flow sent without the flag:
+            # "(#131009) Sending a flow in a draft state requires setting the
+            # mode to 'draft'."
+            #
+            # The comment here previously claimed publishing was "blocked by
+            # Meta integrity on this WABA". It was not. The business is
+            # verified, the flow validated clean, and `POST /<FLOW_ID>/publish`
+            # returned success on the first attempt.
+            #
+            # THE OPERATIONAL CONSEQUENCE. `ensure_order_flow` deliberately
+            # creates flows as DRAFT and never publishes — publishing is a
+            # decision, not a side effect. So a newly provisioned tenant has a
+            # flow this cannot send until somebody publishes it, and the honest
+            # failure is the one Meta gives: an error naming the draft state,
+            # rather than a message that vanishes.
+            draft=False,
         )
 
     async def submitted(
@@ -495,5 +799,523 @@ class CartFlow:
             return [payloads.text("", "Your cart is empty now — nothing was ordered.")]
 
         # Submitting the form IS the confirmation; the diner tapped "Place
-        # order" inside it. Going straight to placement is the whole point.
+        # order" inside it. What happens next depends only on which of the two
+        # address controls they used.
+        #
+        # TYPED TEXT WINS OVER THE SAVED SELECTION. Both controls are on screen
+        # at once — there is no endpoint, so nothing can hide one when the other
+        # is used — and the radio keeps its pre-selected value even after
+        # somebody types over it. Preferring the selection would silently
+        # deliver to last week's address.
+        answer = flowmod.read_address(response)
+
+        if answer["typed"]:
+            if not looks_like_an_address(answer["typed"]):
+                # Too short to be an address, and the form has already closed.
+                # The chat prompt explains what a usable answer looks like.
+                return await self._nav._checkout(restaurant, diner_wa_id)  # noqa: SLF001
+            # THE SAME RESOLVER THE CHAT PATH USES, so an address typed into the
+            # Flow gets Google's candidates and the radius check exactly as one
+            # sent as a message does. The confirmation list arrives in the chat
+            # because the form is closed by then.
+            return await AddressNavigation(self._db).from_text(
+                restaurant,
+                diner_wa_id,
+                answer["typed"],
+                house=answer["house"] or None,
+                landmark=answer["landmark"] or None,
+                save=answer["save"],
+            )
+
+        if answer["saved_id"] is not None:
+            # Scoped lookup: the id came from the diner's client, so it is a
+            # claim until `AddressBook.get` confirms it is theirs.
+            address = await AddressBook(self._db).get(
+                restaurant.id, diner_wa_id, answer["saved_id"]
+            )
+            if address is not None:
+                return await self._nav.place(restaurant, diner_wa_id, address)
+
+        # They set quantities but gave us nowhere to send it — the field was
+        # empty, or the saved row they picked has since been deleted. Ask in the
+        # chat. The cart is intact and nothing has been ordered.
         return await self._nav._checkout(restaurant, diner_wa_id)  # noqa: SLF001
+
+
+class AddressNavigation:
+    """The answer to "where should we deliver this?", tapped or typed.
+
+    Sits beside `CartNavigation` rather than inside it because it is a different
+    question — the cart is about what, this is about where — and because the
+    typed half has to be reachable from the webhook's text path, which knows
+    nothing about carts.
+    """
+
+    def __init__(self, db: AsyncSession, places=None) -> None:
+        self._db = db
+        self._book = AddressBook(db)
+        self._cart = CartNavigation(db)
+        self._resolver = AddressResolver(db, places)
+
+    async def handle(
+        self, restaurant: Restaurant, diner_wa_id: str, reply_id: str
+    ) -> list[dict] | None:
+        """An `addr:` tap. None when it is not ours."""
+        action, args = render.parse(reply_id)
+        if action != render.ADDR or not args:
+            return None
+
+        if args[0] == render.ADDR_NEW:
+            session = await _session(self._db, restaurant.id, diner_wa_id)
+            session.stage = ADDRESS_STAGE
+            await self._db.commit()
+            return [render.ask_for_address([])]
+
+        if args[0] == render.ADDR_PICK and len(args) >= 2:
+            return await self._picked(restaurant, diner_wa_id, args[1])
+
+        if args[0] == render.ADDR_FEE_OK:
+            return await self._accept_fee(restaurant, diner_wa_id)
+
+        if args[0] == render.ADDR_FEE_NO:
+            # Not a refusal of the order — of this address's price. The cart is
+            # untouched and they are asked where else it could go, which is the
+            # same escape `too_far_to_deliver` offers.
+            session = await _session(self._db, restaurant.id, diner_wa_id)
+            session.pending_quote = None
+            session.stage = ADDRESS_STAGE
+            await self._db.commit()
+            return [render.ask_for_address([])]
+
+        if args[0] == render.ADDR_USE and len(args) >= 2:
+            try:
+                address_id = int(args[1])
+            except ValueError:
+                return [render.ask_for_address([])]
+
+            # SCOPED LOOKUP. The id came off a button, which means it came from
+            # outside; `AddressBook.get` filters on restaurant AND diner so a
+            # guessed integer cannot fetch somebody else's home.
+            address = await self._book.get(restaurant.id, diner_wa_id, address_id)
+            if address is None:
+                saved = await self._book.saved(restaurant.id, diner_wa_id)
+                return [render.ask_for_address(saved)]
+
+            return await self._cart.place(restaurant, diner_wa_id, address)
+
+        return None
+
+    async def _accept_fee(
+        self, restaurant: Restaurant, diner_wa_id: str
+    ) -> list[dict]:
+        """"Yes, at that price." Places at the fee that was agreed, not a new one.
+
+        ⚠️ THE ADDRESS COMES BACK FROM THE SESSION, NOT FROM THE TAP. The
+        button carries no id — there is nothing in `addr:fee_ok` a diner's
+        client could alter — so the only thing this trusts is what we wrote
+        ourselves one message ago, and a saved id is still re-read through
+        `AddressBook.get`, which scopes by restaurant AND diner.
+
+        A STALE QUOTE IS RE-QUOTED RATHER THAN BILLED. Couriers price against
+        live supply; a fee accepted an hour later is a different fee, and
+        charging the old one because it happened to be the one we asked about
+        would be the quiet version of the thing this confirmation exists to
+        prevent. Re-entering `place` with no override asks again, and asks the
+        diner again if the answer is again higher.
+        """
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        pending = session.pending_quote or {}
+        session.pending_quote = None
+        await self._db.commit()
+
+        if not pending:
+            # The confirmation was already used, or the session was reset.
+            # Start the checkout over rather than placing at a fee nobody
+            # agreed to.
+            return await self._cart._checkout(restaurant, diner_wa_id)  # noqa: SLF001
+
+        address = await self._pending_address(restaurant, diner_wa_id, pending)
+        if address is None:
+            return await self._cart._checkout(restaurant, diner_wa_id)  # noqa: SLF001
+
+        if _expired(pending.get("expires_at")):
+            log.info("held delivery quote expired; re-quoting before placing")
+            return await self._cart.place(restaurant, diner_wa_id, address)
+
+        return await self._cart.place(
+            restaurant,
+            diner_wa_id,
+            address,
+            delivery_paise_override=int(pending.get("fee_paise") or 0),
+        )
+
+    async def _pending_address(
+        self, restaurant: Restaurant, diner_wa_id: str, pending: dict
+    ):
+        """The address a held quote was for — the row, or the transient copy."""
+        address_id = pending.get("address_id")
+        if address_id:
+            # Re-read, scoped. It may have been deleted between the question
+            # and the answer, and the stored blob is not authority over
+            # ownership.
+            return await self._book.get(restaurant.id, diner_wa_id, int(address_id))
+
+        carried = pending.get("address")
+        if not carried:
+            return None
+        # A one-off address the diner asked us not to keep. Rebuilt, never
+        # added to the session — `snapshot()` reads the object's own fields and
+        # needs no row behind it.
+        return address_from_json(restaurant.id, diner_wa_id, carried)
+
+    async def typed(
+        self, restaurant: Restaurant, diner_wa_id: str, text: str
+    ) -> list[dict]:
+        """A free-text address, sent while `ADDRESS_STAGE` is set.
+
+        A SHORT ANSWER IS NOT AN ADDRESS. "yes", "ok" and "home" all arrive here
+        from diners answering conversationally, and storing one would put it in
+        their picker forever. They are asked again with an example rather than
+        told off, and the stage is left in place so the next message is still
+        read as an address.
+        """
+        if not looks_like_an_address(text):
+            return [render.address_not_understood()]
+        return await self.from_text(restaurant, diner_wa_id, text)
+
+    async def from_text(
+        self,
+        restaurant: Restaurant,
+        diner_wa_id: str,
+        typed: str,
+        *,
+        house: str | None = None,
+        landmark: str | None = None,
+        save: bool = True,
+    ) -> list[dict]:
+        """Ask a map what this means, then either confirm it or just use it.
+
+        TWO OUTCOMES, AND THE SECOND IS THE IMPORTANT ONE. When Google returns
+        candidates the diner picks between them, which is how the order gets
+        coordinates and therefore a delivery-radius check. When it returns
+        NOTHING — no key configured, Google down, a lane it has never heard of —
+        the address is used exactly as typed and the order goes through. Google
+        is a dependency of a nicety, never of ordering.
+
+        Shared by the chat path and the flow submission, so the address a diner
+        types into the Flow gets the same treatment as one they send as a
+        message.
+        """
+        token = _secrets.token_urlsafe(16)
+        suggestions = await self._resolver.suggest(
+            restaurant, typed, session_token=token
+        )
+
+        if not suggestions:
+            address = await self._book.remember(
+                restaurant.id,
+                diner_wa_id,
+                typed,
+                house_number=house or None,
+                landmark=landmark or None,
+                persist=save,
+            )
+            return await self._cart.place(restaurant, diner_wa_id, address)
+
+        # Nothing is ordered yet and the cart is untouched. The token is carried
+        # so the Details call that follows the tap closes the SAME billing
+        # session this search opened — see `app/chat/places.py`.
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        session.stage = ADDRESS_STAGE
+        session.pending_flow = {
+            "address": {
+                "typed": typed,
+                "house": house,
+                "landmark": landmark,
+                "save": save,
+                "session_token": token,
+                "candidates": [s.place_id for s in suggestions],
+            }
+        }
+        await self._db.commit()
+        return [render.confirm_address(typed, suggestions)]
+
+    async def _picked(
+        self, restaurant: Restaurant, diner_wa_id: str, choice: str
+    ) -> list[dict]:
+        """One of Google's suggestions, or "use what I typed".
+
+        The pending candidates are CLEARED BEFORE the order is placed, so a
+        double-tap on the list cannot produce two orders — the same reason
+        `CartFlow.submitted` clears its flow token first.
+        """
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        pending = (session.pending_flow or {}).get("address") or {}
+        if not pending:
+            # Expired, replayed, or from a list we no longer remember sending.
+            saved = await self._book.saved(restaurant.id, diner_wa_id)
+            return [render.ask_for_address(saved)]
+
+        session.pending_flow = None
+        await self._db.commit()
+
+        typed = pending.get("typed") or ""
+        house = pending.get("house") or None
+        landmark = pending.get("landmark") or None
+        save = bool(pending.get("save", True))
+        candidates = pending.get("candidates") or []
+
+        address = None
+        if choice != render.ADDR_RAW:
+            try:
+                place_id = candidates[int(choice)]
+            except (ValueError, IndexError):
+                place_id = ""
+            if place_id:
+                address = await self._resolver.adopt(
+                    restaurant.id,
+                    diner_wa_id,
+                    place_id,
+                    typed=typed,
+                    session_token=pending.get("session_token") or "",
+                    house_number=house,
+                    landmark=landmark,
+                    persist=save,
+                )
+
+        if address is None:
+            # Either they chose their own wording, or the Details call failed.
+            # Both end the same way: the address they typed, no coordinates, no
+            # radius check, order placed.
+            address = await self._book.remember(
+                restaurant.id,
+                diner_wa_id,
+                typed,
+                house_number=house,
+                landmark=landmark,
+                persist=save,
+            )
+
+        return await self._cart.place(restaurant, diner_wa_id, address)
+
+
+async def awaiting_address(
+    db: AsyncSession, restaurant_id: int, diner_wa_id: str
+) -> bool:
+    """Whether the next typed message should be read as an address.
+
+    A read, never a write — the webhook calls this on every inbound text, and a
+    stage check that created a session row would create one for every stranger
+    who says hello.
+    """
+    found = (
+        await db.execute(
+            select(DinerSession.stage).where(
+                DinerSession.restaurant_id == restaurant_id,
+                DinerSession.diner_wa_id == diner_wa_id,
+            )
+        )
+    ).scalar_one_or_none()
+    return found == ADDRESS_STAGE
+
+
+# --------------------------------------------------------- customizations
+
+#: A dish's questions are being answered by buttons rather than a Flow, one
+#: group per turn. Held on `DinerSession.pending_flow` beside the answers so far.
+PICKING_STAGE = "picking_options"
+
+CUSTOMIZE_KIND = "customize"
+CART_KIND = "cart"
+
+
+class CustomizeFlow:
+    """Asks a dish's questions, then adds it. Flow first, buttons if it cannot.
+
+    MIRRORS `CartFlow` DELIBERATELY: a per-send single-use token and a slot map
+    on `DinerSession.pending_flow`, cleared on submission so a redelivery cannot
+    double-add. The two are told apart by the `kind` recorded alongside, because
+    one `nfm_reply` handler now serves two flows.
+    """
+
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+        self._nav = MenuNavigation(db)
+
+    async def handle(
+        self, account, restaurant: Restaurant, diner_wa_id: str, reply_id: str
+    ) -> list[dict] | None:
+        """An `opt:` tap. None when it is not ours."""
+        action, args = render.parse(reply_id)
+        if action != render.OPT or not args:
+            return None
+
+        if args[0] == render.OPT_ASIS and len(args) >= 2:
+            return await self._as_is(restaurant, diner_wa_id, args[1])
+        if args[0] == render.OPT_GO and len(args) >= 2:
+            return await self.offer(account, restaurant, diner_wa_id, args[1])
+        if args[0] == render.OPT_PICK and len(args) >= 3:
+            return await self._picked(restaurant, diner_wa_id, args[1], args[2])
+        return None
+
+    # ------------------------------------------------------------- the flow
+    async def offer(
+        self,
+        account,
+        restaurant: Restaurant,
+        diner_wa_id: str,
+        slug: str,
+        inferred: dict | None = None,
+    ) -> list[dict]:
+        """The flow message, or the button picker when a flow is not possible.
+
+        Both outcomes are answers, not errors — the same reasoning as
+        `CartFlow.offer` returning None. A restaurant with no
+        `customize_flow_id`, or a dish whose questions do not fit the slots,
+        gets buttons and can still order.
+        """
+        item = await self._nav._owned(restaurant.id, slug)  # noqa: SLF001
+        if item is None:
+            return await menu(self._db, restaurant)
+        groups = await groups_for(self._db, item.id)
+        if not groups:
+            return await self._nav._add(restaurant, diner_wa_id, item)  # noqa: SLF001
+
+        flow_id = getattr(account, "customize_flow_id", None)
+        if not flow_id or not customizemod.fits(groups):
+            # The button path cannot pre-tick anything — a reply button is a
+            # question, not a form — so an inference is simply not offered
+            # there. The diner answers each group as usual.
+            return await self._start_picking(restaurant, diner_wa_id, item, groups)
+
+        built = customizemod.screen_data(item, groups, inferred)
+        token = _secrets.token_urlsafe(24)
+
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        session.stage = FLOW_STAGE
+        session.pending_flow = {
+            "kind": CUSTOMIZE_KIND,
+            "flow_token": token,
+            "slots": built["slots"],
+            "item_id": item.id,
+        }
+        await self._db.commit()
+
+        return [
+            payloads.flow(
+                "",
+                flow_id=flow_id,
+                flow_token=token,
+                cta="Choose options",
+                body=f"*{item.name}* — tap to choose what goes in it.",
+                screen=customizemod.SCREEN,
+                data=built["data"],
+                draft=False,
+            )
+        ]
+
+    async def submitted(
+        self, restaurant: Restaurant, diner_wa_id: str, response: dict, stored: dict
+    ) -> list[dict]:
+        """A completed customization form. Price it, then add the dish."""
+        item = await self._db.get(MenuItem, int(stored.get("item_id") or 0))
+        if item is None or item.restaurant_id != restaurant.id:
+            return await menu(self._db, restaurant)
+
+        selection = customizemod.read_response(
+            response, {k: int(v) for k, v in (stored.get("slots") or {}).items()}
+        )
+        return await self._nav._add(  # noqa: SLF001
+            restaurant, diner_wa_id, item, selection
+        )
+
+    # ------------------------------------------------------ the button path
+    async def _as_is(
+        self, restaurant: Restaurant, diner_wa_id: str, slug: str
+    ) -> list[dict]:
+        """"As it comes" — the restaurant's defaults, and only those.
+
+        Reachable only from a card that offered the button, which
+        `render.offer_customization` withholds when any group is required. The
+        selection is still priced and still validated, so a dish whose groups
+        changed since the card was sent is refused rather than mis-added.
+        """
+        item = await self._nav._owned(restaurant.id, slug)  # noqa: SLF001
+        if item is None:
+            return await menu(self._db, restaurant)
+        groups = await groups_for(self._db, item.id)
+        return await self._nav._add(  # noqa: SLF001
+            restaurant, diner_wa_id, item, default_selection(groups)
+        )
+
+    async def _start_picking(
+        self, restaurant: Restaurant, diner_wa_id: str, item, groups: list
+    ) -> list[dict]:
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        session.stage = PICKING_STAGE
+        session.pending_flow = {
+            "kind": CUSTOMIZE_KIND,
+            "item_id": item.id,
+            "answers": {},
+        }
+        await self._db.commit()
+        return [render.option_picker(item, groups[0])]
+
+    async def _picked(
+        self, restaurant: Restaurant, diner_wa_id: str, group_id: str, option_id: str
+    ) -> list[dict]:
+        """One answer from the button path, then the next question or the add.
+
+        Chained one group per turn, which is what `app/catalog/intake.py` has
+        always done for spice — three buttons is WhatsApp's ceiling and a dish
+        may ask more than one question.
+        """
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        pending = session.pending_flow or {}
+        item = await self._db.get(MenuItem, int(pending.get("item_id") or 0))
+        if item is None or item.restaurant_id != restaurant.id:
+            return await menu(self._db, restaurant)
+
+        answers = dict(pending.get("answers") or {})
+        answers[str(group_id)] = str(option_id)
+
+        groups = await groups_for(self._db, item.id)
+        remaining = [g for g in groups if str(g.id) not in answers]
+        if remaining:
+            session.pending_flow = {**pending, "answers": answers}
+            await self._db.commit()
+            return [render.option_picker(item, remaining[0])]
+
+        # CLEARED BEFORE THE ADD, so a double-tap on the last question cannot
+        # add the dish twice — the same rule `CartFlow.submitted` follows with
+        # its token.
+        session.stage = "new"
+        session.pending_flow = None
+        await self._db.commit()
+        return await self._nav._add(restaurant, diner_wa_id, item, answers)  # noqa: SLF001
+
+    async def from_outcome(
+        self, account, restaurant: Restaurant, diner_wa_id: str, outcome
+    ) -> list[dict]:
+        """A typed order that landed on a dish with questions.
+
+        `Effect.needs_options` means the pipeline resolved a dish and added
+        NOTHING. The diner gets the same card a tap produces, with whatever
+        their own words suggested already ticked — which is the whole of the
+        "infer, but confirm before pricing" rule: the guess is visible and
+        editable before it becomes money.
+        """
+        item = await self._db.get(MenuItem, outcome.needs_options_item_id)
+        if item is None or item.restaurant_id != restaurant.id:
+            return await menu(self._db, restaurant)
+
+        groups = await groups_for(self._db, item.id)
+        if outcome.inferred:
+            # They already said what they wanted. Opening the form beats asking
+            # a question they have answered.
+            return await self.offer(
+                account, restaurant, diner_wa_id, item.slug, outcome.inferred
+            )
+        return render.offer_customization(
+            item, groups, can_skip=not any(g.required for g in groups)
+        )

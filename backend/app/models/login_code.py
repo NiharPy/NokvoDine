@@ -82,6 +82,14 @@ class LoginCode(Base):
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(String(500))
 
+    # WHICH NUMBER SENT IT — 'platform' or 'restaurant'. There is more than one
+    # possible sender since 2026-08-28 (`app/identity/sender.py`), and the two
+    # fail for unrelated reasons: the platform number fails for the whole
+    # deployment at once, a restaurant's number fails for one restaurant. A
+    # column that says which turns "why did this owner get no code" from a
+    # Graph excavation into a query.
+    sent_from: Mapped[str | None] = mapped_column(String(16))
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), index=True
     )

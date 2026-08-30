@@ -88,6 +88,21 @@ class Restaurant(Base):
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
 
+    #: How far this kitchen will deliver, in kilometres.
+    #:
+    #: NULL MEANS NO CHECK, and that is the whole compatibility story: every
+    #: restaurant already on the platform keeps taking orders from everywhere,
+    #: exactly as it did, until somebody sets a number. A zero or negative value
+    #: is read the same way rather than as "deliver nowhere" — a restaurant that
+    #: wants to stop delivering turns off `accepts_orders`, which is the control
+    #: that actually says so.
+    #:
+    #: Checked against the ADDRESS's coordinates, which exist only once Google
+    #: has resolved it (`app/chat/places.py`). An address nobody geocoded skips
+    #: the check — see `app/chat/address.py:too_far` on why a missing input must
+    #: never become a refusal.
+    delivery_radius_km: Mapped[float | None] = mapped_column(Float)
+
     # E.164 digits, no '+' — the form `wa.me/<number>` wants.
     #
     # Discovery hands a diner off to the restaurant's OWN WhatsApp to order, so

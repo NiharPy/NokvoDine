@@ -1,26 +1,38 @@
-"""The cart as a WhatsApp Flow.
+"""The order as a WhatsApp Flow: quantities on one screen, address on the next.
 
-A Flow is a real form inside WhatsApp: many rows, dropdowns, one submit. It
-escapes the three-reply-button ceiling that made the cart two taps deep and
-left the quantity controls with nowhere to go next. The whole cart becomes one
-screen — set every quantity, remove by choosing 0, submit once.
+A Flow is a real form inside WhatsApp — many rows, dropdowns, one submit. It
+escapes the three-reply-button ceiling that made the cart two taps deep and left
+the quantity controls with nowhere to go next.
 
-STATIC, NOT DATA-EXCHANGE. The cart is baked into the message at send time
-rather than fetched by a Flow Endpoint, so there is no encrypted endpoint, no
-RSA keypair and no key rotation to own yet. That works because we send the flow
-*per diner with their own cart in it* — the data is fresh when it leaves.
+STATIC, NOT DATA-EXCHANGE, AND THAT IS THE WHOLE ARCHITECTURE. Everything a
+diner sees is baked into the message at send time; nothing is fetched while the
+form is open. So there is no encrypted endpoint, no RSA keypair, no key rotation
+and no health check to own — and no new route in the application at all. It
+works because the flow is sent per diner, with their own cart and their own
+saved addresses already in it: the data is fresh when it leaves.
 
-What it costs: the total does not update as a dropdown changes, because there is
-no server round-trip mid-flow. Unit prices are shown per row and the real total
-is confirmed on submit. Moving to dynamic later changes where the data comes
-from, not the Flow JSON or the reply handling.
+What it costs is a round trip. The total does not move as a dropdown changes,
+and an address cannot be checked against a map while the diner is looking at it.
+Both of those want an endpoint, and both are worth less than the entire
+encryption stack they would cost. The address is resolved after submission, by
+`CartFlow.submitted`, where nobody is watching a spinner.
 
 ⚠️ FIXED SLOTS, BECAUSE FLOW JSON HAS NO REPEATER. A layout cannot repeat a
 component group over a variable-length array — `data-source` binds options
-within one component, not components themselves. So the screen declares
+within one component, not components themselves. So the cart screen declares
 `MAX_LINES` slots and hides the unused ones via `visible`. A cart with more
 lines than that falls back to the reply-button cart, which is why that path
 stays.
+
+⚠️ NO `If`, AND THAT IS DELIBERATE. The obvious way to show the new-address
+fields only when the diner wants them is `{"type": "If", "condition":
+"${form.choice == 'new'}"}`. Meta's own error catalogue says a condition's
+operand must be a boolean — "Expected single operand to be a boolean" — and
+gives no example of a comparison inside one. This JSON can only be validated by
+uploading it, so an unproven construct is a deployment that fails at the last
+step. `visible` bound to a plain boolean from `data` is the construct this
+codebase has already had Meta accept (`validation_errors: []` on flow
+1529431942288376), and it is what every conditional here uses.
 """
 
 from __future__ import annotations
@@ -32,8 +44,10 @@ from app.core.money import rupees
 # which is the only place a mistake surfaces.
 FLOW_VERSION = "7.0"
 
-SCREEN = "CART"
+CART = "CART"
+ADDRESS = "ADDRESS"
 FORM = "cart_form"
+ADDRESS_FORM = "address_form"
 
 # How many cart lines one flow can carry. Eight covers essentially every real
 # order; beyond it the buttons path takes over.
@@ -43,6 +57,30 @@ MAX_LINES = 8
 # of the same gesture instead of a separate trip.
 MAX_QTY = 10
 
+# How many saved addresses are offered. Matches `app/chat/address.py:MAX_SAVED`
+# and exists for a second reason here: every one of them travels in the send
+# payload, so the cap is also a payload cap.
+MAX_ADDRESSES = 5
+
+#: The radio id used when the diner has no saved address. The group is hidden in
+#: that case, so this is never seen — it exists because a `data-source` should
+#: not be empty and `init-values` should not reference an empty string, and
+#: because if `visible` ever failed the diner would see one harmless row rather
+#: than a broken control.
+NO_SAVED = "none"
+
+#: What goes in a data field that has nothing to say.
+#:
+#: NOT THE EMPTY STRING, which Flow JSON 6.0 made invalid — "String values in
+#: component properties can't be empty. Previously values such as '' were
+#: accepted; from version 6.0 these are no longer valid."
+#:
+#: The send API does not enforce it. `POST /messages` returns 200 and a message
+#: id for a payload full of empty strings, and the failure lands on the diner's
+#: client, which is the one place nobody is watching. Eight hidden cart slots
+#: plus nine carried form fields is seventeen of them in an ordinary order.
+EMPTY = "-"
+
 
 def _quantity_options() -> list[dict]:
     return [{"id": "0", "title": "Remove"}] + [
@@ -50,17 +88,18 @@ def _quantity_options() -> list[dict]:
     ]
 
 
-def flow_json() -> dict:
-    """The Flow definition. Static — the same JSON serves every restaurant.
+#: Everything CART hands forward to ADDRESS. Declared once because it is needed
+#: three times — in CART's data model, in the navigate payload, and in ADDRESS's
+#: data model — and three hand-maintained copies is how they drift apart.
+_CARRIED = tuple(f"q{n}" for n in range(1, MAX_LINES + 1)) + ("notes",)
 
-    Only the DATA differs per diner, and that travels in the send payload, so
-    this is uploaded once per WABA rather than rebuilt per cart.
-    """
+
+def _cart_screen() -> dict:
     data: dict = {
         "heading": {"type": "string", "__example__": "Your order"},
         "subheading": {
             "type": "string",
-            "__example__": "Set quantities, then place your order.",
+            "__example__": "Set quantities, then choose where to deliver.",
         },
     }
     children: list[dict] = [
@@ -99,67 +138,216 @@ def flow_json() -> dict:
             "input-type": "text",
         }
     )
+
+    # Everything ADDRESS renders is declared here too, because the ONLY way data
+    # reaches a second screen in a flow with no endpoint is the navigate
+    # payload, and a payload may only forward what this screen holds.
+    data.update(_address_data())
+
     children.append(
         {
             "type": "Footer",
-            "label": "Place order",
+            "label": "Continue",
             "on-click-action": {
-                "name": "complete",
+                "name": "navigate",
+                "next": {"type": "screen", "name": ADDRESS},
                 "payload": {
-                    **{f"q{n}": f"${{form.q{n}}}" for n in range(1, MAX_LINES + 1)},
-                    "notes": "${form.notes}",
+                    **{key: f"${{form.{key}}}" for key in _CARRIED},
+                    **{key: f"${{data.{key}}}" for key in _address_data()},
                 },
             },
         }
     )
 
     return {
-        "version": FLOW_VERSION,
-        "screens": [
-            {
-                "id": SCREEN,
-                "title": "Your order",
-                # Single screen, so it is also the last one. `complete` on the
-                # footer is what returns the payload to us.
-                "terminal": True,
-                "data": data,
-                "layout": {
-                    "type": "SingleColumnLayout",
-                    "children": [
-                        {
-                            "type": "Form",
-                            "name": FORM,
-                            # Initial values live on the FORM, not on each
-                            # component — Meta's validator rejects `init-value`
-                            # on a Dropdown outright. This is what pre-selects
-                            # the quantity a line already has, so opening the
-                            # flow shows the current cart rather than an empty
-                            # form the diner has to re-enter.
-                            "init-values": {
-                                f"q{n}": f"${{data.l{n}_qty}}"
-                                for n in range(1, MAX_LINES + 1)
-                            },
-                            "children": children,
-                        }
-                    ],
-                },
-            }
-        ],
+        "id": CART,
+        "title": "Your order",
+        "data": data,
+        "layout": {
+            "type": "SingleColumnLayout",
+            "children": [
+                {
+                    "type": "Form",
+                    "name": FORM,
+                    # Initial values live on the FORM, not on each component —
+                    # Meta's validator rejects `init-value` on a Dropdown
+                    # outright. This is what pre-selects the quantity a line
+                    # already has, so opening the flow shows the current cart
+                    # rather than an empty form the diner has to re-enter.
+                    "init-values": {
+                        f"q{n}": f"${{data.l{n}_qty}}"
+                        for n in range(1, MAX_LINES + 1)
+                    },
+                    "children": children,
+                }
+            ],
+        },
     }
 
 
-def screen_data(lines: list, totals) -> dict:
-    """The per-diner payload: this cart, in this flow's slots.
+def _address_data() -> dict:
+    """The data model ADDRESS needs, declared on both screens.
 
-    `lines` are `LineOut`-shaped. Order is preserved, and the mapping from slot
-    to `cart_item_id` is returned alongside — without it the submitted `q3` is
-    an anonymous number.
+    Kept as one function because it appears in CART's `data` (so the navigate
+    payload may forward it), in that payload, and in ADDRESS's own `data`.
+    """
+    return {
+        "saved": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                },
+            },
+            "__example__": [
+                {
+                    "id": "1",
+                    "title": "Home",
+                    "description": "Flat 402, Sai Residency, Banjara Hills",
+                }
+            ],
+        },
+        "has_saved": {"type": "boolean", "__example__": True},
+        "default_choice": {"type": "string", "__example__": "1"},
+        "address_label": {
+            "type": "string",
+            "__example__": "Or send it somewhere else",
+        },
+        "total_line": {
+            "type": "string",
+            "__example__": "Total ₹684 including tax and delivery.",
+        },
+    }
+
+
+def _address_screen() -> dict:
+    data = _address_data()
+    # Carried through from CART so the completion payload can hand them back.
+    # The example is "1" rather than "" because Flow JSON 6.0 made empty string
+    # values invalid, and an `__example__` is the one place a placeholder is
+    # tempting.
+    for key in _CARRIED:
+        data[key] = {"type": "string", "__example__": "1"}
+
+    return {
+        "id": ADDRESS,
+        "title": "Delivery address",
+        # The last screen, so `complete` on its footer is what returns the whole
+        # payload to us in one `nfm_reply`.
+        "terminal": True,
+        "data": data,
+        "layout": {
+            "type": "SingleColumnLayout",
+            "children": [
+                {
+                    "type": "Form",
+                    "name": ADDRESS_FORM,
+                    # Pre-selects the address they used last. A returning diner
+                    # then places an order in one tap, which is the whole point
+                    # of remembering it.
+                    "init-values": {"choice": "${data.default_choice}"},
+                    "children": [
+                        {"type": "TextHeading", "text": "Where should we deliver?"},
+                        {"type": "TextBody", "text": "${data.total_line}"},
+                        {
+                            "type": "RadioButtonsGroup",
+                            "name": "choice",
+                            "label": "Saved addresses",
+                            "required": False,
+                            # Hidden — not omitted — when there is nothing
+                            # saved. See NO_SAVED.
+                            "visible": "${data.has_saved}",
+                            "data-source": "${data.saved}",
+                        },
+                        {
+                            "type": "TextInput",
+                            "name": "new_address",
+                            # Reads "Delivery address" for a first-time diner and
+                            # "Or send it somewhere else" for a returning one.
+                            # One control, two jobs, no conditional rendering.
+                            "label": "${data.address_label}",
+                            "required": False,
+                            "input-type": "text",
+                            "helper-text": "House or flat, street, area",
+                        },
+                        {
+                            "type": "TextInput",
+                            "name": "house",
+                            "label": "Flat / house number",
+                            "required": False,
+                            "input-type": "text",
+                        },
+                        {
+                            "type": "TextInput",
+                            "name": "landmark",
+                            "label": "Landmark",
+                            "required": False,
+                            "input-type": "text",
+                        },
+                        {
+                            "type": "OptIn",
+                            "name": "save",
+                            # Defaulted ON below. Remembering the address is the
+                            # behaviour that was asked for; the checkbox exists
+                            # so a one-off delivery to somebody else's house
+                            # does not end up in the diner's own address book
+                            # forever.
+                            "label": "Save this address for next time",
+                        },
+                        {
+                            "type": "Footer",
+                            "label": "Place order",
+                            "on-click-action": {
+                                "name": "complete",
+                                "payload": {
+                                    **{
+                                        key: f"${{data.{key}}}" for key in _CARRIED
+                                    },
+                                    "choice": "${form.choice}",
+                                    "new_address": "${form.new_address}",
+                                    "house": "${form.house}",
+                                    "landmark": "${form.landmark}",
+                                    "save": "${form.save}",
+                                },
+                            },
+                        },
+                    ],
+                }
+            ],
+        },
+    }
+
+
+def flow_json() -> dict:
+    """The Flow definition. Static — the same JSON serves every restaurant.
+
+    Only the DATA differs per diner, and that travels in the send payload, so
+    this is uploaded once per WABA rather than rebuilt per cart.
+    """
+    return {
+        "version": FLOW_VERSION,
+        "screens": [_cart_screen(), _address_screen()],
+    }
+
+
+def screen_data(lines: list, totals, saved: list) -> dict:
+    """The per-diner payload: this cart and these addresses, in the flow's slots.
+
+    `lines` are `LineOut`-shaped and `saved` are `DinerAddress` rows. The
+    mapping from slot to `cart_item_id` is returned alongside — without it the
+    submitted `q3` is an anonymous number.
     """
     data: dict = {
         "heading": "Your order",
         "subheading": (
             f"Subtotal {rupees(totals.subtotal_paise)} · "
             f"total {rupees(totals.total_paise)} with tax and delivery."
+        ),
+        "total_line": (
+            f"Total {rupees(totals.total_paise)}, including tax and delivery."
         ),
     }
     slots: dict[str, int] = {}
@@ -168,7 +356,11 @@ def screen_data(lines: list, totals) -> dict:
         line = lines[index - 1] if index <= len(lines) else None
         if line is None:
             data[f"l{index}_visible"] = False
-            data[f"l{index}_label"] = ""
+            # NOT "". Flow JSON 6.0 made empty string values invalid, and a
+            # hidden slot still ships its label — so an unused slot carrying ""
+            # is sixteen invalid values in a payload the API accepts without
+            # complaint. See `EMPTY` below.
+            data[f"l{index}_label"] = EMPTY
             data[f"l{index}_qty"] = "0"
             continue
 
@@ -180,6 +372,34 @@ def screen_data(lines: list, totals) -> dict:
         # option and the control would open with nothing selected.
         data[f"l{index}_qty"] = str(min(line.quantity, MAX_QTY))
         slots[f"q{index}"] = line.cart_item_id
+
+    rows = [
+        {
+            "id": str(address.id),
+            "title": (address.label or address.raw)[:30],
+            "description": address.line[:80],
+        }
+        for address in saved[:MAX_ADDRESSES]
+    ]
+    data["has_saved"] = bool(rows)
+    data["saved"] = rows or [
+        {
+            "id": NO_SAVED,
+            "title": "No saved address",
+            "description": "Type your address below",
+        }
+    ]
+    data["default_choice"] = data["saved"][0]["id"]
+    data["address_label"] = (
+        "Or send it somewhere else" if rows else "Delivery address"
+    )
+
+    # Declared on CART so the navigate payload can forward them; the diner never
+    # sees these, they only travel. Their VALUE here is meaningless — the
+    # navigate payload overwrites every one of them with `${form.qN}` before
+    # ADDRESS is rendered — but it still has to be a legal one.
+    for key in _CARRIED:
+        data.setdefault(key, EMPTY)
 
     return {"data": data, "slots": slots}
 
@@ -208,3 +428,41 @@ def read_response(response: dict, slots: dict[str, int]) -> dict[int, int]:
         if 0 <= quantity <= MAX_QTY:
             out[cart_item_id] = quantity
     return out
+
+
+def read_address(response: dict) -> dict:
+    """The address half of a submission, normalised.
+
+    TYPED TEXT WINS OVER THE SAVED SELECTION, and that rule is the reason the
+    two controls can sit on one screen with no conditional rendering. A diner
+    who picked "Home" and then typed something else meant the something else —
+    the radio still holds its pre-selected value because nothing unselected it,
+    so treating the selection as authoritative would silently ignore what they
+    just wrote.
+
+    Everything here arrives from the diner's client and is treated as a claim:
+    `saved_id` is looked up scoped to that diner before it is trusted, and the
+    text is length-checked before it is stored.
+    """
+    typed = " ".join(str(response.get("new_address") or "").split())
+    choice = str(response.get("choice") or "").strip()
+
+    saved_id: int | None = None
+    if not typed and choice and choice != NO_SAVED:
+        try:
+            saved_id = int(choice)
+        except ValueError:
+            saved_id = None
+
+    save = response.get("save")
+    return {
+        "typed": typed,
+        "saved_id": saved_id,
+        "house": " ".join(str(response.get("house") or "").split())[:40],
+        "landmark": " ".join(str(response.get("landmark") or "").split())[:120],
+        # An unticked OptIn arrives as False, but an OLDER flow that has no such
+        # field arrives as None — and a missing checkbox must not silently stop
+        # us remembering the address. Absent means yes; present means what it
+        # says.
+        "save": True if save is None else bool(save),
+    }

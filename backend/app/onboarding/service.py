@@ -43,6 +43,17 @@ from app.onboarding.provider import OnboardingError, OnboardingProvider, Provide
 
 log = logging.getLogger("nokvo.onboarding")
 
+#: The name NOKVO's order flow carries on every tenant's WABA. Matching by NAME
+#: rather than by stored id is what makes provisioning idempotent across a
+#: reconnect: the id changes when a WABA is replaced, the name does not, and a
+#: second flow called the same thing is how a WABA ends up with two.
+ORDER_FLOW_NAME = "NOKVO Dine order"
+
+#: The flow that asks a dish's customization questions. A separate flow, and
+#: therefore a separate name and a separate id — see
+#: `whatsapp_accounts.customize_flow_id`.
+CUSTOMIZE_FLOW_NAME = "NOKVO Dine customize"
+
 
 def provider_for(name: ChannelProvider) -> OnboardingProvider:
     if name is ChannelProvider.gupshup:
@@ -389,6 +400,8 @@ class OnboardingService:
 
         account.last_error = None
         account.went_live_at = _now()
+        await self._provision_order_flow(account, meta, token)
+        await self._provision_customize_flow(account, meta, token)
         await self._transition(
             account,
             ConnectionStatus.live,
@@ -405,6 +418,88 @@ class OnboardingService:
         )
         await self._commit(previous_phone_id, account)
         return account
+
+    # ------------------------------------------------------- the order flow
+    async def _provision_order_flow(self, account, meta, token: str) -> None:
+        """Give this WABA NOKVO's order flow. Never fails an onboarding.
+
+        REPORTED, NOT RAISED, the same way `identity/owner.py` treats the
+        owner's console account. A restaurant with no flow is a restaurant whose
+        diners get the reply-button cart — worse, and working. Throwing here
+        would discard a verified WhatsApp connection and a spent, single-use
+        signup code over a form layout.
+
+        The flow id is what `CartFlow.offer` checks before it will send a flow
+        at all, so a null here is the honest representation of "no flow" rather
+        than something that has to be remembered elsewhere.
+        """
+        from app.chat import flow as flowmod
+
+        try:
+            result = await meta.ensure_order_flow(
+                account.waba_id, token, ORDER_FLOW_NAME, flowmod.flow_json()
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: order flow not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        # READ THE WRITE BACK. Meta answers 200 and puts the problem in the
+        # body, so a broken layout is a success response and a flow that never
+        # renders.
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: order flow %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.cart_flow_id = result.get("id") or None
+        log.info(
+            "restaurant %s: order flow %s ready",
+            account.restaurant_id, account.cart_flow_id,
+        )
+
+    async def _provision_customize_flow(self, account, meta, token: str) -> None:
+        """The customization flow. Same contract as the order flow above.
+
+        SEPARATE AND INDEPENDENTLY FALLIBLE. A tenant may end up with one flow
+        and not the other, and both nulls are honest: `CartFlow.offer` falls
+        back to the button cart and `CustomizeFlow.offer` falls back to the
+        button picker. Neither absence stops anyone ordering.
+        """
+        from app.chat import customize as customizemod
+
+        try:
+            result = await meta.ensure_order_flow(
+                account.waba_id,
+                token,
+                CUSTOMIZE_FLOW_NAME,
+                customizemod.flow_json(),
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: customize flow not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: customize flow %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.customize_flow_id = result.get("id") or None
+        log.info(
+            "restaurant %s: customize flow %s ready",
+            account.restaurant_id, account.customize_flow_id,
+        )
 
     # ------------------------------------------------------------------- poll
     async def poll(self, account: WhatsAppAccount, *, actor: str) -> WhatsAppAccount:
@@ -673,6 +768,81 @@ class OnboardingService:
         )
         await self._commit(previous_phone_id, account)
         return account
+
+    # -------------------------------------------------- coexistence lifecycle
+    async def by_waba(self, waba_id: str) -> WhatsAppAccount | None:
+        """Find a connection by its WABA id.
+
+        `account_update` webhooks identify the account by WABA and carry no
+        phone number, so `routing.resolve_tenant` — which keys on
+        `phone_number_id` — cannot answer them.
+        """
+        return (
+            await self._db.execute(
+                select(WhatsAppAccount).where(WhatsAppAccount.waba_id == waba_id)
+            )
+        ).scalar_one_or_none()
+
+    async def offboarded(self, account: WhatsAppAccount, *, actor: str) -> None:
+        """Meta has detached the Cloud API companion. COMMITS.
+
+        Happens when a coexistence restaurant changes phone, reinstalls the
+        WhatsApp Business app, or re-registers its number. Meta reconnects it
+        automatically once registration finishes, usually within minutes.
+
+        MOVING TO `reconnecting` IS WHAT PAUSES SENDING, and it does so through
+        machinery that already exists: the status is absent from `ACTIVE`, so
+        `can_send` is False, so `registry.build_channel` hands back a
+        `NullChannel`. Meta documents that sends fail during reonboarding, and
+        this turns that from a stream of errors into a state anyone can read.
+
+        Only from `live`. An account already suspended or retired has a more
+        serious problem than a new handset, and this must not quietly promote
+        it into a waiting state.
+        """
+        if account.status is not ConnectionStatus.live:
+            log.info(
+                "restaurant %s offboarded while %s; leaving it alone",
+                account.restaurant_id, account.status.value,
+            )
+            return
+
+        await self._transition(
+            account,
+            ConnectionStatus.reconnecting,
+            actor=actor,
+            detail={"event": "ACCOUNT_OFFBOARDED", "waba_id": account.waba_id},
+        )
+        await self._commit(account.phone_number_id, account)
+        log.warning(
+            "restaurant %s was offboarded by Meta; sends are paused until it "
+            "reconnects", account.restaurant_id,
+        )
+
+    async def reconnected(self, account: WhatsAppAccount, *, actor: str) -> None:
+        """The companion is back. COMMITS.
+
+        Returns to `live` only from `reconnecting`. A `RECONNECTED` for an
+        account in any other state is Meta telling us something whose start we
+        never recorded, and promoting a suspended or retired account on the
+        strength of it would be inventing a recovery.
+        """
+        if account.status is not ConnectionStatus.reconnecting:
+            log.info(
+                "restaurant %s reconnected while %s; leaving it alone",
+                account.restaurant_id, account.status.value,
+            )
+            return
+
+        account.last_error = None
+        await self._transition(
+            account,
+            ConnectionStatus.live,
+            actor=actor,
+            detail={"event": "ACCOUNT_RECONNECTED", "waba_id": account.waba_id},
+        )
+        await self._commit(account.phone_number_id, account)
+        log.info("restaurant %s reconnected; sending resumed", account.restaurant_id)
 
     # --------------------------------------------------------------- disconnect
     async def disconnect(self, account: WhatsAppAccount, *, actor: str) -> WhatsAppAccount:

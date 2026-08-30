@@ -74,17 +74,28 @@ class CartProposal(_Frozen):
     quantity: int | None = Field(default=None, ge=1, le=MAX_QUANTITY)
     customizations: dict[str, str] = Field(default_factory=dict)
 
+    #: The diner's own words for what they wanted changed — "extra cheese, no
+    #: onions" — kept unresolved, exactly like `item_reference`. It means
+    #: nothing until a dish is known, because an option name only exists
+    #: relative to one, so turning it into option ids happens after resolution.
+    #:
+    #: NEVER A PRICE AND NEVER AN ID. Same contract as the rest of this module:
+    #: a proposal carries words, a command carries ids, and only the layer that
+    #: can see the real menu turns one into the other.
+    modifier_text: str = Field(default="", max_length=200)
+
     @field_validator("customizations")
     @classmethod
     def _bounded(cls, value: dict[str, str]) -> dict[str, str]:
-        # A model can emit an arbitrarily large object; the cart line has a
-        # 200-char variant_key. Bound it here rather than truncating later.
-        if len(value) > 8:
-            raise ValueError("too many customizations")
-        for key, item in value.items():
-            if len(key) > 32 or len(item) > 64:
-                raise ValueError(f"customization {key!r} too long")
-        return value
+        # A model can emit an arbitrarily large object and a cart line's
+        # `variant_key` is finite, so bound it here rather than truncating
+        # later. The numbers live in `app/cart/options.py`, derived from the
+        # group and option caps — this validator's own 64-character value limit
+        # was correct when the only value was "hot" and would have refused a
+        # ten-option multi-select group.
+        from app.cart.options import bound_customizations
+
+        return bound_customizations(value)
 
     @property
     def is_referential(self) -> bool:
@@ -120,6 +131,9 @@ class CartAdd(_Frozen):
     menu_item_id: int = Field(gt=0)
     quantity: int = Field(default=1, ge=1, le=MAX_QUANTITY)
     customizations: dict[str, str] = Field(default_factory=dict)
+    # Carried through so the layer that can see the dish's options can
+    # infer from it. Still words, still never priced.
+    modifier_text: str = Field(default="", max_length=200)
 
 
 class CartUpdate(_Frozen):

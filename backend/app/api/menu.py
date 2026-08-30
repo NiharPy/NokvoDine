@@ -22,6 +22,7 @@ from app.menu import routes as imports
 from app.menu.slugs import unique_slug as _unique_slug
 from app.core.tenancy import RestaurantId
 from app.models import MenuCategory, MenuItem
+from app.models.menu_option import MenuOption, MenuOptionGroup
 from app.schemas.menu_import import (
     BulkDecision,
     ImportItemUpdate,
@@ -79,7 +80,26 @@ async def _get_owned_item(db: AsyncSession, item_id: int, rid: int) -> MenuItem:
     Same response either way, deliberately — a distinct 403 would confirm that
     an id exists in someone else's restaurant.
     """
-    item = await db.get(MenuItem, item_id)
+    # Eager-loaded, because `MenuItemOut` serialises `option_groups` and their
+    # options. A lazy load on the way out of an async route is a MissingGreenlet
+    # at serialisation time — far from the code that caused it.
+    item = (
+        await db.execute(
+            select(MenuItem)
+            .where(MenuItem.id == item_id)
+            .options(
+                selectinload(MenuItem.option_groups).selectinload(
+                    MenuOptionGroup.options
+                )
+            )
+            # POPULATE_EXISTING, because this runs again after a write. Without
+            # it SQLAlchemy returns the identity-mapped item with the collection
+            # it was loaded with, so a PATCH that deleted every group answered
+            # with the groups still in it — a stale read that looks exactly like
+            # a failed delete.
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if item is None or item.restaurant_id != rid:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Menu item not found")
     return item
@@ -90,10 +110,49 @@ async def list_menu(db: SessionDep, rid: RestaurantId) -> list[MenuCategory]:
     result = await db.execute(
         select(MenuCategory)
         .where(MenuCategory.restaurant_id == rid)
-        .options(selectinload(MenuCategory.items))
+        .options(
+            selectinload(MenuCategory.items)
+            .selectinload(MenuItem.option_groups)
+            .selectinload(MenuOptionGroup.options)
+        )
         .order_by(MenuCategory.sort_order, MenuCategory.id)
     )
     return list(result.scalars().all())
+
+
+def _write_groups(db, item: MenuItem, rid: int, groups: list[dict]) -> None:
+    """Create this item's option groups and their options, in payload order.
+
+    `restaurant_id` IS STAMPED FROM THE SESSION, never from the body. Both
+    tables carry it so that tenant scoping never needs a join, and a caller who
+    could set it would be choosing which restaurant owns a priced add-on.
+
+    The payload carries no ids at all — see `MenuOptionGroupIn`. The console
+    sends the whole list back on every save and this replaces it wholesale, so
+    an id could only ever name a row about to be deleted, or be an opportunity
+    to write over another tenant's.
+    """
+    for order, group in enumerate(groups):
+        row = MenuOptionGroup(
+            restaurant_id=rid,
+            menu_item_id=item.id,
+            title=group["title"],
+            min_select=group["min_select"],
+            max_select=group["max_select"],
+            sort_order=order,
+        )
+        db.add(row)
+        row.options = [
+            MenuOption(
+                restaurant_id=rid,
+                name=option["name"],
+                price_delta_paise=option["price_delta_paise"],
+                available=option["available"],
+                is_default=option["is_default"],
+                sort_order=index,
+            )
+            for index, option in enumerate(group["options"])
+        ]
 
 
 @router.post("/items", response_model=MenuItemOut, status_code=status.HTTP_201_CREATED)
@@ -106,15 +165,22 @@ async def create_item(
     if category is None or category.restaurant_id != rid:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Category not found")
 
+    # `option_groups` is nested rows, not a column, so it is lifted out before
+    # the splat. Everything else still rides it — a scalar field added to
+    # `MenuItemCreate` tomorrow is persisted with no change here.
+    fields = body.model_dump()
+    groups = fields.pop("option_groups", None) or []
+
     item = MenuItem(
         restaurant_id=rid,
         slug=await _unique_slug(db, MenuItem, body.name, rid),
-        **body.model_dump(),
+        **fields,
     )
     db.add(item)
+    await db.flush()  # assigns item.id, which the groups need
+    _write_groups(db, item, rid, groups)
     await db.commit()
-    await db.refresh(item)
-    return item
+    return await _get_owned_item(db, item.id, rid)
 
 
 @router.patch("/items/{item_id}", response_model=MenuItemOut)
@@ -133,12 +199,31 @@ async def update_item(
     if changes.get("category_id") is not None:
         await _get_owned_category(db, changes["category_id"], rid)
 
+    # REPLACED WHOLE when present, left alone when absent. The console holds
+    # the entire group list locally and sends it back on save, so there is no
+    # meaningful partial update — and merging would need a rule for a group the
+    # payload omits, which is the ambiguity `exclude_unset` exists to avoid.
+    #
+    # RE-DUMPED WITHOUT `exclude_unset`, because that flag is recursive: a group
+    # sent without `min_select` came back missing the key entirely rather than
+    # carrying its default, and `_write_groups` raised `KeyError` on a payload
+    # the schema had already accepted.
+    groups = None
+    if "option_groups" in changes:
+        changes.pop("option_groups")
+        groups = [g.model_dump() for g in (body.option_groups or [])]
+
     for field, value in changes.items():
         setattr(item, field, value)
 
+    if groups is not None:
+        for existing in list(item.option_groups):
+            await db.delete(existing)
+        await db.flush()
+        _write_groups(db, item, rid, groups)
+
     await db.commit()
-    await db.refresh(item)
-    return item
+    return await _get_owned_item(db, item.id, rid)
 
 
 @router.delete("/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)

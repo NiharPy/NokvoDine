@@ -15,6 +15,7 @@ from app.api import (
     admin,
     analytics,
     auth,
+    delivery,
     discovery,
     diner,
     menu,
@@ -28,6 +29,7 @@ from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
 from app.messaging.notifier import Notifier
 from app.catalog.syncer import CatalogSyncer
+from app.delivery.dispatcher import DeliveryDispatcher
 from app.onboarding.reconciler import OnboardingReconciler
 from app.orders.sla import SLASweeper
 from app.taste.extract import PreferenceExtractor
@@ -132,12 +134,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("catalog syncer failed to start; catalogs will drift")
 
+    # Orders -> couriers. The sixth loop of this shape, and the second that
+    # WRITES ORDERS — a courier's pickup advances an order to
+    # `out_for_delivery` through `set_status`, so it stops first alongside the
+    # sweeper.
+    #
+    # Started unconditionally, like the syncer: a restaurant with no courier
+    # account is never a candidate, and `set_status` does not even write a
+    # `pending` row for one, so on today's data every tick finds nothing and
+    # costs nothing.
+    dispatcher = DeliveryDispatcher(SessionLocal)
+    app.state.delivery_dispatcher = dispatcher
+    try:
+        await dispatcher.start()
+    except Exception:  # noqa: BLE001
+        log.exception("delivery dispatcher failed to start; nothing will be booked")
+
     try:
         yield
     finally:
-        # Reverse start order, and the sweeper first: it is the only loop that
-        # WRITES orders, so stopping it before the notifier means no message is
-        # queued with nothing left running to send it.
+        # Reverse start order, and the two loops that WRITE ORDERS first: the
+        # dispatcher (a pickup advances an order) and the sweeper. Stopping
+        # them before the notifier means no message is queued with nothing left
+        # running to send it.
+        await dispatcher.stop()
         await catalog_syncer.stop()
         await reconciler.stop()
         await sweeper.stop()
@@ -165,6 +185,7 @@ app.include_router(diner.router)
 app.include_router(discovery.router)
 app.include_router(whatsapp.router)
 app.include_router(webhooks.router)
+app.include_router(delivery.router)
 app.include_router(router_api)
 app.include_router(chat_api)
 

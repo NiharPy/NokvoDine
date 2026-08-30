@@ -42,6 +42,7 @@ from app.cart.errors import (
     MenuItemNotFound,
     MenuItemUnavailable,
 )
+from app.cart.options import price_options
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.menu import MenuItem
 from app.models.restaurant import Restaurant
@@ -122,14 +123,41 @@ class CartService:
         await self._db.refresh(cart)
         return cart
 
-    async def calculate_totals(self, cart: Cart | None, restaurant_id: int) -> CartTotals:
-        """Authoritative totals. The only place these numbers are produced."""
+    async def calculate_totals(
+        self,
+        cart: Cart | None,
+        restaurant_id: int,
+        *,
+        delivery_paise_override: int | None = None,
+    ) -> CartTotals:
+        """Authoritative totals. The only place these numbers are produced.
+
+        `delivery_paise_override` IS NOT AN EXCEPTION TO §5. The rule is that no
+        method here accepts a *price* argument, so a caller — model, agent or
+        API client — cannot invent what a dish costs. This is a delivery fee, it
+        comes from a courier's quote that `app/delivery/pricing.py` fetched and
+        nothing in the conversation could influence, and one caller passes it:
+        the checkout that holds that quote. Every other caller passes nothing
+        and gets `restaurant.delivery_fee_paise` exactly as before.
+
+        ⚠️ IT IS A PARAMETER RATHER THAN STATE ON THE CART, and that was the
+        first design. A quote is a third party's non-deterministic number with a
+        TTL, keyed on (address, time); a cart is keyed on (restaurant, diner).
+        Storing one on the other means the cart summary, `place_order` and the
+        diner API each return a different total depending on when the quote last
+        ran — and a diner who changed address keeps a stale fee. Passed in, it
+        exists only for the one call that has a reason to know it.
+        """
         restaurant = await self._db.get(Restaurant, restaurant_id)
         if restaurant is None:
             raise CartNotFound(f"restaurant {restaurant_id} does not exist")
 
         items = list(cart.items) if cart is not None else []
-        subtotal = sum(i.unit_price_paise * i.quantity for i in items)
+        # `line_total_paise`, not `unit_price_paise * quantity`. The two stopped
+        # being the same thing when options gained a price: the property adds
+        # `options_paise`, and computing the subtotal any other way would charge
+        # for add-ons in the cart view and forget them on the bill.
+        subtotal = sum(i.line_total_paise for i in items)
 
         # Decimal, not float: this multiplies money. Rounded once over the
         # subtotal — matching agent.py — rather than per line, which would
@@ -138,7 +166,15 @@ class CartService:
         tax = int(
             (Decimal(subtotal) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         )
-        delivery = int(restaurant.delivery_fee_paise or 0) if items else 0
+        # An empty cart is never charged for delivery, quote or no quote —
+        # there is nothing to carry, and the override must not resurrect a fee
+        # the flat path would not have charged either.
+        if not items:
+            delivery = 0
+        elif delivery_paise_override is not None:
+            delivery = max(0, int(delivery_paise_override))
+        else:
+            delivery = int(restaurant.delivery_fee_paise or 0)
         minimum = int(restaurant.min_order_paise or 0)
 
         return CartTotals(
@@ -159,6 +195,8 @@ class CartService:
         menu_item_id: int,
         quantity: int = 1,
         customizations: dict[str, str] | None = None,
+        *,
+        require_complete: bool = True,
     ) -> CartItem:
         """Add a line, or increase the matching line's quantity.
 
@@ -171,6 +209,19 @@ class CartService:
         item = await self._owned_menu_item(restaurant_id, menu_item_id)
         if not item.available:
             raise MenuItemUnavailable(f"{item.name} is not available right now")
+
+        # PRICED HERE, FROM THE DATABASE, BEFORE ANYTHING IS WRITTEN. The caller
+        # handed us option IDS; `price_options` reads `menu_options` to find out
+        # what they cost, refuses any that do not belong to this dish, and
+        # refuses a group left outside its own min/max. Same rule as
+        # `unit_price_paise` one line down — the database is authoritative and
+        # no caller may supply an amount.
+        priced = await price_options(
+            self._db,
+            menu_item_id,
+            customizations,
+            require_complete=require_complete,
+        )
 
         cart = await self.get_cart(restaurant_id, diner_wa_id, create=True)
         assert cart is not None  # create=True either returns or raises
@@ -191,7 +242,11 @@ class CartService:
             existing.quantity += quantity
             # Re-snapshot: the diner is being shown a new total right now, so it
             # should reflect today's menu price rather than the price at first add.
+            # The options are re-priced for the same reason — an add-on whose
+            # price changed this morning should charge this morning's price.
             existing.unit_price_paise = item.price_paise
+            existing.options_paise = priced.options_paise
+            existing.options = priced.snapshot
             await self._db.commit()
             await self._db.refresh(existing)
             await self._refresh_cart(cart.id)
@@ -202,6 +257,8 @@ class CartService:
             menu_item_id=menu_item_id,
             quantity=quantity,
             unit_price_paise=item.price_paise,  # database is authoritative
+            options_paise=priced.options_paise,  # so is this
+            options=priced.snapshot,
             variant_key=key,
             customizations=customizations,
         )
@@ -219,7 +276,12 @@ class CartService:
             # instead of failing the diner's request.
             await savepoint.rollback()
             return await self.add_item(
-                restaurant_id, diner_wa_id, menu_item_id, quantity, customizations
+                restaurant_id,
+                diner_wa_id,
+                menu_item_id,
+                quantity,
+                customizations,
+                require_complete=require_complete,
             )
         await self._db.refresh(line)
         await self._refresh_cart(cart.id)

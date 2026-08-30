@@ -57,6 +57,7 @@ type Form = {
   min_order: string;
   tax_rate: string;
   prep_time_minutes: string;
+  delivery_radius_km: string;
   timezone: string;
   whatsapp_phone: string;
   owner_phone: string;
@@ -78,6 +79,7 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
       min_order: "",
       tax_rate: "",
       prep_time_minutes: "",
+      delivery_radius_km: "",
       timezone: "Asia/Kolkata",
       whatsapp_phone: "",
       owner_phone: "",
@@ -94,6 +96,10 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
     min_order: paiseToRupeeInput(restaurant.min_order_paise),
     tax_rate: String(restaurant.tax_rate),
     prep_time_minutes: String(restaurant.prep_time_minutes),
+    delivery_radius_km:
+      restaurant.delivery_radius_km === null
+        ? ""
+        : String(restaurant.delivery_radius_km),
     timezone: restaurant.timezone,
     whatsapp_phone: restaurant.whatsapp_phone ?? "",
     owner_phone: restaurant.owner_phone ?? "",
@@ -198,6 +204,19 @@ export default function RestaurantForm({
         return;
       }
       input.prep_time_minutes = minutes;
+    }
+
+    // Empty means "no radius", which is a real setting and not a missing one:
+    // the kitchen delivers anywhere. Only a value that was typed is validated.
+    if (form.delivery_radius_km.trim()) {
+      const km = Number(form.delivery_radius_km);
+      if (!Number.isFinite(km) || km <= 0 || km > 100) {
+        setProblem("Delivery radius is in kilometres, between 0 and 100.");
+        return;
+      }
+      input.delivery_radius_km = km;
+    } else {
+      input.delivery_radius_km = null;
     }
 
     setBusy(true);
@@ -370,6 +389,19 @@ export default function RestaurantForm({
               className={`${field} tabular-nums`}
               placeholder="30"
             />
+          </label>
+          <label className={label}>
+            Delivery radius (km)
+            <input
+              value={form.delivery_radius_km}
+              onChange={(event) => set("delivery_radius_km", event.target.value)}
+              className={`${field} tabular-nums`}
+              placeholder="8"
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              Orders further than this are refused before the kitchen sees
+              them. Leave empty to deliver anywhere.
+            </span>
           </label>
           <label className={label}>
             Timezone

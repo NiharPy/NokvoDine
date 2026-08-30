@@ -44,6 +44,8 @@ from app.cart.commands import (
     mutates,
 )
 from app.cart.errors import CartError
+from app.cart.infer import infer_options
+from app.cart.options import groups_for
 from app.cart.extract import extract_item_reference, propose
 from app.cart.intents import UNIMPLEMENTED, operation_for
 from app.cart.reconcile import may_apply, reconcile
@@ -65,6 +67,12 @@ class Effect(str, enum.Enum):
     needs_confirmation = "NEEDS_CONFIRMATION"
     # Nothing to do: a question, a greeting, anything non-transactional.
     no_mutation = "NO_MUTATION"
+    # Resolved a dish that asks questions. NOTHING WAS ADDED — the diner is
+    # shown the card and the cart is untouched, which is the same rule the tap
+    # path has always followed: "a customizable dish is SHOWN and asked about;
+    # it is not added until … so a diner who abandons the question does not end
+    # up with a line they never confirmed."
+    needs_options = "NEEDS_OPTIONS"
     not_supported = "NOT_SUPPORTED"
     rejected = "REJECTED"
 
@@ -84,6 +92,11 @@ class CartOutcome:
     # correction shows up in logs and can be counted by the benchmark, rather
     # than the router quietly appearing more accurate than it is.
     corrected_from: Intent | None = None
+    #: Set with `Effect.needs_options`: the dish to ask about, and the options
+    #: its wording suggests. The suggestion is PRE-TICKED, never applied — see
+    #: `app/cart/infer.py`.
+    needs_options_item_id: int | None = None
+    inferred: dict[str, str] = field(default_factory=dict)
 
     @property
     def mutated(self) -> bool:
@@ -234,6 +247,9 @@ class CartPipeline:
                 menu_item_id=resolution.menu_item_id,
                 quantity=CartPipeline._quantity_for(proposal, resolution, 1) or 1,
                 customizations=proposal.customizations,
+                # Still the diner's words. `_execute` turns them into option
+                # ids once it can see the dish, and only to pre-tick.
+                modifier_text=proposal.modifier_text,
             )
         if proposal.operation is CartOperation.update:
             return CartUpdate(
@@ -276,6 +292,23 @@ class CartPipeline:
     ) -> CartOutcome:
         try:
             if isinstance(command, CartAdd):
+                # ASK BEFORE ADDING, exactly as a tap does. Until this existed a
+                # typed "add a burrito" walked straight past the dish's
+                # questions — and once a group was required, `price_options`
+                # refused it outright, so the diner got an error instead of the
+                # choice they were entitled to.
+                groups = await groups_for(self._db, command.menu_item_id)
+                if groups:
+                    return CartOutcome(
+                        Effect.needs_options,
+                        intent,
+                        command=command,
+                        resolution=resolution,
+                        corrected_from=corrected_from,
+                        needs_options_item_id=command.menu_item_id,
+                        inferred=infer_options(groups, command.modifier_text),
+                    )
+
                 await self._service.add_item(
                     restaurant_id,
                     diner_wa_id,

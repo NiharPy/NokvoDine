@@ -33,9 +33,15 @@ from app.models.restaurant import Restaurant
 CATEGORY = "cat"
 ITEM = "item"
 MORE = "more"
-SPICE = "spice"
 
-SPICE_LEVELS = ("mild", "medium", "hot")
+# `SPICE` and `SPICE_LEVELS` lived here until 2026-08-29. They were one of FOUR
+# copies of the same three strings — `app/catalog/intake.py`,
+# `app/schemas/menu.py` (with a fourth value) and the root `agent.py` held the
+# others — behind four different reply-id grammars, none derived from any
+# other. A dish's questions now come from `menu_option_groups`, so the picker
+# asks whatever the restaurant wrote. The vocabulary that survives is
+# `app/cart/spice.py`, and it exists only to keep `OrderItem.spice` populated
+# for readers that predate groups.
 
 # One row is spent on "More categories →" whenever there is a next page, so a
 # full page of real categories is one short of the hard limit.
@@ -46,7 +52,7 @@ def is_menu_action(reply_id: str | None) -> bool:
     if not reply_id:
         return False
     head = reply_id.split(":", 1)[0]
-    return head in (CATEGORY, ITEM, MORE, SPICE)
+    return head in (CATEGORY, ITEM, MORE)
 
 
 def parse(reply_id: str) -> tuple[str, list[str]]:
@@ -168,29 +174,19 @@ def _row_description(item: MenuItem) -> str:
 # ------------------------------------------------------------------ dish card
 
 
-def dish_card(item: MenuItem, *, ask_spice: bool) -> list[dict]:
+def dish_card(item: MenuItem) -> list[dict]:
     """A dish, with its photo if the restaurant uploaded one.
 
     Menus sell with pictures. `image_url` has been in Blob Storage since §16 and
     the live path never showed it, because the demo agent rendered from
     `menu.json`, which has no images.
+
+    THE `ask_spice` BRANCH IS GONE. It asked one hardcoded question with three
+    hardcoded buttons and was the only customization this system could express.
+    `offer_customization` asks whatever the dish actually carries, and the image
+    header rule it used moved there with it.
     """
     blurb = _blurb(item)
-
-    if ask_spice:
-        message = payloads.buttons(
-            "",
-            f"{blurb}\n\nHow spicy would you like it?",
-            [
-                {"id": f"{SPICE}:{item.slug}:{level}", "title": level.title()}
-                for level in SPICE_LEVELS
-            ],
-            # An image header REPLACES the text one, so only set a title when
-            # there is no photo — otherwise the dish name appears twice.
-            header=None if item.image_url else item.name,
-            header_image=item.image_url,
-        )
-        return [message]
 
     if item.image_url:
         return [payloads.image("", item.image_url, blurb)]
@@ -345,3 +341,343 @@ def line_controls(line, totals) -> dict:
             {"id": f"{DEL}:{line.cart_item_id}", "title": "🗑 Remove"},
         ],
     )
+
+
+# ------------------------------------------------------------------ address
+#
+# WHY CHECKOUT GREW A STEP. Until 2026-08-29 an order carried no delivery
+# address at all — see `app/models/address.py`. The address is asked for at the
+# last possible moment, after the cart is settled and the minimum is met,
+# because asking earlier means asking people who never order.
+#
+# TAPPED, NOT TYPED, WHENEVER WE ALREADY KNOW. A returning diner should not
+# retype their address to order the same biryani again, and they must still be
+# able to send it somewhere else. That is one tap for the common case and one
+# tap to escape it, which is why the confirm step exists rather than the order
+# silently going to wherever it went last time.
+
+ADDR = "addr"
+
+#: `addr:use:<id>` — deliver to a saved address.
+ADDR_USE = "use"
+#: `addr:new` — I want to send it somewhere else.
+ADDR_NEW = "new"
+#: `addr:pick:<n>` — the nth of Google's suggestions.
+ADDR_PICK = "pick"
+#: `addr:pick:raw` — none of them; use exactly what I typed.
+ADDR_RAW = "raw"
+
+#: `addr:fee_ok` / `addr:fee_no` — the answer to "delivery is more than we
+#: showed you; still send it?".
+#:
+#: UNDER THE `addr:` PREFIX ON PURPOSE, so `is_address_action` already routes
+#: them and no webhook learns a fourth button family. It belongs there by
+#: meaning too: the fee is a consequence of the address, it is minted by
+#: `AddressNavigation`, and both answers lead back into the same
+#: address-or-place decision.
+ADDR_FEE_OK = "fee_ok"
+ADDR_FEE_NO = "fee_no"
+
+
+def is_address_action(reply_id: str | None) -> bool:
+    if not reply_id:
+        return False
+    return reply_id.split(":", 1)[0] == ADDR
+
+
+def _address_title(address) -> str:
+    """What the diner reads on the button or row.
+
+    `label` when they have named the place, otherwise the address itself
+    clipped — which `payloads` does anyway, but doing it here keeps the
+    fallback visible next to the reason for it.
+    """
+    return address.label or address.raw
+
+
+def ask_for_address(saved: list) -> dict:
+    """Where should this go? The shape depends on how much we already know.
+
+    THREE SHAPES, NOT ONE, and the split is WhatsApp's rather than a
+    preference: reply buttons cap at three and cannot carry an address line
+    legibly, while a list needs somewhere to put a title. So:
+
+      nothing saved   -> a plain question. There is nothing to tap.
+      one saved       -> two buttons: use it, or send somewhere else.
+      several saved   -> a list, most recently used first, with an escape row.
+
+    The escape row is present in every shape that has any rows at all. An
+    address book with no way to add to it is the failure this whole step exists
+    to avoid.
+    """
+    if not saved:
+        return payloads.text(
+            "",
+            "Where should we deliver this?\n\n"
+            "Send me the full address — flat or house number, street, area, "
+            "and a landmark if there is one.",
+        )
+
+    if len(saved) == 1:
+        only = saved[0]
+        return payloads.buttons(
+            "",
+            f"Deliver to:\n\n*{_address_title(only)}*\n{only.line}",
+            [
+                {"id": f"{ADDR}:{ADDR_USE}:{only.id}", "title": "Yes, deliver here"},
+                {"id": f"{ADDR}:{ADDR_NEW}", "title": "Somewhere else"},
+            ],
+        )
+
+    rows = [
+        {
+            "id": f"{ADDR}:{ADDR_USE}:{address.id}",
+            "title": _address_title(address),
+            "description": address.line,
+        }
+        for address in saved[: payloads.MAX_LIST_ROWS - 1]
+    ]
+    rows.append(
+        {
+            "id": f"{ADDR}:{ADDR_NEW}",
+            "title": "Somewhere else",
+            "description": "Send a new address",
+        }
+    )
+    return payloads.list_(
+        "",
+        "Delivery address",
+        "Where should we send this order?",
+        "Choose address",
+        [{"title": "Your addresses", "rows": rows}],
+    )
+
+
+def address_not_understood() -> dict:
+    """The answer was too short to be an address.
+
+    Says what is missing rather than repeating the question. A diner who typed
+    "home" has answered a question we did not ask, and telling them "that's too
+    short" without saying what a good answer looks like earns a second "home".
+    """
+    return payloads.text(
+        "",
+        "I need a bit more than that to find you — flat or house number, "
+        "street and area at least.\n\n"
+        "For example: _Flat 402, Sai Residency, Road No 5, Banjara Hills_",
+    )
+
+
+def confirm_address(typed: str, suggestions: list) -> dict:
+    """Which of these did you mean? A list, because there can be several.
+
+    THE LAST ROW IS THE POINT. "Use what I typed" has to be there, always, and
+    it is not a courtesy — Google does not know every lane in Hyderabad, and a
+    diner whose address it has never heard of must still be able to order. The
+    same row is what a diner picks when Google's tidy version is worse than
+    their own directions for finding the gate.
+
+    Ordered as Google ranked them, because the results are biased towards the
+    restaurant and the top one is usually right — but never auto-selected. A
+    tap is cheap; food at the wrong address is not.
+    """
+    rows = [
+        {
+            "id": f"{ADDR}:{ADDR_PICK}:{index}",
+            "title": suggestion.title,
+            "description": suggestion.subtitle,
+        }
+        for index, suggestion in enumerate(suggestions[: payloads.MAX_LIST_ROWS - 1])
+    ]
+    rows.append(
+        {
+            "id": f"{ADDR}:{ADDR_PICK}:{ADDR_RAW}",
+            "title": "Use what I typed",
+            "description": typed,
+        }
+    )
+    return payloads.list_(
+        "",
+        "Confirm your address",
+        f"I found these near the restaurant. Which one is yours?\n\n_You typed: "
+        f"{typed}_",
+        "Choose address",
+        [{"title": "Did you mean", "rows": rows}],
+    )
+
+
+def too_far_to_deliver(restaurant, distance_km: float) -> dict:
+    """We cannot get there — said before the order exists, not after.
+
+    NAMES BOTH NUMBERS. "We don't deliver there" invites an argument; "that's
+    14 km away and we deliver up to 8" is a fact a diner can act on, by giving
+    a nearer address or by not waiting. This is `RejectionReason.cannot_deliver`
+    arriving as a refusal instead of as a kitchen's discovery an hour later.
+    """
+    return payloads.buttons(
+        "",
+        f"That address is about {distance_km:g} km away, and {restaurant.name} "
+        f"delivers up to {restaurant.delivery_radius_km:g} km.\n\n"
+        "Nothing has been ordered — your cart is still here if you have "
+        "somewhere closer.",
+        [{"id": f"{ADDR}:{ADDR_NEW}", "title": "Try another address"}],
+    )
+
+
+def confirm_higher_delivery(shown_paise: int, quoted_paise: int, minutes: int = 0) -> dict:
+    """Delivery costs more than the cart said. Asked once, then placed.
+
+    ⚠️ ONLY WHEN IT WENT UP. A quote that comes back LOWER is applied silently,
+    because interrupting someone to tell them they are paying less is a worse
+    experience and there is nothing for them to decide. The asymmetry is
+    deliberate and is the whole rule: a diner is never billed more than the
+    number they last saw without saying yes to it.
+
+    NAMES BOTH NUMBERS AND THE DIFFERENCE, the way `too_far_to_deliver` names
+    both distances. "Delivery is now ₹94" invites a question; "₹39 as shown,
+    ₹94 to your address — ₹55 more" is a fact somebody can act on.
+    """
+    difference = max(0, quoted_paise - shown_paise)
+    eta = f"\n\nAbout {minutes} minutes to you." if minutes else ""
+    return payloads.buttons(
+        "",
+        f"Delivery to that address is {rupees(quoted_paise)}, not the "
+        f"{rupees(shown_paise)} shown — {rupees(difference)} more.{eta}\n\n"
+        "Nothing has been ordered yet.",
+        [
+            {"id": f"{ADDR}:{ADDR_FEE_OK}", "title": "Place order"},
+            {"id": f"{ADDR}:{ADDR_FEE_NO}", "title": "Try another address"},
+        ],
+    )
+
+
+# ------------------------------------------------------- customizations
+#
+# WHAT REPLACED THE SPICE PICKER. `dish_card(ask_spice=True)` asked one
+# hardcoded question with three hardcoded buttons, and it was the only
+# customization this system could express. A dish now carries its own groups
+# (`app/models/menu_option.py`), so the question is whatever the restaurant
+# wrote and the answer surface has to be chosen rather than assumed.
+
+OPT = "opt"
+
+#: `opt:go:<item slug>` — open the customization flow for this dish.
+OPT_GO = "go"
+#: `opt:asis:<item slug>` — add it with the restaurant's defaults. Offered ONLY
+#: when every group is optional; a required group means there is nothing to
+#: default to and the diner has to look.
+OPT_ASIS = "asis"
+#: `opt:pick:<group id>:<option id>` — one answer, from the button fallback.
+OPT_PICK = "pick"
+
+
+def is_option_action(reply_id: str | None) -> bool:
+    if not reply_id:
+        return False
+    return reply_id.split(":", 1)[0] == OPT
+
+
+def offer_customization(item, groups: list, *, can_skip: bool) -> list[dict]:
+    """Ask whether to customize, before anything reaches the cart.
+
+    THE DISH IS NOT ADDED YET, which is the rule `MenuNavigation._item` has
+    always followed: "a customizable dish is SHOWN and asked about; it is not
+    added until … so a diner who abandons the question does not end up with a
+    line they never confirmed."
+
+    `can_skip` is false when any group is required. There is then no "as it
+    comes" button, because there is nothing coherent to add — which is what
+    "required" was chosen to mean.
+    """
+    questions = ", ".join(g.title for g in groups[:3])
+    body = f"*{item.name}* — {rupees(item.price_paise)}"
+    if item.description:
+        body += f"\n{item.description}"
+    body += f"\n\nThis one lets you choose: {questions}."
+
+    buttons = [{"id": f"{OPT}:{OPT_GO}:{item.slug}", "title": "Choose options"}]
+    if can_skip:
+        buttons.append({"id": f"{OPT}:{OPT_ASIS}:{item.slug}", "title": "As it comes"})
+    buttons.append({"id": f"{MORE}:0", "title": "See menu"})
+
+    # A LIST, like `dish_card`. Every navigation handler returns `list[dict]`
+    # and `_send_all` iterates it; returning the bare payload made `replies[0]`
+    # a KeyError on the first character of a dict.
+    return [
+        payloads.buttons(
+            "",
+            body,
+            buttons,
+            # An image header REPLACES the text one, so only set a title when
+            # there is no photo — otherwise the dish name appears twice. Moved
+            # here with the rest of `dish_card(ask_spice=True)`.
+            header=None if item.image_url else item.name,
+            header_image=item.image_url,
+        )
+    ]
+
+
+def option_picker(item, group, *, prefix: str = OPT) -> dict:
+    """One group, as buttons or a list. The fallback when a Flow cannot be sent.
+
+    ⚠️ THIS PATH IS NOT DECORATION. A Flow can fail at SEND time — Meta answers
+    `(#139000) Blocked by Integrity` on a WABA not cleared for Flows, after the
+    surface was already chosen — and a WABA may have no `customize_flow_id` at
+    all. Without this the diner taps "Choose options" and gets silence.
+
+    `prefix` exists because the catalog flow owns its own reply-id vocabulary —
+    it answers a line ALREADY in the cart and has to remove-and-re-add rather
+    than add, so its taps go to a different handler. One renderer, two prefixes,
+    rather than two renderers that drift.
+
+    ONE GROUP PER MESSAGE, because three buttons is WhatsApp's hard ceiling and
+    a list needs a title. Multi-select degrades to picking one: a diner who
+    wants two sauces through this path gets one, which is worse than the Flow
+    and better than nothing. `app/catalog/intake.py` already chains questions
+    this way for spice, one dish at a time.
+    """
+    available = [o for o in group.options if o.available]
+    body = f"*{item.name}* — {group.title}"
+
+    if len(available) <= payloads.MAX_BUTTONS:
+        return payloads.buttons(
+            "",
+            body,
+            [
+                {
+                    "id": f"{prefix}:{OPT_PICK}:{group.id}:{option.id}",
+                    "title": _option_title(option),
+                }
+                for option in available
+            ],
+        )
+
+    return payloads.list_(
+        "",
+        group.title,
+        body,
+        "Choose",
+        [
+            {
+                "title": group.title,
+                "rows": [
+                    {
+                        "id": f"{prefix}:{OPT_PICK}:{group.id}:{option.id}",
+                        "title": _option_title(option),
+                    }
+                    for option in available[: payloads.MAX_LIST_ROWS]
+                ],
+            }
+        ],
+    )
+
+
+def _option_title(option) -> str:
+    """The price rides the label, exactly as it does inside the Flow.
+
+    Built server-side from `menu_options.price_delta_paise`; the tap carries an
+    id and nothing else.
+    """
+    from app.chat.customize import option_label
+
+    return option_label(option)

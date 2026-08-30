@@ -4,6 +4,11 @@ import { useEffect, useRef, useState } from "react";
 
 import ChipInput from "@/components/ChipInput";
 import ImageUpload from "@/components/ImageUpload";
+import OptionGroupEditor, {
+  toPayload,
+  toRows,
+  type GroupRow,
+} from "@/components/menu/OptionGroupEditor";
 import type { MenuItem, MenuItemInput } from "@/lib/api";
 import { paiseToRupeeInput, parseRupeesToPaise } from "@/lib/money";
 
@@ -36,6 +41,7 @@ type Form = {
   fat: string;
   ingredients: string[];
   tags: string[];
+  optionGroups: GroupRow[];
 };
 
 function toForm(item: MenuItem | null): Form {
@@ -54,6 +60,9 @@ function toForm(item: MenuItem | null): Form {
     fat: item?.fat_g ?? "",
     ingredients: item?.ingredients ?? [],
     tags: item?.tags ?? [],
+    // Seeded once, like the rest of this form. `toRows` attaches the
+    // client-side keys the editor needs and the API never sees.
+    optionGroups: toRows(item?.option_groups),
   };
 }
 
@@ -122,6 +131,27 @@ export default function MenuItemDialog({
       return setProblem("Nutrition values must be positive numbers, or left blank.");
     }
 
+    // Checked here rather than left to the 422, because the API's message
+    // names a field and this one can name the question the restaurant is
+    // looking at. Blank rows are the normal state of a half-typed group, so
+    // they are only a problem at save time.
+    for (const group of form.optionGroups) {
+      if (!group.title.trim()) {
+        setProblem("Every customization needs a question — e.g. \u201cSauces\u201d.");
+        return;
+      }
+      if (group.options.some((option) => !option.name.trim())) {
+        setProblem(`Every option under \u201c${group.title.trim()}\u201d needs a name.`);
+        return;
+      }
+      if (group.min_select > group.options.length) {
+        setProblem(
+          `\u201c${group.title.trim()}\u201d is required but has nothing to choose.`,
+        );
+        return;
+      }
+    }
+
     setProblem(null);
     await onSave({
       category_id: sectionId,
@@ -139,6 +169,7 @@ export default function MenuItemDialog({
       fat_g: fat === null ? null : String(fat),
       ingredients: form.ingredients,
       tags: form.tags,
+      option_groups: toPayload(form.optionGroups),
     });
   }
 
@@ -358,6 +389,14 @@ export default function MenuItemDialog({
             placeholder="spicy, then Enter"
             suggestions={TAG_SUGGESTIONS}
             max={12}
+          />
+        </div>
+
+        {/* ------------------------------------------ customization groups */}
+        <div className="mt-6 border-t border-black/10 pt-5 dark:border-white/10">
+          <OptionGroupEditor
+            groups={form.optionGroups}
+            onChange={(next) => set("optionGroups", next)}
           />
         </div>
 

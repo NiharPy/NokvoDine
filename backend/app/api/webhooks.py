@@ -53,14 +53,17 @@ from app.catalog.intake import (
 )
 from app.channels import payloads, registry, routing
 from app.identity.whatsapp import WhatsAppLogin
+from app.onboarding.service import OnboardingService
 from app.chat import navigation, render
 from app.channels.base import SendError
 from app.cart.idempotency import IdempotencyGuard
+from app.cart.options import groups_for
 from app.cart.pipeline import Effect
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.models.messaging import MessageStatus
 from app.models.restaurant import Restaurant
+from app.models.menu import MenuItem
 from app.models.whatsapp import ChannelProvider, WhatsAppAccount
 from app.router.service import get_router
 
@@ -178,6 +181,69 @@ async def _send_cart(db, channel, restaurant, diner_wa_id: str) -> None:
     await _send_all(channel, render.addressed(buttons, diner_wa_id))
 
 
+async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
+    """Route one `nfm_reply` to the flow that sent it.
+
+    TWO FLOWS, ONE WEBHOOK. The submission carries a `flow_token` and nothing
+    that says which form it came from, so the `kind` recorded beside the token
+    when the flow was SENT is the only way to tell — and checking the token
+    against what we stored is what makes a replayed or forged submission land
+    nowhere.
+    """
+    session = await navigation._session(db, restaurant.id, diner_wa_id)  # noqa: SLF001
+    stored = session.pending_flow or {}
+
+    if stored.get("kind") == navigation.CUSTOMIZE_KIND:
+        if submission.get("flow_token") != stored.get("flow_token"):
+            log.warning("customize submission with an unrecognised token")
+            return await navigation.menu(db, restaurant)
+        # Single-use, cleared before the dish is added so a redelivery cannot
+        # add it twice.
+        session.stage = "new"
+        session.pending_flow = None
+        await db.commit()
+        return await navigation.CustomizeFlow(db).submitted(
+            restaurant, diner_wa_id, submission, stored
+        )
+
+    return await navigation.CartFlow(db).submitted(
+        restaurant, diner_wa_id, submission
+    )
+
+
+async def _send_customization(
+    db, channel, restaurant, diner_wa_id: str, replies: list[dict], item
+) -> None:
+    """Send the customization replies, falling back to buttons on a refusal.
+
+    ⚠️ A FLOW CAN FAIL AT SEND TIME, NOT ONLY AT BUILD TIME — the lesson
+    `_send_cart` already records. Meta answers `(#139000) Blocked by Integrity`
+    for a WABA not cleared to use Flows, and it does so on the SEND, after the
+    surface was chosen. Without this the diner taps "Choose options" and gets
+    silence, which is worse than an old-fashioned picker.
+    """
+    addressed = render.addressed(replies, diner_wa_id)
+    is_flow = bool(addressed) and (
+        addressed[0].get("interactive", {}).get("type") == "flow"
+    )
+
+    try:
+        await _send_all(channel, addressed)
+    except SendError as exc:
+        if not is_flow:
+            raise
+        log.warning("customization flow refused at send: %s", exc)
+        if item is None:
+            return
+        groups = await groups_for(db, item.id)
+        if not groups:
+            return
+        fallback = await navigation.CustomizeFlow(db)._start_picking(  # noqa: SLF001
+            restaurant, diner_wa_id, item, groups
+        )
+        await _send_all(channel, render.addressed(fallback, diner_wa_id))
+
+
 async def _cart_view(db, restaurant, diner_wa_id: str) -> list[dict]:
     """The cart, as a Flow when one fits and as buttons when it does not.
 
@@ -229,6 +295,60 @@ async def _record_unroutable(
         "dropped %s: no active tenant for phone_number_id %s",
         provider_message_id, phone_number_id,
     )
+
+
+async def handle_account_updates(payload: dict) -> None:
+    """Meta telling us something happened TO an account, not through it.
+
+    Two events matter, and both belong to Coexistence. When a restaurant
+    changes phone, reinstalls the WhatsApp Business app or re-registers its
+    number, Meta automatically detaches the Cloud API companion and reattaches
+    it once registration finishes — usually within minutes.
+
+        ACCOUNT_OFFBOARDED   sends will fail until further notice
+        ACCOUNT_RECONNECTED  they will not
+
+    WITHOUT THIS, THE GAP IS INVISIBLE AND LOOKS LIKE A BUG. Meta documents
+    that Cloud API sends fail throughout, so a restaurant whose owner merely
+    bought a new phone would produce a burst of send errors with no state
+    anywhere explaining them, and every diner message in that window would go
+    unanswered for no legible reason.
+
+    The account is identified by WABA — these envelopes carry no phone number,
+    so `routing.resolve_tenant` cannot answer them.
+
+    Never raises. Meta has its acknowledgement and there is no retry coming.
+    """
+    async with SessionLocal() as db:
+        service = OnboardingService(db)
+
+        for entry in payload.get("entry") or []:
+            waba_id = str(entry.get("id") or "")
+            for change in entry.get("changes") or []:
+                if change.get("field") != "account_update":
+                    continue
+                event = (change.get("value") or {}).get("event") or ""
+                if event not in ("ACCOUNT_OFFBOARDED", "ACCOUNT_RECONNECTED"):
+                    # `account_update` also carries review results, capability
+                    # changes and the PARTNER_ADDED that fires on signup. None
+                    # of those are ours to act on here.
+                    continue
+                if not waba_id:
+                    continue
+
+                try:
+                    account = await service.by_waba(waba_id)
+                    if account is None:
+                        log.warning(
+                            "%s for WABA %s, which is not ours", event, waba_id
+                        )
+                        continue
+                    if event == "ACCOUNT_OFFBOARDED":
+                        await service.offboarded(account, actor="meta:webhook")
+                    else:
+                        await service.reconnected(account, actor="meta:webhook")
+                except Exception:  # noqa: BLE001 - one event must not lose the rest
+                    log.exception("failed to apply %s for WABA %s", event, waba_id)
 
 
 async def handle_statuses(payload: dict) -> None:
@@ -350,8 +470,8 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 ):
                     continue
                 try:
-                    replies = await navigation.CartFlow(db).submitted(
-                        restaurant, diner_wa_id, submission
+                    replies = await _flow_submission(
+                        db, restaurant, diner_wa_id, submission
                     )
                     await _send_all(channel, render.addressed(replies, diner_wa_id))
                 except Exception:  # noqa: BLE001 — the ack has gone
@@ -414,6 +534,65 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     await db.commit()
                 continue
 
+            # ---- choosing what goes in a dish
+            #
+            # Before the router, like every other application-minted id.
+            # `opt:go:peri_peri_burrito` is not language.
+            if render.is_option_action(tapped):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                account = (
+                    await db.execute(
+                        select(WhatsAppAccount).where(
+                            WhatsAppAccount.restaurant_id == restaurant.id
+                        )
+                    )
+                ).scalar_one_or_none()
+                replies = await navigation.CustomizeFlow(db).handle(
+                    account, restaurant, diner_wa_id, tapped
+                )
+                if replies is not None:
+                    await _send_customization(
+                        db,
+                        channel,
+                        restaurant,
+                        diner_wa_id,
+                        replies,
+                        await navigation.MenuNavigation(db)._owned(  # noqa: SLF001
+                            restaurant.id, tapped.split(":")[-1]
+                        ),
+                    )
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- an answer to "where should we deliver this?"
+            #
+            # Before the router for the same reason every other tap is: `addr:
+            # use:41` is an id this application minted. Placing the order is on
+            # the far side of this branch — see `AddressNavigation.handle`.
+            if render.is_address_action(tapped):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                replies = await navigation.AddressNavigation(db).handle(
+                    restaurant, diner_wa_id, tapped
+                )
+                if replies is not None:
+                    await _send_all(channel, render.addressed(replies, diner_wa_id))
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
             # ---- a button the catalog flow itself asked for
             #
             # Intercepted BEFORE the router, because the router is trained on
@@ -439,6 +618,32 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # them in prose. Matched whole, never by substring — "add 2 naan to
             # my cart" must still reach the pipeline.
             typed = message_text(message)
+
+            # ---- a typed delivery address
+            #
+            # BEFORE `looks_like_cart_view` AND BEFORE THE ROUTER. An address is
+            # not language the classifier has an intent for — "Flat 402, Sai
+            # Residency, Road No 5" scores as `unknown` and comes back as prose
+            # about the menu. The stage is only set while a diner has actually
+            # been asked, so this cannot swallow an ordinary message.
+            if typed and await navigation.awaiting_address(
+                db, restaurant_id, diner_wa_id
+            ):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                replies = await navigation.AddressNavigation(db).typed(
+                    restaurant, diner_wa_id, typed
+                )
+                await _send_all(channel, render.addressed(replies, diner_wa_id))
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
             if navigation.looks_like_cart_view(typed):
                 if provider_message_id and not await IdempotencyGuard(db).claim(
                     provider_message_id, restaurant_id, diner_wa_id
@@ -497,7 +702,21 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # wall of text is what this path produced before (README §36).
             rich = await _rich_reply(db, restaurant, diner_wa_id, outcome)
             if rich:
-                await _send_all(channel, render.addressed(rich, diner_wa_id))
+                if outcome.effect is Effect.needs_options:
+                    # May be a flow, and a flow can be refused at SEND time —
+                    # `(#139000) Blocked by Integrity`, after the surface was
+                    # chosen. Routed through the fallback so the diner gets
+                    # buttons rather than silence.
+                    await _send_customization(
+                        db,
+                        channel,
+                        restaurant,
+                        diner_wa_id,
+                        rich,
+                        await db.get(MenuItem, outcome.needs_options_item_id),
+                    )
+                else:
+                    await _send_all(channel, render.addressed(rich, diner_wa_id))
                 continue
 
             if outcome.reply:
@@ -522,6 +741,24 @@ async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] |
     """
     intent = getattr(outcome, "intent", "")
     try:
+        # A typed order for a dish that asks questions. NOTHING WAS ADDED — the
+        # pipeline stopped at `Effect.needs_options` — so this is the same card
+        # a tap produces, with whatever the diner's own words suggested already
+        # ticked. Checked first, because it is a resolved dish rather than a
+        # navigation intent and the branches below would render a cart that has
+        # not changed.
+        if getattr(outcome, "effect", None) is Effect.needs_options:
+            account = (
+                await db.execute(
+                    select(WhatsAppAccount).where(
+                        WhatsAppAccount.restaurant_id == restaurant.id
+                    )
+                )
+            ).scalar_one_or_none()
+            return await navigation.CustomizeFlow(db).from_outcome(
+                account, restaurant, diner_wa_id, outcome
+            )
+
         if intent == GREETING:
             return await navigation.welcome(db, restaurant)
         if intent == MENU_LOOKUP:
@@ -654,9 +891,11 @@ async def meta_inbound(
 
     payload = _parse(raw)
     background.add_task(handle_inbound, payload, ChannelProvider.meta_cloud)
-    # Separate task: a status envelope carries no messages and vice versa, and
-    # a failure in one must not cost the other.
+    # Separate tasks: each envelope carries one KIND of thing, and a failure in
+    # one must not cost the others. Each walks the payload and finds nothing
+    # when it is not theirs, which is the normal case for two of the three.
     background.add_task(handle_statuses, payload)
+    background.add_task(handle_account_updates, payload)
     return PlainTextResponse("EVENT_RECEIVED")
 
 

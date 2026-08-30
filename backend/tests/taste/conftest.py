@@ -21,6 +21,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.db import Base
+from app.models.menu_option import MenuOption, MenuOptionGroup  # noqa: F401
 from app.models.menu import MenuCategory, MenuItem
 from app.models.restaurant import Restaurant
 
@@ -30,8 +31,11 @@ _TABLES = [
         "restaurants",
         "menu_categories",
         "menu_items",
+        "menu_option_groups",
+        "menu_options",
         "carts",
         "cart_items",
+        "diner_addresses",
         "orders",
         "order_items",
         "outbox_events",

@@ -34,8 +34,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.cart.errors import CartError
+from app.cart.options import needs_customization
+from app.cart.spice import SPICE_GROUP_TITLE
 from app.cart.service import CartService
+from app.models.address import DinerAddress
 from app.models.cart import Cart, CartStatus
+from app.models.delivery import CourierAccount, Delivery, DeliveryStatus
 from app.models.menu import MenuItem
 from app.models.restaurant import Restaurant
 from app.models.order import (
@@ -63,6 +67,27 @@ from app.taste import signals
 log = logging.getLogger("nokvo.orders")
 
 
+def _spice_of(line) -> str | None:
+    """The spice level on a cart line, however it was chosen.
+
+    TWO VOCABULARIES, ONE COLUMN. A line customized through the reply-button
+    picker or the stdlib demo agent carries `{"spice": "hot"}`; one customized
+    through an option group carries `{"<group id>": "<option id>"}` and names
+    the level in its `options` snapshot. `OrderItem.spice` has five readers that
+    predate groups — the outbox payload, reorder, the console, the diner API and
+    root `agent.py` — so it keeps being written from whichever vocabulary the
+    line actually used.
+    """
+    legacy = (line.customizations or {}).get("spice")
+    if legacy:
+        return str(legacy)[:16]
+
+    for chosen in line.options or []:
+        if str(chosen.get("group", "")).strip().lower() == SPICE_GROUP_TITLE.lower():
+            return str(chosen.get("name", ""))[:16].lower() or None
+    return None
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -83,6 +108,15 @@ class BelowMinimum(OrderError):
 
 class OrderNotFound(OrderError):
     pass
+
+
+class IncompleteOptions(OrderError):
+    """A line still has a required question unanswered.
+
+    Reachable only from the catalog path, which adds first and asks after. The
+    message names the question and the dish, because "something is missing" on
+    a five-line order is not an answer anybody can act on.
+    """
 
 
 class NotAdmissible(OrderError):
@@ -215,7 +249,9 @@ class OrderService:
         restaurant_id: int,
         diner_wa_id: str,
         *,
+        address: DinerAddress | None = None,
         allow_below_minimum: bool = False,
+        delivery_paise_override: int | None = None,
         attempt: int = 0,
     ) -> Order:
         """Convert the active cart into an order. One transaction, or nothing.
@@ -223,14 +259,52 @@ class OrderService:
         The cart is closed in the same commit as the order is created, so there
         is no window in which a diner could check the same cart out twice by
         landing on another replica.
+
+        `address` IS OPTIONAL HERE AND REQUIRED ONE LAYER UP, which is a
+        deliberate split. `app/chat/navigation.py` will not reach this function
+        without one — a WhatsApp order always knows where it is going. But
+        `POST /api/diner/order` and the stdlib demo agent (README §5/§6) have
+        placed addressless orders since before this column existed, and making
+        the argument mandatory here would break them at import time to enforce
+        a rule that belongs to the conversation, not to the ledger.
+
+        When it is supplied it is COPIED, never referenced. See
+        `app/chat/address.py:snapshot`.
+
+        `delivery_paise_override` IS THE COURIER'S QUOTE, and it is handed
+        straight to `calculate_totals` rather than applied here — so the order's
+        `delivery_paise` and `total_paise` are still produced by the one
+        function that produces every bill. Nothing on this path adds it up
+        itself. Null on every other caller, which is every path that never
+        collected an address and therefore could not be quoted.
         """
         cart = await self._carts.get_cart(restaurant_id, diner_wa_id)
         if cart is None or not cart.items:
             raise EmptyCart("There is nothing in the cart to order.")
 
-        totals = await self._carts.calculate_totals(cart, restaurant_id)
+        totals = await self._carts.calculate_totals(
+            cart, restaurant_id, delivery_paise_override=delivery_paise_override
+        )
         if not totals.meets_minimum and not allow_below_minimum:
             raise BelowMinimum(totals.minimum_paise - totals.subtotal_paise)
+
+        # EVERY REQUIRED QUESTION ANSWERED. Checked here rather than at add
+        # time because the catalog flow deliberately adds an incomplete line and
+        # asks afterwards — the payload carried the dish, and a Meta catalog
+        # product has no variations to carry the answer. A cart may be
+        # incomplete; an order may not.
+        for line in cart.items:
+            pending = await needs_customization(
+                self._db, line.menu_item_id, line.customizations
+            )
+            if pending is not None:
+                name = (
+                    await self._db.get(MenuItem, line.menu_item_id)
+                )
+                raise IncompleteOptions(
+                    f"Before I can send this: {pending.title.lower()} for the "
+                    f"{name.name if name else 'dish'}?"
+                )
 
         # Can this restaurant serve it AT ALL, right now? Checked before
         # anything is written, so a refusal leaves no trace and no half-order.
@@ -261,6 +335,7 @@ class OrderService:
             delivery_paise=totals.delivery_paise,
             total_paise=totals.total_paise,
             is_demo=False,
+            **(address.snapshot() if address is not None else {}),
         )
         # Snapshot, not a live reference — `OrderItem` is built for this, so a
         # menu price change next week cannot rewrite last week's bill.
@@ -272,7 +347,15 @@ class OrderService:
                 else "item",
                 price_paise=line.unit_price_paise,
                 qty=line.quantity,
-                spice=(line.customizations or {}).get("spice"),
+                # THE LINE THAT USED TO LOSE EVERYTHING. Until options existed
+                # this was the only customization column, so the cart's whole
+                # dict was projected down to one string and every other choice a
+                # diner made — and paid for — was dropped between the cart and
+                # the kitchen ticket. It is now written FROM the spice group by
+                # `_spice_of` rather than instead of the rest.
+                spice=_spice_of(line),
+                options=list(line.options or []),
+                options_paise=line.options_paise or 0,
             )
             for line in cart.items
         ]
@@ -324,7 +407,17 @@ class OrderService:
             return await self.place_order(
                 restaurant_id,
                 diner_wa_id,
+                # Carried through the retry. Dropping it here would place the
+                # retried order with no delivery address, and only for the one
+                # order in 34,000 that collides — which is precisely the bug
+                # nobody would ever reproduce.
+                address=address,
                 allow_below_minimum=allow_below_minimum,
+                # Same reasoning as the address one line up: a retry that
+                # silently reverted to the flat fee would bill the diner a
+                # different number from the one they just confirmed, once in
+                # 34,000 orders.
+                delivery_paise_override=delivery_paise_override,
                 attempt=attempt + 1,
             )
         except Exception:
@@ -404,6 +497,70 @@ class OrderService:
             )
             raise NotAdmissible(verdict)
 
+    async def _queue_delivery(self, order: Order, previous: OrderStatus) -> None:
+        """Ask for a courier by writing a row, in the CALLER'S transaction.
+
+        ⚠️ THE TRIGGER IS THE FIRST TRANSITION OUT OF `new` THAT IS NOT A
+        CANCELLATION — not specifically `preparing`. `_ALLOWED` permits forward
+        skips, so `new → out_for_delivery` and `new → completed` are real moves
+        a console can make, and hooking `preparing` alone would mean a kitchen
+        that skips ahead dispatches nothing at all.
+
+        AND IT HOOKS THE TRANSITION, NOT THE CALL. `set_status` returns early
+        when the status is unchanged, so a double-tapped accept never arrives
+        here — which is what stops one order getting two couriers, with the
+        partial unique index on `deliveries` as the second line of defence.
+
+        ⚠️ NO NETWORK IN HERE. Booking is `DeliveryDispatcher`'s job; this
+        writes a `pending` row beside the status change and the event. An
+        inline Uber call would put a third party's latency behind the console's
+        accept button and could fail *after* the diner has been told the
+        kitchen is cooking. Publishing is a consequence of the write, never a
+        precondition for it — `app/models/outbox.py:3-5`.
+        """
+        if previous is not OrderStatus.new or order.status is OrderStatus.cancelled:
+            return
+
+        if not (order.delivery_address_text or order.delivery_lat is not None):
+            # Two of the three placement paths never ask for an address
+            # (`app/catalog/intake.py`, `app/api/diner.py`). A dropoff nobody
+            # collected cannot be quoted, let alone driven to, so those orders
+            # keep the restaurant's own rider and the flat fee.
+            return
+
+        if not await self._has_courier(order.restaurant_id):
+            return
+
+        self._db.add(
+            Delivery(
+                order_id=order.id,
+                restaurant_id=order.restaurant_id,
+                status=DeliveryStatus.pending,
+            )
+        )
+
+    async def _has_courier(self, restaurant_id: int) -> bool:
+        """Whether a `pending` row could ever become a booking.
+
+        Without this, every restaurant on the platform — not one of which has a
+        courier account today — collects a delivery row per order for the
+        dispatcher to fail and the console to display.
+
+        THE CIRCUIT BREAKER IS DELIBERATELY NOT CONSULTED. An open circuit is a
+        ten-minute outage, and the row is picked up by a loop that will still be
+        running when it closes; refusing to write one here would turn a passing
+        outage into orders that are permanently undispatchable.
+        """
+        found = await self._db.execute(
+            select(CourierAccount.id)
+            .where(
+                CourierAccount.restaurant_id == restaurant_id,
+                CourierAccount.enabled.is_(True),
+            )
+            .limit(1)
+        )
+        return found.scalar_one_or_none() is not None
+
     async def _queue_notification(self, order: Order) -> None:
         """Queue the diner's message in the CALLER'S transaction.
 
@@ -472,10 +629,11 @@ class OrderService:
                 )
             )
         )
-        # Same transaction as the status change and the event. Three writes, one
-        # unit of work: the analytics stream, the diner's phone, and the row
-        # they both describe.
+        # Same transaction as the status change and the event. Four writes, one
+        # unit of work: the analytics stream, the diner's phone, the courier
+        # request, and the row they all describe.
         await self._queue_notification(order)
+        await self._queue_delivery(order, previous)
         await self._db.commit()
         await self._db.refresh(order)
         return order

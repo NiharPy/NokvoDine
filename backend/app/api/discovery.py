@@ -29,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from math import asin, cos, radians, sin, sqrt
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -38,6 +37,7 @@ from sqlalchemy import String, cast, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.geo import distance_km
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.ratelimit import SlidingWindow, limiter
@@ -163,19 +163,13 @@ def _contains(term: str) -> str:
     return f"%{escaped}%"
 
 
-def _distance_km(
-    lat1: float | None, lon1: float | None, lat2: float | None, lon2: float | None
-) -> float | None:
-    """Great-circle distance, or None if either point is unknown."""
-    if lat1 is None or lon1 is None or lat2 is None or lon2 is None:
-        return None
-    radius = 6371.0088
-    p1, p2 = radians(lat1), radians(lat2)
-    a = (
-        sin((p2 - p1) / 2) ** 2
-        + cos(p1) * cos(p2) * sin(radians(lon2 - lon1) / 2) ** 2
-    )
-    return round(2 * radius * asin(sqrt(a)), 1)
+#: Great-circle distance, or None when either point is unknown.
+#:
+#: MOVED TO `app/core/geo.py` on 2026-08-29, when delivery started needing the
+#: same number to decide whether an address is inside a restaurant's radius. Two
+#: haversines in one codebase agree until somebody tunes one of them. The alias
+#: stays so this module's call sites read as they always did.
+_distance_km = distance_km
 
 
 @router.get(

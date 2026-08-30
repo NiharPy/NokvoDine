@@ -114,6 +114,26 @@ class Settings(BaseSettings):
     # endpoint that mutates carts.
     gupshup_callback_token: str = ""
 
+    # ------------------------------------------------------------- couriers
+    #
+    # Uber Direct's status callbacks, authenticated the same way Gupshup's are:
+    # a high-entropy token in the URL path, compared in constant time, because
+    # Uber's callback is aimed at one URL for the whole platform and carries no
+    # tenant of ours in it. Unset refuses every request.
+    delivery_callback_token: str = ""
+
+    # Uber signs each callback with `X-Postmates-Signature`, an HMAC-SHA256 of
+    # the raw body. Verified WHEN SET, in addition to the path token — never
+    # instead of it. Unset means the path token is the whole check, which is
+    # the Gupshup position and is stated rather than assumed.
+    uber_webhook_secret: str = ""
+
+    # What the router is willing to pay to avoid a failed delivery, and per
+    # minute of waiting. Two costs in rupees rather than three weights nobody
+    # will ever calibrate — `app/delivery/router.py` explains the arithmetic.
+    delivery_failure_cost_paise: int = 20_000
+    delivery_lateness_paise_per_minute: int = 300
+
     # Where this API is reachable from the public internet, e.g.
     # "https://api.nokvo.dine" or an ngrok URL in development. The inbound
     # callback URL we register with a provider is built from it.
@@ -174,25 +194,70 @@ class Settings(BaseSettings):
     whatsapp_login_template: str = ""
     whatsapp_login_template_language: str = "en"
 
-    # NOKVO'S OWN WhatsApp number, which sends every sign-in code.
+    # NOKVO'S OWN WhatsApp number: the PREFERRED sender for sign-in codes.
     #
-    # NOT the restaurant's. Sending from the restaurant's own WABA was the
-    # first design and carried a circular dependency that only shows up on the
-    # worst day: an owner whose WhatsApp connection is broken could not receive
-    # the code that would let them sign in and see that it was broken. One
-    # sender removes that, and removes 300 per-restaurant template approvals
-    # with it — a template is a WABA-scoped asset and cannot be shared, so
-    # per-restaurant sending means per-restaurant templates.
+    # Preferred, not required, and that word changed on 2026-08-28. Sending
+    # from NOKVO's own number is still the right default — an owner whose own
+    # WhatsApp connection is broken cannot receive a code sent from it, which
+    # is a circular dependency that only bites on the worst day, and one sender
+    # means one template rather than one per restaurant.
     #
-    # It is also the more honest sender. An authentication code arriving from
-    # the restaurant's own business number is a strange thing to receive; one
-    # from NOKVO Dine is what it actually is.
+    # But the design assumed a number NOKVO owns and Meta has approved, and for
+    # the whole of this product's life so far no such number has existed. What
+    # was configured here instead was a Meta TEST number, +1 555-484-4639,
+    # permanently stuck at `name_status: PENDING_REVIEW` — so every sign-in
+    # code since the flow was written was refused with error 131037 and no
+    # owner has ever received one. See `app/identity/sender.py`, which now
+    # falls back to the restaurant's own connected number rather than giving up.
     #
-    # UNSET MEANS REFUSE, like `whatsapp_credentials_key`. The degraded
-    # behaviour would be silence — a code accepted and never delivered — which
-    # is the failure that costs the most to diagnose.
+    # THE ONE PROPERTY THIS ID MUST HAVE, AND THE ONLY WAY TO KNOW IT:
+    #
+    #     GET /v23.0/<PLATFORM_PHONE_NUMBER_ID>?fields=display_phone_number,name_status
+    #       -> {"name_status": "APPROVED"}          can send
+    #          {"name_status": "AVAILABLE_WITHOUT_REVIEW"}   can send
+    #          anything else — PENDING_REVIEW, DECLINED, NONE — cannot, ever,
+    #          and every send returns 131037 with no other symptom.
+    #
+    # Nothing checks this at startup on purpose: a network call on boot that
+    # can fail is a worse failure than the one it detects, and the sender chain
+    # already treats 131037 as "this number is dead, try the next". What the
+    # chain cannot do is invent a second number, which is exactly the state
+    # 2026-08-28 was in. Check the field by hand when setting this, and note
+    # that a display name under review CANNOT be edited back — Meta answers
+    # 2015347 — so a number that enters PENDING_REVIEW without approval is
+    # spent. Pick a different one.
+    #
+    # A META TEST NUMBER CAN ONLY REACH ITS ALLOW LIST — up to five recipients
+    # added by hand in the App Dashboard's API Setup panel. Sign-in therefore
+    # works for the developers on that list and silently does not for a real
+    # restaurant owner, which reads exactly like the 131037 outage from the
+    # outside. A test number here is a development convenience, never a
+    # deployment.
+    #
+    # UNSET IS FINE. It means "NOKVO has no number of its own yet", which is
+    # the truth, and the fallback carries sign-in until it stops being.
     platform_phone_number_id: str = ""
     platform_access_token: str = ""
+
+    # WHICH COUNTRY A BARE NATIONAL NUMBER BELONGS TO. See
+    # `app/identity/phone.py` — a ten-digit number is ambiguous in principle
+    # and Indian in practice, the same assumption `admission.py` makes with
+    # Asia/Kolkata and the price columns make with paise. Held here so the
+    # first non-Indian deployment is a setting rather than an excavation.
+    default_country_code: str = "91"
+
+    # Google Places (New), for turning what a diner types into a place with
+    # coordinates — which is what makes a delivery-radius check possible at all.
+    #
+    # UNSET IS A SUPPORTED STATE, not a broken one. `app/chat/places.py` treats
+    # a missing key exactly as it treats "Google found nothing": the address is
+    # stored verbatim, no coordinates, no radius check, order placed. That is
+    # the behaviour every order had before this existed, so shipping the feature
+    # ahead of the key changes nothing for anyone.
+    #
+    # Server-side key. Restrict it by IP to the backend's egress and by API to
+    # Places — a key that leaks from a browser build is a key that bills you.
+    google_places_api_key: str = ""
     # The deliberate local-development escape hatch. Loud at startup, and must
     # never be set anywhere a provider can reach.
     allow_unsigned_webhooks: bool = False

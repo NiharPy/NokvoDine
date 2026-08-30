@@ -90,6 +90,23 @@ class ConnectionStatus(str, enum.Enum):
     link_sent = "link_sent"
     awaiting_meta = "awaiting_meta"
     live = "live"
+
+    # COEXISTENCE ONLY. A restaurant that changes phone or reinstalls the
+    # WhatsApp Business app is automatically offboarded from Cloud API by Meta,
+    # which then reconnects it once re-registration finishes — usually within
+    # minutes. Meta announces both ends on `account_update`.
+    #
+    # ITS OWN STATE RATHER THAN `suspended`, because the two need opposite
+    # responses. `suspended` means Meta has stopped the account and a human
+    # must intervene; this means wait. Collapsing them would put a restaurant
+    # whose owner merely bought a new phone into the queue for manual review.
+    #
+    # Deliberately absent from `ACTIVE`, which is what pauses sending: Meta
+    # documents that Cloud API sends FAIL while reonboarding is in progress, so
+    # the existing `can_send` chain does exactly the right thing with no new
+    # check anywhere.
+    reconnecting = "reconnecting"
+
     suspended = "suspended"
     migrating = "migrating"
     retired = "retired"
@@ -209,6 +226,17 @@ class WhatsAppAccount(Base):
     # The published (or draft) cart Flow for this tenant. Per-account because a
     # Flow belongs to a WABA, and each restaurant owns its own.
     cart_flow_id: Mapped[str | None] = mapped_column(String(64))
+
+    # The Flow that asks a dish's customization questions. A SECOND FLOW rather
+    # than a screen on the cart one: the order flow is published and Meta says a
+    # published flow "cannot be deleted or updated afterwards", so adding a
+    # screen would mean minting a replacement and repointing `cart_flow_id` —
+    # for a screen reached at a different moment, with its own lifecycle and a
+    # much higher change rate.
+    #
+    # Null is the honest representation of "no flow", exactly as `cart_flow_id`
+    # is: `CustomizeFlow.offer` checks it and falls back to reply buttons.
+    customize_flow_id: Mapped[str | None] = mapped_column(String(64))
 
     # ---------------------------------------------------------------- health
     # Polled from the provider, surfaced in the console. Advisory only: nothing
