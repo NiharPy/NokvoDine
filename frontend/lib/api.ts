@@ -106,6 +106,11 @@ export type MenuCategory = {
 export type OrderStatus =
   | "new"
   | "preparing"
+  /** The food exists and is waiting for somebody to carry it. What the KITCHEN
+   *  taps; `out_for_delivery` is what the RIDER taps when they actually leave.
+   *  A kitchen that never uses it moves straight past — forward skips are legal
+   *  on both sides. */
+  | "ready"
   | "out_for_delivery"
   | "completed"
   | "cancelled";
@@ -124,6 +129,7 @@ export type OrderStatus =
 export const ORDER_LIFECYCLE: readonly OrderStatus[] = [
   "new",
   "preparing",
+  "ready",
   "out_for_delivery",
   "completed",
 ] as const;
@@ -132,6 +138,7 @@ export const ORDER_LIFECYCLE: readonly OrderStatus[] = [
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   new: "New",
   preparing: "In the kitchen",
+  ready: "Ready",
   out_for_delivery: "Out for delivery",
   completed: "Delivered",
   cancelled: "Cancelled",
@@ -140,7 +147,8 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
 /** The wording on the button that moves an order one step forward. */
 export const ORDER_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
   new: "Start cooking",
-  preparing: "Send out",
+  preparing: "Food ready",
+  ready: "Send out",
   out_for_delivery: "Mark delivered",
 };
 
@@ -157,7 +165,7 @@ export function nextStatus(current: OrderStatus): OrderStatus | null {
  * `DINER_CANCELLABLE_FROM` in `backend/app/orders/lifecycle.py`.
  */
 export function isCancellable(current: OrderStatus): boolean {
-  return current === "new" || current === "preparing";
+  return current === "new" || current === "preparing" || current === "ready";
 }
 
 export type OrderItem = {
@@ -223,6 +231,11 @@ export type Order = {
   // and outside Meta's 24-hour window a free-form message is never attempted.
   // The restaurant reads it out until an approved template exists.
   delivery: Delivery | null;
+
+  // The restaurant's OWN rider, when this kitchen carries its own orders.
+  // Mutually exclusive with `delivery` above — never both, often neither.
+  // See `OrderRun`.
+  run: OrderRun | null;
 
   is_demo: boolean;
   created_at: string;
@@ -605,6 +618,17 @@ export type AdminRestaurantDetail = {
   /** How far this kitchen delivers, in km. Null means no check — which is what
    *  every restaurant had before the field existed. */
   delivery_radius_km: number | null;
+  /** The delivery router is OFF: the restaurant's own rider carries the food,
+   *  so no courier is quoted, booked, or recorded. Not the same as a flat fee,
+   *  which still routes and has the restaurant absorb the difference. */
+  self_delivery: boolean;
+  /** What they charge for their own rider, in paise, capped at
+   *  {@link SELF_DELIVERY_FEE_CAP_PAISE}.
+   *
+   *  ⚠️ `null` means NEVER CONFIGURED and is not the same as `0`, which is a
+   *  real choice — free delivery. The switch cannot be turned on while this is
+   *  null, which is what makes "configure it the first time" enforceable. */
+  self_delivery_fee_paise: number | null;
   whatsapp_phone: string | null;
   owner_phone: string | null;
   /** What the kitchen calls itself. Read by discovery, not decoration —
@@ -614,10 +638,23 @@ export type AdminRestaurantDetail = {
   created_at: string;
 };
 
+/** The most a restaurant may charge for its own delivery person: ₹30.
+ *
+ *  Mirrors `SELF_DELIVERY_FEE_CAP_PAISE` in `app/models/restaurant.py`, which
+ *  is where the rule actually lives — the API rejects anything above it with a
+ *  422 regardless of what this console allows. Kept here so the input can stop
+ *  the operator before a round trip, never as the authority.
+ */
+export const SELF_DELIVERY_FEE_CAP_PAISE = 3_000;
+
 /** What a staff member may set. `slug` only on create; `is_demo` never. */
 export type AdminRestaurantInput = {
   name?: string;
   slug?: string;
+  /** Send both together when switching self-delivery ON for the first time:
+   *  the API refuses `self_delivery: true` while the fee is still null. */
+  self_delivery?: boolean;
+  self_delivery_fee_paise?: number;
   cuisine?: string | null;
   hours?: string | null;
   delivery_area?: string | null;
@@ -709,6 +746,243 @@ export const deleteRestaurant = (
   request<RestaurantDeleted>(
     `/api/admin/restaurants/${restaurantId}` +
       `?confirm=${encodeURIComponent(confirm)}${force ? "&force=true" : ""}`,
+    { method: "DELETE" },
+  );
+
+// ---------------------------------------------------------------- delivery runs
+//
+// ⚠️ THE ONLY UNAUTHENTICATED CALLS IN THIS FILE. A delivery rider has no
+// console account and should not need one: they are handed a link on WhatsApp
+// and they are standing next to a bike. The token in the path IS the
+// credential — see `backend/app/api/self_delivery.py`.
+
+/** Like `request`, without the session cookie.
+ *
+ *  ⚠️ `credentials: "omit"` IS THE POINT, not a saving. These pages are opened
+ *  on a rider's or a diner's phone, which has no session and never will, and
+ *  sending one anyway would suggest the endpoint reads it. It does not: a route
+ *  that accepted either a token or a cookie would have two ways in and only one
+ *  of them tested.
+ */
+async function publicRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      ...init,
+      credentials: "omit",
+      headers: { "Content-Type": "application/json", ...init?.headers },
+    });
+  } catch {
+    throw new ApiError("Can't reach the server. Check your signal.", 0);
+  }
+
+  if (response.status === 204) return undefined as T;
+
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(messageFrom(body, response.status), response.status);
+  }
+  return body as T;
+}
+
+export type RunStatus = "offered" | "started" | "delivered" | "cancelled";
+
+/** The restaurant's OWN rider on an order, as the console board sees them.
+ *
+ *  ⚠️ NEVER SET AT THE SAME TIME AS `Order.delivery`. A self-delivery order
+ *  writes no courier row at all — nobody is quoted, nobody is booked — so the
+ *  two are different shapes for different worlds, not one field with a flag.
+ *
+ *  ⚠️ THE LINK IS NOT IN HERE. Only its HMAC is stored, so there is nothing to
+ *  return: `mintRiderLink` issues a fresh one and hands it over exactly once. */
+export type OrderRun = {
+  status: RunStatus;
+  partner_name: string | null;
+  partner_phone: string | null;
+  started_at: string | null;
+  delivered_at: string | null;
+  /** When Graph ACCEPTED the message — which is not the same as the rider
+   *  having received it, and the two are kept apart deliberately. Null means
+   *  nobody has been messaged yet. */
+  notified_at: string | null;
+  last_error: string | null;
+};
+
+export type RunItem = {
+  name: string;
+  qty: number;
+  /** The names of what the diner chose. The rider is checking a bag, not
+   *  pricing it, so the amounts are deliberately absent. */
+  options: string[];
+};
+
+/** What the rider's page shows — and nothing else. `OrderOut` is deliberately
+ *  not reused: it carries the SLA stamp, the cancellation attribution and the
+ *  courier row, none of which is a rider's business. */
+export type Run = {
+  status: RunStatus;
+  order_status: OrderStatus;
+  code: string;
+  restaurant_name: string;
+  items: RunItem[];
+  total_paise: number;
+  delivery_paise: number;
+  address: string | null;
+  lat: number | null;
+  lng: number | null;
+  /** Built server-side, so the "coordinates when geocoded, typed address
+   *  otherwise" rule lives next to the columns that decide it. Null when the
+   *  order has neither. */
+  directions_url: string | null;
+  diner_phone: string;
+  diner_name: string | null;
+  expires_at: string;
+};
+
+export const getRun = (token: string) =>
+  publicRequest<Run>(`/api/track/run/${encodeURIComponent(token)}`);
+
+export const startRun = (token: string) =>
+  publicRequest<Run>(`/api/track/run/${encodeURIComponent(token)}/start`, {
+    method: "POST",
+  });
+
+export const deliverRun = (token: string) =>
+  publicRequest<Run>(`/api/track/run/${encodeURIComponent(token)}/deliver`, {
+    method: "POST",
+  });
+
+/** Where the rider is. 204 whether or not the position was kept — a fix too
+ *  vague to be one is dropped server-side, and telling the page about it would
+ *  only make a phone that is simply indoors retry harder. */
+export const sendPing = (
+  token: string,
+  body: { lat: number; lng: number; accuracy?: number },
+) =>
+  publicRequest<void>(`/api/track/run/${encodeURIComponent(token)}/ping`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+/** The diner's own view of their order.
+ *
+ *  ⚠️ NARROWER THAN `Order`, AND THE OMISSIONS ARE THE DESIGN. The diner knows
+ *  what they ordered; the value is entirely in the two things WhatsApp answers
+ *  badly — where the food is, and where the rider is.
+ *
+ *  ⚠️ `rider_lat`/`rider_lng` ARE NULL EXCEPT WHILE THE TRIP IS LIVE. That is a
+ *  server-side rule, not a rendering choice: a named worker's position is shown
+ *  for the length of the delivery they agreed to and not a moment after. */
+export type Tracking = {
+  code: string;
+  status: OrderStatus;
+  /** The words, from the backend's `STATUS_LABELS`. Never render the enum —
+   *  "out_for_delivery" on a phone is wire format, not English. */
+  status_label: string;
+  restaurant_name: string;
+  total_paise: number;
+  address: string | null;
+  rider_lat: number | null;
+  rider_lng: number | null;
+  /** Straight-line, and named so — "is it close" is answered by either. */
+  rider_km_away: number | null;
+  rider_name: string | null;
+  /** Only once the food arrived: a rating collected mid-cook rates the wait. */
+  can_review: boolean;
+  my_rating: number | null;
+  my_comment: string | null;
+};
+
+export const getTracking = (token: string) =>
+  publicRequest<Tracking>(`/api/track/order/${encodeURIComponent(token)}`);
+
+export const leaveFeedback = (
+  token: string,
+  body: { rating: number; comment?: string },
+) =>
+  publicRequest<Tracking>(
+    `/api/track/order/${encodeURIComponent(token)}/feedback`,
+    { method: "POST", body: JSON.stringify(body) },
+  );
+
+/** The map image URL.
+ *
+ *  ⚠️ SERVED BY OUR BACKEND, NOT BY GOOGLE DIRECTLY, and that is not a detour.
+ *  The Maps key is a server-side credential — putting it in this bundle as a
+ *  `NEXT_PUBLIC_*` value would publish it to every viewer of every tracking
+ *  link — and routing the image through the API also means the rule about when
+ *  a rider's position may be drawn lives in exactly one place. */
+export const trackingMapUrl = (token: string, cacheBust: number) =>
+  `${API_URL}/api/track/order/${encodeURIComponent(token)}/map.png?t=${cacheBust}`;
+
+/** A freshly minted rider link, returned to the console EXACTLY once.
+ *
+ *  ⚠️ ASKING AGAIN MINTS A DIFFERENT LINK AND KILLS THIS ONE. Only the HMAC is
+ *  stored, so there is no "show it to me again" — and rotating is the intent:
+ *  the button is pressed because the first message did not arrive.
+ */
+export type RiderLink = {
+  url: string;
+  partner_name: string | null;
+  partner_phone: string | null;
+  /** `wa.me` with the message already written, opened from the restaurant's own
+   *  phone. No template, no 24-hour window, no Meta review — this is a human
+   *  forwarding a link, which is what a kitchen does today anyway. */
+  whatsapp_url: string | null;
+  expires_at: string;
+};
+
+export const mintRiderLink = (orderId: number) =>
+  request<RiderLink>(`/api/orders/${orderId}/rider-link`, { method: "POST" });
+
+/** One rider a self-delivery restaurant sends orders to.
+ *
+ *  ⚠️ `active: false` is a rider taken off the roster, NOT a deleted one. A
+ *  delivery run names the partner who took it, so the row survives — "who
+ *  carried order ND4K2P9" is the question asked when something went wrong with
+ *  it. The list returns inactive riders precisely so the console can offer to
+ *  bring one back.
+ */
+export type DeliveryPartner = {
+  id: number;
+  name: string;
+  /** E.164 digits, no '+'. Normalised by the server: a bare ten-digit number is
+   *  completed rather than refused, because the person typing it is standing in
+   *  a restaurant. */
+  phone: string;
+  active: boolean;
+  created_at: string;
+};
+
+export const getPartners = (restaurantId: number) =>
+  request<DeliveryPartner[]>(`/api/admin/restaurants/${restaurantId}/partners`);
+
+/** Registering a number that belongs to a DEACTIVATED rider brings them back
+ *  and returns the same `id`. Only an already-active duplicate is a 409. */
+export const addPartner = (
+  restaurantId: number,
+  body: { name: string; phone: string },
+) =>
+  request<DeliveryPartner>(`/api/admin/restaurants/${restaurantId}/partners`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const updatePartner = (
+  restaurantId: number,
+  partnerId: number,
+  body: { name?: string; phone?: string; active?: boolean },
+) =>
+  request<DeliveryPartner>(
+    `/api/admin/restaurants/${restaurantId}/partners/${partnerId}`,
+    { method: "PATCH", body: JSON.stringify(body) },
+  );
+
+/** Takes a rider off the roster. DEACTIVATES — the row and its delivery history
+ *  survive, which is why this returns the partner rather than 204. */
+export const removePartner = (restaurantId: number, partnerId: number) =>
+  request<DeliveryPartner>(
+    `/api/admin/restaurants/${restaurantId}/partners/${partnerId}`,
     { method: "DELETE" },
   );
 

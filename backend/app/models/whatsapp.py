@@ -238,6 +238,13 @@ class WhatsAppAccount(Base):
     # is: `CustomizeFlow.offer` checks it and falls back to reply buttons.
     customize_flow_id: Mapped[str | None] = mapped_column(String(64))
 
+    #: The third flow: the diner's order tracker, with a feedback form on its
+    #: second screen. Provisioned and published exactly as the two above.
+    #:
+    #: Null is "no flow", same as its siblings — the tracker is simply not sent
+    #: rather than sent broken, which is what an unprovisioned account gets.
+    tracking_flow_id: Mapped[str | None] = mapped_column(String(64))
+
     # ---------------------------------------------------------------- health
     # Polled from the provider, surfaced in the console. Advisory only: nothing
     # in the send path branches on them, because a stale cached rating must

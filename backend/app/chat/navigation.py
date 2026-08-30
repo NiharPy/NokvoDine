@@ -505,6 +505,12 @@ class CartNavigation:
         decision surfacing, not a routing one, and hiding it by charging the
         higher of the two would be the actually dishonest option.
         """
+        if restaurant.self_delivery:
+            # THE ROUTER IS OFF FOR THIS RESTAURANT. Their own rider carries it,
+            # so there is no courier to ask and nothing a quote could change —
+            # `calculate_totals` already returns the restaurant's own fee.
+            return _Priced()
+
         if restaurant.flat_delivery_fee:
             # ⚠️ THE DINER PAYS THE MENU'S FEE AND THE RESTAURANT ABSORBS THE
             # REST, so there is nothing to quote for and nothing to ask about.

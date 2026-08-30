@@ -36,6 +36,12 @@ PUBLIC_PREFIXES = (
     "/api/chat",       # the /dine surface, rate-limited instead
     "/api/diner",      # server-to-server, guarded by diner_api_key
     "/api/webhooks",   # guarded by Meta's HMAC / a path token
+    # A delivery rider holds a link, not a session. The high-entropy token in
+    # the path IS the credential, it is compared against a stored HMAC, and it
+    # expires — `app/api/self_delivery.py` argues the whole surface. The same
+    # shape as the courier webhook above, reached by a person instead of a
+    # provider.
+    "/api/track",
     "/health",
 )
 

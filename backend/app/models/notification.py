@@ -52,6 +52,11 @@ class NotificationKind(str, enum.Enum):
 
     order_accepted = "order_accepted"
     order_preparing = "order_preparing"
+    #: The food is cooked and waiting for a rider. Added 2026-08-30 with the
+    #: `ready` kitchen state — the same argument that added `order_preparing`:
+    #: a diner who is told nothing between "cooking" and "on its way" is being
+    #: asked to guess for the longest stretch of the order.
+    order_ready = "order_ready"
     order_out_for_delivery = "order_out_for_delivery"
     order_completed = "order_completed"
     order_cancelled = "order_cancelled"

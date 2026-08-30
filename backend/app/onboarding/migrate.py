@@ -47,7 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import crypto
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.models.order import Order, OrderStatus
+from app.models.order import IN_FLIGHT as _IN_FLIGHT
+from app.models.order import Order
 from app.models.restaurant import Restaurant
 from app.models.whatsapp import (
     ChannelProvider,
@@ -62,7 +63,11 @@ log = logging.getLogger("nokvo.onboarding.migrate")
 # Orders whose diner is mid-conversation about food that is actually happening.
 # Migrating under them is the one case where a lost message costs real money
 # and real food, so it is a blocker rather than a warning.
-IN_FLIGHT = (OrderStatus.new, OrderStatus.preparing, OrderStatus.out_for_delivery)
+# Re-exported rather than redefined: `app/models/order.py` derives it from
+# `LIFECYCLE`, so a new kitchen state joins this set on its own. Spelled out
+# here it missed `ready` the day that was added, and a migration would have run
+# under an order whose food was already cooked.
+IN_FLIGHT = _IN_FLIGHT
 
 
 @dataclass

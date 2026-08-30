@@ -5,7 +5,9 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import DeleteRestaurantButton from "@/components/admin/DeleteRestaurantButton";
+import DeliveryPartners from "@/components/admin/DeliveryPartners";
 import RestaurantForm from "@/components/admin/RestaurantForm";
+import SelfDeliveryCard from "@/components/admin/SelfDeliveryCard";
 import WhatsAppCard from "@/components/admin/WhatsAppCard";
 import { PageHeader } from "@/components/PageHeader";
 import {
@@ -150,6 +152,17 @@ export default function RestaurantDetailPage() {
           <Field label="Owner's number" value={restaurant.owner_phone} />
         </dl>
       </section>
+
+      {/* Above the WhatsApp card because it is the setting most likely to
+          change on a given day — a driver is on shift or they are not. */}
+      <SelfDeliveryCard restaurant={restaurant} onChange={setRestaurant} />
+
+      {/* Directly under the switch, and only while it is on: a rider list on a
+          restaurant routed to couriers is a form that can never do anything. */}
+      <DeliveryPartners
+        restaurantId={id}
+        enabled={restaurant.self_delivery}
+      />
 
       <WhatsAppCard restaurantId={id} />
 

@@ -27,6 +27,7 @@ from zoneinfo import available_timezones
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.identity.phone import to_e164
+from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
 from app.schemas.whatsapp import ConnectionOut
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
@@ -78,6 +79,20 @@ class _RestaurantFields(BaseModel):
     # a business decision, and it would silently disable the check it looks like
     # it is configuring.
     delivery_radius_km: float | None = Field(default=None, gt=0, le=100)
+
+    #: The delivery router off, the restaurant's own rider on.
+    self_delivery: bool | None = None
+    #: ⚠️ CAPPED, AND THE CAP LIVES ON THE MODEL. `le=` reads the constant
+    #: rather than repeating 3000, so the bound cannot drift between the
+    #: validator, the console and the tests — and the one that drifted upward
+    #: would be a real charge on a real diner.
+    #:
+    #: `None` here means "not being changed by this request", which is the
+    #: whole-schema convention; it is `app/api/admin.py` that refuses to leave
+    #: the column NULL while `self_delivery` is true.
+    self_delivery_fee_paise: int | None = Field(
+        default=None, ge=0, le=SELF_DELIVERY_FEE_CAP_PAISE
+    )
     whatsapp_phone: str | None = Field(default=None, max_length=20)
     owner_phone: str | None = Field(default=None, max_length=20)
 
@@ -161,6 +176,83 @@ class _RestaurantFields(BaseModel):
         return to_e164(cleaned) or cleaned
 
 
+# ------------------------------------------------------------ delivery partners
+#
+# The riders a self-delivery restaurant sends orders to. These sit beside the
+# `self_delivery` switch (README §56) rather than in the merchant console for
+# the same reason the switch does: it is one setting, changed rarely, and the
+# console has no page it would belong on yet.
+
+
+def _partner_phone(value: str) -> str:
+    """Digits only, then completed to E.164.
+
+    Identical rule to `owner_phone` above and for the identical reason: a rider
+    reached by one spelling and stored as another is a link that goes nowhere,
+    and the person typing it is standing in a restaurant rather than reading a
+    spec. `to_e164` completes a bare ten-digit number; it does not reject one.
+    """
+    cleaned = value.strip()
+    if not cleaned.isdigit():
+        raise ValueError("must be digits only, with no '+' or spaces")
+    if not 8 <= len(cleaned) <= 15:
+        raise ValueError("must be between 8 and 15 digits")
+    return to_e164(cleaned) or cleaned
+
+
+class PartnerCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(max_length=20)
+
+    @field_validator("phone")
+    @classmethod
+    def _phone(cls, value: str) -> str:
+        return _partner_phone(value)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must not be blank")
+        return cleaned
+
+
+class PartnerUpdate(BaseModel):
+    """PATCH: only what was sent. `None` means "not changing this"."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    phone: str | None = Field(default=None, max_length=20)
+    #: Deactivating is how a rider is removed — a run names the partner who took
+    #: it, and deleting the row would erase who carried forty orders.
+    active: bool | None = None
+
+    @field_validator("phone")
+    @classmethod
+    def _phone(cls, value: str | None) -> str | None:
+        return None if value is None else _partner_phone(value)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must not be blank")
+        return cleaned
+
+
+class PartnerOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    phone: str
+    active: bool
+    created_at: datetime
+
+
 class RestaurantDeleted(BaseModel):
     """What a hard delete destroyed, counted before it happened.
 
@@ -221,6 +313,8 @@ class RestaurantDetail(BaseModel):
     latitude: float | None
     longitude: float | None
     delivery_radius_km: float | None
+    self_delivery: bool
+    self_delivery_fee_paise: int | None
     whatsapp_phone: str | None
     owner_phone: str | None
     tags: list[str]

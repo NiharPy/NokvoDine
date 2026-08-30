@@ -31,6 +31,7 @@ from app.models.order import (
 # Which transitions earn a message, and what kind.
 _KINDS: dict[OrderStatus, NotificationKind] = {
     OrderStatus.preparing: NotificationKind.order_preparing,
+    OrderStatus.ready: NotificationKind.order_ready,
     OrderStatus.out_for_delivery: NotificationKind.order_out_for_delivery,
     OrderStatus.completed: NotificationKind.order_completed,
     OrderStatus.cancelled: NotificationKind.order_cancelled,
@@ -87,6 +88,12 @@ def for_status_change(
             f"👨‍🍳 {restaurant_name} is cooking order {order.code} now — about "
             f"{prep_time_minutes} minutes."
         )
+    elif order.status is OrderStatus.ready:
+        # Deliberately says nothing about WHO is collecting it. On a
+        # self-delivery order that is the restaurant's own rider and on a
+        # routed one it is a courier, and the diner's answer to "where is my
+        # food" is the same either way.
+        body = f"🍲 Order {order.code} is ready and waiting to be picked up."
     elif order.status is OrderStatus.out_for_delivery:
         body = f"🛵 Order {order.code} is on its way to you."
     elif order.status is OrderStatus.completed:

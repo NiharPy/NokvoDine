@@ -42,6 +42,15 @@ class OrderStatus(str, enum.Enum):
 
     new = "new"
     preparing = "preparing"
+    #: The food exists and is waiting for somebody to carry it. Added
+    #: 2026-08-30 for the restaurant's own rider: `ready` is what the kitchen
+    #: taps and what puts a link on a delivery partner's phone, and
+    #: `out_for_delivery` is what the RIDER taps when they actually leave. One
+    #: state cannot mean both, and before this it had to.
+    #:
+    #: A kitchen that never taps it is unaffected — `_ALLOWED` permits forward
+    #: skips, so `preparing -> out_for_delivery` is exactly as legal as it was.
+    ready = "ready"
     out_for_delivery = "out_for_delivery"
     completed = "completed"
     cancelled = "cancelled"
@@ -52,6 +61,7 @@ class OrderStatus(str, enum.Enum):
 LIFECYCLE: tuple[OrderStatus, ...] = (
     OrderStatus.new,
     OrderStatus.preparing,
+    OrderStatus.ready,
     OrderStatus.out_for_delivery,
     OrderStatus.completed,
 )
@@ -73,11 +83,28 @@ COUNTED: tuple[OrderStatus, ...] = tuple(
     s for s in OrderStatus if s is not OrderStatus.cancelled
 )
 
+# Orders that are HAPPENING RIGHT NOW — placed, not finished, not cancelled.
+#
+# Derived, for exactly the reason `COUNTED` above is. This was spelled as the
+# literal `(new, preparing, out_for_delivery)` in three places —
+# `app/orders/lifecycle.py` twice and `app/onboarding/migrate.py` once — and
+# adding `ready` on 2026-08-30 would have silently dropped a cooked order out
+# of all three: a diner asking to cancel would have been told "you don't have
+# an order in progress", and a BSP migration would have run under live food.
+# The same bug `COUNTED` was rewritten to make impossible, in a second shape.
+#
+# `completed` is excluded as the end of the line and `cancelled` by not being in
+# `LIFECYCLE` at all.
+IN_FLIGHT: tuple[OrderStatus, ...] = tuple(
+    s for s in LIFECYCLE if s is not OrderStatus.completed
+)
+
 # What a diner is told. The enum values are wire format and appear in events and
 # the console; these are the words that reach a phone.
 STATUS_LABELS: dict[OrderStatus, str] = {
     OrderStatus.new: "received, waiting for the kitchen to start",
     OrderStatus.preparing: "being cooked now",
+    OrderStatus.ready: "ready, waiting to be picked up",
     OrderStatus.out_for_delivery: "out for delivery",
     OrderStatus.completed: "delivered",
     OrderStatus.cancelled: "cancelled",
@@ -201,6 +228,22 @@ class Order(Base):
         ForeignKey("diner_addresses.id", ondelete="SET NULL")
     )
 
+    # ------------------------------------------------- the diner's own link
+    #
+    # HASHED, NEVER STORED PLAIN — the `login_codes.code_hash` idiom, via
+    # `app/self_delivery/tokens.py`. This opens a page showing where the order
+    # is and where the rider is, so a database read must not hand somebody
+    # else's dinner to a reader.
+    #
+    # ⚠️ IT LIVES ON THE ORDER, NOT ON THE RUN, and that is forced rather than
+    # chosen: the diner is sent this the moment the restaurant ACCEPTS, and no
+    # run exists until the food is `ready` — which may be twenty minutes later,
+    # or never. Nullable because every order placed before this existed has no
+    # token, and the two placement paths that collect no address never mint one.
+    tracking_token_hash: Mapped[str | None] = mapped_column(
+        String(64), unique=True, index=True
+    )
+
     # Lets seeded rows be cleared with one DELETE once real orders arrive.
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -242,6 +285,32 @@ class Order(Base):
         cascade="all, delete-orphan",
         order_by="Delivery.created_at",
     )
+
+    #: Every attempt by the restaurant's OWN rider, oldest first. String-named
+    #: for the identical reason `deliveries` is: this module must not import a
+    #: delivery module, or the enum `COUNTED` derives from acquires a courier-
+    #: shaped import cycle.
+    runs: Mapped[list["DeliveryRun"]] = relationship(
+        "DeliveryRun",
+        cascade="all, delete-orphan",
+        order_by="DeliveryRun.created_at",
+    )
+
+    @property
+    def run(self):
+        """The current rider attempt — the last one — or None.
+
+        ⚠️ RETURNS None WHEN THE COLLECTION WAS NOT EAGERLY LOADED, exactly as
+        `delivery` below and for exactly the same reason: every session here is
+        async, and a lazy load reached during Pydantic serialisation raises
+        `MissingGreenlet` from inside the response encoder, where the traceback
+        names neither the query nor the endpoint.
+        """
+        from sqlalchemy import inspect
+
+        if "runs" in inspect(self).unloaded:
+            return None
+        return self.runs[-1] if self.runs else None
 
     @property
     def delivery(self):

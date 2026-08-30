@@ -90,6 +90,14 @@ _TABLES = [
         "courier_accounts",
         "courier_stats",
         "deliveries",
+        # The restaurant's own riders, their trips and the diner's verdict.
+        # `delivery_pings` hangs off `delivery_runs` rather than off the
+        # restaurant, so it is not counted by `_tally` — but the table still has
+        # to exist for the cascade to run.
+        "delivery_partners",
+        "delivery_runs",
+        "delivery_pings",
+        "order_feedback",
         "diner_addresses",
         "diner_sessions",
         # `ON DELETE SET NULL` rather than cascade — these survive the delete

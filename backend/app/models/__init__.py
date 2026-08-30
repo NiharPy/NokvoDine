@@ -46,6 +46,15 @@ from app.models.order import (
 )
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
 from app.models.restaurant import Restaurant
+from app.models.self_delivery import (
+    LIVE_RUN,
+    TERMINAL_RUN,
+    DeliveryPartner,
+    DeliveryPing,
+    DeliveryRun,
+    OrderFeedback,
+    RunStatus,
+)
 from app.models.taste import (
     DinerTasteEdge,
     MenuItemTasteEdge,
@@ -120,6 +129,13 @@ __all__ = [
     "PreferenceSignal",
     "ProcessedMessage",
     "Restaurant",
+    "DeliveryPartner",
+    "DeliveryPing",
+    "DeliveryRun",
+    "OrderFeedback",
+    "RunStatus",
+    "LIVE_RUN",
+    "TERMINAL_RUN",
     "SignalStatus",
     "TasteNode",
     "TasteNodeEdge",

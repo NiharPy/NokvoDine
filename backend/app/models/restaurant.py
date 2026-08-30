@@ -21,6 +21,15 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.db import Base, JSONColumn
 
 
+#: The most a restaurant may charge for its own delivery person: ₹30.
+#:
+#: ONE DEFINITION, because this number appears in three places that must agree —
+#: the Pydantic field that validates a PATCH, the console's input, and the tests.
+#: Three literals would drift, and the one that drifted upward would be a real
+#: charge on a real diner.
+SELF_DELIVERY_FEE_CAP_PAISE = 3_000
+
+
 class Restaurant(Base):
     __tablename__ = "restaurants"
 
@@ -52,6 +61,35 @@ class Restaurant(Base):
     #: the console. A flat fee that quietly cost ₹113 an order would be the
     #: thing worth fearing here; this makes it countable.
     flat_delivery_fee: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    #: ⚠️ THE DELIVERY ROUTER IS OFF FOR THIS RESTAURANT. Their own rider
+    #: carries the food, so no courier is quoted, none is booked, and no
+    #: `deliveries` row is written at all.
+    #:
+    #: NOT THE SAME THING AS `flat_delivery_fee`, and confusing the two would be
+    #: expensive. A flat fee still routes: a courier is chosen by price at
+    #: booking time and the restaurant absorbs the difference. This turns the
+    #: machinery off — there is nobody to absorb a difference from, because
+    #: there is no third party involved.
+    #:
+    #: It is deliberately a restaurant-level switch rather than a per-order one.
+    #: A kitchen either has a delivery person on shift or it does not, and a
+    #: setting that changed per order would have to be answered by somebody
+    #: mid-service.
+    self_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    #: What the restaurant charges for its own rider. Integer paise, README §5.
+    #:
+    #: ⚠️ NULL MEANS "NEVER CONFIGURED", AND IS NOT THE SAME AS ZERO. Zero is a
+    #: real, deliberate choice — free delivery — and a restaurant that picked it
+    #: must not be re-asked every time somebody opens the page. Nullable is what
+    #: lets `self_delivery` be refused until an actual decision has been
+    #: recorded, rather than defaulting a money value on the restaurant's behalf.
+    #:
+    #: ⚠️ CAPPED AT `SELF_DELIVERY_FEE_CAP_PAISE`. Not a courier's price — the
+    #: restaurant is not paying an aggregator — so it is bounded on purpose, and
+    #: the bound is enforced at the API rather than trusted to the console.
+    self_delivery_fee_paise: Mapped[int | None] = mapped_column(BigInteger)
 
     # Exact, not float: this multiplies money.
     tax_rate: Mapped[float] = mapped_column(Numeric(5, 4), default=0)

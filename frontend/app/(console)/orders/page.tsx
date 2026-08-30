@@ -10,12 +10,15 @@ import {
   ORDER_STATUS_LABELS,
   getOrders,
   isCancellable,
+  mintRiderLink,
   nextStatus,
   setOrderStatus,
   type Delivery,
   type DeliveryStatus,
   type Order,
   type OrderStatus,
+  type RiderLink,
+  type RunStatus,
 } from "@/lib/api";
 import { formatPaise, timeAgo } from "@/lib/money";
 
@@ -35,6 +38,8 @@ function StatusPill({ status }: { status: OrderStatus }) {
     new: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
     preparing:
       "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    ready:
+      "border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300",
     out_for_delivery:
       "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
     completed:
@@ -125,6 +130,135 @@ function CourierRow({ delivery }: { delivery: Delivery }) {
   );
 }
 
+const RUN_LABELS: Record<RunStatus, string> = {
+  offered: "Waiting for the rider",
+  started: "On the way",
+  delivered: "Delivered",
+  cancelled: "Cancelled",
+};
+
+/**
+ * The restaurant's OWN rider on one order.
+ *
+ * ⚠️ NOT `CourierRow`, AND THE TWO ARE NEVER BOTH SHOWN. A self-delivery order
+ * writes no courier row at all — nobody is quoted, nobody is booked — so these
+ * are two components for two worlds rather than one with a flag in it.
+ *
+ * ⚠️ "SEND TO RIDER" IS NOT A CONVENIENCE, IT IS THE PATH THAT WORKS TODAY.
+ * The link is meant to go out automatically from NOKVO's own number, but that
+ * needs an approved template AND a production number — and what
+ * `PLATFORM_PHONE_NUMBER_ID` points at is a Meta test number, which may only
+ * message a handful of pre-registered recipients. Until that changes, this
+ * button is how a kitchen gets the link onto its rider's phone: `wa.me` from
+ * the restaurant's own WhatsApp, no template and no window involved.
+ *
+ * ⚠️ THE LINK CANNOT BE SHOWN TWICE. Only its HMAC is stored, so pressing this
+ * mints a fresh link and kills the previous one. That is the intent — it is
+ * pressed precisely because the first message did not arrive — and it is why
+ * the button disappears once the rider has started.
+ */
+function RiderRow({ order }: { order: Order }) {
+  const run = order.run;
+  const [link, setLink] = useState<RiderLink | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!run) return null;
+
+  const waiting = run.status === "offered";
+  const stalled = waiting && run.last_error !== null;
+
+  async function mint() {
+    setBusy(true);
+    setError(null);
+    try {
+      setLink(await mintRiderLink(order.id));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not make a link.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      className={`mt-3 rounded-lg border px-3 py-2 text-sm ${
+        stalled
+          ? "border-red-500/30 bg-red-500/5 text-red-700 dark:text-red-400"
+          : "border-black/10 bg-black/[0.02] dark:border-white/10 dark:bg-white/[0.03]"
+      }`}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <span className="font-medium">
+          {RUN_LABELS[run.status]}
+          {run.partner_name && (
+            <span className="font-normal text-neutral-500">
+              {" "}
+              · {run.partner_name}
+            </span>
+          )}
+        </span>
+        {run.partner_phone && (
+          <a
+            href={`tel:+${run.partner_phone}`}
+            className="text-neutral-500 underline underline-offset-2 hover:no-underline"
+          >
+            +{run.partner_phone}
+          </a>
+        )}
+      </div>
+
+      {/* Why a rider is sitting there untold. Shown verbatim — "SELF_DELIVERY_
+          TEMPLATE is unset" is an instruction, not a diagnosis to paraphrase. */}
+      {stalled && <p className="mt-1 text-xs opacity-80">{run.last_error}</p>}
+
+      {waiting && !link && (
+        <button
+          onClick={mint}
+          disabled={busy}
+          className="mt-2 rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
+        >
+          {busy
+            ? "Making a link…"
+            : run.notified_at
+              ? "Send again"
+              : "Send to rider"}
+        </button>
+      )}
+
+      {link && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {link.whatsapp_url && (
+            <a
+              href={link.whatsapp_url}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-emerald-700"
+            >
+              Open WhatsApp
+            </a>
+          )}
+          <button
+            onClick={() => void navigator.clipboard?.writeText(link.url)}
+            className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
+          >
+            Copy link
+          </button>
+          <span className="text-xs text-neutral-500">
+            This link replaces any earlier one.
+          </span>
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" className="mt-1 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function OrderCard({
   order,
   onMove,
@@ -175,6 +309,9 @@ function OrderCard({
           was asked for — a restaurant with no courier connected sees nothing
           here rather than an empty row. */}
       {order.delivery && <CourierRow delivery={order.delivery} />}
+
+      {/* The restaurant's own rider, where a courier would be. Never both. */}
+      <RiderRow order={order} />
 
       <ul className="mt-4 space-y-1.5 border-t border-black/5 pt-3 text-sm dark:border-white/5">
         {order.items.map((item) => (
@@ -278,6 +415,7 @@ function Column({
 const EMPTY_TEXT: Record<OrderStatus, string> = {
   new: "Nothing waiting. New WhatsApp orders land here.",
   preparing: "Nothing being cooked.",
+  ready: "Nothing waiting for a rider.",
   out_for_delivery: "Nothing on the road.",
   completed: "No completed orders yet.",
   cancelled: "No cancelled orders.",
@@ -350,7 +488,7 @@ export default function OrdersPage() {
         <p className="text-sm text-neutral-500">Loading orders…</p>
       ) : (
         <>
-          <div className="grid gap-8 lg:grid-cols-2 xl:grid-cols-4">
+          <div className="grid gap-8 lg:grid-cols-2 xl:grid-cols-5">
             {ORDER_LIFECYCLE.map((status) => (
               <Column
                 key={status}

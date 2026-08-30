@@ -20,6 +20,7 @@ from app.api import (
     diner,
     menu,
     orders,
+    self_delivery,
     webhooks,
     whatsapp,
 )
@@ -30,6 +31,7 @@ from app.events.relay import OutboxRelay
 from app.messaging.notifier import Notifier
 from app.catalog.syncer import CatalogSyncer
 from app.delivery.dispatcher import DeliveryDispatcher
+from app.self_delivery.notify import RiderNotifier
 from app.onboarding.reconciler import OnboardingReconciler
 from app.orders.sla import SLASweeper
 from app.taste.extract import PreferenceExtractor
@@ -150,9 +152,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("delivery dispatcher failed to start; nothing will be booked")
 
+    # Ready orders -> the restaurant's OWN rider. The seventh loop of this
+    # shape, and it does NOT write orders — it only hands a link over, so it
+    # stops after the two that do.
+    #
+    # Started unconditionally, like the two above: a restaurant that is not on
+    # self-delivery never gets a run written for it, so on today's data every
+    # tick finds nothing. It logs once per tick and sends nothing at all while
+    # `SELF_DELIVERY_TEMPLATE` is unset, which is the honest state of the
+    # deployment rather than a fault.
+    rider_notifier = RiderNotifier(SessionLocal)
+    app.state.rider_notifier = rider_notifier
+    try:
+        await rider_notifier.start()
+    except Exception:  # noqa: BLE001
+        log.exception("rider notifier failed to start; no rider will get a link")
+
     try:
         yield
     finally:
+        await rider_notifier.stop()
         # Reverse start order, and the two loops that WRITE ORDERS first: the
         # dispatcher (a pickup advances an order) and the sweeper. Stopping
         # them before the notifier means no message is queued with nothing left
@@ -186,6 +205,9 @@ app.include_router(discovery.router)
 app.include_router(whatsapp.router)
 app.include_router(webhooks.router)
 app.include_router(delivery.router)
+# Public and unauthenticated: a rider holds a link, not a session. Registered
+# beside the courier webhook because both are reached by a token in the path.
+app.include_router(self_delivery.router)
 app.include_router(router_api)
 app.include_router(chat_api)
 

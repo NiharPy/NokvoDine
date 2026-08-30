@@ -194,6 +194,33 @@ class Settings(BaseSettings):
     whatsapp_login_template: str = ""
     whatsapp_login_template_language: str = "en"
 
+    # The approved utility template a DELIVERY RIDER's link is sent with.
+    #
+    # SENT FROM NOKVO'S OWN NUMBER FOR EVERY RESTAURANT, deliberately, and not
+    # from the restaurant's — which is the opposite of what
+    # `app/identity/sender.py` settled on for sign-in codes, so the difference
+    # is worth stating. A sign-in code falls back to the restaurant's number
+    # because an owner whose connection is broken cannot receive a code sent
+    # through it. A rider has no such circularity, and the argument the sender
+    # chain gave up on holds here in full: ONE sender is ONE template, instead
+    # of a template needing approval on every WABA the platform ever onboards.
+    # A rider working two restaurants also sees one consistent sender.
+    #
+    # Unset REFUSES to send rather than falling back to free-form text, for
+    # `whatsapp_login_template`'s reason directly above: a rider has never
+    # messaged NOKVO, so the 24-hour window is shut, and text would deliver for
+    # nobody while looking like it worked.
+    #
+    # ⚠️ AN APPROVED TEMPLATE IS NOT ENOUGH ON ITS OWN. Whatever
+    # `platform_phone_number_id` points at must also be able to message the
+    # rider. Today that is a Meta TEST number, and a test number may only
+    # message a handful of pre-registered recipients — so this path is correct
+    # and still capped until a production number clears review. The console's
+    # "Send to rider" button is the fallback that keeps kitchens working
+    # meanwhile. See `app/identity/sender.py` and README §57.
+    self_delivery_template: str = ""
+    self_delivery_template_language: str = "en"
+
     # NOKVO'S OWN WhatsApp number: the PREFERRED sender for sign-in codes.
     #
     # Preferred, not required, and that word changed on 2026-08-28. Sending

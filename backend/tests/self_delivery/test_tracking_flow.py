@@ -1,0 +1,387 @@
+"""The diner's tracker as a WhatsApp Flow, and the feedback that comes back.
+
+⚠️ STATIC, NOT DATA-EXCHANGE, WHICH IS WHY THE LIVE PART IS A LINK. Flow JSON
+has no map component, and every flow in this codebase is baked at send time with
+nothing fetched while it is open (`app/chat/flow.py`). So "where is my rider" is
+answered at `/t/<token>` in a browser, and the flow keeps what a flow is good
+at: a summary to glance at and a form to fill in once.
+
+⚠️ THE `flow_token` IS THE ORDER'S TRACKING TOKEN, AND THAT IS THE WHOLE ROUTING
+DESIGN. `app/api/webhooks.py` tells the cart and customize flows apart by a
+`kind` on the diner's SESSION — one slot, overwritten by the next cart. This
+flow is sent on acceptance and answered whenever the diner gets round to it,
+long after that slot has moved on. Reusing the tracking token means a submission
+identifies its own order by a hash lookup with no session state involved.
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+
+from app.chat import tracking_flow as trackingmod
+from app.models.notification import NotificationKind
+from app.models.order import OrderStatus
+from app.models.self_delivery import OrderFeedback
+from app.models.whatsapp import ChannelProvider, ConnectionStatus, WhatsAppAccount
+from app.orders.service import OrderService
+from tests.cart.conftest import other_restaurant  # noqa: F401
+from app.self_delivery import tokens, tracking
+
+
+class Recorder:
+    """A channel that keeps what it was asked to send."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    @property
+    def configured(self) -> bool:
+        return True
+
+    async def send(self, payload: dict) -> str:
+        self.sent.append(payload)
+        return f"wamid.{len(self.sent)}"
+
+    async def mark_read(self, message_id: str) -> None:  # pragma: no cover
+        pass
+
+
+@pytest.fixture
+async def window_open(db):
+    """A recorded inbound message — what opens Meta's 24-hour window.
+
+    ⚠️ WITHOUT IT THE NOTIFIER SENDS NOTHING AND SAYS SO QUIETLY, marking the
+    row `skipped_window`. That is correct behaviour and it makes every
+    assertion below vacuous, so the window is opened explicitly rather than
+    assumed. In production it is open by construction: acceptance happens
+    minutes after the diner ordered.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.messaging import MessageStatus, ProcessedMessage
+    from tests.cart.conftest import DINER
+
+    db.add(
+        ProcessedMessage(
+            provider_message_id="wamid.INTRACK",
+            diner_wa_id=DINER,
+            status=MessageStatus.processed,
+            received_at=datetime.now(UTC) - timedelta(minutes=5),
+        )
+    )
+    await db.commit()
+
+
+@pytest.fixture
+async def account(db, restaurant):
+    row = WhatsAppAccount(
+        restaurant_id=restaurant.id,
+        provider=ChannelProvider.meta_cloud,
+        status=ConnectionStatus.live,
+        phone_number_id="1342343178954784",
+        waba_id="1883338595976435",
+        tracking_flow_id="9988776655",
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+# ------------------------------------------------------------------ the JSON
+
+
+def test_the_flow_has_a_summary_screen_and_a_review_screen():
+    screens = {screen["id"]: screen for screen in trackingmod.flow_json()["screens"]}
+
+    assert set(screens) == {trackingmod.TRACK, trackingmod.REVIEW}
+    assert screens[trackingmod.REVIEW]["terminal"] is True
+
+
+def test_the_live_position_is_a_link_out_and_not_a_screen():
+    """⚠️ FLOW JSON HAS NO MAP COMPONENT, so pretending otherwise here would
+    mean rendering somebody's rider as a sentence. The link goes where a map
+    can be drawn."""
+    track = trackingmod.flow_json()["screens"][0]
+    children = track["layout"]["children"]
+
+    link = next(c for c in children if c["type"] == "EmbeddedLink")
+    assert link["on-click-action"]["name"] == "open_url"
+    assert link["on-click-action"]["url"] == "${data.track_url}"
+
+
+def test_no_conditional_operator_is_used_anywhere():
+    """⚠️ META REJECTS A COMPARISON INSIDE `If` — "Expected single operand to be
+    a boolean" — and this JSON can only be validated by uploading it, so an
+    unproven construct is a deployment that fails at the last step.
+    `app/chat/flow.py` records the whole lesson."""
+    import json
+
+    assert '"If"' not in json.dumps(trackingmod.flow_json())
+
+
+def test_the_order_lines_are_one_block_because_flow_json_has_no_repeater():
+    """A layout cannot repeat a component group over an array — `data-source`
+    binds options within one component, never components themselves. There is
+    no interaction here, only reading, so a joined block has no ceiling to fall
+    off the way fixed slots do."""
+    data = trackingmod.screen_data(
+        code="ND4K2P9",
+        status_label="being cooked now",
+        lines=[f"{n}× Dish {n}" for n in range(1, 20)],
+        total="₹838",
+        track_url="https://example.test/t/abc",
+    )
+
+    assert data["summary"].count("\n") >= 19
+    assert "Total ₹838" in data["summary"]
+
+
+# ----------------------------------------------------------------- the send
+
+
+async def test_accepting_an_order_sends_the_tracker_instead_of_plain_text(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    from app.messaging.notifier import Notifier
+
+    order = await make_order(status=OrderStatus.new)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    (payload,) = channel.sent
+    assert payload["type"] == "interactive"
+    assert payload["interactive"]["type"] == "flow"
+    parameters = payload["interactive"]["action"]["parameters"]
+    assert parameters["flow_id"] == account.tracking_flow_id
+    assert parameters["flow_action_payload"]["screen"] == trackingmod.TRACK
+
+
+async def test_the_link_in_the_flow_opens_this_order(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """The token is minted inside the send, so this is the only check that the
+    thing on the diner's phone actually resolves."""
+    from app.messaging.notifier import Notifier
+
+    order = await make_order(status=OrderStatus.new)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    parameters = channel.sent[0]["interactive"]["action"]["parameters"]
+    token = parameters["flow_token"]
+    url = parameters["flow_action_payload"]["data"]["track_url"]
+
+    assert url.endswith(f"/t/{token}")
+    await db.refresh(order)
+    assert order.tracking_token_hash == tokens.fingerprint(token)
+    assert (await tracking.resolve(db, token)).id == order.id
+
+
+async def test_the_flow_token_is_the_tracking_token(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """⚠️ NOT A FRESH RANDOM VALUE, and this is the routing design rather than a
+    shortcut — the feedback submission has to find its order without the diner's
+    session, which the next cart will have overwritten."""
+    from app.messaging.notifier import Notifier
+
+    order = await make_order(status=OrderStatus.new)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    channel = Recorder()
+    await Notifier(sessions, channel=channel).drain_once()
+
+    parameters = channel.sent[0]["interactive"]["action"]["parameters"]
+    url_token = parameters["flow_action_payload"]["data"]["track_url"].rsplit(
+        "/", 1
+    )[-1]
+
+    assert parameters["flow_token"] == url_token
+
+
+async def test_a_tenant_with_no_tracker_flow_still_gets_plain_text(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """⚠️ EVERY REASON TO FALL BACK IS A NORMAL STATE. A WABA where the flow was
+    never provisioned must not mean a diner hears nothing."""
+    from app.messaging.notifier import Notifier
+
+    account.tracking_flow_id = None
+    await db.commit()
+    order = await make_order(status=OrderStatus.new)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    assert channel.sent[0]["type"] == "text"
+    assert "cooking" in channel.sent[0]["text"]["body"]
+
+
+async def test_other_notifications_are_still_plain_text(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """Only acceptance carries the tracker. A tracker attached to "out for
+    delivery" would be a second copy of a form the diner already has."""
+    from app.messaging.notifier import Notifier
+
+    order = await make_order(status=OrderStatus.ready)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.out_for_delivery
+    )
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    assert channel.sent[0]["type"] == "text"
+
+
+async def test_only_one_message_goes_out_per_notification(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """⚠️ THE FLOW REPLACES THE TEXT; IT DOES NOT ACCOMPANY IT. Two sends would
+    leave the retry logic with two things to be idempotent about and one column
+    to remember them in."""
+    from app.messaging.notifier import Notifier
+    from app.models.notification import Notification
+
+    order = await make_order(status=OrderStatus.new)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    assert len(channel.sent) == 1
+    rows = (
+        await db.execute(
+            select(Notification).where(
+                Notification.kind == NotificationKind.order_preparing
+            )
+        )
+    ).scalars().all()
+    assert len(rows) == 1
+
+
+# --------------------------------------------------------------- coming back
+
+
+async def test_a_rating_is_recorded_against_its_own_order(
+    db, restaurant, account, make_order
+):
+    from app.api.webhooks import _tracking_feedback
+
+    order = await make_order(status=OrderStatus.completed)
+    token = tracking.mint_link(order)
+    await db.commit()
+
+    replies = await _tracking_feedback(
+        db,
+        restaurant,
+        {"flow_token": token, "rating": "4", "comment": "  Lovely.  "},
+    )
+
+    assert replies and replies[0]["type"] == "text"
+    stored = await tracking.feedback_for(db, order.id)
+    assert (stored.rating, stored.comment) == (4, "Lovely.")
+
+
+async def test_a_submission_that_is_not_a_tracker_is_left_alone(
+    db, restaurant, account
+):
+    """`None` means "not mine", and lets the cart flows have it. A handler that
+    claimed everything would swallow every cart submission on the platform."""
+    from app.api.webhooks import _tracking_feedback
+
+    assert await _tracking_feedback(
+        db, restaurant, {"flow_token": "a-cart-flow-token"}
+    ) is None
+
+
+async def test_a_rating_before_the_food_arrives_is_declined_kindly(
+    db, restaurant, account, make_order
+):
+    """⚠️ THE FLOW IS SENT ON ACCEPTANCE, so a diner genuinely CAN open it and
+    rate the meal before it exists — and a rating collected mid-cook is a rating
+    of the wait, which the restaurant cannot tell apart afterwards."""
+    from app.api.webhooks import _tracking_feedback
+
+    order = await make_order(status=OrderStatus.preparing)
+    token = tracking.mint_link(order)
+    await db.commit()
+
+    replies = await _tracking_feedback(
+        db, restaurant, {"flow_token": token, "rating": "5"}
+    )
+
+    assert replies and "once order" in replies[0]["text"]["body"]
+    assert await tracking.feedback_for(db, order.id) is None
+
+
+async def test_a_submission_for_another_restaurants_order_is_refused(
+    db, restaurant, other_restaurant, account, make_order
+):
+    """A token that resolves to another tenant's order is not a routing
+    question, it is a forged submission."""
+    from app.api.webhooks import _tracking_feedback
+
+    order = await make_order(status=OrderStatus.completed)
+    token = tracking.mint_link(order)
+    await db.commit()
+
+    assert await _tracking_feedback(
+        db, other_restaurant, {"flow_token": token, "rating": "5"}
+    ) is None
+    assert await tracking.feedback_for(db, order.id) is None
+
+
+async def test_a_missing_rating_records_nothing(
+    db, restaurant, account, make_order
+):
+    """`RadioButtonsGroup` is `required`, but a forged or malformed payload is
+    not bound by that."""
+    from app.api.webhooks import _tracking_feedback
+
+    order = await make_order(status=OrderStatus.completed)
+    token = tracking.mint_link(order)
+    await db.commit()
+
+    assert await _tracking_feedback(
+        db, restaurant, {"flow_token": token, "comment": "no stars given"}
+    ) == []
+    assert await tracking.feedback_for(db, order.id) is None
+
+
+async def test_answering_twice_corrects_rather_than_duplicates(
+    db, restaurant, account, make_order
+):
+    from app.api.webhooks import _tracking_feedback
+
+    order = await make_order(status=OrderStatus.completed)
+    token = tracking.mint_link(order)
+    await db.commit()
+
+    await _tracking_feedback(db, restaurant, {"flow_token": token, "rating": "2"})
+    await _tracking_feedback(db, restaurant, {"flow_token": token, "rating": "5"})
+
+    rows = (
+        await db.execute(
+            select(OrderFeedback).where(OrderFeedback.order_id == order.id)
+        )
+    ).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].rating == 5

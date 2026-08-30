@@ -54,6 +54,21 @@ _TABLES = [
         "diner_addresses",
         "orders",
         "order_items",
+        # ⚠️ `set_status` READS THIS ON EVERY CANCELLATION and on every move
+        # into `ready`, because a self-delivery order may have a rider holding
+        # a live link that has to be revoked in the same transaction. Omitting
+        # it makes the cancel path fail on a missing table rather than on
+        # anything the code under test got wrong.
+        "delivery_partners",
+        "delivery_runs",
+        # Only the self-delivery suite writes these, but `delivery_runs` has a
+        # foreign key from them, so the two are created together.
+        "delivery_pings",
+        # The diner's tracking page reads it on every poll.
+        "order_feedback",
+        # The notifier checks it on every `order_preparing` send, to decide
+        # whether this tenant has a tracker flow to send instead of plain text.
+        "whatsapp_accounts",
         "outbox_events",
         "order_event_log",
         # `place_order` now enqueues a taste signal in the SAME transaction as

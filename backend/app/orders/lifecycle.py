@@ -17,9 +17,10 @@ cancel" — never a quietly emptied cart.
 
 TWO DIFFERENT CANCELLATION RIGHTS
 
-`OrderService._CANCELLABLE_FROM` is what the *system* permits: `new` or
-`preparing`, because a restaurant must be able to cancel an order it cannot
-fulfil even after starting it.
+`OrderService._CANCELLABLE_FROM` is what the *system* permits: `new`,
+`preparing` or `ready`, because a restaurant must be able to cancel an order it
+cannot fulfil even after starting it — and food on the pass has still not left
+the shop.
 
 `DINER_CANCELLABLE_FROM` below is narrower — `new` only. Once the kitchen has
 committed food, the diner cannot unilaterally cancel; the restaurant bears that
@@ -40,7 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.menu import MenuItem
-from app.models.order import STATUS_LABELS, Order, OrderStatus
+from app.models.order import IN_FLIGHT, STATUS_LABELS, Order, OrderStatus
 
 log = logging.getLogger("nokvo.orders.lifecycle")
 
@@ -173,8 +174,7 @@ class OrderLifecycle:
         live = [
             o
             for o in recent
-            if o.status
-            in (OrderStatus.new, OrderStatus.preparing, OrderStatus.out_for_delivery)
+            if o.status in IN_FLIGHT
         ]
         if live and live[0].status not in DINER_CANCELLABLE_FROM:
             order = live[0]
@@ -268,8 +268,7 @@ class OrderLifecycle:
         live = [
             o
             for o in recent
-            if o.status
-            in (OrderStatus.new, OrderStatus.preparing, OrderStatus.out_for_delivery)
+            if o.status in IN_FLIGHT
         ]
         if not live:
             return CancelOutcome(

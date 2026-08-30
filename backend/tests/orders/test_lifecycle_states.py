@@ -13,6 +13,8 @@ from __future__ import annotations
 import pytest
 
 from app.models.order import (
+    COUNTED,
+    IN_FLIGHT,
     LIFECYCLE,
     STATUS_LABELS,
     OrderStatus,
@@ -43,6 +45,7 @@ def test_cancelled_is_not_a_step_in_the_lifecycle():
     assert LIFECYCLE == (
         OrderStatus.new,
         OrderStatus.preparing,
+        OrderStatus.ready,
         OrderStatus.out_for_delivery,
         OrderStatus.completed,
     )
@@ -52,7 +55,8 @@ def test_cancelled_is_not_a_step_in_the_lifecycle():
     "current,expected",
     [
         (OrderStatus.new, OrderStatus.preparing),
-        (OrderStatus.preparing, OrderStatus.out_for_delivery),
+        (OrderStatus.preparing, OrderStatus.ready),
+        (OrderStatus.ready, OrderStatus.out_for_delivery),
         (OrderStatus.out_for_delivery, OrderStatus.completed),
         (OrderStatus.completed, None),
         (OrderStatus.cancelled, None),
@@ -119,13 +123,19 @@ def test_cancellation_is_unreachable_once_food_has_left_the_shop():
 
     An order out for delivery cannot be cancelled: telling a diner it is
     cancelled while it is in a bag on a bike is worse than telling them to call.
+
+    `ready` is INSIDE the rule, not an exception to it — the food is on the
+    pass, not on a bike. Excluding it would mean a kitchen that taps Ready by
+    mistake could never take it back, which is a regression on what `preparing`
+    has always allowed.
     """
     assert _CANCELLABLE_FROM == frozenset(
-        {OrderStatus.new, OrderStatus.preparing}
+        {OrderStatus.new, OrderStatus.preparing, OrderStatus.ready}
     )
     assert OrderStatus.cancelled not in _ALLOWED[OrderStatus.out_for_delivery]
     assert OrderStatus.cancelled in _ALLOWED[OrderStatus.new]
     assert OrderStatus.cancelled in _ALLOWED[OrderStatus.preparing]
+    assert OrderStatus.cancelled in _ALLOWED[OrderStatus.ready]
 
 
 # ------------------------------------------------- the console's own path
@@ -332,3 +342,90 @@ async def test_accepting_stamps_accepted_at_and_notifies(db, restaurant, menu):
     ).scalar_one()
     assert message.kind is NotificationKind.order_preparing
     assert "cooking" in message.body
+
+
+# --------------------------------------------- the sets that must not be lists
+#
+# `COUNTED` and `IN_FLIGHT` are both derived from the enum, and both exist
+# because the literal version of them had already gone stale once. These pin
+# the derivation itself, not a snapshot of what it currently produces — an
+# assertion listing five members would be the very bug being guarded against.
+
+
+def test_a_new_kitchen_state_counts_for_revenue_without_being_added_anywhere():
+    """`COUNTED` is everything that is not a cancellation.
+
+    Written as a literal it was `(new, completed)`, and when `preparing` and
+    `out_for_delivery` arrived on 2026-08-18 nothing updated it — so from that
+    day the console left every order currently in the kitchen out of its
+    revenue, its order count and its top-items list. `ready` is the third state
+    added since, and it needed no edit anywhere.
+    """
+    assert set(COUNTED) == set(OrderStatus) - {OrderStatus.cancelled}
+    assert OrderStatus.ready in COUNTED
+
+
+def test_in_flight_is_every_live_state_and_notices_new_ones():
+    """An order that is placed, not finished and not cancelled.
+
+    This was the literal `(new, preparing, out_for_delivery)` in three places.
+    Adding `ready` to that spelling would have told a diner asking to cancel a
+    cooked order "you don't have an order in progress", and let a BSP migration
+    run under live food.
+    """
+    assert set(IN_FLIGHT) == set(LIFECYCLE) - {OrderStatus.completed}
+    assert OrderStatus.cancelled not in IN_FLIGHT
+    assert OrderStatus.completed not in IN_FLIGHT
+    assert OrderStatus.ready in IN_FLIGHT
+
+
+def test_the_three_former_literals_all_read_the_derivation_now():
+    """The point is that there is ONE definition, not three that agree today."""
+    from app.onboarding.migrate import IN_FLIGHT as migration_blocker
+
+    assert migration_blocker is IN_FLIGHT
+
+
+def test_ready_sits_between_the_kitchen_and_the_road():
+    """The state exists to separate two events that used to share one word.
+
+    `ready` is what the KITCHEN taps — the food exists. `out_for_delivery` is
+    what the RIDER taps — it has left. Before this, marking an order out for
+    delivery was the only way to say the first thing, which is why a delivery
+    partner could not be told anything useful.
+    """
+    assert LIFECYCLE.index(OrderStatus.preparing) < LIFECYCLE.index(OrderStatus.ready)
+    assert LIFECYCLE.index(OrderStatus.ready) < LIFECYCLE.index(
+        OrderStatus.out_for_delivery
+    )
+
+
+def test_a_kitchen_that_ignores_ready_behaves_exactly_as_before():
+    """Forward skips keep every existing console flow legal.
+
+    This is the whole reason `ready` could be inserted mid-lifecycle at all: a
+    restaurant that never taps it moves `preparing -> out_for_delivery` on one
+    button, as it always has.
+    """
+    assert OrderStatus.out_for_delivery in _ALLOWED[OrderStatus.preparing]
+    assert OrderStatus.completed in _ALLOWED[OrderStatus.preparing]
+    assert OrderStatus.ready in _ALLOWED[OrderStatus.new]
+    # Backwards stays refused.
+    assert OrderStatus.preparing not in _ALLOWED[OrderStatus.ready]
+
+
+def test_ready_needs_no_migration_because_the_column_is_already_wide_enough():
+    """⚠️ The claim that let this ship without touching `orders.status`.
+
+    `Enum(native_enum=False)` sizes its VARCHAR from the longest member and —
+    verified against the live database in `d5b83f1c9a47` — creates no CHECK
+    constraint. `out_for_delivery` is 16 characters and still the longest, so
+    there was nothing to alter. If a future state is longer than 16, this fails
+    and the migration it needs becomes obvious.
+    """
+    from sqlalchemy import Enum
+
+    column = Enum(OrderStatus, name="order_status", native_enum=False)
+    assert column.create_constraint is False
+    assert column.length == 16
+    assert len(OrderStatus.ready.value) <= 16

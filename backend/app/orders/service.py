@@ -140,8 +140,17 @@ class InvalidTransition(OrderError):
 # double-tap in the console silently rewrites history.
 # Before the kitchen has committed food, a diner may cancel. After, they may
 # not — see `_ALLOWED` and `app/orders/lifecycle.py`.
+#
+# `ready` IS CANCELLABLE, and that is the rule applied rather than widened. The
+# reason cancellation stops is "once food has left the shop there is nothing to
+# cancel" — and at `ready` it has not left; it is sitting on the pass waiting
+# for a rider. Excluding it would mean a kitchen that taps Ready by mistake can
+# never take it back, which is a regression on what `preparing` allows today.
+#
+# Cancelling from here also cancels any open delivery run and revokes the
+# rider's link — `app/self_delivery/runs.py`.
 _CANCELLABLE_FROM: frozenset[OrderStatus] = frozenset(
-    {OrderStatus.new, OrderStatus.preparing}
+    {OrderStatus.new, OrderStatus.preparing, OrderStatus.ready}
 )
 
 # Legal transitions, derived from `LIFECYCLE` rather than written out, so adding
@@ -528,6 +537,16 @@ class OrderService:
             # keep the restaurant's own rider and the flat fee.
             return
 
+        # ⚠️ THE SWITCH THAT TURNS THE ROUTER OFF. Checked before the courier
+        # lookup, because a restaurant on self-delivery may well still HAVE
+        # enabled courier accounts — switching to your own rider for the
+        # evening should not require tearing down credentials you will want
+        # back tomorrow. Reading the accounts first and this second would
+        # dispatch a courier for a kitchen that has a driver standing in it.
+        restaurant = await self._db.get(Restaurant, order.restaurant_id)
+        if restaurant is not None and restaurant.self_delivery:
+            return
+
         if not await self._has_courier(order.restaurant_id):
             return
 
@@ -538,6 +557,50 @@ class OrderService:
                 status=DeliveryStatus.pending,
             )
         )
+
+    async def _queue_self_delivery(self, order: Order, previous: OrderStatus) -> None:
+        """The restaurant's OWN rider, in the caller's transaction. No network.
+
+        ⚠️ THIS IS NOT `_queue_delivery`, AND THE TWO ARE MUTUALLY EXCLUSIVE.
+        That one asks a courier; this one asks the person standing in the
+        kitchen. `Restaurant.self_delivery` decides which, and README §56 is
+        emphatic that a self-delivery order writes no `deliveries` row at all —
+        so these are two hooks rather than two branches of one, and neither can
+        quietly acquire the other's behaviour.
+
+        ⚠️ THE TRIGGER IS THE TRANSITION INTO `ready`, WHICH IS NOT WHERE THE
+        COURIER HOOK FIRES. A courier is booked the moment the kitchen accepts,
+        because an aggregator needs the lead time to send somebody. A rider is
+        already here; telling them twenty minutes early only means a link going
+        stale on a phone while the food is still in a pan. `ready` is the first
+        moment the message is true.
+
+        And it hooks the TRANSITION, not the call — `set_status` returns early
+        when the status is unchanged, so a double-tapped "Food ready" writes one
+        run, with `uq_live_run_per_order` as the second line of defence.
+
+        A FORWARD SKIP PAST `ready` DELIBERATELY OFFERS NOTHING. A kitchen that
+        taps straight from `preparing` to `out_for_delivery` has just said the
+        food already left, and messaging a rider a link to start a delivery
+        that is under way would be nonsense. That is the opposite of
+        `_queue_delivery`'s reasoning, where a skip still needs a courier, and
+        the difference is that this hook's whole purpose is to catch the moment
+        BETWEEN the two states.
+        """
+        if order.status is not OrderStatus.ready:
+            if order.status is OrderStatus.cancelled:
+                # An order can be cancelled from `ready` — a rider may already
+                # be holding a live link — so the revocation belongs in the same
+                # transaction as the cancellation. `runs.cancel_for_order` does
+                # not commit.
+                from app.self_delivery import runs
+
+                await runs.cancel_for_order(self._db, order.id)
+            return
+
+        from app.self_delivery import runs
+
+        await runs.offer(self._db, order)
 
     async def _has_courier(self, restaurant_id: int) -> bool:
         """Whether a `pending` row could ever become a booking.
@@ -634,6 +697,7 @@ class OrderService:
         # request, and the row they all describe.
         await self._queue_notification(order)
         await self._queue_delivery(order, previous)
+        await self._queue_self_delivery(order, previous)
         await self._db.commit()
         await self._db.refresh(order)
         return order

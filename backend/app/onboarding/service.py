@@ -54,6 +54,10 @@ ORDER_FLOW_NAME = "NOKVO Dine order"
 #: `whatsapp_accounts.customize_flow_id`.
 CUSTOMIZE_FLOW_NAME = "NOKVO Dine customize"
 
+#: The third flow: the diner's order tracker, with a feedback form behind it.
+#: Named like its siblings so a WABA's flow list reads as one product.
+TRACKING_FLOW_NAME = "NOKVO Dine tracking"
+
 
 def provider_for(name: ChannelProvider) -> OnboardingProvider:
     if name is ChannelProvider.gupshup:
@@ -402,6 +406,7 @@ class OnboardingService:
         account.went_live_at = _now()
         await self._provision_order_flow(account, meta, token)
         await self._provision_customize_flow(account, meta, token)
+        await self._provision_tracking_flow(account, meta, token)
         await self._transition(
             account,
             ConnectionStatus.live,
@@ -499,6 +504,47 @@ class OnboardingService:
         log.info(
             "restaurant %s: customize flow %s ready",
             account.restaurant_id, account.customize_flow_id,
+        )
+
+    async def _provision_tracking_flow(self, account, meta, token: str) -> None:
+        """The diner's order tracker. Same contract as the two above.
+
+        SEPARATE AND INDEPENDENTLY FALLIBLE, like its siblings. A null
+        `tracking_flow_id` means the diner is simply not sent a tracker — the
+        order, the notifications and the rider all work exactly as they did
+        before this flow existed. Nothing here may fail an onboarding.
+        """
+        from app.chat import tracking_flow as trackingmod
+
+        try:
+            result = await meta.ensure_order_flow(
+                account.waba_id,
+                token,
+                TRACKING_FLOW_NAME,
+                trackingmod.flow_json(),
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: tracking flow not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        # READ THE WRITE BACK. Meta answers 200 and puts the problem in the
+        # body, so a broken layout is a success response and a flow that never
+        # renders.
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: tracking flow %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.tracking_flow_id = result.get("id") or None
+        log.info(
+            "restaurant %s: tracking flow %s ready",
+            account.restaurant_id, account.tracking_flow_id,
         )
 
     # ------------------------------------------------------------------- poll

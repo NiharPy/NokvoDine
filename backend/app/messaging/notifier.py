@@ -37,7 +37,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.channels import payloads, registry
 from app.channels.base import Channel, SendError
 from app.models.messaging import ProcessedMessage
-from app.models.notification import Notification, NotificationStatus
+from app.models.notification import (
+    Notification,
+    NotificationKind,
+    NotificationStatus,
+)
 
 log = logging.getLogger("nokvo.messaging.notifier")
 
@@ -181,7 +185,7 @@ class Notifier:
                 )
                 try:
                     row.provider_message_id = await channel.send(
-                        payloads.text(row.diner_wa_id, row.body)
+                        await self._payload(db, row)
                     )
                 except SendError as exc:
                     row.attempts += 1
@@ -210,3 +214,103 @@ class Notifier:
 
             await db.commit()
             return handled
+
+    # ------------------------------------------------------- the tracker flow
+    #
+    # ⚠️ MINTED HERE, AT SEND TIME, AND NOT WHEN THE NOTIFICATION WAS QUEUED.
+    # Only the HMAC of a tracking token is stored, so the plaintext cannot be
+    # recovered later — putting the link in `notifications.body` at queue time
+    # would mean a live bearer token sitting in a table, which is exactly what
+    # `app/self_delivery/tokens.py` is written to avoid. So the link is created
+    # in the moment it is handed over, the same way a rider's is.
+    #
+    # ⚠️ THE FLOW REPLACES THE TEXT; IT DOES NOT ACCOMPANY IT. One message, one
+    # notification row, one `provider_message_id` — a second send here would
+    # leave the retry logic above with two things to be idempotent about and
+    # only one column to remember them in.
+    #
+    # EVERY REASON TO FALL BACK IS A NORMAL STATE, NOT AN ERROR: no flow
+    # provisioned on this WABA, an order that has since been deleted, a
+    # restaurant whose account was never onboarded. The diner gets the plain
+    # text they would have got before this flow existed.
+
+    async def _payload(self, db, row) -> dict:
+        """What actually goes on the wire for one notification."""
+        if row.kind is not NotificationKind.order_preparing:
+            return payloads.text(row.diner_wa_id, row.body)
+
+        flow = await self._tracker(db, row)
+        return flow if flow is not None else payloads.text(
+            row.diner_wa_id, row.body
+        )
+
+    async def _tracker(self, db, row) -> dict | None:
+        """The order tracker as a Flow, or None to send plain text."""
+        from sqlalchemy import select
+        from sqlalchemy.orm import selectinload
+
+        from app.chat import tracking_flow as trackingmod
+        from app.core.money import rupees
+        from app.models.order import STATUS_LABELS, Order
+        from app.models.restaurant import Restaurant
+        from app.models.whatsapp import ChannelProvider, WhatsAppAccount
+        from app.self_delivery import tracking
+
+        if row.restaurant_id is None:
+            return None
+
+        account = (
+            await db.execute(
+                select(WhatsAppAccount).where(
+                    WhatsAppAccount.restaurant_id == row.restaurant_id,
+                    WhatsAppAccount.provider == ChannelProvider.meta_cloud,
+                )
+            )
+        ).scalars().first()
+        if account is None or not account.tracking_flow_id:
+            return None
+
+        order = (
+            await db.execute(
+                select(Order)
+                .where(
+                    Order.code == row.order_code,
+                    Order.restaurant_id == row.restaurant_id,
+                )
+                .options(selectinload(Order.items))
+            )
+        ).scalars().first()
+        if order is None:
+            return None
+
+        restaurant = await db.get(Restaurant, row.restaurant_id)
+        token = tracking.mint_link(order)
+
+        data = trackingmod.screen_data(
+            code=order.code,
+            status_label=STATUS_LABELS[order.status],
+            lines=[f"{item.qty}× {item.name}" for item in order.items],
+            total=rupees(order.total_paise),
+            track_url=tracking.link_for(token),
+        )
+
+        return payloads.flow(
+            row.diner_wa_id,
+            flow_id=account.tracking_flow_id,
+            # ⚠️ THE ORDER'S OWN TRACKING TOKEN, NOT A FRESH RANDOM ONE.
+            # `app/api/webhooks.py` tells flows apart by a `kind` on the diner's
+            # SESSION — a single slot, overwritten by the next cart — and this
+            # flow outlives many carts: it is answered whenever the diner gets
+            # round to it. Reusing the tracking token means the feedback
+            # submission identifies its own order by a hash lookup, with no
+            # session state to be overwritten. See `app/chat/tracking_flow.py`.
+            flow_token=token,
+            cta="Track order",
+            body=row.body,
+            screen=trackingmod.TRACK,
+            data=data,
+            # PUBLISHED, NOT DRAFT. A draft flow reaches only recipients holding
+            # a role on the app; everyone else gets a message id and silence.
+            # `app/chat/navigation.py` records the day that cost.
+            draft=False,
+        )

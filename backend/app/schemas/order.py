@@ -5,6 +5,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict
 
 from app.models.delivery import DeliveryStatus
+from app.models.self_delivery import RunStatus
 from app.models.order import OrderStatus, RejectionReason
 
 
@@ -56,6 +57,46 @@ class DeliveryOut(BaseModel):
     attempts: int = 0
 
 
+class RunOut(BaseModel):
+    """The restaurant's OWN rider on this order, for the console.
+
+    ⚠️ NOT `DeliveryOut`, AND THE TWO ARE NEVER BOTH SET. README §56's invariant
+    is that a self-delivery order writes no `deliveries` row at all — nobody is
+    quoted, nobody is booked. A console field that could hold either would
+    invite a component that renders "the delivery" without knowing which of two
+    completely different things it is looking at.
+
+    THE LINK IS NOT IN HERE. Only its HMAC is stored, so there is nothing to
+    return — `POST /api/orders/{id}/rider-link` mints a fresh one and hands it
+    over exactly once. A field called `url` that was sometimes null and
+    sometimes stale would be worse than its absence.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    status: RunStatus
+    partner_name: str | None = None
+    partner_phone: str | None = None
+
+    #: ⚠️ THE RIDER'S POSITION IS DELIBERATELY NOT HERE. The board lists up to
+    #: two hundred orders, and a trail is roughly forty rows per delivery — so
+    #: eager-loading pings to render one dot per card would fetch thousands of
+    #: rows to draw a handful. The live position is served per order, by
+    #: `GET /api/track/order/{token}`, which is the page that actually draws a
+    #: map.
+    started_at: datetime | None = None
+    delivered_at: datetime | None = None
+
+    #: Whether the link actually reached the rider's phone — or rather, whether
+    #: Graph accepted it, which is not the same thing and is why
+    #: `app/models/login_code.py` keeps the two apart. Null means nobody has
+    #: been messaged yet.
+    notified_at: datetime | None = None
+    #: Why the restaurant is looking at a rider who was never told. Shown
+    #: verbatim: "SELF_DELIVERY_TEMPLATE is unset" is an instruction.
+    last_error: str | None = None
+
+
 class OrderOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -87,6 +128,10 @@ class OrderOut(BaseModel):
     #: normal case today. The console renders the absence rather than an empty
     #: courier card.
     delivery: DeliveryOut | None = None
+
+    #: The restaurant's own rider, when this restaurant carries its own orders.
+    #: Mutually exclusive with `delivery` above — never both, often neither.
+    run: RunOut | None = None
 
     is_demo: bool
     created_at: datetime

@@ -102,6 +102,63 @@ def authentication_template(
     }
 
 
+def url_button_template(
+    to: str,
+    name: str,
+    *,
+    body: list[str],
+    url_suffix: str,
+    language: str = "en",
+) -> dict:
+    """A utility template whose button opens a link.
+
+    WHAT THIS IS FOR. A restaurant's own delivery rider is told an order is
+    ready by NOKVO, not by the restaurant — and a rider has never messaged
+    NOKVO, so the 24-hour customer service window is shut before the first
+    message is ever sent. Exactly `authentication_template`'s situation, with a
+    link where the code was.
+
+    ⚠️ `url_suffix` IS A SUFFIX, NOT A URL. Meta's dynamic URL button holds a
+    fixed base registered with the template — `https://…/r/` — and appends one
+    runtime parameter. Sending a whole URL here produces a link with the base
+    twice in it, which is not an error at the API and is a dead link on a
+    phone. `app/self_delivery/notify.py` passes the bare token.
+
+    ⚠️ THE BODY PARAMETERS ARE POSITIONAL AND THE TEMPLATE OWNS THEIR ORDER.
+    Meta matches `{{1}}`, `{{2}}` … by position with no names involved, so a
+    template edited in the dashboard to reorder its placeholders silently
+    reassigns them. That is a review cycle away from this file and cannot be
+    checked from here.
+
+    The template must exist and be APPROVED on the sending WABA. Nothing in
+    code can create that — README §42.
+    """
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": name,
+            "language": {"code": language},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": clip(value, BODY_TEXT)}
+                        for value in body
+                    ],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": url_suffix}],
+                },
+            ],
+        },
+    }
+
+
 def image(to: str, image_url: str, caption: str | None = None) -> dict:
     """A photo of a dish, with an optional caption.
 

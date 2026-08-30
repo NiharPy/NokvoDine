@@ -26,6 +26,7 @@ from app.core.tenancy import RestaurantId
 from app.models import Order, OrderStatus
 from app.orders.service import InvalidTransition, OrderService
 from app.schemas.order import OrderOut, OrderStatusUpdate
+from app.schemas.self_delivery import RunLink
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
@@ -36,7 +37,13 @@ async def _get_owned_order(db: AsyncSession, order_id: int, rid: int) -> Order:
     result = await db.execute(
         select(Order)
         .where(Order.id == order_id, Order.restaurant_id == rid)
-        .options(selectinload(Order.items), selectinload(Order.deliveries))
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.deliveries),
+            # One row per order, and the console reads it on every card.
+            # Pings are deliberately NOT loaded — see `RunOut`.
+            selectinload(Order.runs),
+        )
         # After a PATCH the identity map still holds this order with its old
         # collections, and returning those makes a change that landed look like
         # one that did not. The same flag `app/api/menu.py` needed.
@@ -58,7 +65,13 @@ async def list_orders(
     query = (
         select(Order)
         .where(Order.restaurant_id == rid)
-        .options(selectinload(Order.items), selectinload(Order.deliveries))
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.deliveries),
+            # One row per order, and the console reads it on every card.
+            # Pings are deliberately NOT loaded — see `RunOut`.
+            selectinload(Order.runs),
+        )
         .order_by(Order.created_at.desc())
         .limit(limit)
     )
@@ -111,3 +124,92 @@ async def update_status(
     # also writes a `deliveries` row, and the courier card would be missing
     # from the very response that caused it.
     return await _get_owned_order(db, order_id, rid)
+
+
+# ------------------------------------------------------- the rider's link, by hand
+#
+# ⚠️ THE FALLBACK THAT MAKES THE FEATURE WORK TODAY, and it is not a nicety.
+# `app/self_delivery/notify.py` sends the link automatically from NOKVO's own
+# number — but only once `SELF_DELIVERY_TEMPLATE` names a template Meta has
+# approved, AND `PLATFORM_PHONE_NUMBER_ID` points at a number allowed to message
+# the rider. Today that is a Meta TEST number, which may only reach a handful of
+# pre-registered recipients (`app/identity/sender.py` records how that was
+# discovered). Until a production number clears review, this endpoint is how a
+# kitchen gets the link onto its rider's phone: one tap, from the restaurant's
+# own WhatsApp.
+#
+# The same judgement README §49 made when it put the COURIER tracking link on
+# the console rather than on the diner's phone, for the identical reason.
+
+
+@router.post("/{order_id}/rider-link", response_model=RunLink)
+async def rider_link(order_id: int, db: SessionDep, rid: RestaurantId) -> RunLink:
+    """Mint a link for this order's rider and return it ONCE.
+
+    ⚠️ CALLING THIS AGAIN PRODUCES A DIFFERENT LINK AND KILLS THE PREVIOUS ONE.
+    Only the HMAC is stored, so there is no "show me the link again" — and
+    rotating is the intent rather than a side effect: the button is pressed
+    precisely because the first message did not arrive.
+
+    Refused once the rider has started, because by then somebody demonstrably
+    has a working link and revoking it strands them at a door.
+    """
+    from app.models.self_delivery import LIVE_RUN, DeliveryPartner, DeliveryRun
+    from app.self_delivery import runs
+
+    order = await _get_owned_order(db, order_id, rid)
+
+    run = (
+        await db.execute(
+            select(DeliveryRun).where(
+                DeliveryRun.order_id == order.id,
+                DeliveryRun.status.in_(LIVE_RUN),
+            )
+        )
+    ).scalars().first()
+
+    if run is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "There is no rider on this order. Mark it Ready first — and check "
+            "a delivery rider is registered for this restaurant.",
+        )
+
+    try:
+        token = runs.mint_link(run)
+    except runs.RunFinished as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    # Cleared so the automatic sender picks this run up again if it is still
+    # waiting on a template — the manual link and the automatic one are the same
+    # link, not two competing ones.
+    run.failed_at = None
+    await db.commit()
+
+    partner = (
+        await db.get(DeliveryPartner, run.partner_id) if run.partner_id else None
+    )
+    url = runs.link_for(token)
+
+    return RunLink(
+        url=url,
+        partner_name=partner.name if partner else None,
+        partner_phone=run.partner_phone,
+        whatsapp_url=_wa_link(run.partner_phone, order.code, url),
+        expires_at=run.expires_at,
+    )
+
+
+def _wa_link(phone: str | None, code: str, url: str) -> str | None:
+    """`wa.me`, with the message already written.
+
+    Opened from the restaurant's own phone, so no template, no window and no
+    approval is involved — this is a human forwarding a link, which is what a
+    kitchen does today anyway.
+    """
+    if not phone:
+        return None
+    from urllib.parse import quote
+
+    text = f"Order {code} is ready for delivery. Open this to start: {url}"
+    return f"https://wa.me/{phone}?text={quote(text)}"

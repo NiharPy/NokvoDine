@@ -39,6 +39,14 @@ _TABLES = [
         "orders",
         "order_items",
         "deliveries",
+        # ⚠️ `set_status` READS THIS ON EVERY CANCELLATION and on every move
+        # into `ready`, because a self-delivery order may have a rider holding
+        # a live link that has to be revoked in the same transaction. Omitting
+        # it makes the cancel path fail on a missing table rather than on
+        # anything the code under test got wrong.
+        "delivery_partners",
+        "delivery_runs",
+
         # A courier's pickup advances the order through `set_status`, which
         # writes an event and the diner's message in the same transaction.
         # Omitting these two makes that path fail on a missing table rather

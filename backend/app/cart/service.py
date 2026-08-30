@@ -171,6 +171,20 @@ class CartService:
         # the flat path would not have charged either.
         if not items:
             delivery = 0
+        elif restaurant.self_delivery:
+            # ⚠️ THE RESTAURANT'S OWN RIDER, SO THE OVERRIDE IS IGNORED ON
+            # PURPOSE. An override only ever carries a COURIER's quote, and
+            # there is no courier on this path — honouring one here would bill
+            # a diner an aggregator's price for a delivery the kitchen is doing
+            # itself. Checked before the override rather than after, so the
+            # ordering states the precedence rather than relying on no caller
+            # ever passing one.
+            #
+            # NULL is treated as free rather than refused: the API will not let
+            # `self_delivery` be switched on without a fee being chosen, so a
+            # null here means somebody wrote the column directly, and charging
+            # a diner an invented number is worse than charging nothing.
+            delivery = max(0, int(restaurant.self_delivery_fee_paise or 0))
         elif delivery_paise_override is not None:
             delivery = max(0, int(delivery_paise_override))
         else:

@@ -190,6 +190,17 @@ async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
     against what we stored is what makes a replayed or forged submission land
     nowhere.
     """
+    # ⚠️ THE TRACKER IS CHECKED FIRST, AND NOT VIA THE SESSION AT ALL.
+    # `pending_flow` is a single slot, overwritten by the next cart — and the
+    # tracker outlives many carts, because it is sent when the kitchen accepts
+    # and may be answered an hour later. Its `flow_token` IS the order's
+    # tracking token, so the submission identifies its own order by the same
+    # hash lookup the tracking page uses, with no session state to go stale.
+    # `app/chat/tracking_flow.py` argues it at length.
+    feedback = await _tracking_feedback(db, restaurant, submission)
+    if feedback is not None:
+        return feedback
+
     session = await navigation._session(db, restaurant.id, diner_wa_id)  # noqa: SLF001
     stored = session.pending_flow or {}
 
@@ -209,6 +220,60 @@ async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
     return await navigation.CartFlow(db).submitted(
         restaurant, diner_wa_id, submission
     )
+
+
+async def _tracking_feedback(db, restaurant, submission: dict):
+    """A rating from the order tracker, or None if this is not one.
+
+    Returns replies for the caller to send, exactly as the other flow handlers
+    do. `None` means "not mine" and lets the cart flows have it.
+    """
+    from app.self_delivery import tracking
+
+    token = submission.get("flow_token") or ""
+    try:
+        order = await tracking.resolve(db, token)
+    except tracking.TrackingNotFound:
+        return None
+
+    if order.restaurant_id != restaurant.id:
+        # A token that resolves to another tenant's order is not a routing
+        # question, it is a forged submission. Refused silently — the same
+        # posture the courier callback takes.
+        log.warning("tracking submission for an order on another restaurant")
+        return None
+
+    try:
+        rating = int(str(submission.get("rating", "")).strip())
+    except ValueError:
+        rating = 0
+    if not 1 <= rating <= 5:
+        log.info("tracking submission with no usable rating for %s", order.code)
+        return []
+
+    if not tracking.can_review(order):
+        # ⚠️ THE SAME RULE THE HTTP ROUTE ENFORCES, AND IT HAS TO BE HERE TOO.
+        # The flow is sent on acceptance, so a diner CAN open it and rate the
+        # meal before it arrives — and a rating collected mid-cook is a rating
+        # of the wait, which the restaurant cannot tell apart afterwards.
+        return [
+            payloads.text(
+                order.diner_wa_id,
+                f"Thanks! We'll ask again once order {order.code} has arrived.",
+            )
+        ]
+
+    comment = str(submission.get("comment") or "").strip() or None
+    await tracking.leave_feedback(db, order, rating=rating, comment=comment)
+    log.info("feedback %d/5 recorded for order %s", rating, order.code)
+
+    return [
+        payloads.text(
+            order.diner_wa_id,
+            f"Thanks for the feedback on order {order.code} — it goes straight "
+            f"to {restaurant.name}.",
+        )
+    ]
 
 
 async def _send_customization(
