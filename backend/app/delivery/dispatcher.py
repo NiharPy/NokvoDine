@@ -303,7 +303,14 @@ class DeliveryDispatcher:
         account: CourierAccount = selection.account
 
         try:
-            booking = await courier.book(selection.winner.quote, reference=order.code)
+            booking = await courier.book(
+                selection.winner.quote,
+                reference=order.code,
+                # The real lines, not a placeholder. Uber refuses an empty
+                # manifest outright, and this is what the courier shows the
+                # person at the door.
+                items=await _manifest_for(db, order),
+            )
         except CourierError as exc:
             registry.record_failure(account)
             registry.persist_credentials(account, courier)
@@ -345,6 +352,8 @@ class DeliveryDispatcher:
             delivery.restaurant_id,
             delivery.provider,
             booked=1,
+            # None is not recorded: `courier_stats` averages what couriers
+            # actually promised, and a substituted default is not a promise.
             pickup_eta_minutes=selection.winner.quote.pickup_eta_minutes,
         )
         log.info(
@@ -375,6 +384,26 @@ class DeliveryDispatcher:
             delivery.order_id, delivery.attempts, reason,
         )
         return False
+
+
+async def _manifest_for(db: AsyncSession, order: Order) -> list[str]:
+    """What this order is, in words a courier can read out.
+
+    Loaded explicitly rather than through `order.items`: the dispatcher's own
+    session did not eager-load them, and a lazy load inside an async session
+    raises `MissingGreenlet` from somewhere that names neither the order nor
+    the query.
+    """
+    from app.models.order import OrderItem
+
+    rows = (
+        await db.execute(
+            select(OrderItem).where(OrderItem.order_id == order.id)
+        )
+    ).scalars().all()
+    return [
+        f"{row.qty} × {row.name}" if row.qty > 1 else row.name for row in rows
+    ]
 
 
 async def _bump(

@@ -676,6 +676,42 @@ export const updateRestaurant = (
     body: JSON.stringify(body),
   });
 
+/**
+ * What a hard delete destroyed, counted before it happened.
+ *
+ * `deleted` and `orphaned` are keyed by table name rather than being fixed
+ * fields, because the set of cascading tables is a property of the database
+ * schema and not of this call — a table added there should widen the response
+ * without needing a matching field here.
+ */
+export type RestaurantDeleted = {
+  id: number;
+  slug: string;
+  name: string;
+  deleted: Record<string, number>;
+  orphaned: Record<string, number>;
+};
+
+/**
+ * ⚠️ IRREVERSIBLE. Deletes the restaurant and everything cascading from it —
+ * orders included, which is the revenue history analytics are derived from.
+ *
+ * `confirm` must be the restaurant's SLUG. The id is already in the URL, so
+ * confirming with it would only prove the caller can copy a number they may
+ * have mistyped in the first place. `force` overrides the server's refusal to
+ * delete a restaurant with orders still in flight.
+ */
+export const deleteRestaurant = (
+  restaurantId: number,
+  confirm: string,
+  force = false,
+) =>
+  request<RestaurantDeleted>(
+    `/api/admin/restaurants/${restaurantId}` +
+      `?confirm=${encodeURIComponent(confirm)}${force ? "&force=true" : ""}`,
+    { method: "DELETE" },
+  );
+
 /** What the console needs to open Meta's popup. Served, not baked into the
  *  build — the test app and the production app are different ids. */
 export type SignupConfig = {

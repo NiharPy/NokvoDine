@@ -64,8 +64,41 @@ _TABLES = [
         # read, so the routes cannot answer without them.
         "menu_option_groups",
         "menu_options",
+        # Cascades off a restaurant and is therefore counted by the delete
+        # route — found missing only by diffing `_CASCADES` against the
+        # production schema.
+        # It has a foreign key to `taste_nodes`, so the two come as a pair.
+        "taste_nodes",
+        "menu_item_taste_edges",
         # WhatsApp sign-in issues and verifies codes against this.
         "login_codes",
+        # ⚠️ EVERYTHING BELOW EXISTS FOR `DELETE /restaurants/{id}`, which
+        # counts what it is about to destroy. `_tally` names these tables
+        # directly, so a missing one is not a silent under-count — it is a
+        # "no such table" 500 that reads as the route being broken.
+        #
+        # They are also what makes the cascade testable at all: SQLite honours
+        # `ON DELETE CASCADE` here because this conftest sets
+        # `PRAGMA foreign_keys=ON`, so a test can assert that deleting a
+        # restaurant really took its orders with it rather than trusting the
+        # model definitions to mean what they say.
+        "orders",
+        "order_items",
+        "carts",
+        "cart_items",
+        "catalog_products",
+        "courier_accounts",
+        "courier_stats",
+        "deliveries",
+        "diner_addresses",
+        "diner_sessions",
+        # `ON DELETE SET NULL` rather than cascade — these survive the delete
+        # with their restaurant link nulled, which the endpoint reports
+        # separately because "orphaned" is not "gone".
+        "notifications",
+        "outbox_events",
+        "processed_messages",
+        "preference_signals",
     )
 ]
 

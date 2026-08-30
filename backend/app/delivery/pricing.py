@@ -44,8 +44,14 @@ class CheckoutQuote:
 
     @property
     def minutes(self) -> int:
-        """Roughly how long from the kitchen to the door, for the diner."""
-        return int(round(self.pickup_eta_minutes + self.dropoff_eta_minutes))
+        """Roughly how long until it is at the door, for the diner.
+
+        `dropoff_eta_minutes` ALONE. It already includes the courier's trip to
+        the kitchen — Uber's `duration` is measured from the quote, not from
+        pickup — so adding `pickup_eta_minutes` to it counts that leg twice and
+        tells a diner 119 minutes about a 94-minute delivery.
+        """
+        return int(round(self.dropoff_eta_minutes))
 
 
 # ------------------------------------------------------------- addresses
@@ -79,12 +85,20 @@ def dropoff_from_order(order) -> Address:
     exists so that editing or deleting a saved address cannot rewrite where a
     past order went, and reading the live row here would undo that.
     """
+    parts = order.delivery_address or {}
     return Address(
         line=order.delivery_address_text or "",
         latitude=order.delivery_lat,
         longitude=order.delivery_lng,
         name=order.diner_name,
         phone=order.diner_wa_id,
+        # From the order's own frozen copy. `DinerAddress.snapshot()` omits
+        # empty keys rather than writing nulls, so these are simply absent on
+        # an address nobody resolved — and a courier that needs them says so
+        # through `covers()`.
+        city=parts.get("city"),
+        state=parts.get("state"),
+        postal=parts.get("pincode"),
     )
 
 
@@ -101,6 +115,12 @@ def dropoff_from_address(address, diner_wa_id: str, name: str | None = None) -> 
         longitude=address.longitude,
         name=name,
         phone=diner_wa_id,
+        city=getattr(address, "city", None),
+        # `DinerAddress` has no `state` column — Google's resolver never filled
+        # one. Null here means Pidge reports `unquotable` and the order takes
+        # another courier, which is the honest outcome until the column exists.
+        state=getattr(address, "state", None),
+        postal=getattr(address, "pincode", None),
     )
 
 

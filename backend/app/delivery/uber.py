@@ -34,6 +34,7 @@ from typing import Any
 import httpx
 
 from app.core.geo import distance_km
+from app.identity.phone import to_e164
 from app.delivery.base import (
     Address,
     Booking,
@@ -264,10 +265,19 @@ class UberDirect(Courier):
             "pickup_ready_dt": _iso(pickup_ready_at),
             "manifest_total_value": order_value_paise,
         }
-        if pickup.phone:
-            body["pickup_phone_number"] = pickup.phone
-        if dropoff.phone:
-            body["dropoff_phone_number"] = dropoff.phone
+        # ⚠️ E.164 HERE TOO, NOT ONLY IN `book()`. These went out raw, and Uber
+        # refused every one of them:
+        #
+        #     {"dropoff_phone_number": "dropoff phone number is not valid."}
+        #
+        # And it refused them INVISIBLY: a 400 is permanent, `quote()` treats a
+        # permanent error as a decline, so the router reported "no courier
+        # available" and checkout fell back to the flat fee. Nothing logged an
+        # error, and every quote on the platform would have failed this way.
+        if _phone(pickup.phone):
+            body["pickup_phone_number"] = _phone(pickup.phone)
+        if _phone(dropoff.phone):
+            body["dropoff_phone_number"] = _phone(dropoff.phone)
 
         try:
             payload = await self._request("POST", "/delivery_quotes", json=body)
@@ -288,21 +298,94 @@ class UberDirect(Courier):
         return Quote(
             provider=self.name,
             external_id=str(payload.get("id") or ""),
+            # Carried onto the quote because booking needs them again — a
+            # `quote_id` alone is refused. See `base.Quote.pickup`.
+            pickup=pickup,
+            dropoff=dropoff,
             # Already the minor unit. For INR that is paise, so no conversion —
             # and no float on the way through.
             fee_paise=int(fee),
+            # `pickup_duration` is minutes until a courier reaches the
+            # KITCHEN — the proximity signal the router ranks on. `duration` is
+            # minutes until it reaches the DOOR, and already includes the
+            # pickup leg, so the two must never be added together.
             pickup_eta_minutes=_minutes(payload.get("pickup_duration")),
             dropoff_eta_minutes=_minutes(payload.get("duration")),
             expires_at=_parse(payload.get("expires")),
             raw=payload,
         )
 
-    async def book(self, quote: Quote, *, reference: str) -> Booking:
-        payload = await self._request(
-            "POST",
-            "/deliveries",
-            json={"quote_id": quote.external_id, "external_id": reference},
-        )
+    async def book(
+        self, quote: Quote, *, reference: str, items: list[str] | None = None
+    ) -> Booking:
+        """Create the delivery. ⚠️ A `quote_id` ON ITS OWN IS REFUSED.
+
+        The first version of this sent `{"quote_id", "external_id"}` and would
+        have failed on every single order in production. Uber says so plainly:
+
+            {"code": "invalid_params", "metadata": {
+                "pickup_address": "This field is required.",
+                "pickup_name": "This field is required.",
+                "pickup_phone_number": "This field is required.",
+                "dropoff_address": "This field is required.",
+                "dropoff_name": "This field is required.",
+                "dropoff_phone_number": "This field is required.",
+                "manifest": "Please provide at least one manifest item description"}}
+
+        Everything a quote already described has to be repeated, which is why
+        `Quote` carries its own pickup and dropoff.
+        """
+        pickup = quote.pickup
+        dropoff = quote.dropoff
+        if pickup is None or dropoff is None:
+            raise CourierError(
+                "cannot book an uber delivery from a quote with no addresses",
+                permanent=True,
+            )
+
+        body: dict[str, Any] = {
+            "quote_id": quote.external_id,
+            "external_id": reference,
+            "pickup_address": pickup.line,
+            "pickup_name": pickup.name or "Restaurant",
+            "pickup_phone_number": _phone(pickup.phone),
+            "dropoff_address": dropoff.line,
+            # Uber requires a name for the person at the door. A diner who never
+            # told us theirs still has an order, so the code stands in — it is
+            # what the courier will ask for, and it is on the bag.
+            "dropoff_name": dropoff.name or f"Order {reference}",
+            "dropoff_phone_number": _phone(dropoff.phone),
+            "manifest_items": _manifest(items),
+        }
+
+        # ⚠️ THE COORDINATES ARE NOT OPTIONAL WHEN A `quote_id` IS PRESENT.
+        # Uber geocodes the address strings independently on create, lands
+        # somewhere fractionally different from the quote, and refuses the whole
+        # delivery:
+        #
+        #     {"param_details": "delivery location changed"}
+        #
+        # Measured: strings alone -> 400; strings plus these -> 201 at the
+        # quoted fee. Dropping `quote_id` instead also works, and is WRONG —
+        # create then re-prices (₹167.98 against a quoted ₹172.29), so the
+        # diner is billed a number they never agreed to, which is the whole
+        # thing `render.confirm_higher_delivery` exists to prevent.
+        for prefix, point in (("pickup", pickup), ("dropoff", dropoff)):
+            if point.located:
+                body[f"{prefix}_latitude"] = point.latitude
+                body[f"{prefix}_longitude"] = point.longitude
+
+        if self.credentials.get("test_mode"):
+            # ⚠️ ROBO COURIER. A test account simulates the whole lifecycle —
+            # pending, pickup, delivered — with no human dispatched anywhere.
+            # Set per ACCOUNT rather than per deployment so that a row is
+            # self-describing: nobody has to work out later whether restaurant
+            # 97's deliveries in August were real.
+            body["test_specifications"] = {
+                "robo_courier_specification": {"mode": "auto"}
+            }
+
+        payload = await self._request("POST", "/deliveries", json=body)
         return _booking(self.name, payload)
 
     async def cancel(self, external_id: str) -> bool:
@@ -339,12 +422,62 @@ def _parse(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _minutes(seconds: Any) -> float:
-    """Uber reports durations in seconds; the router thinks in minutes."""
+def _minutes(value: Any) -> float:
+    """⚠️ UBER'S DURATIONS ARE ALREADY MINUTES. Do not divide.
+
+    This function divided by 60 for a day, on the assumption — never checked
+    against a real response — that a duration on a wire is seconds. A live
+    quote settles it:
+
+        "created": "2026-08-30T07:33:29Z",
+        "duration": 94,
+        "dropoff_eta": "2026-08-30T09:07:44Z"
+
+    which is created + 94 MINUTES, to the second. `pickup_duration: 25` is 25
+    minutes to reach the kitchen, not 25 seconds — no courier has ever reached
+    a kitchen in 25 seconds.
+
+    THE BUG WAS INVISIBLE AND EXPENSIVE. Every ETA came out sixty times too
+    small, so `router.py`'s `eta_minutes × lateness_paise_per_minute` term
+    contributed ₹1 where it should contribute ₹75 — and "how close is a driver
+    to the restaurant", one of the four signals this router was built to weigh,
+    silently stopped counting. Nothing failed. The diner was also told "about 2
+    minutes to you" about a 94-minute delivery.
+    """
     try:
-        return max(0.0, float(seconds or 0) / 60.0)
+        return max(0.0, float(value or 0))
     except (TypeError, ValueError):
         return 0.0
+
+
+def _phone(raw: str | None) -> str:
+    """E.164 WITH the '+', because Uber refuses anything else.
+
+    ⚠️ THIS IS A BOUNDARY CONVERSION, NOT A SECOND NORMALISER.
+    `app/identity/phone.py` is "the one place a phone number becomes canonical"
+    and holds the country-code assumption; this only adds the '+' that the rest
+    of this system deliberately does not store. Reimplementing the digit rules
+    here is how `917569672503` and `7569672503` came to mean two different
+    restaurants in the first place.
+
+    Both shapes reach this function for real: `diner_wa_id` is a bare WhatsApp
+    id (`919876543210`, no plus) and `restaurants.whatsapp_phone` may still be
+    a ten-digit national number. Uber accepts neither.
+    """
+    canonical = to_e164(raw)
+    if not canonical:
+        # Blank rather than a guess, so Uber refuses loudly. A delivery nobody
+        # can be phoned about is one a courier abandons at the gate.
+        return ""
+    return f"+{canonical}"
+
+
+def _manifest(items: list[str] | None) -> list[dict]:
+    """What is in the bag. Never empty — Uber refuses that outright."""
+    names = [str(i).strip()[:100] for i in (items or []) if str(i).strip()]
+    if not names:
+        names = ["Food order"]
+    return [{"name": name, "quantity": 1} for name in names[:20]]
 
 
 def _booking(provider: str, payload: dict) -> Booking:

@@ -92,9 +92,28 @@ class Address:
     name: str | None = None
     phone: str | None = None
 
+    #: ⚠️ STRUCTURED PARTS, BECAUSE NOT EVERY COURIER TAKES COORDINATES.
+    #: Uber geocodes a line and wants lat/lng; Pidge's create-order refuses
+    #: without `city`, `state` and `pincode` spelled out. A seam that only
+    #: carried a line and a point would have made the second provider
+    #: impossible to book, which is the sort of thing that is only discovered
+    #: once the first one is already shipped.
+    #:
+    #: Optional, and `postal` in particular is often null — `DinerAddress` only
+    #: has one when Google resolved the address. A courier that needs it says
+    #: so through `covers()` rather than failing at booking time.
+    city: str | None = None
+    state: str | None = None
+    postal: str | None = None
+
     @property
     def located(self) -> bool:
         return self.latitude is not None and self.longitude is not None
+
+    @property
+    def postable(self) -> bool:
+        """Enough structure for a courier that cannot work from a point."""
+        return bool(self.city and self.state and self.postal)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,11 +135,29 @@ class Quote:
     provider: str
     external_id: str
     fee_paise: int
-    pickup_eta_minutes: float
+    #: ⚠️ `None` MEANS "NOT REPORTED", AND IS NOT THE SAME AS ZERO. Pidge's
+    #: shadowfax network returns a null `pickup_min`; scoring that as zero
+    #: minutes gave it a ₹0 lateness cost against Uber's honest 25 minutes, so
+    #: the courier that said least won. `router.py` substitutes a pessimistic
+    #: default — the same reasoning `reliability.py` applies to a courier with
+    #: no delivery history, which is deliberately not treated as perfect.
+    pickup_eta_minutes: float | None
     dropoff_eta_minutes: float | None = None
     expires_at: datetime | None = None
     #: The provider's untouched response, for debugging a decision months later.
     raw: dict = field(default_factory=dict)
+
+    #: ⚠️ WHAT THIS QUOTE WAS FOR. Carried because BOOKING NEEDS IT AND A QUOTE
+    #: HANDLE IS NOT ENOUGH — Uber rejects a create that names only `quote_id`,
+    #: requiring both addresses, both names and both phone numbers again:
+    #:
+    #:     {"dropoff_address": "This field is required.", "pickup_name": …}
+    #:
+    #: Stashed by the courier that made the quote rather than threaded through
+    #: `book()`'s callers, so a provider that genuinely needs nothing but the
+    #: handle simply ignores them.
+    pickup: "Address | None" = None
+    dropoff: "Address | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,8 +228,16 @@ class Courier(abc.ABC):
         """
 
     @abc.abstractmethod
-    async def book(self, quote: Quote, *, reference: str) -> Booking:
-        """Turn a quote into a delivery. `reference` is the order code."""
+    async def book(
+        self, quote: Quote, *, reference: str, items: list[str] | None = None
+    ) -> Booking:
+        """Turn a quote into a delivery. `reference` is the order code.
+
+        `items` is what is being carried, in words — "2 × Chicken Biryani".
+        Uber refuses a delivery with no manifest ("Please provide at least one
+        manifest item description") and it is what a courier shows the person
+        at the door, so it is the order's real lines rather than a placeholder.
+        """
 
     @abc.abstractmethod
     async def cancel(self, external_id: str) -> bool:

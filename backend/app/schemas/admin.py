@@ -161,6 +161,32 @@ class _RestaurantFields(BaseModel):
         return to_e164(cleaned) or cleaned
 
 
+class RestaurantDeleted(BaseModel):
+    """What a hard delete destroyed, counted before it happened.
+
+    ⚠️ RETURNED BECAUSE THE ROWS ARE GONE AND CANNOT BE COUNTED AFTERWARDS.
+    The same numbers go into the audit row, which is the only durable record
+    that this restaurant ever existed — `admin_audit_log` has no foreign key to
+    `restaurants`, deliberately, so it survives the cascade that removes
+    everything else.
+    """
+
+    id: int
+    slug: str
+    name: str
+    #: Per-table counts of what the cascade took with it. A dict rather than
+    #: named fields because the set of cascading tables is a property of the
+    #: schema, not of this endpoint — adding a table with
+    #: `ondelete="CASCADE"` should widen this automatically, not need a
+    #: matching field here that somebody will forget.
+    deleted: dict[str, int]
+    #: Rows that SURVIVED with their link nulled (`ondelete="SET NULL"`) —
+    #: notifications, outbox events, processed messages. Named separately
+    #: because "still there but orphaned" is a different fact from "gone", and
+    #: conflating them would misreport what was destroyed.
+    orphaned: dict[str, int]
+
+
 class RestaurantCreate(_RestaurantFields):
     name: str = Field(min_length=1, max_length=120)
     # Optional: derived from the name when absent, so a rep sitting with an

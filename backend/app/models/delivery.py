@@ -57,6 +57,20 @@ class CourierProvider(str, enum.Enum):
     """
 
     uber_direct = "uber_direct"
+    #: An aggregator inside our aggregator — one Pidge quote prices porter,
+    #: wefast and shadowfax together. `app/delivery/pidge.py` explains why that
+    #: is a feature of the seam rather than a wrinkle in it.
+    pidge = "pidge"
+    #: Direct, rather than through Pidge — which brokers shadowfax too. Both can
+    #: appear in one fan-out, at different prices, and `app/delivery/shadowfax.py`
+    #: explains why that is the point rather than a duplicate to collapse.
+    #:
+    #: ⚠️ NO MIGRATION FOR THIS. `Enum(native_enum=False)` emits a plain VARCHAR
+    #: with no CHECK constraint — verified against the live database — so a new
+    #: member is storable the moment it is declared. That is a property of THIS
+    #: column's definition, not a general truth about enums, and it stops being
+    #: true the day someone sets `native_enum=True`.
+    shadowfax = "shadowfax"
     fake = "fake"
 
 

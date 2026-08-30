@@ -15,6 +15,7 @@ auth calls would ever notice it.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -44,12 +45,26 @@ CREDENTIALS = {
     "customer_id": "cus_1234",
 }
 
+# ⚠️ CAPTURED FROM A LIVE QUOTE, NOT INVENTED. The first version of this
+# fixture was written from an assumption about the wire format and encoded a
+# bug: it used `pickup_duration: 660` "seconds", and the client divided by 60.
+# Uber's durations are MINUTES, which only a real response proved —
+# `created` + `duration` lands exactly on `dropoff_eta`.
+#
+# Banjara Hills -> Hitec City, 2026-08-30.
 QUOTE = {
+    "kind": "delivery_quote",
     "id": "dqt_abc",
-    "fee": 6400,
-    "pickup_duration": 660,
-    "duration": 1500,
-    "expires": "2026-08-30T12:00:00Z",
+    "created": "2026-08-30T07:33:29.983Z",
+    "expires": "2026-08-30T07:48:29.983Z",
+    "fee": 19731,
+    "currency": "inr",
+    "currency_type": "INR",
+    "dropoff_eta": "2026-08-30T09:07:44Z",
+    "duration": 94,
+    "pickup_duration": 25,
+    "dropoff_deadline": "2026-08-30T09:19:35Z",
+    "warnings": None,
 }
 
 DELIVERY = {
@@ -71,6 +86,39 @@ def _routes(http, *, quote=None, delivery=None, token="tok_1", expires_in=259200
             )
         if request.url.path.endswith("/delivery_quotes"):
             return httpx.Response(200, json=quote or QUOTE)
+        if request.url.path.endswith("/deliveries"):
+            # ⚠️ THE MOCK ENFORCES UBER'S CONTRACT. It used to return 200 for
+            # any body, which is precisely why a `book()` missing seven
+            # required fields passed its own test. Copied from the live 400.
+            body = json.loads(request.content or b"{}")
+            missing = {
+                field: "This field is required."
+                for field in (
+                    "pickup_address", "pickup_name", "pickup_phone_number",
+                    "dropoff_address", "dropoff_name", "dropoff_phone_number",
+                )
+                if not body.get(field)
+            }
+            if not body.get("manifest_items"):
+                missing["manifest"] = (
+                    "Please provide at least one manifest item description"
+                )
+            if missing:
+                return httpx.Response(
+                    400,
+                    json={"code": "invalid_params", "metadata": missing},
+                )
+            # Uber geocodes the strings again on create and refuses the
+            # delivery when the result drifts from the quote. Measured, and
+            # reproduced here so `book()` cannot quietly stop sending them.
+            if body.get("quote_id") and "dropoff_latitude" not in body:
+                return httpx.Response(
+                    400,
+                    json={
+                        "code": "invalid_params",
+                        "metadata": {"param_details": "delivery location changed"},
+                    },
+                )
         return httpx.Response(200, json=delivery or DELIVERY)
 
     http.respond(handler)
@@ -195,8 +243,9 @@ async def test_the_request_is_built_the_way_uber_documents_it(http):
 async def test_the_fee_is_read_as_paise_not_rupees(http):
     """Uber returns the currency's MINOR unit, which for INR is already paise.
 
-    Dividing by 100 "to get rupees" and storing that would under-bill by two
-    orders of magnitude and never raise.
+    `"currency": "inr"` with `"fee": 19731` is ₹197.31. Dividing by 100 "to get
+    rupees" and storing that would under-bill by two orders of magnitude and
+    never raise.
     """
     _routes(http)
     uber = UberDirect(CREDENTIALS)
@@ -205,13 +254,23 @@ async def test_the_fee_is_read_as_paise_not_rupees(http):
         KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
     )
 
-    assert quote.fee_paise == 6400
+    assert quote.fee_paise == 19731
     assert isinstance(quote.fee_paise, int)
 
 
-async def test_seconds_become_minutes(http):
-    """The router thinks in minutes; Uber reports seconds. 660s is 11 minutes,
-    not 660 — an eleven-hour ETA would lose every ranking."""
+async def test_durations_are_minutes_already(http):
+    """⚠️ THE BUG THIS FILE'S FIRST VERSION SHIPPED.
+
+    The client divided by 60, on an assumption about the wire format that no
+    real response was ever checked against. The captured payload settles it:
+    `created` 07:33:29 plus `duration` 94 is `dropoff_eta` 09:07:44 — minutes,
+    to the second.
+
+    Sixty times too small is invisible: `router.py` scores
+    `eta_minutes × lateness_paise_per_minute`, so 25 minutes to the kitchen
+    contributed ₹1 instead of ₹75 and driver proximity — one of the four
+    signals this router exists to weigh — quietly stopped counting.
+    """
     _routes(http)
     uber = UberDirect(CREDENTIALS)
 
@@ -219,24 +278,112 @@ async def test_seconds_become_minutes(http):
         KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
     )
 
-    assert quote.pickup_eta_minutes == 11.0
-    assert quote.dropoff_eta_minutes == 25.0
+    assert quote.pickup_eta_minutes == 25.0
+    assert quote.dropoff_eta_minutes == 94.0
 
 
-async def test_booking_carries_the_order_code_and_returns_the_courier(http):
+def test_the_captured_payload_proves_the_unit():
+    """The arithmetic, asserted rather than described.
+
+    Here so that a future edit to `_minutes` cannot be justified by the
+    docstring alone — this recomputes the claim from the fixture itself.
+    """
+    created = datetime.fromisoformat(QUOTE["created"].replace("Z", "+00:00"))
+    dropoff = datetime.fromisoformat(QUOTE["dropoff_eta"].replace("Z", "+00:00"))
+
+    gap_minutes = (dropoff - created).total_seconds() / 60
+    assert abs(gap_minutes - QUOTE["duration"]) < 1.0
+
+
+async def test_booking_repeats_everything_uber_demands(http):
+    """⚠️ A `quote_id` ON ITS OWN IS REFUSED, and this shipped that way.
+
+    `book()` sent `{"quote_id", "external_id"}` and would have failed on every
+    order in production. Uber's own error names all seven missing fields. The
+    test that covered this asserted the two-key body was correct, because the
+    mock returned 200 for anything — so `_routes` below now REJECTS an
+    incomplete create the way Uber does, and this can never silently regress.
+    """
     _routes(http)
     uber = UberDirect(CREDENTIALS)
 
     quote = await uber.quote(
         KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
     )
-    booking = await uber.book(quote, reference="ND123456")
+    booking = await uber.book(
+        quote, reference="ND123456", items=["2 × Chicken Biryani", "Raita"]
+    )
 
     body = json.loads(http.last.content)
-    assert body == {"quote_id": "dqt_abc", "external_id": "ND123456"}
+    assert body["quote_id"] == "dqt_abc"
+    assert body["external_id"] == "ND123456"
+    assert body["pickup_address"] == KITCHEN.line
+    assert body["pickup_name"] == "Test Kitchen"
+    assert body["dropoff_address"] == DOOR.line
+    # A bare WhatsApp id is `919…` with no plus; Uber wants E.164, converted at
+    # this boundary rather than by changing what a wa_id means everywhere else.
+    assert body["dropoff_phone_number"] == "+919000000001"
+    assert [i["name"] for i in body["manifest_items"]] == [
+        "2 × Chicken Biryani",
+        "Raita",
+    ]
+    # ⚠️ The coordinates the quote used, sent again. Without them Uber
+    # geocodes the strings afresh and refuses: "delivery location changed".
+    assert body["pickup_latitude"] == KITCHEN.latitude
+    assert body["dropoff_longitude"] == DOOR.longitude
+    # Not a test account, so no robo courier is requested.
+    assert "test_specifications" not in body
+
     assert booking.external_id == "del_xyz"
     assert booking.courier_name == "Ravi"
     assert booking.tracking_url == "https://uber.example/track/xyz"
+
+
+async def test_an_empty_manifest_is_never_sent(http):
+    """Uber refuses one outright: "Please provide at least one manifest item
+    description". A placeholder beats a 400 that cancels somebody's dinner."""
+    _routes(http)
+    uber = UberDirect(CREDENTIALS)
+    quote = await uber.quote(
+        KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
+    )
+
+    await uber.book(quote, reference="ND123456", items=[])
+
+    assert json.loads(http.last.content)["manifest_items"] == [
+        {"name": "Food order", "quantity": 1}
+    ]
+
+
+async def test_a_test_account_asks_for_a_robo_courier(http):
+    """Per ACCOUNT, not per deployment, so the row is self-describing: nobody
+    should have to work out later whether a restaurant's deliveries were real."""
+    _routes(http)
+    uber = UberDirect({**CREDENTIALS, "test_mode": True})
+    quote = await uber.quote(
+        KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
+    )
+
+    await uber.book(quote, reference="ND123456", items=["Biryani"])
+
+    assert json.loads(http.last.content)["test_specifications"] == {
+        "robo_courier_specification": {"mode": "auto"}
+    }
+
+
+async def test_a_quote_without_addresses_cannot_be_booked(http):
+    """Belt and braces for the bug above: if a provider ever produces a quote
+    that forgot what it was for, booking must refuse loudly rather than send a
+    body Uber will reject."""
+    _routes(http)
+    uber = UberDirect(CREDENTIALS)
+    quote = await uber.quote(
+        KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
+    )
+    stripped = replace(quote, pickup=None, dropoff=None)
+
+    with pytest.raises(CourierError):
+        await uber.book(stripped, reference="ND123456")
 
 
 async def test_uber_statuses_map_onto_ours(http):

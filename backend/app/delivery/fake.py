@@ -70,6 +70,9 @@ class FakeCourier(Courier):
         #: unobservable.
         self.ready_at: list[datetime] = []
         self.bookings: list[Quote] = []
+        #: What each booking said it was carrying. Uber refuses an empty
+        #: manifest, so a caller that forgets one must fail here too.
+        self.manifests: list[list[str]] = []
         self.cancellations: list[str] = []
         self.tracked: list[str] = []
 
@@ -112,6 +115,8 @@ class FakeCourier(Courier):
         return Quote(
             provider=self.name,
             external_id=f"fake-quote-{len(self.quotes)}",
+            pickup=pickup,
+            dropoff=dropoff,
             fee_paise=(
                 self._fee if self._fee is not None
                 else BASE_PAISE + round(km * PER_KM_PAISE)
@@ -125,8 +130,11 @@ class FakeCourier(Courier):
             raw={"km": round(km, 2)},
         )
 
-    async def book(self, quote: Quote, *, reference: str) -> Booking:
+    async def book(
+        self, quote: Quote, *, reference: str, items: list[str] | None = None
+    ) -> Booking:
         self.bookings.append(quote)
+        self.manifests.append(list(items or []))
         return Booking(
             provider=self.name,
             external_id=f"fake-delivery-{reference}",

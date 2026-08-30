@@ -35,6 +35,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import crypto
 from app.delivery.base import Courier
 from app.delivery.fake import FakeCourier
+from app.delivery.pidge import Pidge
+from app.delivery.shadowfax import Shadowfax
 from app.delivery.uber import UberDirect
 from app.models.delivery import CourierAccount, CourierProvider
 
@@ -79,6 +81,28 @@ def build_courier(account: CourierAccount) -> Courier | None:
             )
             return None
         return UberDirect(credentials, account.coverage or {})
+
+    if account.provider is CourierProvider.pidge:
+        try:
+            credentials = crypto.decrypt_json(account.credentials_encrypted) or {}
+        except crypto.CredentialsUnavailable as exc:
+            log.warning(
+                "courier pidge credentials unreadable for restaurant %s: %s",
+                account.restaurant_id, exc,
+            )
+            return None
+        return Pidge(credentials, account.coverage or {})
+
+    if account.provider is CourierProvider.shadowfax:
+        try:
+            credentials = crypto.decrypt_json(account.credentials_encrypted) or {}
+        except crypto.CredentialsUnavailable as exc:
+            log.warning(
+                "courier shadowfax credentials unreadable for restaurant %s: %s",
+                account.restaurant_id, exc,
+            )
+            return None
+        return Shadowfax(credentials, account.coverage or {})
 
     return None
 

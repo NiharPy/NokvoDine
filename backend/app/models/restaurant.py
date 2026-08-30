@@ -35,6 +35,24 @@ class Restaurant(Base):
     delivery_fee_paise: Mapped[int] = mapped_column(BigInteger, default=0)
     min_order_paise: Mapped[int] = mapped_column(BigInteger, default=0)
 
+    #: WHO ABSORBS THE DIFFERENCE BETWEEN THIS FEE AND A COURIER'S PRICE.
+    #:
+    #: False (the default, and README §51's rule): the diner pays what the
+    #: courier actually quoted, and is asked to confirm when that is more than
+    #: the cart showed. Honest, and the fee tracks distance.
+    #:
+    #: True: the diner pays `delivery_fee_paise`, full stop, and the RESTAURANT
+    #: absorbs the rest. This is what a ₹45 delivery fee means in a city where
+    #: the cheapest measured quote is ₹93 — it is a subsidy, deliberately
+    #: taken, not a price anybody found.
+    #:
+    #: ⚠️ NOTHING IS HIDDEN BY THIS. `deliveries.quoted_fee_paise` still records
+    #: what the diner was billed and `booked_fee_paise` what the courier
+    #: charged, so the gap between them IS the subsidy, per order, already on
+    #: the console. A flat fee that quietly cost ₹113 an order would be the
+    #: thing worth fearing here; this makes it countable.
+    flat_delivery_fee: Mapped[bool] = mapped_column(Boolean, default=False)
+
     # Exact, not float: this multiplies money.
     tax_rate: Mapped[float] = mapped_column(Numeric(5, 4), default=0)
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)

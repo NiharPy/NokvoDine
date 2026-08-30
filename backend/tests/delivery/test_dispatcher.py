@@ -155,7 +155,7 @@ async def test_a_refusal_to_book_is_retried_before_it_is_given_up_on(
     genuinely dead courier being retried forever."""
 
     class _Broken(FakeCourier):
-        async def book(self, quote, *, reference):
+        async def book(self, quote, *, reference, items=None):
             raise CourierError("uber is having an afternoon")
 
     await account(restaurant)
@@ -178,7 +178,7 @@ async def test_it_gives_up_after_the_attempt_cap(
     evidence — the `MAX_ATTEMPTS` idiom from `notifier.py`."""
 
     class _Broken(FakeCourier):
-        async def book(self, quote, *, reference):
+        async def book(self, quote, *, reference, items=None):
             raise CourierError("nope")
 
     acct = await account(restaurant)

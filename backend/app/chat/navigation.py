@@ -505,6 +505,17 @@ class CartNavigation:
         decision surfacing, not a routing one, and hiding it by charging the
         higher of the two would be the actually dishonest option.
         """
+        if restaurant.flat_delivery_fee:
+            # ⚠️ THE DINER PAYS THE MENU'S FEE AND THE RESTAURANT ABSORBS THE
+            # REST, so there is nothing to quote for and nothing to ask about.
+            # Skipping the call is not just an optimisation: quoting here would
+            # produce a number that changes nothing and interrupts somebody.
+            #
+            # The courier is still chosen by price at BOOKING time — routing is
+            # unaffected, and the cheaper courier now saves the restaurant
+            # rather than the diner, which is the whole point of the subsidy.
+            return _Priced()
+
         cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
         totals = await self._carts.calculate_totals(cart, restaurant.id)
         if totals.item_count == 0 or not totals.meets_minimum:

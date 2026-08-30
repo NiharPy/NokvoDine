@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
+import DeleteRestaurantButton from "@/components/admin/DeleteRestaurantButton";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import WhatsAppCard from "@/components/admin/WhatsAppCard";
 import { PageHeader } from "@/components/PageHeader";
@@ -112,12 +113,27 @@ export default function RestaurantDetailPage() {
         title={restaurant.name}
         subtitle={restaurant.slug}
         action={
-          <button
-            onClick={() => setEditing(true)}
-            className="rounded-lg border border-black/15 px-4 py-2 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
-          >
-            Edit
-          </button>
+          <div className="flex items-start gap-2">
+            <button
+              onClick={() => setEditing(true)}
+              className="rounded-lg border border-black/15 px-4 py-2 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
+            >
+              Edit
+            </button>
+            {/*
+              Beside Edit, but deliberately not styled like it: this is the one
+              irreversible action staff have, and a destructive control that
+              looks identical to a safe one beside it is a misclick waiting to
+              happen. It expands in place into a confirmation rather than
+              opening a modal, so the restaurant's own details stay on screen
+              while the decision is being made.
+            */}
+            <DeleteRestaurantButton
+              restaurantId={id}
+              slug={restaurant.slug}
+              name={restaurant.name}
+            />
+          </div>
         }
       />
 

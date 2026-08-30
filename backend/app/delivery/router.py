@@ -64,6 +64,30 @@ class Costs:
     lateness_paise_per_minute: int = 300
 
 
+#: What a courier that will not say how far away its driver is gets scored as.
+#:
+#: ⚠️ NOT ZERO, AND THAT IS THE WHOLE POINT. Pidge's shadowfax network returns
+#: a null `pickup_min`; treating it as zero handed it a ₹0 lateness cost while
+#: Uber, which answered honestly with 25 minutes, was charged ₹75 for the
+#: candour. Measured on a live fan-out — pidge ₹147.37 against uber ₹287.29 —
+#: and the gap was mostly this.
+#:
+#: Same principle as `reliability.UNPROVEN_P_FAIL`: an unknown is scored
+#: pessimistically, so that saying nothing is never the winning move. Twenty
+#: minutes is a plausible city pickup, chosen to be neither a free pass nor a
+#: disqualification.
+UNKNOWN_PICKUP_MINUTES = 20.0
+
+
+def _eta(quote: Quote) -> float:
+    """Minutes to the kitchen, or what an unreported one is worth."""
+    return (
+        UNKNOWN_PICKUP_MINUTES
+        if quote.pickup_eta_minutes is None
+        else quote.pickup_eta_minutes
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Candidate:
     """One courier's quote, scored."""
@@ -90,14 +114,14 @@ def score(
     p_fail = probability_of_failure(record)
     failure_cost = round(p_fail * costs.failure_paise)
     lateness_cost = round(
-        quote.pickup_eta_minutes * costs.lateness_paise_per_minute
+        _eta(quote) * costs.lateness_paise_per_minute
     )
     total = quote.fee_paise + failure_cost + lateness_cost
 
     reason = (
         f"{quote.provider}: {rupees(quote.fee_paise)} fee "
         f"+ {p_fail:.0%} risk ({rupees(failure_cost)}) "
-        f"+ {quote.pickup_eta_minutes:.0f} min to pickup "
+        f"+ {_eta(quote):.0f} min to pickup "
         f"({rupees(lateness_cost)}) = {rupees(total)}"
     )
 
@@ -155,7 +179,10 @@ def choose(
             {
                 "provider": c.provider,
                 "fee_paise": c.quote.fee_paise,
-                "pickup_eta_minutes": round(c.quote.pickup_eta_minutes, 1),
+                "pickup_eta_minutes": (
+                    None if c.quote.pickup_eta_minutes is None
+                    else round(c.quote.pickup_eta_minutes, 1)
+                ),
                 "expected_cost_paise": c.expected_cost_paise,
                 "reason": c.reason,
             }

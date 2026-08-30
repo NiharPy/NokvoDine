@@ -50,7 +50,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -59,7 +59,9 @@ from app.core.audit import changed_fields, record
 from app.core.db import get_session
 from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
-from app.models import Restaurant
+from app.models import Restaurant, User
+from app.models.order import Order, OrderStatus
+from app.models.user import UserRole
 from app.models.whatsapp import ConnectionStatus, WhatsAppAccount
 from app.core.config import settings
 from app.onboarding.service import OnboardingError, OnboardingService, PhoneNumberTaken
@@ -68,6 +70,7 @@ from app.schemas.admin import (
     OnboardOut,
     OwnerAccountOut,
     RestaurantCreate,
+    RestaurantDeleted,
     RestaurantDetail,
     RestaurantRow,
     RestaurantUpdate,
@@ -359,6 +362,203 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             name=owner.name if (owner is not None and outcome in SIGNS_IN) else None,
         ),
     )
+
+
+#: Tables the database erases along with a restaurant, and the column that
+#: carries them. NOT a hand-kept list of what to delete — the cascade does that,
+#: and doing it here in Python would be a second, drifting definition of the
+#: schema. This exists only to COUNT what is about to be lost, so the audit row
+#: and the response can say what the cascade took.
+#:
+#: ⚠️ Verified against the live database, not inferred from the models:
+#: `SELECT ... FROM information_schema.referential_constraints WHERE
+#: delete_rule = 'CASCADE'` on the `restaurants` referent.
+_CASCADES: tuple[str, ...] = (
+    "orders", "carts", "menu_items", "menu_categories", "menu_option_groups",
+    "menu_options", "menu_item_taste_edges", "menu_imports", "menu_import_items",
+    "catalog_products", "whatsapp_accounts", "courier_accounts", "courier_stats",
+    "deliveries", "diner_addresses", "diner_sessions", "login_codes",
+)
+
+#: ⚠️ `diner_taste_edges` CASCADES TOO AND IS DELIBERATELY ABSENT ABOVE. Its
+#: column is `source_restaurant_id`, not `restaurant_id`, so `_tally` — which
+#: filters every table by the same column name — would raise `UndefinedColumn`
+#: on it. The rows are still removed by the database; they are simply not
+#: counted. Named here so the omission reads as a decision rather than the gap
+#: it looks like, and so nobody "fixes" it by adding the table.
+_UNCOUNTED_CASCADE = ("diner_taste_edges",)
+
+#: Tables whose rows SURVIVE with `restaurant_id` set to NULL. A different fact
+#: from the above and reported separately: "orphaned" is not "deleted", and a
+#: response that merged them would overstate what the operation destroyed.
+#:
+#: ⚠️ `users` IS `SET NULL` TOO AND IS DELIBERATELY ABSENT. This route deletes
+#: the restaurant's owners outright and reports them under `deleted`, so
+#: counting them here as well would have one account appear in both columns —
+#: destroyed and survived — which is worse than not reporting it. The only user
+#: this route genuinely orphans is a superadmin carrying a `restaurant_id`, and
+#: that is the case `test_a_superadmin_is_never_deleted` pins.
+_ORPHANS: tuple[str, ...] = (
+    "notifications", "outbox_events", "processed_messages",
+    "preference_signals", "whatsapp_account_events",
+)
+
+
+async def _tally(db: AsyncSession, tables: tuple[str, ...], restaurant_id: int) -> dict[str, int]:
+    """Count rows per table for one restaurant, skipping the empty ones.
+
+    Table names come from the module-level tuples above and never from a
+    request, so the interpolation below cannot be reached by a caller — but the
+    id is still bound as a parameter rather than formatted in.
+    """
+    from sqlalchemy import text
+
+    counts: dict[str, int] = {}
+    for table in tables:
+        total = (
+            await db.execute(
+                text(f"SELECT count(*) FROM {table} WHERE restaurant_id = :rid"),
+                {"rid": restaurant_id},
+            )
+        ).scalar_one()
+        if total:
+            counts[table] = int(total)
+    return counts
+
+
+@router.delete("/restaurants/{restaurant_id}", response_model=RestaurantDeleted)
+async def delete_restaurant(
+    restaurant_id: int,
+    db: SessionDep,
+    actor: SuperAdmin,
+    confirm: Annotated[
+        str,
+        Query(description="The restaurant's slug, typed back. Guards against a "
+                          "mistyped id deleting the wrong tenant."),
+    ],
+    force: Annotated[
+        bool,
+        Query(description="Delete even with orders still in flight."),
+    ] = False,
+) -> RestaurantDeleted:
+    """⚠️ HARD DELETE. The restaurant and everything cascading from it, gone.
+
+    THERE IS NO UNDO AND NO SOFT-DELETE FALLBACK. Sixteen tables cascade,
+    `orders` among them — which means this destroys the revenue history that
+    `COUNTED` (`app/models/order.py:72`) derives analytics from. A deleted
+    restaurant does not become a zero in last month's numbers; it removes the
+    rows those numbers were computed from. That is what "completely" means and
+    it is the whole reason for the two guards below.
+
+    ⚠️ **`confirm` MUST BE THE SLUG**, not the id. The id is already in the
+    path, so confirming with it would only prove the caller can copy a number
+    they may have typed wrong in the first place — which is the exact mistake
+    worth catching. Naming the tenant is a second, independent statement of
+    intent, the idiom every "type the repository name" dialog uses.
+
+    ⚠️ **ORDERS IN FLIGHT REFUSE**, unless `force`. Deleting mid-service throws
+    away food somebody is waiting for and a diner who will never hear again —
+    `app/orders/sla.py:39-41` refuses to touch orders mid-cook for the same
+    reason, "because only a human can decide what happened to real food". Here
+    a human can decide, so this is a 409 they may override rather than a
+    prohibition.
+
+    WHAT IS NOT CLEANED UP, AND CANNOT BE. `whatsapp_accounts` cascades away,
+    which discards the Meta identifiers — but Meta's own side is untouched: the
+    WABA still has our app installed, because `OnboardingService.disconnect` is
+    a local status change and there is no API call that undoes an install.
+    Retire the connection through `DELETE /restaurants/{id}/whatsapp` FIRST if
+    that matters; afterwards there is nothing left to retire it with.
+
+    Owner accounts are deleted with the restaurant. `users.restaurant_id` is
+    `ON DELETE SET NULL`, so left alone they would become accounts that can
+    sign in and belong to nothing. ⚠️ A superadmin is never deleted, whatever
+    their `restaurant_id` says — staff outlive tenants.
+    """
+    restaurant = await _restaurant(db, restaurant_id)
+
+    if confirm != restaurant.slug:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Confirmation does not match. To delete restaurant {restaurant_id}, "
+            f"pass confirm={restaurant.slug!r}.",
+        )
+
+    live = (
+        await db.execute(
+            select(func.count())
+            .select_from(Order)
+            .where(
+                Order.restaurant_id == restaurant_id,
+                Order.status.notin_((OrderStatus.completed, OrderStatus.cancelled)),
+            )
+        )
+    ).scalar_one()
+    if live and not force:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            # ⚠️ WORDED FOR BOTH READERS. This string is shown verbatim in the
+            # console, where "repeat with force=true" is nonsense next to a
+            # button — and it is also all an API caller gets, so it still has
+            # to name the way out. "Delete anyway" is the button's own label.
+            f"{restaurant.slug} has {live} order(s) still in flight. Settle "
+            f"them first, or delete anyway to override.",
+        )
+
+    # COUNTED BEFORE THE DELETE, because afterwards there is nothing to count.
+    deleted = await _tally(db, _CASCADES, restaurant_id)
+    orphaned = await _tally(db, _ORPHANS, restaurant_id)
+
+    # Owners go with the restaurant; staff never do.
+    owners = (
+        await db.execute(
+            select(User).where(
+                User.restaurant_id == restaurant_id,
+                User.role != UserRole.superadmin,
+            )
+        )
+    ).scalars().all()
+    for owner in owners:
+        await db.delete(owner)
+    if owners:
+        deleted["users"] = len(owners)
+
+    # ⚠️ THE AUDIT ROW IS WRITTEN BEFORE THE DELETE AND IN THE SAME
+    # TRANSACTION. `admin_audit_log` has no foreign key to `restaurants` —
+    # checked, not assumed — so it survives the cascade and becomes the only
+    # remaining evidence that this tenant existed. Recording it afterwards in a
+    # second transaction would let the delete commit and the record fail, which
+    # is the exact split `app/core/audit.py:4-7` exists to prevent.
+    record(
+        db,
+        actor=actor,
+        action="restaurant.deleted",
+        target_type="restaurant",
+        target_id=restaurant_id,
+        detail={
+            "slug": restaurant.slug,
+            "name": restaurant.name,
+            "deleted": deleted,
+            "orphaned": orphaned,
+            "live_orders_forced": int(live) if force else 0,
+        },
+    )
+
+    summary = RestaurantDeleted(
+        id=restaurant_id,
+        slug=restaurant.slug,
+        name=restaurant.name,
+        deleted=deleted,
+        orphaned=orphaned,
+    )
+
+    await db.delete(restaurant)
+    await db.commit()
+    log.warning(
+        "restaurant %s (%s) hard-deleted by admin:%s — %s",
+        restaurant_id, summary.slug, actor.id, deleted,
+    )
+    return summary
 
 
 @router.get("/restaurants/{restaurant_id}/whatsapp", response_model=ConnectionOut)

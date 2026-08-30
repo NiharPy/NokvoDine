@@ -41,6 +41,8 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.delivery.status import apply_status
+from app.delivery.shadowfax import STATUS_MAP as SFX_STATUS_MAP
+from app.delivery.shadowfax import _booking as _sfx_booking
 from app.delivery.uber import STATUS_MAP, _booking
 from app.models.delivery import CourierProvider, Delivery, DeliveryStatus
 
@@ -151,6 +153,9 @@ def _read(
     module — everything below `apply_status` is the same for every courier,
     which is the seam `app/delivery/base.py` exists to create.
     """
+    if provider is CourierProvider.shadowfax:
+        return _read_shadowfax(payload)
+
     if provider is not CourierProvider.uber_direct:
         return None, None, None
 
@@ -171,3 +176,49 @@ def _read(
         return None, None, None
 
     return external_id, DeliveryStatus(mapped), _booking("uber_direct", body or payload)
+
+
+def _read_shadowfax(
+    payload: dict,
+) -> tuple[str | None, DeliveryStatus | None, object]:
+    """Shadowfax's push callback, which is flat and has no envelope.
+
+        {"awb_number": "SF1234567890ABC", "event": "cancelled_by_customer",
+         "comments": "Cancelled By Customer", "order_id": "ABC1234567890",
+         "event_timestamp": "2020-01-01 10:10:10", "client_id": "01"}
+
+    ⚠️ `awb_number` IS THE KEY, NOT `order_id`. `order_id` is the value WE sent
+    as `client_order_id` — our own order code — and matching on it would look
+    like it worked while resolving the wrong column: `deliveries.external_id`
+    holds the AWB, which is what `book()` stored and what `track()` polls.
+
+    ⚠️ NO SIGNATURE TO CHECK. Shadowfax's own documentation marks the callback's
+    authentication key "Non-mandatory", so unlike Uber there is no HMAC here and
+    the high-entropy path token is the whole check — the Gupshup position, and
+    stated rather than left as an apparent omission beside `_signed`.
+
+    ⚠️ `comments` IS NOT READ. It carries free text from the rider's app, which
+    is exactly the sort of thing that ends up rendered somewhere; the status is
+    the only field this route is allowed to act on.
+    """
+    external_id = str(payload.get("awb_number") or "")
+    raw_status = str(payload.get("event") or "").lower()
+    mapped = SFX_STATUS_MAP.get(raw_status)
+    if not external_id or mapped is None:
+        # Shadowfax's e-commerce vocabulary has many states a food delivery
+        # never reaches. An unmapped one is not an error — it is a hub scan that
+        # means nothing to a diner.
+        log.info(
+            "shadowfax callback ignored: awb=%r event=%r", external_id, raw_status
+        )
+        return None, None, None
+
+    return (
+        external_id,
+        DeliveryStatus(mapped),
+        _sfx_booking(
+            {"order_details": {"awb_number": external_id, "status": raw_status}},
+            fallback_fee=0,
+            reference=external_id,
+        ),
+    )

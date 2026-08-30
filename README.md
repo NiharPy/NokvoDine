@@ -5894,3 +5894,576 @@ is no payment system in this codebase** — "billed" means the number on the bil
 the diner settles at the door, and fee variance between the quote shown and
 what Uber invoices has no settlement path. That is worth deciding before this
 feature earns its keep.
+
+---
+
+## 52. Uber Direct, connected — and the bug the connection found (2026-08-30)
+
+Real credentials went into the router today (NOKVO AI LLP's Test App), and
+probing them before trusting them found a defect that all 1,881 tests had been
+passing over.
+
+**⚠️ UBER'S DURATIONS ARE MINUTES, NOT SECONDS.** `app/delivery/uber.py`
+divided every duration by 60, on an assumption about the wire format that no
+real response was ever checked against. A live quote settles it:
+
+    "created":     "2026-08-30T07:33:29Z"
+    "duration":    94
+    "dropoff_eta": "2026-08-30T09:07:44Z"
+
+`created` + 94 **minutes** is `dropoff_eta`, to the second. `pickup_duration:
+25` is 25 minutes to reach the kitchen — no courier has ever reached a kitchen
+in 25 seconds.
+
+**Why it would never have surfaced.** Every ETA came out sixty times too small,
+and nothing failed. `router.py` scores
+`eta_minutes × lateness_paise_per_minute`, so 25 minutes to the kitchen
+contributed ₹1 instead of ₹75 — and **driver proximity, one of the four signals
+this router was built to weigh, quietly stopped counting.** Ranking silently
+collapsed to fee and reliability. The diner was separately told "about 2
+minutes to you" about a 94-minute delivery.
+
+The test that covered this asserted the wrong thing confidently
+(`test_seconds_become_minutes`, 660s → 11 min) because its fixture was
+*invented from the same assumption as the code*. A test written from a guess
+tests the guess. The fixture is now a payload captured from the live API, and
+a second test recomputes the unit from `created`/`dropoff_eta` rather than
+restating it — so the docstring alone cannot justify re-introducing the divide.
+
+**A second, smaller one:** `CheckoutQuote.minutes` added `pickup_eta_minutes`
+to `dropoff_eta_minutes`. Uber's `duration` is measured from the quote and
+already contains the pickup leg, so that double-counted it — 119 minutes quoted
+for a 94-minute delivery.
+
+**What is connected.** `harish` (id 97, Deccan Dum) has an enabled
+`uber_direct` account, Fernet-encrypted, with the cached 30-day token persisted
+on first use — verified: the probe reported "cached OAuth token refreshed and
+stored", which is `registry.persist_credentials` doing the job §50 said was
+invisible if it did not.
+
+It needed two other fixes to be quotable at all. The restaurant had **no
+coordinates**, so `covers()` returned `unquotable` for every address and the
+courier would never have been asked — indistinguishable from "the router
+doesn't work". And `delivery_area` was null, which `pickup_from()` falls back
+from to the bare name: a courier cannot send a driver to "Deccan Dum". Both are
+now Banjara Hills, Road No 12.
+
+**Coverage is 3 km**, chosen deliberately and tight. Measured live:
+
+    Jubilee Hills   ~2.4 km   coverage yes   ₹172.29   30 min to kitchen, 91 to door
+    Hitec City      ~6.5 km   coverage NO    (₹197.31 had we asked)
+
+So the radius is currently declining journeys Uber would take. `app.couriers
+probe` prints the would-be quote even when coverage says no, because tuning a
+radius without that number is guessing.
+
+**New: `python -m app.couriers`** — `list` / `attach` / `enable` / `disable` /
+`probe`, the `app/promote.py` trust boundary applied to credentials. Secrets are
+read from the environment, never argv, for the reason `promote.py` gives about
+passwords: an argument is in `~/.zsh_history` and in `ps` output. `attach` does
+not enable unless told to, and `list` reports which credential keys exist
+without printing one. There is still no console UI for this.
+
+**Live for the diner? Not yet, and one thing is deliberately not done.**
+`DELIVERY_CALLBACK_TOKEN` is now set, so the webhook endpoint is authenticated
+and live — but `PUBLIC_BASE_URL` is unset and the callback is not registered
+with Uber, so status updates arrive only through the dispatcher's five-minute
+`track()` poll. That is the reconciler doing exactly what §50 built it for: a
+webhook that never arrives must not strand an order.
+
+Register this once a tunnel is up, then set `UBER_WEBHOOK_SECRET` from Uber's
+dashboard:
+
+    <PUBLIC_BASE_URL>/api/webhooks/delivery/uber_direct/<DELIVERY_CALLBACK_TOKEN>
+
+**One thing to decide.** Restaurant 97's `delivery_fee_paise` is **0**, and Uber
+quotes ~₹172. Under §51's rule every order will therefore stop and ask "delivery
+is ₹172, not the ₹0 shown" before placing — correct behaviour, poor reading. A
+flat fee near the real quote would make the confirmation the exception it was
+designed to be rather than the rule.
+
+---
+
+## 53. The end-to-end test, and the four bugs it found (2026-08-30)
+
+One simulated delivery, booked against the live Uber Direct API through the
+real code path — cart, address, checkout quote, fee confirmation, console
+accept, dispatcher, reconciler. It worked on the fifth attempt. The four
+failures in between are the point of this entry, because **all 1,881 tests
+passed while every one of them was present**, and each would have failed
+silently in production rather than loudly.
+
+### 1. Durations were read as seconds (§52)
+
+Already recorded. Ranking lost driver proximity entirely.
+
+### 2. `book()` sent a `quote_id` and nothing else
+
+Uber's answer, in full:
+
+    {"pickup_address": "This field is required.",
+     "pickup_name": …, "pickup_phone_number": …,
+     "dropoff_address": …, "dropoff_name": …, "dropoff_phone_number": …,
+     "manifest": "Please provide at least one manifest item description"}
+
+**Every booking would have failed.** The test asserting the two-key body was
+"correct" passed because the mock returned 200 for any request — a mock that
+accepts anything tests nothing. `Quote` now carries the pickup and dropoff it
+was made for, `book()` takes the order's real lines as a manifest, and **the
+mock now returns Uber's own 400 for an incomplete create.**
+
+### 3. Phone numbers went out raw — and failed *invisibly*
+
+    {"dropoff_phone_number": "dropoff phone number is not valid."}
+
+`diner_wa_id` is `919876543210` with no `+`; `whatsapp_phone` on restaurant 97
+was a bare ten digits. Uber wants E.164.
+
+⚠️ **This is the worst of the four, because of how it failed.** A 400 is
+permanent, `quote()` deliberately treats a permanent error as a *decline*, so
+it returned `None`, the router reported "no courier available", and checkout
+fell back to the flat fee. No error, no log line above INFO, no failed order —
+**every quote on the platform would have returned nothing and nobody would ever
+have known why.** The decline-not-fault rule is still right (§50: an address
+problem must not open a circuit); it just means a malformed request is
+indistinguishable from a busy city.
+
+The fix is a boundary conversion over `app/identity/phone.py:to_e164` — "the
+one place a phone number becomes canonical" — not a second normaliser. That
+file exists *because* `917569672503` and `7569672503` once meant two different
+restaurants; writing new digit rules in `uber.py` would have been the same bug
+from the other side.
+
+### 4. Create needs the coordinates again, or it refuses
+
+    {"param_details": "delivery location changed"}
+
+Uber geocodes the address strings afresh on create and rejects the delivery
+when the result drifts from the quote. Measured directly:
+
+    strings + quote_id            400  "delivery location changed"
+    strings + coords + quote_id   201  fee 17229 — the quoted price
+    strings, no quote_id          201  fee 16798 — a DIFFERENT price
+
+The third is the trap. Dropping `quote_id` also "works" and silently re-prices,
+billing the diner ₹167.98 against the ₹172.29 they agreed to — precisely what
+`render.confirm_higher_delivery` exists to prevent. The coordinates are sent.
+
+### What the working run proved
+
+    quote ₹172.29 > ₹0 shown   ->  confirmation asked, nothing ordered
+    confirmed                  ->  order at delivery=17229, total=62229
+                                   (subtotal + tax + fee, arithmetic checked)
+    console accept             ->  deliveries row at `pending`
+    dispatcher                 ->  booked del_K6qTQOUSQ3qafVlnFfWmqQ
+                                   quoted 17229 == booked 17229, variance 0
+    reconciler poll            ->  booked -> assigned (courier "Alex H.")
+                                   -> picked_up -> delivered
+
+And the two rules that matter held: **pickup advanced the order to
+`out_for_delivery`**, and **`delivered` did not complete it** — the order
+finished at `out_for_delivery`, because a courier does not write a restaurant's
+books. `courier_stats` recorded booked=1, delivered=1, avg pickup ETA 30.0 min.
+The decision reads as a sentence: *"uber_direct: ₹172.29 fee + 20% risk (₹40) +
+30 min to pickup (₹90) = ₹302.29"* — and that ₹90 lateness term is the one bug
+#1 had been zeroing.
+
+**The whole lifecycle ran on the reconciler poll**, with no webhook registered.
+That is §50's backstop doing exactly its job, and it is now demonstrated rather
+than argued.
+
+### Test mode is a property of the account
+
+`credentials.test_mode` adds Uber's `test_specifications.robo_courier_specification`,
+so the lifecycle is simulated and no human is dispatched. **Per account, not per
+deployment**, so a row is self-describing — nobody should have to work out later
+whether restaurant 97's August deliveries were real. The tracking URLs confirm
+it: `tenancyOverride=uber/testing/direct/…`.
+
+### The lesson, stated plainly
+
+Three of these four bugs were *encoded in their own tests*, because the fixtures
+were invented from the same assumptions as the code. A test written from a guess
+tests the guess. Every Uber fixture is now a captured live payload, and the mock
+enforces Uber's validation rather than accepting whatever it is sent.
+
+**Cleaned up.** The test order, its delivery, notifications, outbox rows,
+counters, address and the temporary menu item are removed; restaurant 97 is
+back to 0 orders and 0 menu items. Two probe deliveries were cancelled through
+`courier.cancel()`, which also verified that method against the live API.
+
+**Verified.** 1,885 passing (24 delivery-client tests), frontend typechecks.
+
+---
+
+## 54. Pidge, and an aggregator inside the aggregator (2026-08-30)
+
+Second courier. §49 predicted this would be "a second file", and it very nearly
+was: `app/delivery/pidge.py`, one enum member, one registry branch. **No
+migration** — `Enum(native_enum=False)` emits a plain VARCHAR in SQLAlchemy 2.0
+with no CHECK constraint, verified against the live database rather than
+assumed.
+
+**Pidge is itself an aggregator.** One quote prices porter, wefast and
+shadowfax side by side, and Pidge allocates between them. So the router now
+ranks Pidge's best offer against Uber's, and one integration bought three
+networks.
+
+### The contract was measured, not remembered
+
+There is no public API reference — the help centre documents token generation
+and nothing else. Every endpoint below was found by sending a deliberately
+incomplete body and reading Pidge's own validation back, which is §53's lesson
+applied *before* shipping rather than after:
+
+    POST /v1.0/store/channel/vendor/login      {username, password} -> {data:{token}}
+    POST /v1.0/store/channel/vendor/quote      {pickup:{coordinates:{latitude,longitude}},
+                                                drop:[{ref, location:{coordinates:{…}}}]}
+    POST /v1.0/store/channel/vendor/order      {sender_detail, poc_detail, trips[]}
+    GET  /v1.0/store/channel/vendor/order/{id} status
+    PUT  /v1.0/store/channel/vendor/order/{id} cancel — EMPTY body, every field "not allowed"
+
+### Four traps, all measured
+
+**⚠️ The token already contains `Bearer `.** Login returns `"Bearer c3Rrb…"`,
+so the header is the token verbatim. Adding the usual prefix produces
+`Bearer Bearer …` — and because the auth middleware runs *before* routing, every
+path 401s, including ones that do not exist. The symptom reads as "the entire
+API is broken", not as a header problem.
+
+**⚠️ `price` is RUPEES, as a float** — `114.63`, and literally
+`116.24000000000001`. README §5 says money is integer paise and no float touches
+it; this is where that rule earns its keep, because `int(1.15 * 100)` is 114.
+The conversion goes through `Decimal`.
+
+**⚠️ Unserviceable comes back as HTTP 200 with `price: 0`.** Hyderabad to Delhi
+— 1,538 km — quotes wefast at zero rupees with `pickup_now: false`. Booking it
+would dispatch an interstate delivery for free and look, in every log line,
+like the router finding a very good deal. A zero price is a refusal.
+
+**⚠️ `/serviceability` cannot say no.** It answered `{"serviceable": true}` for
+that same Hyderabad-to-Delhi journey. A check that only ever agrees is not a
+check, so `covers()` uses the account's own radius, as Uber's does.
+
+### The bug the live fan-out found
+
+With both couriers enabled, the first real run scored:
+
+    pidge        ₹107.37 fee + 20% risk (₹40) + 0 min to pickup (₹0)  = ₹147.37
+    uber_direct  ₹172.29 fee + 20% risk (₹40) + 25 min to pickup (₹75) = ₹287.29
+
+**Pidge's shadowfax network reports a null `pickup_min`, and it was being
+flattened to zero** — so the courier that said nothing was scored as if a driver
+were already at the door, while Uber was charged ₹75 for answering honestly.
+The unknown was the winning move.
+
+`Quote.pickup_eta_minutes` is now `float | None`, and `router.py` substitutes
+`UNKNOWN_PICKUP_MINUTES = 20.0` — the same principle as
+`reliability.UNPROVEN_P_FAIL`, which already refuses to treat a courier with no
+history as perfect. After the fix:
+
+    pidge        ₹107.37 fee + 20% risk (₹40) + 20 min to pickup (₹60) = ₹207.37
+    uber_direct  ₹172.29 fee + 20% risk (₹40) + 25 min to pickup (₹75) = ₹287.29
+
+Pidge still wins — but on being ₹65 cheaper, not on being evasive. Whole
+fan-out: **0.79s**, two live providers, inside the 2s budget.
+
+### What the seam had to grow
+
+`Address` gained `city`, `state` and `postal`. Uber geocodes a line and wants
+coordinates; **Pidge's create-order refuses without all three spelled out**, and
+a seam carrying only a line and a point would have made the second provider
+unbookable. `postable` is the predicate, and a dropoff without it reports
+`unquotable` — said at *coverage* time, so the order quietly takes another
+courier rather than being quoted, ranked, won, and then failing with the food
+already cooking.
+
+`restaurants` has no city/state/pincode column, so the kitchen's live beside the
+radius on the courier account (`--city/--state/--pincode`). Pidge's requirement
+is not a fact about restaurants, and inventing three columns for one provider is
+how a seam stops being one.
+
+### Known limitations, stated rather than discovered later
+
+* **Pidge mints no quote handle.** `/order` prices itself at creation, so
+  nothing binds the quoted price the way Uber's `quote_id` does. The gap shows
+  up as `quoted_fee_paise` against `booked_fee_paise` rather than being hidden.
+* **`pickup_ready_at` is not sent** — `/quote` takes two points and has no
+  scheduling field. Pidge prices for now; Uber prices for when the food is
+  ready, which is strictly better.
+* **`drop_min` is unusable** (it returned `-0.0166`), so no dropoff ETA.
+
+### ⚠️ Not tested end to end, deliberately
+
+Quote, coverage, auth, token caching and the two-courier fan-out are all
+verified **live**. `book`, `track` and `cancel` are implemented from the
+measured contract and covered by unit tests, but **no live Pidge order was
+created**: unlike Uber's robo courier there is no sandbox mode, so a real
+`POST /order` dispatches an actual rider in Hyderabad at ~₹107. That is a
+decision to take deliberately, not one to discover in a README.
+
+**Verified.** 1,901 passing (16 new Pidge tests, every fixture a captured live
+response). Both couriers attached and enabled on `harish`.
+
+## 55. Shadowfax, and a courier that will not quote you (2026-08-30)
+
+Third courier, and the first one that does not fit the shape the other two
+established. `app/delivery/shadowfax.py`, one enum member, one registry branch,
+one webhook reader. **No migration** — the same `Enum(native_enum=False)`
+property §54 records, re-verified against the live database: all three
+`provider` columns are plain `varchar(32)` with **zero** CHECK constraints.
+
+### ⚠️ The central fact: there is no quote endpoint
+
+Uber has `/delivery_quotes`. Pidge has `/quote`. Shadowfax has neither, and this
+is not a gap in the research — the whole published blueprint was pulled and
+read (`jsapi.apiary.io/apis/sfxmarketplace.apib`, 113 KB), and there is no route
+anywhere that returns a delivery price or a rider ETA:
+
+    /v1/serviceability/                  pincode pair -> yes/no. No price.
+    /v3/clients/orders/                  create. Prices nothing, returns an AWB.
+    /v4/clients/orders/{awb}/track/      status history. No fee.
+    /v1/clients/order_update/            edit customer details.
+
+Shadowfax hyperlocal merchants are on a **negotiated rate card**, agreed once
+with an account manager and not queried per order. So that is what is modelled:
+the card lives on the courier account and `quote()` reads it.
+
+**This is not a fabricated price, and the distinction is the whole design.**
+Inventing a plausible fee would be §53's mistake with money attached — the
+router would rank a number nobody agreed to, and `booked_fee_paise` would
+diverge from `quoted_fee_paise` on every order with no explanation. A rate card
+is the merchant's *real* contracted price. With none configured this courier
+**declines**, the same fail-closed rule an unset credential follows.
+
+Two consequences, both good:
+
+* **`quote()` makes no network call at all.** It cannot miss the 2.0s fan-out
+  deadline, cannot time out, and cannot open a circuit. Asserted by a test whose
+  mock transport fails the test if it is ever reached.
+* **`pickup_eta_minutes` is `None`, honestly** — and this is the same network
+  that caused the bug `UNKNOWN_PICKUP_MINUTES` exists for. Through Pidge,
+  shadowfax returns a null `pickup_min`; flattened to 0 it scored ₹0 of lateness
+  against Uber's honest 25 minutes and won a live fan-out **on silence**. Direct
+  Shadowfax is now priced by that same pessimistic default, which is the only
+  defensible way to rank the same rider twice.
+
+### We could already reach Shadowfax — through Pidge
+
+§54: one Pidge quote prices porter, wefast and shadowfax together. So the router
+can now find itself ranking `shadowfax` against `pidge` *whose winning network
+is also shadowfax*. **That is not a duplicate to collapse.** They are two
+commercial paths to the same rider at different prices, and picking the cheaper
+is the entire job. The `decision` JSON records the Pidge side's `network`, so
+which one won stays answerable.
+
+What direct integration buys is margin (no aggregator markup), not reach.
+
+### The traps
+
+**⚠️ `Token`, not `Bearer`** — the Pidge trap mirrored. The blueprint is
+explicit: "The `Authorization` value itself contains the Word 'Token'".
+
+**⚠️ `rts_details` is the RESTAURANT.** "Return to seller" is an e-commerce
+idea — where an undelivered parcel goes — and for food that is back to the
+kitchen. The field names invite the diner's address, and sending it would tell
+Shadowfax to return a failed delivery to the person who never received it.
+
+**⚠️ `product_value` is RUPEES**; we hold paise. Converted at the boundary
+through `Decimal`, like every other money crossing.
+
+**⚠️ I shipped `cancel()` as `return False` and it was wrong.**
+`/v3/clients/orders/cancel/` is real — it is in the **unified** blueprint, and I
+had only read the marketplace one. What made the mistake stick was that the
+marketplace API's `order_update` *looks* like a cancel and lies (below), so
+finding the lie felt like confirmation instead of an unchecked assumption. Two
+traps inside the real one, both measured:
+
+* **`responseCode` is in the BODY and disagrees with the HTTP status.** A 200
+  carries `304` — *queued*, the shipment is moving and will be stopped at the
+  next facility, which IS a cancellation. A 400 carries `500` — transient.
+  Reading `response.status_code` gets both backwards, and the queued case
+  backwards means the dispatcher books a second courier for food nobody is
+  carrying.
+* **A just-booked order answers `400 "Order is being processed. Please try
+  cancelling after sometime"`** — in no blueprint, found by cancelling seconds
+  after booking. It reads exactly like "too late", and `False` means "already
+  delivered, nothing to undo". The same AWB cancels cleanly on retry, so this
+  is a retryable error, not a no.
+
+Cancelling twice is safe and idempotent, and `request_id` takes either the AWB
+or our own `client_order_id`. Verified live end to end.
+
+**⚠️ The push callback keys on `awb_number`, not `order_id`.** `order_id` is the
+value *we* sent — our own order code, echoed back — so matching on it would look
+like it worked while resolving against the wrong column.
+
+**⚠️ The rate card is written against ROAD distance; `distance_km` is
+haversine.** Measured in Hyderabad this session, road ran ≈1.4× straight-line, so
+a card copied off a contract and applied to straight-line kilometres under-prices
+every delivery by about that factor. `road_factor` makes the correction a stated
+number on the account rather than a discrepancy someone finds in the invoice.
+
+### Then the token arrived, and five things were wrong
+
+A staging token landed the same day, and going to the live API changed five
+things. §53's lesson arriving on schedule: the blueprint is not the API.
+
+**⚠️ Every validation failure is HTTP 200.** Not 400, which is what the
+blueprint implies. Measured on staging:
+
+    no rts_details       200  {"message":"Failure","errors":"Return details are Required"}
+    no product_details   200  {"message":"Failure","errors":"Product details is Required"}
+    no pincode           200  {"message":"Failure","errors":"Customer Pincode is Required"}
+    bad phone            200  {"message":"Failure","errors":["Invalid Customer contact number"]}
+    dead pincode         200  {"message":"Failure","errors":"…Pincode 500033 is not serviceble"}
+
+A client that trusted the status code would treat every one of those as a
+successful booking and hand the diner a delivery that does not exist. The
+`errors` check on a 200 was already there — reasoned from the blueprint showing
+the field — and this is what it was for. Note it is a bare **string** in four
+cases and a **list** in the fifth.
+
+**⚠️ `order_update` looks like a cancel and lies.** This is the sharpest finding.
+On a real order sitting at `new`:
+
+    status="cancelled_by_customer"  ->  200 {"message":"Request accepted."}
+    status="cancelled"              ->  200 {"message":"Request accepted."}
+    status="banana"                 ->  200 {"message":"Request accepted."}
+    status=""                       ->  200 {"message":"Request accepted."}
+
+The order's status after all four: **`new`**. It is not validating the
+vocabulary at all. And it is convincing precisely because it *does* validate two
+other things — an unknown AWB is refused with "Invalid Order", and the
+documented `rts`/`rto` transition is refused with a real explanation. So an
+implementation that posted `cancelled_by_customer` and returned `True` on 200
+would report **every** cancellation as successful while the rider kept riding,
+and would pass any test written against the status code. `cancel()` returning
+False was reasoned from the docs; it is now measured, for a better reason.
+
+**⚠️ A repeated `client_order_id` is refused — and this was a real bug.**
+
+    Order for COID : NDDUPTEST01 is already created with AWB : SF1811301303OKP
+
+Good news and a trap together. Shadowfax will not double-dispatch. But the
+create is not idempotent from *our* side: if the first request succeeded and its
+response was lost — a timeout, a redeploy mid-flight — the dispatcher retries,
+gets a **permanent** error, and abandons a delivery a rider is genuinely coming
+for. `book()` now recovers the AWB from the refusal text and adopts the existing
+order, putting the contracted fee back (`track()` reports none). Verified live.
+
+**⚠️ `rider_name` and `rider_contact` exist, and no blueprint documents them.**
+They are in the live v4 track response, null until a rider is allocated. Reading
+the documentation alone would have concluded this provider never names its
+courier — and the console would have shown a restaurant an empty "who is coming"
+for the life of the integration.
+
+**⚠️ `/v1/serviceability/` is pincode-level, not hyperlocal.** Bengaluru 560007
+to Delhi 110009 answers `serviceability: true`. Same shape as Pidge's, and the
+same conclusion: it cannot be a distance filter, so `covers()` uses the
+account's radius. It does report the two legs separately, which is genuinely
+useful. Hyderabad 500034 is not serviceable on staging at all.
+
+Also: create fails at 200 while a bad AWB on **track** really is a 400. The two
+are not consistent, so both paths are handled.
+
+### Verified live, and what is not
+
+Against staging (`dale.staging.shadowfax.in`) on the NOKVO AI LLP account:
+auth (`Token` accepted; `Bearer`, bare and absent all 401), serviceability,
+**a real order created** — `SF10000001OKP` — tracking, the duplicate-create
+recovery, and the unserviceable refusal. The `attach` → `probe` CLI path runs
+end to end.
+
+**Not verified: the lifecycle past `new`.** Staging allocates no rider, so
+`assigned` → `picked` → `delivered` and the push callback have never been seen
+move. The status map is from the blueprint's own table and is unproven in
+motion.
+
+**⚠️ The token is STAGING ONLY** — production returns 401 for it — and the
+account is attached to `harish` **disabled**. It must stay that way: a staging
+token on a live restaurant books orders into a sandbox that no rider ever sees.
+
+### ⚠️ This token is the WRONG SHADOWFAX PRODUCT
+
+The rate card was my inference, and it was challenged: *"there is no standard
+price for delivery, the delivery price is calculated by the provider."* Correct
+in principle — Uber and Pidge both do — so it was worth settling empirically.
+
+**Every money field in both blueprints is about the goods**: `product_value`,
+`cod_amount`, per-SKU `price`, GST on the invoice. There is no delivery-fee
+field anywhere, in any request or response, on either API. No pricing endpoint
+responds either — ~22 path variants across `dale.staging` and `api.shadowfax.in`,
+both methods; `hlapi` / `hyperlocal` / `ondemand` do not resolve.
+
+The conclusion is not "Shadowfax has no pricing". It is that **this token opens
+Shadowfax's e-commerce product, not their hyperlocal one.** Everything on it is
+AWB-shaped freight: `rts_details`, warehouse models, GST invoicing,
+`promised_delivery_date`, `order_service: ndd`. That product is billed on a
+contracted rate card per shipment, which is exactly why it has no quote. The
+hyperlocal on-demand API — the one with a live fee and a rider ETA — is a
+separate product, obtained from the account manager.
+
+**So the rate card has been REMOVED from the account**, deliberately. A made-up
+₹45/3 km/₹9 priced Banjara Hills → Jubilee Hills at ₹50.76 against Pidge's ₹107
+and Uber's ₹172 — it would have won *every* fan-out at a price Shadowfax never
+agreed to. With no card the courier declines cleanly and says why, which is the
+same fail-closed rule an unset credential follows. `probe` now prints
+`declined — no quote for that journey`.
+
+### The hyperlocal API exists — and it does not quote either
+
+"Is there no hyperlocal API, or is this one used for both?" Both halves checked,
+and the answer is neither.
+
+**It is not one API for both.** The e-commerce API validates `order_service`
+against a closed vocabulary and gives two *different* errors: `ndd` and
+`surface` fail on coverage ("Pincode 560077 is not serviceble" — so it knows
+them), while `hyperlocal`, `express` and `instant` fail with **"Invalid order
+service"**. It does not know the word. The account's own service list confirms
+it — `customer_delivery` and `seller_pickup` only, whose tiers across 600
+pincodes are Regular, Surface, Large, Marketplace, Large_Mkt, Surface_Mkt,
+Connect_Mkt. All freight. No hyperlocal tier anywhere.
+
+**And a separate hyperlocal API does exist**, found at `sfxapi.docs.apiary.io` —
+the *Shadowfax Order Management API*, "our on-demand hyper-local delivery
+platform". Different host, different paths, different token:
+
+    POST /v1/stores/orders/                        create
+    PUT  /v1/stores/orders/{sfx_order_id}/status/  cancel, with reasons
+    GET  /v1/stores/orders/{id}/status/?rider_info=true
+
+It is unmistakably built for food: `store_code`, `preparation_time` in minutes,
+`scheduled_time` (blank for instant pickup), a per-order `callback_url`, and
+`rider_details` carrying the rider's name, phone and **live location**. Webhook
+events are `ALLOTTED` (rider_name, rider_contact) → `DISPATCHED` (dispatch_time,
+a `track` URL) → `DELIVERED` / `CANCELLED`.
+
+`api.shadowfax.in/api/v1/stores/orders/` is live and answers our token with
+`{"message":"Invalid token."}` — note that is a DIFFERENT error from the
+e-commerce API's "Authentication credentials not provided", which is how we know
+the endpoint is real and merely closed to us. (`hobbit.staging` no longer
+resolves.)
+
+**⚠️ But the hyperlocal API has no quote endpoint and no fee field either.** Its
+only `price` is the per-item product price, exactly as on the e-commerce side.
+There is no delivery charge in any request or response, and no rider ETA — only
+a live location once a rider is allotted.
+
+**So the rate card was right after all, and the earlier recommendation here was
+wrong.** I had written "get hyperlocal access and `quote()` calls a real pricing
+endpoint". There is no such endpoint on either product. Shadowfax computes the
+delivery fee and puts it on the merchant's invoice; it never tells the API.
+
+The consequence is structural, not a gap to fill: **Shadowfax cannot be ranked
+on a live fee the way Uber and Pidge are.** It gets a contracted rate card, or
+it becomes a fallback courier used only when the others decline — and that is a
+commercial decision, not a technical one.
+
+**⚠️ The token is STAGING ONLY** — production 401s it — and the account is
+attached to `harish` **disabled**. It must stay disabled: a staging token on a
+live restaurant books orders into a sandbox no rider ever sees.
+
+**Verified.** 1,953 passing, 21 skipped (52 Shadowfax tests, every fixture a
+captured live response). No migration; the absent CHECK constraints verified
+against the live database.
