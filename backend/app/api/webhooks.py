@@ -768,6 +768,39 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     await db.commit()
                 continue
 
+            # ⚠️ BEFORE THE PIPELINE, AND BEFORE IDEMPOTENCY DEDUPES IT AWAY.
+            # `consent.py` promises "Reply FORGET ME any time to erase it", and
+            # a promise like that cannot depend on a classifier having a good
+            # day. It is checked first, like the cart shortcut below it.
+            if navigation.looks_like_forget_me(typed):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                from app.taste import consent as _consent
+
+                erased = await _consent.forget(db, diner_wa_id)
+                log.info("FORGET ME erased %d rows for a diner", erased)
+                await _send_all(
+                    channel,
+                    render.addressed(
+                        [
+                            payloads.text(
+                                "",
+                                "Done — everything we remembered about what you "
+                                "like is deleted. Your orders are unaffected.",
+                            )
+                        ],
+                        diner_wa_id,
+                    ),
+                )
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
             if navigation.looks_like_cart_view(typed):
                 if provider_message_id and not await IdempotencyGuard(db).claim(
                     provider_message_id, restaurant_id, diner_wa_id

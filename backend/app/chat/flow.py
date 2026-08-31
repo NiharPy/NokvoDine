@@ -220,6 +220,11 @@ def _address_data() -> dict:
             "type": "string",
             "__example__": "Total ₹684 including tax and delivery.",
         },
+        "policy_url": {
+            "type": "string",
+            "__example__": "https://nokvo.com/terms",
+        },
+        "taste_default": {"type": "boolean", "__example__": False},
     }
 
 
@@ -248,7 +253,20 @@ def _address_screen() -> dict:
                     # Pre-selects the address they used last. A returning diner
                     # then places an order in one tap, which is the whole point
                     # of remembering it.
-                    "init-values": {"choice": "${data.default_choice}"},
+                    # ⚠️ `taste` IS SEEDED FROM WHAT THEY ALREADY ANSWERED, AND
+                    # WITHOUT THIS THE PERMISSION EVAPORATES. The screen is the
+                    # diner's current answer — unticking it withdraws consent —
+                    # so a box that always renders empty would silently revoke
+                    # on the next order from anybody who simply did not notice
+                    # it. Seeded, it shows them what they chose last time.
+                    #
+                    # `terms` is deliberately NOT seeded: it is `required`, so
+                    # every order is a fresh acceptance rather than one made
+                    # once in March and inherited.
+                    "init-values": {
+                        "choice": "${data.default_choice}",
+                        "taste": "${data.taste_default}",
+                    },
                     "children": [
                         {"type": "TextHeading", "text": "Where should we deliver?"},
                         {"type": "TextBody", "text": "${data.total_line}"},
@@ -288,6 +306,44 @@ def _address_screen() -> dict:
                             "input-type": "text",
                         },
                         {
+                            # ⚠️ THE LINK COMES BEFORE THE TICK. A checkbox above
+                            # the thing it refers to is a checkbox nobody has
+                            # had the chance to read.
+                            "type": "EmbeddedLink",
+                            "text": "Read the Terms and Privacy Policy",
+                            "on-click-action": {
+                                "name": "open_url",
+                                "url": "${data.policy_url}",
+                            },
+                        },
+                        {
+                            "type": "OptIn",
+                            "name": "terms",
+                            "required": True,
+                            "label": "I accept the Terms and Privacy Policy",
+                        },
+                        {
+                            # ⚠️ A SEPARATE TICK, AND DELIBERATELY NOT FOLDED
+                            # INTO THE ONE ABOVE. Sharing tastes across
+                            # restaurants is a different permission from
+                            # agreeing to the terms of this order, and DPDP
+                            # requires consent to be specific and unbundled —
+                            # a single box meaning both is the exact pattern it
+                            # forbids. It also contradicts §26, which makes the
+                            # consent text itself the agreement.
+                            #
+                            # ⚠️ NOT `required`, AND NOT DEFAULTED ON. An
+                            # affirmative action is what makes it consent; a
+                            # pre-ticked box is a setting somebody has to notice
+                            # to escape.
+                            "type": "OptIn",
+                            "name": "taste",
+                            "label": (
+                                "Remember what I like, so other NOKVO "
+                                "restaurants can suggest dishes for me"
+                            ),
+                        },
+                        {
                             "type": "OptIn",
                             "name": "save",
                             # Defaulted ON below. Remembering the address is the
@@ -311,6 +367,8 @@ def _address_screen() -> dict:
                                     "house": "${form.house}",
                                     "landmark": "${form.landmark}",
                                     "save": "${form.save}",
+                                    "terms": "${form.terms}",
+                                    "taste": "${form.taste}",
                                 },
                             },
                         },
@@ -333,7 +391,9 @@ def flow_json() -> dict:
     }
 
 
-def screen_data(lines: list, totals, saved: list) -> dict:
+def screen_data(
+    lines: list, totals, saved: list, *, taste_consented: bool = False
+) -> dict:
     """The per-diner payload: this cart and these addresses, in the flow's slots.
 
     `lines` are `LineOut`-shaped and `saved` are `DinerAddress` rows. The
@@ -390,6 +450,15 @@ def screen_data(lines: list, totals, saved: list) -> dict:
         }
     ]
     data["default_choice"] = data["saved"][0]["id"]
+    # ⚠️ FALLS BACK RATHER THAN RENDERING A DEAD LINK. An unset `POLICY_URL` on a
+    # deployment is a configuration gap, and an `EmbeddedLink` to "" opens
+    # nothing while looking exactly like a working control.
+    from app.core.config import settings as _settings
+
+    data["policy_url"] = _settings.policy_url or "https://nokvo.com/terms"
+    # What they answered last time. See the `init-values` note on ADDRESS.
+    data["taste_default"] = taste_consented
+
     data["address_label"] = (
         "Or send it somewhere else" if rows else "Delivery address"
     )
@@ -455,9 +524,22 @@ def read_address(response: dict) -> dict:
             saved_id = None
 
     save = response.get("save")
+
+    # ⚠️ THE TASTE OPT-IN FAILS CLOSED, WHICH IS THE OPPOSITE OF `save` BELOW.
+    # A missing `save` means yes, because an older flow without the checkbox
+    # must not stop us remembering an address. A missing `taste` means NO: a
+    # checkbox that is not there has not been ticked by anybody, and absence
+    # must never grant a permission to share somebody's preferences with other
+    # businesses. Fail open for a convenience, fail closed for a consent.
+    taste = response.get("taste") is True
     return {
         "typed": typed,
         "saved_id": saved_id,
+        # `True` only when explicitly ticked. See above.
+        "taste": taste,
+        # Recorded for the audit trail rather than enforced here: the Flow marks
+        # it `required`, so a submission without it never reaches this code.
+        "terms": response.get("terms") is True,
         "house": " ".join(str(response.get("house") or "").split())[:40],
         "landmark": " ".join(str(response.get("landmark") or "").split())[:120],
         # An unticked OptIn arrives as False, but an OLDER flow that has no such

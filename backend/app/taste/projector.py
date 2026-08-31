@@ -201,8 +201,16 @@ class PreferenceProjector:
         edges = (
             (
                 await db.execute(
+                    # ⚠️ SCOPED EXPLICITLY, THOUGH THE IDS ALREADY COME FROM
+                    # THIS RESTAURANT'S OWN SIGNAL. The safety was implicit —
+                    # true by where the ids originated rather than by anything
+                    # this query said — and implicit tenancy is the pattern a
+                    # later reader copies somewhere it is not true.
+                    # `app/taste/analytics.py` is the second reader of these
+                    # rows and states its scope in every query; so does this.
                     select(MenuItemTasteEdge).where(
-                        MenuItemTasteEdge.menu_item_id.in_(item_ids)
+                        MenuItemTasteEdge.menu_item_id.in_(item_ids),
+                        MenuItemTasteEdge.restaurant_id == signal.restaurant_id,
                     )
                 )
             )

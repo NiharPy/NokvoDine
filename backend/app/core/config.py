@@ -392,8 +392,61 @@ class Settings(BaseSettings):
     #
     # Off also means byte-identical prompts to today's, which is what makes
     # "fall back to the normal path" testable rather than asserted.
-    taste_graph_enabled: bool = False
-    # Budget for the profile lookup on a diner's WhatsApp turn. Two indexed
+    # ⚠️ ON SINCE 2026-09-01. Consent is now taken at checkout, on the address
+    # screen of the cart Flow, beside the terms and privacy policy — README §62.
+    # Before that this was False and the prompt was never sent anywhere, so
+    # `shares_across_restaurants` was False for every diner and the widening
+    # clause in `profile_for` never fired: the read path was on paper only.
+    #
+    # ⚠️ THIS GATES THE CROSS-RESTAURANT READ, NOT THE WRITES. Signals and edges
+    # have always been recorded; this is what lets a taste formed at one
+    # restaurant reach another. Turning it off again stops the sharing and keeps
+    # the data.
+    taste_graph_enabled: bool = True
+    # ------------------------------------------------- restaurant-side analytics
+    #
+    # ⚠️ A SEPARATE SWITCH FROM `taste_graph_enabled`, AND THE SEPARATION IS THE
+    # POINT. That one gates the CROSS-RESTAURANT read path and is blocked on the
+    # App Review privacy policy (README §26). This reads only a restaurant's own
+    # evidence — `diner_taste_edges.source_restaurant_id == rid` — which
+    # `app/taste/consent.py:6-16` places in the tier needing no extra consent.
+    #
+    # Two different permissions. Sharing a flag would mean one of them was
+    # eventually flipped for the other's reason.
+    taste_analytics_enabled: bool = False
+
+    # Where the terms and privacy policy live, linked from the checkout Flow.
+    #
+    # ⚠️ THE POLICY IS THE AGREEMENT. §26 makes the consent TEXT the contract —
+    # "changing what is shared means changing this AND bumping
+    # `CONSENT_VERSION`" — and moving the ask to checkout moves that burden onto
+    # this document. It must describe cross-restaurant preference sharing, or
+    # the tick beside it means nothing.
+    #
+    # Unset falls back to the public site, which is honest about the deployment
+    # rather than rendering a dead link.
+    policy_url: str = ""
+
+    # ⚠️ HOW MANY DINERS MUST STAND BEHIND A FIGURE BEFORE IT IS SHOWN.
+    #
+    # A restaurant with four diners looking at "your diners' taste profile" is
+    # reading roughly one person's file. §26 writes down k>=20 for a Phase-2
+    # recommendation reaching a STRANGER, which is a stronger disclosure than a
+    # count over one's own customers — so this is lower, but it is not one.
+    #
+    # Suppresses the FIGURE, not the page: a new restaurant still sees its menu
+    # coverage and its dish map, and the demand column fills in as it earns it.
+    taste_analytics_min_cohort: int = 5
+
+    # How far back an expressed taste still counts.
+    #
+    # ⚠️ THIS REPLACES DECAY RATHER THAN APPROXIMATING IT. `profile_for` scores
+    # one diner with `weight * 0.5^(age_days/90)` at read time and stores
+    # nothing; an aggregate cannot reproduce that without either dialect-specific
+    # SQL or fetching every row. A window is exact, portable and indexed — and
+    # the aggregate is answering a different question anyway. See
+    # `app/taste/analytics.py`.
+    taste_window_days: int = 180    # Budget for the profile lookup on a diner's WhatsApp turn. Two indexed
     # queries; anything approaching this means something is wrong, and the
     # right response is a normal reply rather than a late personalised one.
     taste_profile_timeout_ms: int = 300

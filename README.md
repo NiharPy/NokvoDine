@@ -2447,6 +2447,13 @@ Both fixed and re-verified: 3/3 adds now signal, 25 edges projected.
 - **The consent prompt, its two buttons and `FORGET ME` have not run against a
   real handset.** They are covered by tests, and the erasure endpoint is verified
   against live Postgres, but the WhatsApp leg needs a non-expired token.
+
+  > ⚠️ **This line was wrong, and it was wrong in the direction that hides the
+  > problem.** It reads as "written but untested on a phone". They were not
+  > written into the WhatsApp path at all: `CONSENT_PROMPT` and its two button
+  > ids existed in `consent.py` and were referenced nowhere else in the
+  > application. Nothing sent the prompt, nothing handled the buttons, nothing
+  > handled `FORGET ME`. Corrected by [§62](#62-consent-moves-to-checkout-and-the-graph-finally-crosses-2026-09-01).
 - **The cross-restaurant half is untestable over WhatsApp** with one mapped
   `phone_number_id`. It is covered by `tests/taste/test_postgres_graph.py`
   against the live database instead.
@@ -7194,3 +7201,272 @@ run only against a locally generated keypair, and Meta has never validated this
 flow's `routing_model` or its `data_api_version`. §46 records that an upload is
 the only thing that can check that. The three dropped messages are dropped in
 code and have not been observed absent on a real phone.
+
+## 61. The restaurant finally sees the graph (2026-09-01)
+
+§26 built a taste knowledge graph and gave it exactly one reader: a diner's own
+bot, through `graph.profile_for`. **Writes were never gated**, so it has been
+filling up while `taste_graph_enabled` stayed `False` — real data that nothing
+looked at.
+
+The Analytics page was `count`, `sum`, and top five items by quantity. That
+answers *what sold*. Four new surfaces answer *what your diners want*, and the
+first of them is the thing no aggregate over `orders` can produce:
+
+    dosa        17 diners  ⚠ no dish
+    tandoori    13 diners  ⚠ no dish
+    vegan       11 diners  ⚠ no dish
+    paneer      34 diners  ·  1 dish
+
+That needs the diner's concepts and the menu's concepts to meet in one closed
+vocabulary, which is what §26 built and why its closedness is load-bearing: if
+one restaurant could mint "creamy-ish" and another "extra creamy", nothing would
+ever line up.
+
+### ⚠️ The four safety rules live in `profile_for`, not in the schema
+
+This is the whole reason a second reader is dangerous. `graph.profile_for`
+applies allergen stripping, contradiction suppression, score/evidence floors and
+diet-spice singularity **at read time**. A fresh `GROUP BY` bypasses all four,
+and three of them fail silently. Each was decided again rather than copied:
+
+| Rule | Transfers? | Why |
+|---|---|---|
+| **Allergen stripping** | **Yes, absolutely** | An allergen may only ever suppress, never support a claim. `diner_taste_edges` holds them; a naive aggregate reports "12 of your diners like dairy". |
+| Contradiction suppression | **No** | Per diner it means one person asserted both — a shared family phone — and silence beats a wrong claim. Across diners, some wanting mushroom and others refusing it **is the signal**. Copying it would delete information. |
+| `MIN_SCORE` / `MIN_EVIDENCE` | Replaced | Those bound confidence in one person's profile. The aggregate's equivalent is the cohort floor. |
+| Diet / spice singularity | **No** | Per diner one diet wins. Across diners the distribution is the entire question. |
+
+The two that do **not** transfer are tested as loudly as the one that does,
+because a later reader "fixing the inconsistency" would be deleting real signal.
+
+### The bug this caught, in the browser rather than in a test
+
+The demand query excluded allergens from the day it was written. **The menu
+query did not**, so `dairy` — implied by paneer, sitting legitimately on the
+restaurant's own dish — became a column in the dish grid. It looked harmless:
+demand for an allergen is always zero, so the column was all dots. But a grid
+listing allergens beside counts reads as an assertion about them, which is the
+one claim §26 says the graph may never make.
+
+`test_allergens_are_absent_from_every_surface` checked gaps and emergence and
+not `dish_concepts`. The test had the hole and the screenshot found it. Both are
+fixed.
+
+### ⚠️ The metric is a diner count, and it is deliberately not `profile_for`'s
+
+That one is `weight × 0.5^(age_days/90)`, read-time and never stored.
+Reproducing it in an aggregate needs either dialect-specific `POWER` and epoch
+arithmetic — Postgres and the SQLite the offline suite runs on disagree — or
+fetching every edge row, which `app/api/analytics.py`'s own docstring argues
+against.
+
+A count is exact, portable, indexed, and it is the number somebody can act on:
+"41 of your diners want paneer" is a decision; a decayed float is not. Staleness
+is handled by a **window** (180 days) instead of decay. The two numbers answer
+different questions and the page says so.
+
+### ⚠️ Nothing is materialised, and that is privacy rather than performance
+
+`consent.forget()` is a hard delete — §26: "a `deleted_at` column that still
+holds someone's dietary history is not erasure". A cached rollup would survive
+it and quietly keep a forgotten diner in the counts. Every figure is computed
+from live rows on every request, and a test asserts a forgotten diner leaves the
+counts immediately. If this gets slow the answer is the index, not a cache.
+
+### Its own flag, and its own WHERE clause
+
+`taste_analytics_enabled` is **separate from `taste_graph_enabled`**, which
+gates the cross-restaurant read path and is blocked on the App Review privacy
+policy. Two different permissions; sharing a switch means one is eventually
+flipped for the other's reason.
+
+Every query is scoped `source_restaurant_id == rid` — the clause §26 calls the
+most important line in the feature — which puts this in the tier
+`consent.py:6-16` describes as needing no extra consent. **The load-bearing test
+is that granting consent changes nothing**: if this reader ever grew
+`profile_for`'s widening clause, consent would silently start feeding one
+restaurant another's evidence and every other assertion would still pass.
+
+The **cohort floor** is 5 diners, suppressing the *figure* rather than the page.
+§26 sets k≥20 for a Phase-2 recommendation reaching a stranger, which is a
+stronger disclosure than a count over one's own customers. ⚠️ **Suppressed rows
+are zeroed server-side**, not hidden in the browser — sending the true number
+with a "hide me" flag beside it puts it in the page source, where the floor
+protects nobody.
+
+### The charts, and three things the method caught
+
+Hand-rolled SVG, no library, matching the console's existing bars. The palette
+was **run through the validator, not eyeballed** — slots 1–4, worst adjacent CVD
+ΔE 9.1 light / 8.4 dark, both PASS.
+
+- **Diners and dishes never share an axis.** Demand gets the bars; coverage gets
+  a number and a state. Putting both on one axis is the dual-axis mistake, and
+  it invites a comparison between two things that cannot be compared.
+- **The light run returns a contrast WARN** for aqua (2.74) and yellow (2.11) on
+  a white card. A WARN is not dismissable: it obligates visible labels, which is
+  why every trend line is direct-labelled rather than carrying a legend swatch.
+  Two of four series would otherwise be unidentifiable.
+- **Four series is where the palette stops.** A fifth slot puts yellow beside
+  orange, which fails the all-pairs floor — so the API truncates, not just the
+  renderer.
+
+Small multiples for the taste profile sidestep needing eight hues at all: one
+panel per concept family, each a single series, so no legend and no CVD question.
+
+Three more found by looking at it rather than by testing it: covered bars
+rendered with no fill; two columns both labelled "spicy" (`hot` the spice level
+and `spicy` the attribute share a label, and unlike the family panels a grid has
+no heading to disambiguate them); and every trend line diving on the final
+partial week, which always reads as a collapse. The last is fixed by charting
+**complete weeks only**.
+
+### One thing tightened in passing
+
+`projector._apply_items` selected `MenuItemTasteEdge` by `menu_item_id.in_(...)`
+with **no `restaurant_id` filter**. Safe, because the ids came from the signal's
+own restaurant — but safe by where the ids originated rather than by anything
+the query said, and implicit tenancy is the pattern a later reader copies
+somewhere it is not true. It now states its scope, as every query in
+`app/taste/analytics.py` does.
+
+**Verified.** 2,298 passing (48 new, of which 7 are the cross-tenant leak suite
+built on §26's two-restaurant fixture — no shared dish name, overlapping
+concepts, so no assertion can pass vacuously). Driven in the browser against a
+seeded restaurant with 261 diner edges: the gap list named six concepts the menu
+genuinely lacks, the grid came back allergen-free and demand-ordered, and the
+trend showed four separated lines over twelve complete weeks. Frontend
+typechecks and builds.
+
+**Not done.** `TASTE_ANALYTICS_ENABLED` is `False`. Nothing has run against
+Postgres, so the new composite index has never been exercised on a real planner
+— the SQLite suite asserts it exists and nothing more. `python -m app.taste.build`
+must have been run per restaurant or every chart is honestly but uselessly
+blank, and no production restaurant has been mapped. The demo data was seeded,
+not accumulated: no chart here has yet been drawn from signals a real diner
+produced.
+
+## 62. Consent moves to checkout, and the graph finally crosses (2026-09-01)
+
+§26 built a cross-restaurant taste graph and called that its entire goal. It was
+never doing it. Two independent reasons, and only the first was written down:
+
+1. `taste_graph_enabled = False`, gating the read at `composer.py:363`.
+2. **Nobody had ever been asked for consent.** `CONSENT_PROMPT`, `CONSENT_YES`
+   and `CONSENT_NO` existed in `consent.py` and were referenced **nowhere else
+   in the application**. The only importer was the server-to-server
+   `/api/diner` router. Nothing in the WhatsApp path sent the prompt, handled
+   the buttons, or handled `FORGET ME`.
+
+The second is the one that mattered. `shares_across_restaurants` was False for
+every diner, so this never took its widening branch:
+
+```python
+conditions = [DinerTasteEdge.diner_id == diner.id]
+if not consented:
+    conditions.append(DinerTasteEdge.source_restaurant_id == restaurant_id)
+```
+
+Flipping the flag alone would have lit up the read path and produced **nothing**
+— every profile still scoped to the calling restaurant, which is the
+within-restaurant tier §61's analytics already reads. Both had to change.
+
+### The ask moved to checkout, which reverses a §26 decision
+
+§26: *"Asked after a first completed order, never on first contact — asking a
+stranger for a data permission before they have received anything converts badly
+and clutters the one greeting that has to work."*
+
+It is now on the **address screen of the cart Flow**, beside the terms and
+privacy policy — so it is asked on the *first* order, before anything has
+arrived. The trade is deliberate: a diner at checkout is already accepting terms,
+so this is one consent moment rather than an extra interruption a day later, and
+it removes the separate prompt §26 never actually shipped.
+
+### ⚠️ Two ticks, and folding them into one would have been the bug
+
+```
+[ ] I accept the Terms and Privacy Policy          required
+[ ] Remember what I like, so other NOKVO           not required,
+    restaurants can suggest dishes for me          not pre-ticked
+```
+
+The brief was "consent will be taken when they accept the terms and conditions
+and privacy policy". Taken literally — one box meaning both — that is the exact
+pattern DPDP forbids: consent must be *specific* and *unbundled*, and agreeing
+to the terms of this order is a different permission from letting other
+businesses see your tastes. It also contradicts §26, which makes the consent
+**text** the agreement.
+
+So they are **co-located, not bundled**: one screen, one submit, two ticks. The
+policy link sits above them, because a checkbox above the thing it refers to is
+one nobody has had the chance to read.
+
+### ⚠️ The consent fails closed; the address convenience fails open
+
+Both are `OptIn`s on the same screen and they read absence in opposite
+directions:
+
+```python
+save  = response.get("save") is not False   # absent means YES
+taste = response.get("taste") is True       # absent means NO
+```
+
+An older flow with no `save` box must not stop us remembering an address. A
+missing `taste` box must never grant a permission to share somebody's
+preferences with other businesses. Fail open for a convenience, fail closed for
+a consent — and the asymmetry is asserted in a test so it reads as chosen.
+
+### ⚠️ The box is seeded, or the permission evaporates
+
+The screen is the diner's *current* answer, so unticking it withdraws consent —
+a permission that could only ever be granted would not be consent. But the Flow
+is static, so a box that always rendered empty would **silently revoke on the
+next order** from anybody who simply did not notice it.
+
+`init-values` seeds `taste` from what they answered last time. `terms` is
+deliberately **not** seeded: it is `required`, so every order is a fresh
+acceptance rather than one made once in March and inherited.
+
+### `FORGET ME` now exists
+
+`consent.py` has always told diners *"Reply FORGET ME any time to erase it"*.
+That was a data-protection promise routed to an intent classifier. It is now a
+keyword short-circuit in `webhooks.py`, ahead of the pipeline and inside the
+idempotency claim, matched loosely — spacing, case, a trailing full stop, and
+`forget my data` — because a command that only fires on an exact string fails
+for the person who most wants it to work.
+
+Recording consent **never raises into the order path**. A failed write must not
+cost somebody their dinner; the permission can be asked again on the next order,
+the meal cannot.
+
+### Verified end to end, and this is the thing that had never happened
+
+A diner forms a taste at Spice Route (paneer, creamy, vegetarian, mild) and then
+messages Curry Leaf — two menus with **no dish name in common**:
+
+    before the tick   B sees: likes=[]           rendered: ''
+    they tick it      shares=True, version=1
+    after the tick    B sees: likes=[paneer, creamy]
+                      shortlist from B's OWN menu: [Malai Kofta]
+    they untick it    B sees: likes=[]
+
+And the block that reaches the prompt names no restaurant, no slug, no dish of
+A's, and not the word "restaurant" — asserted, not assumed.
+
+**Verified.** 2,315 passing (17 new). The cross-tenant leak suite still passes
+unchanged, which is the assertion that matters most: consent widens what one
+restaurant sees of a diner's *concepts*, and nothing else.
+
+**Not done.** ⚠️ **`POLICY_URL` is unset and the privacy policy has not been
+rewritten.** §26's first blocker was that the policy must describe
+cross-business preference sharing, and moving the ask to checkout moves that
+burden entirely onto that document — the tick beside it means nothing until it
+says what is shared. The flag is on in code and this is the remaining gate in
+fact. App Review has been pending since 2026-08-16 and this changes what the app
+does with message data. The Flow has not been re-provisioned, so no diner has
+seen the new screen, and `CONSENT_VERSION` stays at 1 — the scope of what is
+shared has not changed, only where it is asked, and §26's rule ties a bump to
+the former.

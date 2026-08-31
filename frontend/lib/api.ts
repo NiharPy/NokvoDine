@@ -944,6 +944,92 @@ export type RiderLink = {
 export const mintRiderLink = (orderId: number) =>
   request<RiderLink>(`/api/orders/${orderId}/rider-link`, { method: "POST" });
 
+// -------------------------------------------------------------- taste analytics
+//
+// The restaurant's view of the knowledge graph: what their own diners want, and
+// whether the menu carries it.
+//
+// ⚠️ CONCEPTS AND COUNTS ONLY. No diner, no order, no amount, no date somebody
+// ate — the graph's whole defence is that only derived attributes ever move, and
+// this hands data to a party with a direct interest in the individual. There is
+// no field below capable of naming one.
+
+export type TasteNodeType =
+  | "cuisine"
+  | "dish_concept"
+  | "ingredient"
+  | "attribute"
+  | "diet"
+  | "spice_level"
+  | "allergen"
+  | "price_band";
+
+export type Concept = {
+  key: string;
+  label: string;
+  node_type: TasteNodeType;
+};
+
+export type ConceptDemand = {
+  concept: Concept;
+  /** Distinct diners of THIS restaurant holding the concept.
+   *
+   *  ⚠️ ZERO WHEN `suppressed`, not the real number — the cohort floor holds on
+   *  the server, so the true count is never in this page's source. */
+  diners: number;
+  avoiders: number;
+  suppressed: boolean;
+  last_seen: string | null;
+};
+
+/** Demand set against menu coverage. `dishes === 0` is the actionable case. */
+export type ConceptGap = {
+  concept: Concept;
+  diners: number;
+  dishes: number;
+  suppressed: boolean;
+};
+
+export type DishCell = {
+  concept: Concept;
+  /** How strongly the DISH carries the concept. */
+  weight: number;
+  /** How many diners want it. */
+  diners: number;
+};
+
+export type DishConcepts = {
+  menu_item_id: number;
+  name: string;
+  cells: DishCell[];
+};
+
+export type TrendSeries = {
+  concept: Concept;
+  points: { week: string; diners: number }[];
+};
+
+export type TasteAnalytics = {
+  /** `false` is a state to explain, not an error. */
+  enabled: boolean;
+  /** How many diners must stand behind a figure before it is shown. Sent so the
+   *  page can explain a suppressed row rather than showing an unaccountable
+   *  blank. */
+  min_cohort: number;
+  window_days: number;
+  /** Which concepts the grid gets columns for, in order — chosen server-side
+   *  by demand, so the grid shows what people want rather than whatever the
+   *  mapper tags everything with. */
+  grid: Concept[];
+  gaps: ConceptGap[];
+  demand: ConceptDemand[];
+  dishes: DishConcepts[];
+  emerging: TrendSeries[];
+};
+
+export const getTasteAnalytics = () =>
+  request<TasteAnalytics>("/api/analytics/taste");
+
 // ------------------------------------------------------------ customer support
 //
 // A diner reports a problem from the order tracker, and it lands here. An

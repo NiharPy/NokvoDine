@@ -618,6 +618,23 @@ _CART_VIEW = frozenset({
 _STRIP = str.maketrans("", "", "?!.,'’\"")
 
 
+#: What a diner types to erase everything the graph holds about them.
+#:
+#: ⚠️ PROMISED IN THE CONSENT TEXT, SO IT HAS TO WORK. `consent.py` tells them
+#: "Reply FORGET ME any time to erase it", and a product that says that and then
+#: routes the words to an intent classifier has made a data-protection promise
+#: it does not keep.
+#:
+#: Matched loosely on purpose — spacing, case and a trailing full stop are how
+#: people actually type it, and a command that only fires on an exact string is
+#: one that fails for the person who most wants it to work.
+_FORGET = frozenset({"forget me", "forgetme", "forget my data", "delete my data"})
+
+
+def looks_like_forget_me(text: str | None) -> bool:
+    return " ".join((text or "").lower().split()).strip(".!") in _FORGET
+
+
 def looks_like_cart_view(text: str | None) -> bool:
     """Is this purely a request to SEE the cart?
 
@@ -716,7 +733,19 @@ class CartFlow:
         # before — a saved address that is not in this payload does not exist as
         # far as the form is concerned.
         saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
-        built = flowmod.screen_data(lines, totals, saved)
+        # What they answered last time, so the box reflects their current
+        # state rather than silently revoking. See `flow.py`'s `init-values`.
+        from app.taste.consent import status as consent_status
+
+        try:
+            consented = (await consent_status(self._db, diner_wa_id))["shares"]
+        except Exception:  # noqa: BLE001 — a checkout must not fail for this
+            log.exception("could not read taste consent for %s", diner_wa_id)
+            consented = False
+
+        built = flowmod.screen_data(
+            lines, totals, saved, taste_consented=bool(consented)
+        )
         # Unguessable, and minted per send. It is the ONLY thing tying a
         # submitted form back to the cart it was rendered from, so a predictable
         # value would let one diner's submission be replayed against another's.
@@ -775,6 +804,26 @@ class CartFlow:
             draft=False,
         )
 
+    async def _record_consent(self, diner_wa_id: str, *, granted: bool) -> None:
+        """Store the taste-sharing answer from the checkout screen.
+
+        ⚠️ NEVER RAISES INTO THE ORDER PATH. A consent write that failed must
+        not cost somebody their dinner — the order is the thing the diner came
+        for, and the permission can be asked again on the next one. Logged
+        loudly, because silently losing consent writes would look exactly like
+        nobody ever ticking the box.
+        """
+        from app.taste import consent
+
+        try:
+            if granted:
+                await consent.grant(self._db, diner_wa_id)
+            else:
+                await consent.decline(self._db, diner_wa_id)
+            await self._db.commit()
+        except Exception:  # noqa: BLE001
+            log.exception("could not record taste consent for %s", diner_wa_id)
+
     async def submitted(
         self, restaurant: Restaurant, diner_wa_id: str, response: dict
     ) -> list[dict]:
@@ -825,6 +874,19 @@ class CartFlow:
         # somebody types over it. Preferring the selection would silently
         # deliver to last week's address.
         answer = flowmod.read_address(response)
+
+        # ⚠️ CONSENT IS RECORDED BEFORE THE ORDER IS PLACED, AND ON EVERY
+        # CHECKOUT. The diner just ticked or did not tick it on the screen they
+        # submitted, so this IS their current answer — and an order that fails
+        # for an address problem must not also lose the permission they gave.
+        #
+        # ⚠️ NOT ONLY ON THE FIRST ORDER. §26 asked once, after a first
+        # completed order, and never again. Asking at checkout means a diner
+        # who declined in March can accept in June by ticking a box they see
+        # anyway — and, more importantly, one who accepted can withdraw by
+        # unticking it. A permission that could only ever be granted would not
+        # be consent.
+        await self._record_consent(diner_wa_id, granted=answer["taste"])
 
         if answer["typed"]:
             if not looks_like_an_address(answer["typed"]):
