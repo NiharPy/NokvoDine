@@ -64,6 +64,11 @@ class NotificationKind(str, enum.Enum):
     # optional: a diner whose order vanishes on a timer with no warning has been
     # ambushed by one.
     order_slow = "order_slow"
+    #: A restaurant answering a support ticket the diner raised from the order
+    #: tracker. The only outbound kind that is a REPLY rather than an update —
+    #: which is why it is queued like the rest and subject to the same 24-hour
+    #: window, even though a person wrote it.
+    support_reply = "support_reply"
 
 
 class NotificationStatus(str, enum.Enum):

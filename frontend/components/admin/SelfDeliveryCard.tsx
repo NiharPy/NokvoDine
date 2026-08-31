@@ -7,6 +7,7 @@ import {
   SELF_DELIVERY_FEE_CAP_PAISE,
   updateRestaurant,
   type AdminRestaurantDetail,
+  type Wallet,
 } from "@/lib/api";
 
 /**
@@ -34,6 +35,12 @@ import {
  * ⚠️ NULL IS NOT ZERO. Null means nobody has been asked; zero means they were
  * asked and chose free delivery. Conflating them would re-prompt a restaurant
  * that already decided, every single time the page loaded.
+ *
+ * ⚠️ AND THE SWITCH IS REFUSED WHILE THE DELIVERY WALLET HOLDS MONEY. That is
+ * a server rule — the PATCH returns 400 — so this card explains it BEFORE the
+ * click rather than surfacing the refusal afterwards. A disabled control with
+ * no reason beside it is the same defect as a control that fails silently: the
+ * operator is left guessing what would make it work.
  */
 function rupees(paise: number | null): string {
   if (paise === null) return "";
@@ -42,12 +49,21 @@ function rupees(paise: number | null): string {
 
 export default function SelfDeliveryCard({
   restaurant,
+  wallet,
   onChange,
 }: {
   restaurant: AdminRestaurantDetail;
+  /** `null` when this restaurant is not on prepaid delivery — in which case
+   *  the wallet rule does not apply to it at all. */
+  wallet: Wallet | null;
   onChange: (next: AdminRestaurantDetail) => void;
 }) {
   const configured = restaurant.self_delivery_fee_paise !== null;
+
+  // A positive balance is money committed to couriers. A negative one is money
+  // owed, which must not trap them here — the server draws the same line.
+  const held = wallet !== null && wallet.balance_paise > 0;
+  const blocked = held && !restaurant.self_delivery;
 
   const [editing, setEditing] = useState(false);
   // Held as the typed string, not a number: a controlled number input that
@@ -78,6 +94,7 @@ export default function SelfDeliveryCard({
   }
 
   function toggle() {
+    if (blocked) return;
     if (restaurant.self_delivery) {
       // Switching OFF keeps the configured fee, so switching back on later
       // does not have to be reconfigured.
@@ -140,7 +157,7 @@ export default function SelfDeliveryCard({
               type="checkbox"
               role="switch"
               checked={on}
-              disabled={busy}
+              disabled={busy || blocked}
               onChange={toggle}
               aria-label="Use our own delivery person"
               className="peer sr-only"
@@ -156,6 +173,18 @@ export default function SelfDeliveryCard({
           </span>
         </label>
       </div>
+
+      {blocked ? (
+        <p className="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
+          They can&rsquo;t switch to their own rider yet — their delivery wallet
+          still holds{" "}
+          <span className="font-medium tabular-nums">
+            ₹{(wallet!.balance_paise / 100).toLocaleString("en-IN")}
+          </span>
+          , which is prepaid for NOKVO&rsquo;s delivery partners. It has to be
+          spent down first.
+        </p>
+      ) : null}
 
       {on && !editing ? (
         <button

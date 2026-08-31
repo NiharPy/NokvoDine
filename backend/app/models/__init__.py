@@ -55,6 +55,15 @@ from app.models.self_delivery import (
     OrderFeedback,
     RunStatus,
 )
+from app.models.support import (
+    HANDLED,
+    MAX_PENALTY,
+    PENALTY_STEP,
+    SLA_HOURS,
+    SupportTicket,
+    TicketStatus,
+    overdue_before,
+)
 from app.models.taste import (
     DinerTasteEdge,
     MenuItemTasteEdge,
@@ -66,6 +75,17 @@ from app.models.taste import (
     TasteNodeEdge,
 )
 from app.models.user import User, UserRole, normalize_name
+from app.models.wallet import (
+    CREDITS,
+    DEBITS,
+    LOW_BALANCE_PAISE,
+    MIN_TOPUP_PAISE,
+    DeliveryWallet,
+    TopupStatus,
+    WalletEntry,
+    WalletEntryKind,
+    WalletTopup,
+)
 from app.models.whatsapp import (
     ACTIVE,
     POLLED,
@@ -129,6 +149,13 @@ __all__ = [
     "PreferenceSignal",
     "ProcessedMessage",
     "Restaurant",
+    "SupportTicket",
+    "TicketStatus",
+    "HANDLED",
+    "SLA_HOURS",
+    "PENALTY_STEP",
+    "MAX_PENALTY",
+    "overdue_before",
     "DeliveryPartner",
     "DeliveryPing",
     "DeliveryRun",
@@ -142,6 +169,15 @@ __all__ = [
     "User",
     "UserRole",
     "normalize_name",
+    "DeliveryWallet",
+    "WalletEntry",
+    "WalletEntryKind",
+    "WalletTopup",
+    "TopupStatus",
+    "CREDITS",
+    "DEBITS",
+    "MIN_TOPUP_PAISE",
+    "LOW_BALANCE_PAISE",
     "ACTIVE",
     "POLLED",
     "ChannelProvider",

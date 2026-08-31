@@ -318,3 +318,195 @@ async def test_another_restaurants_delivery_is_never_booked_on_this_account(
     await db.refresh(row)
     assert row.status is DeliveryStatus.failed
     assert courier.quotes == []
+
+
+# ------------------------------------------------------------ the delivery wallet
+#
+# Courier delivery is prepaid. The dispatcher is the last place that can decline
+# to spend money and the only place that knows what was actually spent, so both
+# halves of the rule live here.
+#
+# ⚠️ A RESTAURANT WITH NO WALLET IS NOT ON THE PREPAID MODEL and books exactly
+# as it did before any of this existed. Every test below that asserts a refusal
+# has a sibling asserting that absence is not a refusal — because collapsing the
+# two would have stopped delivery for every restaurant on the platform.
+
+
+async def _wallet(db, restaurant, balance_paise: int):
+    from app.wallet import service as wallet_service
+
+    purse = await wallet_service.open_wallet(db, restaurant.id)
+    if balance_paise:
+        await wallet_service.credit(
+            db, purse, balance_paise, payment_id=f"pay_{restaurant.id}_{balance_paise}"
+        )
+    await db.commit()
+    await db.refresh(purse)
+    return purse
+
+
+async def test_a_booking_is_debited_from_the_wallet_at_the_price_paid(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """⚠️ THE BOOKED FEE, NOT THE QUOTED ONE. `booked_fee_paise` is the only
+    place the courier's real charge is known, and the wallet is what pays it."""
+    from app.models.wallet import WalletEntryKind
+    from app.wallet import service as wallet_service
+
+    purse = await _wallet(db, restaurant, 50_000)
+    await account(restaurant)
+    placed = await order(restaurant)
+    row = await delivery(placed)
+    _only(monkeypatch, FakeCourier())
+
+    await DeliveryDispatcher(sessions).drain_once()
+
+    await db.refresh(row)
+    await db.refresh(purse)
+    assert row.status is DeliveryStatus.booked
+    assert purse.balance_paise == 50_000 - row.booked_fee_paise
+
+    from app.models.wallet import WalletEntry
+
+    entry = (
+        await db.execute(
+            select(WalletEntry).where(WalletEntry.delivery_id == row.id)
+        )
+    ).scalars().one()
+    assert entry.kind is WalletEntryKind.debit
+    assert entry.amount_paise == -row.booked_fee_paise
+    assert entry.balance_after_paise == purse.balance_paise
+    assert await wallet_service.ledger_total(db, purse.id) == purse.balance_paise
+
+
+async def test_nothing_is_booked_when_the_wallet_cannot_cover_the_quote(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """⚠️ ASKED BEFORE `book()`, because once that returns the food is committed
+    and the only remaining question is how to record what it cost."""
+    purse = await _wallet(db, restaurant, 100)
+    await account(restaurant)
+    placed = await order(restaurant)
+    row = await delivery(placed)
+    courier = FakeCourier()
+    _only(monkeypatch, courier)
+
+    result = await DeliveryDispatcher(sessions).drain_once()
+
+    await db.refresh(row)
+    await db.refresh(purse)
+    assert result["booked"] == 0
+    assert row.status is DeliveryStatus.pending
+    assert row.external_id is None
+    assert purse.balance_paise == 100, "nothing was spent"
+    assert "wallet" in row.last_error.lower()
+
+
+async def test_a_held_delivery_burns_no_attempt(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """⚠️ NOT A COURIER FAILURE. No third party refused anything, and spending
+    the attempt budget on a funding problem would abandon the order to a human
+    for something a top-up fixes. The row stays pending and waits."""
+    await _wallet(db, restaurant, 100)
+    await account(restaurant)
+    placed = await order(restaurant)
+    row = await delivery(placed)
+    _only(monkeypatch, FakeCourier())
+
+    for _ in range(MAX_ATTEMPTS + 2):
+        await DeliveryDispatcher(sessions).drain_once()
+
+    await db.refresh(row)
+    assert row.attempts == 0
+    assert row.status is DeliveryStatus.pending
+
+
+async def test_topping_up_releases_a_held_delivery(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """The whole reason a held delivery is not abandoned."""
+    from app.wallet import service as wallet_service
+
+    purse = await _wallet(db, restaurant, 100)
+    await account(restaurant)
+    placed = await order(restaurant)
+    row = await delivery(placed)
+    _only(monkeypatch, FakeCourier())
+    await DeliveryDispatcher(sessions).drain_once()
+    await db.refresh(row)
+    assert row.status is DeliveryStatus.pending
+
+    await wallet_service.credit(db, purse, 50_000, payment_id="pay_rescue")
+    await db.commit()
+    result = await DeliveryDispatcher(sessions).drain_once()
+
+    await db.refresh(row)
+    assert result["booked"] == 1
+    assert row.status is DeliveryStatus.booked
+
+
+async def test_a_restaurant_with_no_wallet_books_exactly_as_before(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """⚠️ THE ROLLOUT GUARD, at the point that would have broken the platform."""
+    from app.wallet import service as wallet_service
+
+    assert await wallet_service.wallet_for(db, restaurant.id) is None
+    await account(restaurant)
+    placed = await order(restaurant)
+    row = await delivery(placed)
+    _only(monkeypatch, FakeCourier())
+
+    result = await DeliveryDispatcher(sessions).drain_once()
+
+    await db.refresh(row)
+    assert result["booked"] == 1
+    assert row.status is DeliveryStatus.booked
+
+
+async def test_a_booking_that_costs_more_than_quoted_overdraws_by_the_variance(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """⚠️ THE ONE PERMITTED OVERDRAFT, and it is bounded by a single delivery.
+
+    Affordability is asked against what the DINER was shown; the debit is what
+    the courier actually charged, and §51 records that those differ. By then
+    the courier is carrying the food — un-booking needs a cancel call that can
+    itself fail, and dropping the debit would lose a charge that really
+    happened. `covers()` then refuses the next one, which is the bound.
+    """
+    from app.wallet import service as wallet_service
+
+    courier = FakeCourier()
+    placed = await order(restaurant)
+    # Exactly what the diner was shown, so the pre-book check passes and the
+    # booked price is the only thing that can overdraw it.
+    purse = await _wallet(db, restaurant, placed.delivery_paise)
+
+    real_book = courier.book
+
+    async def _dearer(quote, **kwargs):
+        import dataclasses
+
+        booking = await real_book(quote, **kwargs)
+        # `Booking` is frozen, so a courier that charges more than it quoted is
+        # modelled by replacing the value rather than mutating it.
+        return dataclasses.replace(
+            booking, fee_paise=placed.delivery_paise + 2_500
+        )
+
+    monkeypatch.setattr(courier, "book", _dearer)
+    await account(restaurant)
+    row = await delivery(placed)
+    _only(monkeypatch, courier)
+
+    await DeliveryDispatcher(sessions).drain_once()
+
+    await db.refresh(row)
+    await db.refresh(purse)
+    assert row.status is DeliveryStatus.booked
+    assert row.booked_fee_paise == placed.delivery_paise + 2_500
+    assert purse.balance_paise == -2_500
+    assert purse.covers(1) is False, "the overdraft must not be allowed to grow"
+    assert await wallet_service.ledger_total(db, purse.id) == purse.balance_paise

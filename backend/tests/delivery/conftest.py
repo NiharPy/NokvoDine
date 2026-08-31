@@ -51,6 +51,13 @@ _TABLES = [
         # writes an event and the diner's message in the same transaction.
         # Omitting these two makes that path fail on a missing table rather
         # than on anything the delivery code got wrong.
+        # ⚠️ READ ON EVERY DISPATCH DECISION. Courier delivery is prepaid, so
+        # both `_queue_delivery` and the dispatcher ask whether this restaurant
+        # has a wallet and whether it can pay. Omitting the table makes those
+        # paths fail on a missing table rather than on anything under test.
+        "delivery_wallets",
+        "delivery_wallet_entries",
+        "wallet_topups",
         "outbox_events",
         "notifications",
     )

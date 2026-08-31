@@ -187,6 +187,22 @@ class Restaurant(Base):
     # phone number afterwards costs more than the column does.
     owner_phone: Mapped[str | None] = mapped_column(String(20))
 
+    # ------------------------------------------------------ customer support
+    #
+    # Who the restaurant has put in charge of answering diners. One contact,
+    # because that is what a kitchen actually has; a support TEAM is a table,
+    # and this column migrates into one the way `delivery_partner_phone` would
+    # have if it had ever been a column.
+    #
+    # ⚠️ THE EMAIL IS STORED AND NOT YET SENT TO. There is no mail vendor on
+    # this deployment, so a ticket reaches the restaurant through the console
+    # and nowhere else — which is a real gap, because a rep who never opens the
+    # console never finds out, and the ranking penalty punishes exactly that.
+    # Recorded here so the address is ready the day a sender exists, and so the
+    # gap is visible rather than implied by an absent column.
+    support_name: Mapped[str | None] = mapped_column(String(120))
+    support_email: Mapped[str | None] = mapped_column(String(200))
+
     # What this kitchen calls itself, in its own words: "hyderabadi", "tiffin",
     # "late-night", "pure-veg".
     #

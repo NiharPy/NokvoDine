@@ -550,6 +550,30 @@ class OrderService:
         if not await self._has_courier(order.restaurant_id):
             return
 
+        # ⚠️ A THIRD CHEAP GUARD, beside the address and the courier account,
+        # and for their reason: without it every order on an empty wallet
+        # accumulates a delivery that was always going to fail, and the console
+        # fills with red that says nothing new.
+        #
+        # `order.delivery_paise` is what the DINER was shown, which is the only
+        # number that exists at this moment — the courier has not been asked yet.
+        # The real check happens again in `DeliveryDispatcher._book` against a
+        # live quote, because the balance can be healthy now and empty by the
+        # time that runs.
+        #
+        # ⚠️ A RESTAURANT WITH NO WALLET PASSES. It is not on the prepaid model
+        # and dispatches exactly as it did before — `app/wallet/service.py`.
+        from app.wallet.service import can_dispatch
+
+        if not await can_dispatch(
+            self._db, order.restaurant_id, order.delivery_paise or 0
+        ):
+            log.info(
+                "order %s not dispatched: delivery wallet cannot cover it",
+                order.code,
+            )
+            return
+
         self._db.add(
             Delivery(
                 order_id=order.id,

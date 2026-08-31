@@ -92,11 +92,35 @@ async def account(db, restaurant):
 # ------------------------------------------------------------------ the JSON
 
 
-def test_the_flow_has_a_summary_screen_and_a_review_screen():
+def test_the_flow_has_a_summary_a_review_and_a_support_screen():
     screens = {screen["id"]: screen for screen in trackingmod.flow_json()["screens"]}
 
-    assert set(screens) == {trackingmod.TRACK, trackingmod.REVIEW}
+    assert set(screens) == {
+        trackingmod.TRACK, trackingmod.REVIEW, trackingmod.SUPPORT,
+    }
+    # ⚠️ TWO TERMINAL SCREENS, which is the normal shape for a flow with two
+    # different things to submit. A screen carrying a `complete` action IS an
+    # endpoint, and REVIEW navigating onward to SUPPORT does not change that.
     assert screens[trackingmod.REVIEW]["terminal"] is True
+    assert screens[trackingmod.SUPPORT]["terminal"] is True
+
+
+def test_support_is_reachable_without_going_through_the_review():
+    """⚠️ THE ORDER THAT NEVER ARRIVED IS THE ONE WORTH COMPLAINING ABOUT.
+
+    The rating is gated on delivery — collected mid-cook it rates the wait.
+    Support is not, so the tracking screen has its own way in rather than
+    routing everybody through a form they cannot yet fill.
+    """
+    track = trackingmod.flow_json()["screens"][0]
+    targets = [
+        child["on-click-action"]["next"]["name"]
+        for child in track["layout"]["children"]
+        if child.get("on-click-action", {}).get("name") == "navigate"
+    ]
+
+    assert trackingmod.SUPPORT in targets
+    assert trackingmod.REVIEW in targets
 
 
 def test_the_live_position_is_a_link_out_and_not_a_screen():

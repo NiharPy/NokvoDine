@@ -243,6 +243,15 @@ async def _tracking_feedback(db, restaurant, submission: dict):
         log.warning("tracking submission for an order on another restaurant")
         return None
 
+    # ⚠️ ONE FLOW, TWO SUBMISSIONS, AND THE KEY IS WHAT TELLS THEM APART.
+    # REVIEW completes with `rating`; SUPPORT completes with `issue`. Both
+    # carry the same `flow_token` — the order's tracking token — so the order is
+    # already resolved by the time we get here and the only remaining question
+    # is which screen the diner finished on.
+    issue = str(submission.get("issue") or "").strip()
+    if issue:
+        return await _open_support_ticket(db, restaurant, order, issue)
+
     try:
         rating = int(str(submission.get("rating", "")).strip())
     except ValueError:
@@ -272,6 +281,56 @@ async def _tracking_feedback(db, restaurant, submission: dict):
             order.diner_wa_id,
             f"Thanks for the feedback on order {order.code} — it goes straight "
             f"to {restaurant.name}.",
+        )
+    ]
+
+
+async def _open_support_ticket(db, restaurant, order, issue: str):
+    """A diner reporting a problem, from the tracker's support screen.
+
+    ⚠️ NOT GATED ON THE ORDER BEING COMPLETE, which the rating is. An order
+    that never turned up is exactly the one worth complaining about, and a
+    support box that only opened after delivery would be shut for the whole
+    period it is most needed.
+    """
+    from app.support import service as support
+
+    try:
+        ticket = await support.open_ticket(db, order, body=issue)
+    except support.WindowClosed:
+        # ⚠️ THEY MUST BE TOLD. The Flow is static and baked at send time, so
+        # it cannot hide the support screen once the window shuts — a diner can
+        # still open it, type a paragraph and press send. Swallowing that
+        # silently is the worst available outcome: they believe the restaurant
+        # is ignoring them.
+        log.info("support submission after the window closed on %s", order.code)
+        return [
+            payloads.text(
+                order.diner_wa_id,
+                f"Sorry — it's too late to raise this on order {order.code} "
+                f"here. Message {restaurant.name} directly and they'll help.",
+            )
+        ]
+
+    if ticket is None:
+        # An empty submission. Not an error to put on somebody's phone.
+        return []
+
+    await db.commit()
+    log.info(
+        "support ticket %s raised on order %s at restaurant %s",
+        ticket.id, order.code, restaurant.id,
+    )
+
+    # ⚠️ NO PROMISE ABOUT TIMING. The restaurant sees this in the console and,
+    # until a mail sender exists, nowhere else — so "shortly" would be a
+    # commitment the product cannot keep. What IS true is that it arrived and
+    # that somebody will read it.
+    return [
+        payloads.text(
+            order.diner_wa_id,
+            f"Thanks — that's gone to {restaurant.name} about order "
+            f"{order.code}. They'll come back to you here.",
         )
     ]
 

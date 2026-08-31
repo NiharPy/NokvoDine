@@ -56,6 +56,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.admin import SuperAdmin, require_superadmin
 from app.core.audit import changed_fields, record
+from app.core.money import rupees
+from app.api.wallet import _view as wallet_view
+from app.schemas.wallet import AdjustIn, WalletOut
+from app.wallet import service as wallet_service
+from app.wallet.service import wallet_for
 from app.core.db import get_session
 from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
@@ -222,6 +227,34 @@ async def update_restaurant(
             "self_delivery_fee_paise as well — 0 for free delivery, up to "
             f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
         )
+
+    # ⚠️ SELF-DELIVERY IS REFUSED WHILE THE DELIVERY WALLET HOLDS ANYTHING.
+    # Money already put in is committed to couriers: a kitchen spends it down
+    # and is then free to go in-house. It also makes the empty wallet coherent
+    # rather than a dead end — the balance reaches zero, couriers stop, and
+    # switching to your own rider is precisely what you are now allowed to do.
+    #
+    # Checked on the RESULTING STATE for the same reason the fee rule above is:
+    # "turn self-delivery on" and "spend the wallet down" arrive in either
+    # order, in one PATCH or across two.
+    #
+    # ⚠️ NO WALLET MEANS NO RULE. A restaurant that was never put on the
+    # prepaid model switches as freely as it did before the wallet existed —
+    # `app/models/wallet.py` explains why absence is not a zero balance.
+    # `sent`, not `restaurant`: the rule is about a request that TURNS the
+    # switch on. A PATCH that only changes the fee on an already-self-
+    # delivering restaurant must not be refused by it, and neither must a
+    # re-send of `self_delivery: true` to a restaurant already there.
+    if sent.get("self_delivery") and not before.get("self_delivery"):
+        purse = await wallet_for(db, restaurant.id)
+        if purse is not None and purse.balance_paise > 0:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Spend your delivery wallet down before switching to your own "
+                f"rider: {rupees(purse.balance_paise)} left. It is prepaid for "
+                "NOKVO’s delivery partners and cannot be carried over.",
+            )
+
 
     moved = changed_fields(before, sent)
     if moved:
@@ -406,6 +439,18 @@ _CASCADES: tuple[str, ...] = (
     # off `orders` — and neither is counted here. This tuple is "tables that
     # hang off a restaurant directly", which is what `_tally` can query.
     "delivery_partners", "delivery_runs", "order_feedback",
+    # The prepaid delivery wallet, its ledger and its top-up intents. All three
+    # carry `restaurant_id`, so `_tally` counts them directly.
+    #
+    # ⚠️ DELETING A RESTAURANT DESTROYS ITS LEDGER. That is the correct cascade
+    # — the rows are meaningless without the restaurant — but it is also money,
+    # so the count is what the response and the audit row report, and
+    # `admin_audit_log` deliberately has no foreign key to `restaurants` so it
+    # survives to say the wallet existed at all.
+    "delivery_wallets", "delivery_wallet_entries", "wallet_topups",
+    # A diner's complaints about this restaurant. They go with it: a ticket
+    # about a kitchen that no longer exists describes nothing.
+    "support_tickets",
 )
 
 #: ⚠️ `diner_taste_edges` CASCADES TOO AND IS DELIBERATELY ABSENT ABOVE. Its
@@ -587,6 +632,114 @@ async def delete_restaurant(
         restaurant_id, summary.slug, actor.id, deleted,
     )
     return summary
+
+
+# -------------------------------------------------------------- delivery wallet
+#
+# Courier delivery is prepaid. These two routes are what puts a restaurant onto
+# that model and what corrects it afterwards; the restaurant's own view and its
+# top-ups live on the tenant-scoped router in `app/api/wallet.py`.
+#
+# ⚠️ OPENING A WALLET IS A BILLING DECISION, so it is a deliberate staff action
+# rather than something that happens on a restaurant's first top-up. Nobody
+# should discover they are on a new billing model because somebody clicked pay.
+
+
+@router.get(
+    "/restaurants/{restaurant_id}/wallet", response_model=WalletOut | None
+)
+async def read_wallet(restaurant_id: int, db: SessionDep) -> WalletOut | None:
+    """One restaurant's wallet, or null when it has none.
+
+    ⚠️ NULL RATHER THAN AN EMPTY WALLET. "Never put on the prepaid model" and
+    "on it and spent out" are different facts with different next actions, and
+    a zero balance would show the second when the first is true. Separate from
+    the tenant-scoped `GET /api/wallet`, which answers for the caller's own
+    restaurant and cannot answer for somebody else's.
+    """
+    await _restaurant(db, restaurant_id)
+    wallet = await wallet_for(db, restaurant_id)
+    return None if wallet is None else await wallet_view(db, wallet)
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/wallet",
+    response_model=WalletOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def open_wallet(
+    restaurant_id: int, db: SessionDep, actor: SuperAdmin
+) -> WalletOut:
+    """Put a restaurant onto prepaid courier delivery. Idempotent.
+
+    From this point the restaurant must keep the wallet funded to dispatch, and
+    cannot switch to its own rider until the balance is spent. Both are real
+    constraints on their business, which is why this is audited.
+    """
+    await _restaurant(db, restaurant_id)
+
+    existed = await wallet_for(db, restaurant_id) is not None
+    wallet = await wallet_service.open_wallet(db, restaurant_id)
+    if not existed:
+        record(
+            db,
+            actor=actor,
+            action="wallet.opened",
+            target_type="restaurant",
+            target_id=restaurant_id,
+            detail={"balance_paise": wallet.balance_paise},
+        )
+    await db.commit()
+    await db.refresh(wallet)
+    return await wallet_view(db, wallet)
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/wallet/adjust", response_model=WalletOut
+)
+async def adjust_wallet(
+    restaurant_id: int, body: AdjustIn, db: SessionDep, actor: SuperAdmin
+) -> WalletOut:
+    """Move a balance by hand, in either direction, with a reason.
+
+    ⚠️ NOT THE TOP-UP PATH. Money arrives through Razorpay's webhook, which is
+    the only thing that can prove it did. This is the thing every ledger needs
+    and no gateway provides: a refund that was agreed off-platform, goodwill
+    after a courier failure, or correcting an entry that was wrong.
+    """
+    await _restaurant(db, restaurant_id)
+
+    wallet = await wallet_for(db, restaurant_id)
+    if wallet is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This restaurant has no delivery wallet. Open one first.",
+        )
+
+    try:
+        entry = await wallet_service.adjust(
+            db, wallet, body.amount_paise, note=body.note
+        )
+    except wallet_service.WalletError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)
+        ) from exc
+
+    record(
+        db,
+        actor=actor,
+        action="wallet.adjusted",
+        target_type="restaurant",
+        target_id=restaurant_id,
+        detail={
+            "amount_paise": str(body.amount_paise),
+            "balance_after_paise": str(entry.balance_after_paise),
+            "note": body.note,
+        },
+    )
+    await db.commit()
+    await db.refresh(wallet)
+    return await wallet_view(db, wallet)
 
 
 # ------------------------------------------------------------ delivery partners

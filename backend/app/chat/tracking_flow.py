@@ -37,7 +37,9 @@ from app.chat.flow import FLOW_VERSION
 
 TRACK = "TRACK"
 REVIEW = "REVIEW"
+SUPPORT = "SUPPORT"
 REVIEW_FORM = "review_form"
+SUPPORT_FORM = "support_form"
 
 #: The ratings offered. Five points, worded — a bare "4" means different things
 #: to different people, and the restaurant reads these as sentences.
@@ -87,6 +89,20 @@ def _track_screen() -> dict:
                     },
                 },
                 {
+                    # ⚠️ REACHABLE BEFORE THE ORDER ARRIVES, which the review
+                    # deliberately is not. An order that never turned up, a
+                    # rider who cannot find the door, a missing item — every
+                    # one of those happens while the order is still live, and
+                    # they are the whole reason somebody opens this screen.
+                    "type": "EmbeddedLink",
+                    "text": "Something went wrong?",
+                    "on-click-action": {
+                        "name": "navigate",
+                        "next": {"type": "screen", "name": SUPPORT},
+                        "payload": {},
+                    },
+                },
+                {
                     "type": "Footer",
                     "label": "Leave feedback",
                     "on-click-action": {
@@ -107,6 +123,11 @@ def _review_screen() -> dict:
     return {
         "id": REVIEW,
         "title": "How was it?",
+        # ⚠️ STILL TERMINAL, THOUGH IT NOW NAVIGATES ONWARD. A screen carrying a
+        # `complete` action IS an endpoint of the flow, and Meta validates that
+        # — the fact that a diner can also step sideways into SUPPORT from here
+        # does not make it any less a place the flow can finish. Two terminal
+        # screens is the normal shape for a flow with two things to submit.
         "terminal": True,
         "layout": {
             "type": "SingleColumnLayout",
@@ -129,6 +150,18 @@ def _review_screen() -> dict:
                             "required": False,
                         },
                         {
+                            # Below the rating, as asked, and reachable from the
+                            # tracking screen too — a diner who needs support
+                            # should not have to rate a meal to ask for it.
+                            "type": "EmbeddedLink",
+                            "text": "Report a problem instead",
+                            "on-click-action": {
+                                "name": "navigate",
+                                "next": {"type": "screen", "name": SUPPORT},
+                                "payload": {},
+                            },
+                        },
+                        {
                             "type": "Footer",
                             "label": "Send",
                             "on-click-action": {
@@ -146,11 +179,61 @@ def _review_screen() -> dict:
     }
 
 
+def _support_screen() -> dict:
+    """What went wrong, in the diner's own words.
+
+    ⚠️ ONE FIELD, AND NO CATEGORY PICKER. A dropdown of issue types would be
+    faster to chart and worse to act on: the restaurant has to read the
+    sentence anyway, and forcing somebody who is already annoyed to classify
+    their own complaint before they can send it is how a support box goes
+    unused. Classification is a thing to do later, to text that exists.
+    """
+    return {
+        "id": SUPPORT,
+        "title": "Report a problem",
+        "terminal": True,
+        "layout": {
+            "type": "SingleColumnLayout",
+            "children": [
+                {
+                    "type": "Form",
+                    "name": SUPPORT_FORM,
+                    "children": [
+                        {"type": "TextHeading", "text": "What went wrong?"},
+                        {
+                            "type": "TextBody",
+                            "text": (
+                                "This goes straight to the restaurant. Tell "
+                                "them what happened and they will get back to "
+                                "you."
+                            ),
+                        },
+                        {
+                            "type": "TextArea",
+                            "name": "issue",
+                            "label": "What's the issue?",
+                            "required": True,
+                        },
+                        {
+                            "type": "Footer",
+                            "label": "Send to the restaurant",
+                            "on-click-action": {
+                                "name": "complete",
+                                "payload": {"issue": "${form.issue}"},
+                            },
+                        },
+                    ],
+                }
+            ],
+        },
+    }
+
+
 def flow_json() -> dict:
     """The Flow definition. Static — the same JSON serves every restaurant."""
     return {
         "version": FLOW_VERSION,
-        "screens": [_track_screen(), _review_screen()],
+        "screens": [_track_screen(), _review_screen(), _support_screen()],
     }
 
 

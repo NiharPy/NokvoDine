@@ -98,6 +98,16 @@ _TABLES = [
         "delivery_runs",
         "delivery_pings",
         "order_feedback",
+        # ⚠️ READ ON EVERY DISPATCH DECISION. Courier delivery is prepaid, so
+        # both `_queue_delivery` and the dispatcher ask whether this restaurant
+        # has a wallet and whether it can pay. Omitting the table makes those
+        # paths fail on a missing table rather than on anything under test.
+        "delivery_wallets",
+        "delivery_wallet_entries",
+        "wallet_topups",
+        # Diners' complaints about this restaurant. Counted by the delete
+        # route, and read on every discovery search as a ranking input.
+        "support_tickets",
         "diner_addresses",
         "diner_sessions",
         # `ON DELETE SET NULL` rather than cascade — these survive the delete

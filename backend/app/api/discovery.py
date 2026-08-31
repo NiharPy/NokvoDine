@@ -41,6 +41,7 @@ from app.core.geo import distance_km
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.ratelimit import SlidingWindow, limiter
+from app.support import service as support
 from app.core.similarity import fold, similar
 from app.discovery.query import Craving, parse
 from app.models.menu import MenuItem
@@ -273,12 +274,14 @@ async def _search(
     # Only as a FALLBACK: exact substring is faster, more precise, and right
     # nearly always. This costs a scan on the queries that would otherwise have
     # returned an empty dropdown.
+    fuzzy_rows: list[Restaurant] = []
     if not restaurants and tokens:
         rows = (
             (await db.execute(select(Restaurant).limit(FUZZY_SCAN)))
             .scalars()
             .all()
         )
+        fuzzy_rows = list(rows)
         restaurants = [
             RestaurantHit(
                 slug=r.slug,
@@ -295,12 +298,36 @@ async def _search(
             )
         ]
 
-    # Rank: what the diner literally started typing first, then what is
-    # closest, then alphabetically. Unknown distance sorts last rather than
-    # being treated as zero — "we don't know" must never outrank "2 km away".
+    # ⚠️ THE FIRST REPUTATION SIGNAL IN THIS SORT, and it is deliberately
+    # narrow. Ranking was prefix match, then distance, then alphabet — three
+    # facts, none of them a judgement. This adds one: a restaurant sitting on
+    # support tickets nobody has answered ranks below an equivalent kitchen
+    # that has.
+    #
+    # It is BOUNDED at 2 and never hides anybody, it is REVERSIBLE the moment a
+    # ticket is answered because it is computed from live rows rather than a
+    # stored score, and it sits BELOW the prefix match — somebody who typed a
+    # restaurant's name still gets that restaurant first. Being behind on
+    # support should cost a kitchen discovery, not the diners who already know
+    # who they are looking for.
+    #
+    # One grouped query over the candidate set, not a lookup per restaurant.
+    # This is the busiest read path in the product and the only one with no
+    # login in front of it.
+    by_slug = {r.slug: r.id for r in restaurant_rows}
+    by_slug.update({r.slug: r.id for r in fuzzy_rows})
+    penalties = await support.penalties_for(
+        db, [by_slug[r.slug] for r in restaurants if r.slug in by_slug]
+    )
+
+    # Rank: what the diner literally started typing first, then support
+    # standing, then what is closest, then alphabetically. Unknown distance
+    # sorts last rather than being treated as zero — "we don't know" must never
+    # outrank "2 km away".
     restaurants.sort(
         key=lambda r: (
             0 if r.name.lower().startswith(lowered) else 1,
+            penalties.get(by_slug.get(r.slug, -1), 0),
             r.distance_km if r.distance_km is not None else float("inf"),
             r.name.lower(),
         )

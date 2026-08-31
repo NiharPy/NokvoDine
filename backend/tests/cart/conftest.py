@@ -66,6 +66,14 @@ _TABLES = [
         "delivery_pings",
         # The diner's tracking page reads it on every poll.
         "order_feedback",
+        # `_queue_delivery` reads the wallet on every accepted order, to decide
+        # whether a courier may be booked at all.
+        "delivery_wallets",
+        "delivery_wallet_entries",
+        "wallet_topups",
+        # Diners' complaints about this restaurant. Counted by the delete
+        # route, and read on every discovery search as a ranking input.
+        "support_tickets",
         # The notifier checks it on every `order_preparing` send, to decide
         # whether this tenant has a tracker flow to send instead of plain text.
         "whatsapp_accounts",

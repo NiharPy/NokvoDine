@@ -47,6 +47,7 @@ from app.models.delivery import (
 )
 from app.models.order import Order
 from app.models.restaurant import Restaurant
+from app.wallet import service as wallet_service
 
 log = logging.getLogger("nokvo.delivery.dispatcher")
 
@@ -265,6 +266,35 @@ class DeliveryDispatcher:
             delivery.last_error = "order or restaurant missing"
             return False
 
+        # ⚠️ AFFORDABILITY IS ASKED BEFORE THE ATTEMPT IS COUNTED, and that
+        # ordering is the whole point. A wallet with no money in it is not a
+        # courier refusing anything — no third party has been asked — so
+        # spending the attempt budget on it would abandon the order to a human
+        # after five ticks, for something a top-up fixes in one. The row stays
+        # `pending` and every tick reconsiders it, which is what lets a top-up
+        # release a held delivery on its own.
+        #
+        # Checked against `orders.delivery_paise` — what the diner was shown —
+        # because no courier has been quoted yet at this point. It is the same
+        # number `_queue_delivery` used when the kitchen accepted, and it is
+        # checked again here because that was minutes ago and in another
+        # transaction.
+        #
+        # ⚠️ A RESTAURANT WITH NO WALLET PASSES: not on the prepaid model, and
+        # books exactly as it did before any of this existed.
+        if not await wallet_service.can_dispatch(
+            db, delivery.restaurant_id, order.delivery_paise or 0
+        ):
+            delivery.last_error = (
+                "Delivery wallet cannot cover this delivery. Top it up, or "
+                "switch to your own rider."
+            )
+            log.warning(
+                "delivery %s held: wallet cannot cover %s paise",
+                delivery.id, order.delivery_paise,
+            )
+            return False
+
         delivery.attempts = (delivery.attempts or 0) + 1
 
         # Built by `pricing.py`, which checkout also uses. One definition, so a
@@ -346,6 +376,24 @@ class DeliveryDispatcher:
         delivery.dropoff_eta = booking.dropoff_eta
         delivery.decision = selection.decision
         delivery.booked_at = _now()
+
+        # ⚠️ THE DEBIT, BESIDE THE FEE IT IS FOR AND IN THE SAME TRANSACTION.
+        # `booked_fee_paise` is the only place the courier's real charge is
+        # known, and a booking that failed never reaches this line.
+        #
+        # ⚠️ THIS MAY OVERDRAW, BY DESIGN AND BY AT MOST ONE DELIVERY. The
+        # check above was against the QUOTE and §51 records that the booked
+        # price can come back higher. The courier is booked; un-booking needs a
+        # cancel call that can itself fail, and dropping the debit would lose a
+        # charge that really happened. `DeliveryWallet.covers` then refuses the
+        # next one, which is what bounds it.
+        purse = await wallet_service.wallet_for(db, delivery.restaurant_id)
+        if purse is not None and booking.fee_paise:
+            await wallet_service.debit(
+                db, purse, booking.fee_paise,
+                delivery_id=delivery.id,
+                note=f"{courier.name} · order {order.code}",
+            )
 
         await _bump(
             db,

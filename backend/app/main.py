@@ -21,6 +21,8 @@ from app.api import (
     menu,
     orders,
     self_delivery,
+    support,
+    wallet,
     webhooks,
     whatsapp,
 )
@@ -32,6 +34,7 @@ from app.messaging.notifier import Notifier
 from app.catalog.syncer import CatalogSyncer
 from app.delivery.dispatcher import DeliveryDispatcher
 from app.self_delivery.notify import RiderNotifier
+from app.wallet.warn import WalletWarner
 from app.onboarding.reconciler import OnboardingReconciler
 from app.orders.sla import SLASweeper
 from app.taste.extract import PreferenceExtractor
@@ -168,9 +171,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("rider notifier failed to start; no rider will get a link")
 
+    # Low delivery wallets -> the restaurant's owner. The eighth loop of this
+    # shape, and the slowest: a wallet crossing the threshold is not urgent to
+    # the minute, and it sends nothing at all while `WALLET_LOW_TEMPLATE` is
+    # unset — the console banner is what warns them meanwhile.
+    wallet_warner = WalletWarner(SessionLocal)
+    app.state.wallet_warner = wallet_warner
+    try:
+        await wallet_warner.start()
+    except Exception:  # noqa: BLE001
+        log.exception("wallet warner failed to start; low wallets go unannounced")
+
     try:
         yield
     finally:
+        await wallet_warner.stop()
         await rider_notifier.stop()
         # Reverse start order, and the two loops that WRITE ORDERS first: the
         # dispatcher (a pickup advances an order) and the sweeper. Stopping
@@ -208,6 +223,11 @@ app.include_router(delivery.router)
 # Public and unauthenticated: a rider holds a link, not a session. Registered
 # beside the courier webhook because both are reached by a token in the path.
 app.include_router(self_delivery.router)
+# The restaurant's own wallet, tenant-scoped; and Razorpay's webhook, which is
+# authenticated by a path token and a body signature rather than a session.
+app.include_router(support.router)
+app.include_router(wallet.router)
+app.include_router(wallet.hooks)
 app.include_router(router_api)
 app.include_router(chat_api)
 

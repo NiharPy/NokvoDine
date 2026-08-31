@@ -8,10 +8,13 @@ import DeleteRestaurantButton from "@/components/admin/DeleteRestaurantButton";
 import DeliveryPartners from "@/components/admin/DeliveryPartners";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import SelfDeliveryCard from "@/components/admin/SelfDeliveryCard";
+import WalletCard from "@/components/admin/WalletCard";
 import WhatsAppCard from "@/components/admin/WhatsAppCard";
 import { PageHeader } from "@/components/PageHeader";
 import {
   ApiError,
+  getRestaurantWallet,
+  type Wallet,
   getRestaurant,
   updateRestaurant,
   type AdminRestaurantDetail,
@@ -41,15 +44,21 @@ export default function RestaurantDetailPage() {
   const id = Number(params.id);
 
   const [restaurant, setRestaurant] = useState<AdminRestaurantDetail | null>(null);
+  // ⚠️ `null` IS TWO DIFFERENT THINGS HERE, and only the second is rendered as
+  // "no wallet": not loaded yet, and loaded-and-absent. The card is only
+  // mounted once the restaurant has loaded, by which point this has settled —
+  // which is why they are fetched together rather than independently.
+  const [wallet, setWallet] = useState<Wallet | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
 
   const load = useCallback(() => {
     let active = true;
-    getRestaurant(id)
-      .then((next) => {
+    Promise.all([getRestaurant(id), getRestaurantWallet(id)])
+      .then(([next, purse]) => {
         if (!active) return;
         setRestaurant(next);
+        setWallet(purse);
         setError(null);
       })
       .catch((err) => {
@@ -155,7 +164,19 @@ export default function RestaurantDetailPage() {
 
       {/* Above the WhatsApp card because it is the setting most likely to
           change on a given day — a driver is on shift or they are not. */}
-      <SelfDeliveryCard restaurant={restaurant} onChange={setRestaurant} />
+      {/* Above the switch, because it is the reason the switch may refuse:
+          a restaurant cannot go in-house while the wallet still holds money. */}
+      <WalletCard
+        restaurantId={id}
+        wallet={wallet}
+        onChange={setWallet}
+      />
+
+      <SelfDeliveryCard
+        restaurant={restaurant}
+        wallet={wallet}
+        onChange={setRestaurant}
+      />
 
       {/* Directly under the switch, and only while it is on: a rider list on a
           restaurant routed to couriers is a form that can never do anything. */}

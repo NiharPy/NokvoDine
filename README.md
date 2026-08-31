@@ -6768,3 +6768,303 @@ been uploaded to a WABA, so its JSON is unvalidated by Meta: §46 records that
 this is the one thing only an upload can check. And nothing has run against
 Postgres — the model/database drift §56 found is still there, still unfixed, and
 still ahead of any deploy of this.
+
+## 58. Courier delivery becomes prepaid (2026-08-31)
+
+Until now a restaurant on courier delivery cost NOKVO money before it paid any.
+`self_delivery` defaults to false, `app/delivery/dispatcher.py` books a courier,
+and `deliveries.booked_fee_paise` records a charge nobody funded. §51 shows the
+gap between what a diner was billed and what a courier actually cost; there was
+nothing on the other side of it.
+
+A restaurant that wants NOKVO's delivery partners now tops up a **delivery
+wallet** — minimum ₹500 — and every booking is debited at the price the courier
+actually charged. Two rules follow, and both were chosen rather than inherited:
+
+    balance > 0   ->  self_delivery: true  REFUSED, and it says how much is left
+    balance == 0  ->  self_delivery: true  ALLOWED
+    no wallet     ->  everything exactly as before
+
+### ⚠️ The presence of a wallet row is the rollout flag
+
+This is the single most important line in the feature, and it is one `if`.
+
+`self_delivery` defaults to false, so on the day this shipped **every**
+restaurant on the platform was nominally on courier delivery and not one had a
+wallet. A rule spelled "no balance, no dispatch" would have switched off
+delivery for all of them at once. **No row means this restaurant is not on the
+prepaid model**, and it books as it always did. Staff open the wallet when a
+restaurant is moved onto it.
+
+Absence is "never configured", which is a different fact from zero — §56's
+argument for a nullable fee, applied to a whole table. Three tests exist only to
+hold that line, one at each enforcement point, because the failure mode is
+platform-wide and silent.
+
+### A balance column *and* a ledger
+
+`delivery_wallet_entries` is the truth; `delivery_wallets.balance_paise` is a
+cached `SUM`. Both exist because the debit happens on the booking path, and a
+SUM over a table that grows with every delivery is a cost that grows with it —
+`courier_stats`' argument for counters over a scan at decision time. The whole
+risk of that design is drift, so a test recomputes the ledger and asserts they
+agree after every kind of movement.
+
+Amounts are **signed** — top-ups positive, debits negative — so the balance is
+one expression. `kind` and a signed amount are otherwise free to contradict each
+other: a `topup` of −50000 would type-check, pass review and quietly drain a
+wallet. `CREDITS`/`DEBITS` say which way each kind must point and `_append`
+refuses anything else.
+
+### ⚠️ The webhook credits. The browser never does.
+
+Razorpay's checkout hands the page a payment id and a signature, and the page
+then POSTs them wherever we said. A page can send a different amount, a
+different order, or a signature copied from a real ₹1 payment. So there is
+**no "confirm my payment" endpoint at all**, and a test asserts the absence by
+enumerating the router — the money appears when Razorpay says so, over a channel
+a page cannot forge. README §42's lesson in a more expensive form: an
+acknowledgement is not evidence.
+
+`razorpay_webhook_secret` **fails closed**, and that is deliberately stricter
+than `uber_webhook_secret` next door. Uber's path token is a second credential
+and that route moves no money; this one credits a wallet, so unset is not
+"checking is off" — it is "top up any wallet for anyone who finds the URL".
+§23 records the day that confusion left a live endpoint accepting forged
+payloads.
+
+Idempotency is the **unique constraint on `payment_id`**, not the lookup above
+it. Razorpay retries until it gets a fast 2xx, so redelivery is the normal case;
+the lookup makes it a quiet no-op and the constraint is what holds when two
+redeliveries arrive at once and both pass the lookup before either commits. An
+application check alone loses that race, and losing it is real money.
+
+The amount credited is **Razorpay's, not our intent row's**. If somebody paid
+something other than what we asked for, the wallet gets what was actually paid;
+inventing the difference in either direction is worse than recording what
+happened.
+
+### Two dispatch guards, and why one is not enough
+
+    _queue_delivery      no `deliveries` row when the wallet cannot pay
+    dispatcher._book     no booking, then the debit at the real price
+
+They are different moments. The first runs in the console's transaction the
+instant a kitchen accepts; the second runs in a background loop minutes later. A
+wallet that could pay then may be empty now.
+
+**⚠️ The check sits above the attempt counter, and that ordering is the whole
+point.** It was written below it first, and the test caught it: five ticks and a
+held delivery was abandoned to a human. An empty wallet is not a courier
+refusing anything — no third party has been asked — so it burns no attempt, the
+row stays `pending`, and a top-up releases it on the next tick. That last
+behaviour has its own test, because it is the reason not abandoning it matters.
+
+### ⚠️ Exactly one bounded overdraft is permitted
+
+Affordability is asked against what the **diner was shown**; the debit is what
+the **courier charged**, and §51 records that those differ. When the second is
+higher the food is already on a bike: un-booking needs a cancel call that can
+itself fail, and dropping the debit would lose a charge that really happened. So
+the wallet goes negative by that variance, visibly, and `covers()` then refuses
+the next one — which is what bounds it to a single delivery.
+
+A negative balance does **not** block the switch to in-house. That is money
+owed, not money held, and trapping a restaurant on courier delivery over a debt
+is the opposite of what the rule is for.
+
+### The warning has two channels and only one needs anything
+
+`low_balance_warned_at` is raised once per dip and cleared by a top-up —
+`orders.sla_warned_at`'s idiom, and a timestamp rather than a flag because "when
+were they warned" is the question after somebody complains that delivery stopped
+without notice. **The stamp means "warned", not "went low"**: it is set by
+whoever actually sent the message, so a failed send is retried rather than
+silently counted as done.
+
+The **console banner** is gated on nothing and works today. The **WhatsApp
+template** to the owner is config-gated (`WALLET_LOW_TEMPLATE`), unset refuses
+rather than falling back to text, and carries `self_delivery_template`'s ceiling
+unchanged: the platform number is a Meta test number, so automatic sends reach
+only allowlisted recipients until a production number clears review. An
+unconfigured channel stamps **nothing** — the banner is already telling them, and
+marking twenty wallets as warned when nobody was is worse than not sending.
+
+`WalletWarner` is the eighth loop of the established shape, advisory namespace
+`0x4E4B5304`, and the slowest at two minutes: a wallet crossing a threshold is
+not urgent to the minute.
+
+**Verified.** 2,202 passing (86 new). Driven end to end over HTTP against a
+seeded database: funded wallet refuses the switch and names the ₹500; a forged
+signature is 403 and credits nothing; a correctly signed payment for an order we
+never created is acked 200 and credited to nobody; an adjustment to zero; the
+switch then accepted. Ledger sums to the balance, both audit rows written.
+Frontend typechecks and builds.
+
+**Not done.** `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and
+`RAZORPAY_WEBHOOK_SECRET` are unset and there is no Razorpay account, so no real
+top-up has ever run — the checkout page itself is not built, only the endpoint
+that opens an order for it. `WALLET_LOW_TEMPLATE` is unset and uncreated.
+Nothing has run against Postgres, and the model/database drift §56 found is
+still there and still ahead of any deploy. No restaurant has been put on the
+prepaid model, which is why nothing has changed for anybody yet.
+
+## 59. Customer support, and the first judgement in the ranking (2026-08-31)
+
+The order tracker Flow (§57) carried a summary and, once the food arrived, a
+rating. Below both there is now a support box: **what went wrong**, in the
+diner's own words. It lands as a ticket the restaurant answers from the console,
+and a ticket left unanswered costs them visibility in discovery.
+
+    TRACK    summary + track your rider    (always)
+    REVIEW   stars + comment               (delivered only)
+    SUPPORT  what's the issue?             (always)
+
+### ⚠️ Support is not gated on delivery, and the rating is
+
+A rating collected mid-cook rates the wait — §57 records why that one is gated.
+Support is the opposite case and the reasoning inverts cleanly: an order that
+never turned up, a rider who cannot find the door, a missing item — **every one
+of those happens while the order is still live**, and they are the whole reason
+somebody opens the screen. A support box that only unlocked on completion would
+be shut for exactly the period it is most needed, and the diner would message
+the restaurant directly, which is the thing this replaces.
+
+So `TRACK` has its own route into `SUPPORT` rather than routing everybody
+through a form they cannot yet fill. Two terminal screens, which is the normal
+shape for a flow with two different things to submit.
+
+### ⚠️ Two hours after delivery — a deadline, not an opening
+
+Added the same day, and the direction is the entire decision. "A diner may
+complain within two hours after delivery" read strictly on its own would mean
+the window *opens* at delivery — which is the rule the section above exists to
+argue against, and would leave the diner whose order never arrived with nowhere
+to go.
+
+So it closes the window rather than replacing it:
+
+    still cooking            no deadline
+    an hour late on a bike   no deadline
+    delivered 30 min ago     open, closes at delivery + 2h
+    delivered 2h05 ago       closed
+    cancelled 3h ago         open
+    cancelled last week      closed
+
+Two hours is long enough to eat the food and notice what was wrong with it, and
+short enough that a restaurant is not answering for a meal nobody remembers.
+Without any deadline the ranking penalty would have no horizon either — a
+complaint about a six-month-old order could move a kitchen down the page today.
+
+⚠️ **A cancelled order is measured from PLACEMENT, because nothing stamps a
+cancellation.** `completed_at` is written on completion and there is no
+`cancelled_at` column, so a window anchored to the cancellation cannot be
+computed without a migration. Twenty-four hours from placement keeps it open
+through the evening somebody's dinner was cancelled — precisely when they want
+to say something — and still shuts eventually. A completed order with no
+`completed_at` (they predate the column) falls back to placement too, which
+closes the window on a data gap rather than leaving it open forever.
+
+⚠️ **The refusal is spoken, not silent.** The Flow is static and baked at send
+time, so it cannot hide the support screen once the window shuts: a diner can
+still open it, type a paragraph and press send. Dropping that quietly is the
+worst available outcome — they would believe the restaurant was ignoring them —
+so the webhook answers with where to go instead. The same shape as the
+early-rating refusal beside it.
+
+**And the deadline governs raising a ticket, not answering one.** A restaurant
+cannot wait two hours and have the complaint expire out from under the penalty.
+
+### One flow, two submissions, and the key tells them apart
+
+`REVIEW` completes with `rating`; `SUPPORT` completes with `issue`. Both carry
+the same `flow_token` — the order's tracking token — so the order is already
+resolved by the time `app/api/webhooks.py` looks at either, and the only
+remaining question is which screen the diner finished on. No third flow, no
+second token, no session state.
+
+### ⚠️ The first reputation signal in a sort that had none
+
+Discovery ranked by prefix match, then distance, then alphabet: three facts,
+none of them a judgement. A restaurant sitting on unanswered tickets now sorts
+below an equivalent one that answered theirs.
+
+    sort key before:  (prefix match, distance, name)
+    sort key after:   (prefix match, PENALTY, distance, name)
+
+Three properties make that defensible rather than arbitrary, and each has a test:
+
+* **Bounded.** `MAX_PENALTY = 2` — one or two overdue tickets score 1, three or
+  more score 2, five hundred still score 2. A penalty that grew without limit
+  would eventually be indistinguishable from delisting, and neither the
+  restaurant nor a diner could tell "ranked down" from "closed".
+* **Reversible, with nothing to forgive.** It is computed from live rows on
+  every search rather than accumulated into a stored score, so answering a
+  ticket lifts it on the next query. There is no decay to tune and no penalty
+  box to let somebody out of.
+* **Below the prefix match.** Somebody who typed the restaurant's name still
+  gets that restaurant. Being behind on support should cost a kitchen
+  *discovery* — being found by people who did not know about them — not the
+  diners already looking for them.
+
+The SLA is **24 hours**, because a kitchen closes overnight and a rule that
+punished them for sleeping is a rule they cannot satisfy.
+
+⚠️ **It runs on the busiest read path in the product**, and the only one with no
+login in front of it. `penalties_for` is one grouped count over
+`ix_support_open_by_restaurant`, bounded by the candidate set the search already
+pulled — not a lookup per restaurant. A reputation signal that made search slow
+would be removed within a week and the incentive would go with it.
+
+### Closing is a real outcome, not a shortcut
+
+`answered` and `closed` are both handled and neither is overdue. They are kept
+apart because they are different sentences: answered means the diner was replied
+to, closed means the restaurant dealt with it another way — a phone call, a
+refund, a message needing no reply. **Without `closed` a restaurant would have
+to invent a reply in order to clear a ticket, and that invented reply reaches a
+real diner.**
+
+`answered_at` is stamped by whichever came first and never moves again: response
+time is measured to the *first* answer, so a later reply on a long thread cannot
+quietly erase how long somebody originally waited.
+
+Tickets are **not** deduplicated. A diner who writes twice has said two things,
+possibly the same thing more urgently, and collapsing them hides the second.
+What is bounded is the penalty, not the record.
+
+### ⚠️ The email is collected and nothing sends to it
+
+There is no mail vendor on this deployment — no SMTP, no SES, no ACS, nothing —
+so a ticket reaches a restaurant **through the console and nowhere else**.
+`restaurants.support_name` and `support_email` are collected from day one so the
+address is ready when a sender exists rather than backfilled later, and so the
+gap is a visible absence rather than an implied one.
+
+This is a real hole and it is stated on the page itself: a rep who never opens
+the console never finds out, and the penalty punishes them for precisely that.
+The console banner and the admin form both say so in words.
+
+### One bug the tests caught
+
+`respond` and `close` originally ended `await db.refresh(ticket)` — which
+expires the eagerly-loaded `order`, so the next attribute access was a lazy load
+reached during Pydantic serialisation. `MissingGreenlet`, raised inside the
+response encoder, where the traceback names neither the query nor the endpoint.
+Both now re-read through `_owned`, which is what `app/api/orders.py` already
+does after a PATCH, and `_out` guards with `inspect(...).unloaded` the way
+`Order.delivery` does.
+
+**Verified.** 2,259 passing (56 new). Driven end to end against a real engine:
+a diner complains mid-order and the fresh ticket costs nothing; a day passes and
+the kitchen drops below its neighbour; the restaurant replies and it is back on
+the next query; and a search for the restaurant *by name* returns it first
+throughout. The window walked through all six of its cases above. Frontend
+typechecks and builds.
+
+**Not done.** No email, as above. The reply reaches the diner through the
+existing notification queue, so it is subject to the same 24-hour window as
+every other outbound message — a diner who complained two days ago and has not
+messaged since gets `skipped_window`, and nothing yet tells the restaurant that
+happened. Tickets carry no category and no thread: one message in, one reply
+back. Nothing has run against Postgres.

@@ -122,6 +122,32 @@ class Settings(BaseSettings):
     # tenant of ours in it. Unset refuses every request.
     delivery_callback_token: str = ""
 
+    # ------------------------------------------------------- delivery wallet
+    #
+    # ⚠️ ONE NOKVO MERCHANT ACCOUNT, NOT ONE PER RESTAURANT. Restaurants are
+    # paying NOKVO to prepay for couriers, so these are platform credentials
+    # and belong here — not in an encrypted per-tenant blob like
+    # `courier_accounts.credentials_encrypted`, which exists because each
+    # restaurant has its own relationship with each courier. Getting that
+    # distinction wrong would put a shared secret in a tenant's row.
+    #
+    # Unset means top-ups REFUSE rather than degrade. There is no sensible
+    # fallback for taking money.
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
+
+    # The webhook secret, set in Razorpay's dashboard against the endpoint.
+    #
+    # ⚠️ UNSET FAILS CLOSED, and the difference from `uber_webhook_secret`
+    # above is deliberate. Uber's path token is a second credential, so an
+    # unset body-signature there still leaves a check standing. This endpoint
+    # CREDITS MONEY on what it is told, and an unset secret is not "checking is
+    # off" — it is an endpoint that will top up any wallet for anyone who finds
+    # the URL. README §23 records the day that exact confusion left a live
+    # webhook accepting forged payloads.
+    razorpay_webhook_secret: str = ""
+
+
     # Uber signs each callback with `X-Postmates-Signature`, an HMAC-SHA256 of
     # the raw body. Verified WHEN SET, in addition to the path token — never
     # instead of it. Unset means the path token is the whole check, which is
@@ -220,6 +246,22 @@ class Settings(BaseSettings):
     # meanwhile. See `app/identity/sender.py` and README §57.
     self_delivery_template: str = ""
     self_delivery_template_language: str = "en"
+
+    # The approved utility template a LOW WALLET warning is sent with.
+    #
+    # Same sender and same ceiling as `self_delivery_template` above: NOKVO's
+    # own number for every restaurant, one template rather than one per WABA,
+    # and still capped by whatever `platform_phone_number_id` points at. Unset
+    # REFUSES to send — an owner has not messaged NOKVO, so the 24-hour window
+    # is shut and free-form text would reach nobody while looking like it
+    # worked.
+    #
+    # ⚠️ THE CONSOLE BANNER IS NOT GATED ON THIS. A restaurant whose wallet is
+    # running out sees it the moment they open the orders board, whether or not
+    # a template exists — which is what makes this setting an improvement
+    # rather than a prerequisite.
+    wallet_low_template: str = ""
+    wallet_low_template_language: str = "en"
 
     # NOKVO'S OWN WhatsApp number: the PREFERRED sender for sign-in codes.
     #

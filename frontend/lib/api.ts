@@ -631,6 +631,13 @@ export type AdminRestaurantDetail = {
   self_delivery_fee_paise: number | null;
   whatsapp_phone: string | null;
   owner_phone: string | null;
+  /** Who answers diners when something goes wrong.
+   *
+   *  ⚠️ The email is collected but nothing sends to it yet — there is no mail
+   *  vendor on this deployment, so a ticket reaches the restaurant through the
+   *  console and nowhere else. */
+  support_name: string | null;
+  support_email: string | null;
   /** What the kitchen calls itself. Read by discovery, not decoration —
    *  matched against a diner's words alongside name, cuisine and area. */
   tags: string[];
@@ -673,6 +680,8 @@ export type AdminRestaurantInput = {
   delivery_radius_km?: number | null;
   whatsapp_phone?: string | null;
   owner_phone?: string | null;
+  support_name?: string | null;
+  support_email?: string | null;
   /** Sent even when empty: on PATCH an absent field means "leave it alone",
    *  so omitting an empty list would make clearing the last tag impossible. */
   tags?: string[];
@@ -934,6 +943,142 @@ export type RiderLink = {
 
 export const mintRiderLink = (orderId: number) =>
   request<RiderLink>(`/api/orders/${orderId}/rider-link`, { method: "POST" });
+
+// ------------------------------------------------------------ customer support
+//
+// A diner reports a problem from the order tracker, and it lands here. An
+// unanswered ticket costs the restaurant visibility in discovery, so these are
+// not merely a mailbox — answering one is what lifts the penalty.
+
+export type TicketStatus = "open" | "answered" | "closed";
+
+export type Ticket = {
+  id: number;
+  order_code: string;
+  diner_wa_id: string;
+  diner_name: string | null;
+  body: string;
+  status: TicketStatus;
+  /** Open for longer than the SLA. Computed server-side so the console, the
+   *  ranking and the tests cannot disagree about when a ticket is late. */
+  overdue: boolean;
+  response: string | null;
+  responded_by: string | null;
+  answered_at: string | null;
+  created_at: string;
+};
+
+export type TicketSummary = {
+  open: number;
+  overdue: number;
+  /** What being behind currently costs in discovery. Shown to the restaurant,
+   *  because a penalty they cannot see is one they cannot act on. */
+  ranking_penalty: number;
+};
+
+export const getTickets = () => request<Ticket[]>("/api/support/tickets");
+
+export const getTicketSummary = () =>
+  request<TicketSummary>("/api/support/summary");
+
+/** Reply to the diner. This is what clears the ranking penalty. */
+export const respondToTicket = (ticketId: number, response: string) =>
+  request<Ticket>(`/api/support/tickets/${ticketId}/respond`, {
+    method: "POST",
+    body: JSON.stringify({ response }),
+  });
+
+/** Handled another way — a phone call, a refund, nothing needed. Counts as
+ *  handled without inventing a reply that would reach a real diner. */
+export const closeTicket = (ticketId: number) =>
+  request<Ticket>(`/api/support/tickets/${ticketId}/close`, { method: "POST" });
+
+// --------------------------------------------------------- the delivery wallet
+//
+// Courier delivery is prepaid. A restaurant tops the wallet up, every booking
+// is debited at what the courier actually charged, and going in-house is
+// refused until the balance is spent.
+//
+// ⚠️ A NULL WALLET IS A REAL ANSWER AND MUST BE RENDERED AS ONE. A restaurant
+// that was never put on the prepaid model has no wallet, and drawing it a
+// balance of ₹0 would say it had run out of something it never had.
+
+export const MIN_TOPUP_PAISE = 50_000;
+
+/** Mirrors `LOW_BALANCE_PAISE` in `app/models/wallet.py`, which is where the
+ *  rule lives. Kept here so the console can style a low balance without a
+ *  round trip — never as the authority. */
+export const LOW_BALANCE_PAISE = 15_000;
+
+export type WalletEntryKind = "topup" | "debit" | "refund" | "adjustment";
+
+export type WalletEntry = {
+  id: number;
+  kind: WalletEntryKind;
+  /** Signed as stored — top-ups positive, debits negative. Render the sign
+   *  from this rather than inferring it from `kind`, so the two can never be
+   *  shown disagreeing. */
+  amount_paise: number;
+  balance_after_paise: number;
+  delivery_id: number | null;
+  note: string | null;
+  created_at: string;
+};
+
+export type Wallet = {
+  /** ⚠️ MAY BE NEGATIVE, by at most one delivery. The balance is checked
+   *  against what the diner was shown and debited what the courier actually
+   *  charged; when the second is higher the food is already on a bike. */
+  balance_paise: number;
+  low: boolean;
+  low_balance_warned_at: string | null;
+  entries: WalletEntry[];
+};
+
+/** This restaurant's wallet, or `null` when it is not on the prepaid model. */
+export const getWallet = () => request<Wallet | null>("/api/wallet");
+
+/** What the browser needs to open Razorpay Checkout.
+ *
+ *  ⚠️ THIS CREDITS NOTHING. It records an intent and returns an order id; the
+ *  money arrives over Razorpay's webhook, which is the only thing that can
+ *  prove it did. There is deliberately no "confirm my payment" call — a page
+ *  cannot be trusted to say money moved. */
+export type TopupIntent = {
+  razorpay_order_id: string;
+  /** Public by design: it identifies the merchant to the checkout script. */
+  razorpay_key_id: string;
+  amount_paise: number;
+};
+
+export const startTopup = (amount_paise: number) =>
+  request<TopupIntent>("/api/wallet/topup", {
+    method: "POST",
+    body: JSON.stringify({ amount_paise }),
+  });
+
+/** Staff: one restaurant's wallet, or `null` when it has none.
+ *
+ *  Distinct from `getWallet` above, which answers for the signed-in
+ *  restaurant's OWN wallet and cannot answer for somebody else's. */
+export const getRestaurantWallet = (restaurantId: number) =>
+  request<Wallet | null>(`/api/admin/restaurants/${restaurantId}/wallet`);
+
+/** Staff: put a restaurant onto prepaid delivery. Idempotent. */
+export const openWallet = (restaurantId: number) =>
+  request<Wallet>(`/api/admin/restaurants/${restaurantId}/wallet`, {
+    method: "POST",
+  });
+
+/** Staff: move a balance by hand, with a reason. NOT the top-up path. */
+export const adjustWallet = (
+  restaurantId: number,
+  body: { amount_paise: number; note: string },
+) =>
+  request<Wallet>(`/api/admin/restaurants/${restaurantId}/wallet/adjust`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 
 /** One rider a self-delivery restaurant sends orders to.
  *

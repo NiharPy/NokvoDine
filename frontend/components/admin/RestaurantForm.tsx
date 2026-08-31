@@ -61,6 +61,8 @@ type Form = {
   timezone: string;
   whatsapp_phone: string;
   owner_phone: string;
+  support_name: string;
+  support_email: string;
   // An array, unlike every other field here, because `ChipInput` owns the
   // editing and the API takes a list. Splitting a comma string at submit time
   // would re-implement the parsing `ChipInput` already does correctly.
@@ -83,6 +85,8 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
       timezone: "Asia/Kolkata",
       whatsapp_phone: "",
       owner_phone: "",
+      support_name: "",
+      support_email: "",
       tags: [],
     };
   }
@@ -103,6 +107,8 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
     timezone: restaurant.timezone,
     whatsapp_phone: restaurant.whatsapp_phone ?? "",
     owner_phone: restaurant.owner_phone ?? "",
+    support_name: restaurant.support_name ?? "",
+    support_email: restaurant.support_email ?? "",
     tags: restaurant.tags ?? [],
   };
 }
@@ -163,6 +169,8 @@ export default function RestaurantForm({
       ["delivery_area", form.delivery_area],
       ["whatsapp_phone", form.whatsapp_phone],
       ["owner_phone", form.owner_phone],
+      ["support_name", form.support_name],
+      ["support_email", form.support_email],
     ] as const) {
       const trimmed = value.trim();
       if (trimmed) (input as Record<string, unknown>)[key] = trimmed;
@@ -283,6 +291,30 @@ export default function RestaurantForm({
           Digits only, with the country code and no “+”. This is where their
           sign-in code will go — the owner&apos;s own number, not the
           shop&apos;s counter phone.
+        </span>
+      </label>
+
+      <label className={`${label} mt-5`}>
+        Customer support contact
+        <input
+          value={form.support_name}
+          onChange={(event) => set("support_name", event.target.value)}
+          className={field}
+          placeholder="Asha Reddy"
+        />
+        <input
+          value={form.support_email}
+          onChange={(event) => set("support_email", event.target.value)}
+          className={`${field} mt-2`}
+          placeholder="support@zaiqa.example"
+          inputMode="email"
+        />
+        <span className="mt-1.5 block text-xs text-neutral-500">
+          Who answers when a diner reports a problem. Tickets show on the
+          restaurant&apos;s Customer Support page today —{" "}
+          <strong>email isn&apos;t switched on yet</strong>, so the address is
+          collected but nothing is sent to it. Unanswered tickets lower the
+          restaurant in search after a day.
         </span>
       </label>
 

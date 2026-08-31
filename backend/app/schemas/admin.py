@@ -96,6 +96,15 @@ class _RestaurantFields(BaseModel):
     whatsapp_phone: str | None = Field(default=None, max_length=20)
     owner_phone: str | None = Field(default=None, max_length=20)
 
+    #: Who answers diners when something goes wrong. One contact, because that
+    #: is what a kitchen has; a support team is a table.
+    #:
+    #: ⚠️ THE EMAIL IS COLLECTED AND NOT YET SENT TO — there is no mail vendor
+    #: on this deployment. Recorded from the day the feature ships so the
+    #: address is ready when a sender exists, rather than backfilled later.
+    support_name: str | None = Field(default=None, max_length=120)
+    support_email: str | None = Field(default=None, max_length=200)
+
     # What the kitchen calls itself. Read by discovery — see the model column.
     tags: list[str] | None = None
 
@@ -174,6 +183,26 @@ class _RestaurantFields(BaseModel):
         if not 8 <= len(cleaned) <= 15:
             raise ValueError("must be between 8 and 15 digits")
         return to_e164(cleaned) or cleaned
+
+    @field_validator("support_email")
+    @classmethod
+    def _email(cls, value: str | None) -> str | None:
+        """Shape only, and deliberately not more.
+
+        ⚠️ NOT A DELIVERABILITY CHECK. Nothing here can tell whether an address
+        receives mail, and a stricter regex would reject real addresses — the
+        RFC permits more than people expect. What this catches is the typo that
+        is obviously one: a missing `@`, or nothing either side of it.
+        """
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        local, _, domain = cleaned.partition("@")
+        if not local or not domain or "." not in domain:
+            raise ValueError("must look like an email address")
+        return cleaned
 
 
 # ------------------------------------------------------------ delivery partners
@@ -317,6 +346,8 @@ class RestaurantDetail(BaseModel):
     self_delivery_fee_paise: int | None
     whatsapp_phone: str | None
     owner_phone: str | None
+    support_name: str | None
+    support_email: str | None
     tags: list[str]
     is_demo: bool
     created_at: datetime

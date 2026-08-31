@@ -24,7 +24,16 @@ from app.models.restaurant import Restaurant
 
 _TABLES = [
     Base.metadata.tables[name]
-    for name in ("restaurants", "menu_categories", "menu_items")
+    # ⚠️ READ ON EVERY SEARCH. Support standing is a ranking input now, so the
+    # table is a genuine dependency of the search path rather than of its own
+    # tests — omitting it makes discovery fail on a missing table.
+    for name in (
+        "restaurants",
+        "menu_categories",
+        "menu_items",
+        "orders",
+        "support_tickets",
+    )
 ]
 
 

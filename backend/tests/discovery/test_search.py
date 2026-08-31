@@ -305,3 +305,145 @@ async def test_real_variants_still_survive_the_length_guard(db):
     await add_restaurant(db, "deccan", "Deccan Dum House", cuisine="Hyderabadi")
     assert (await search(db=db, q="decan")).restaurants[0].slug == "deccan"
     assert (await search(db=db, q="hyderbadi")).restaurants[0].slug == "deccan"
+
+
+# ------------------------------------------------- support standing in the sort
+#
+# ⚠️ THE FIRST REPUTATION SIGNAL IN THIS RANKING. It was prefix match, then
+# distance, then alphabet — three facts, none of them a judgement. A restaurant
+# sitting on unanswered support tickets now ranks below an equivalent kitchen
+# that has answered theirs.
+#
+# Three properties make that defensible rather than arbitrary, and each has a
+# test below: it is BOUNDED and never hides anybody, it is REVERSIBLE the moment
+# a ticket is answered, and it sits BELOW the prefix match so somebody who typed
+# a restaurant's name still gets that restaurant.
+
+
+async def _overdue_ticket(db, restaurant_id: int, *, hours: float = 30.0):
+    """One unanswered ticket, aged past the SLA."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.order import Order
+    from app.models.support import SupportTicket
+
+    import secrets
+
+    order = Order(
+        restaurant_id=restaurant_id,
+        # Unique per call: `orders.code` is unique, and these helpers are used
+        # several times in one test to pile up overdue tickets.
+        code=f"NDR{secrets.token_hex(3).upper()}",
+        diner_wa_id="919000000009",
+        status="preparing",
+        subtotal_paise=1,
+        tax_paise=0,
+        delivery_paise=0,
+        total_paise=1,
+    )
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+
+    ticket = SupportTicket(
+        restaurant_id=restaurant_id,
+        order_id=order.id,
+        diner_wa_id="919000000009",
+        body="Nobody has replied to me",
+        created_at=datetime.now(UTC) - timedelta(hours=hours),
+    )
+    db.add(ticket)
+    await db.commit()
+    await db.refresh(ticket)
+    return ticket
+
+
+@pytest.mark.asyncio
+async def test_a_kitchen_behind_on_support_ranks_below_an_equal_one(db):
+    """Same distance, same relevance — the only difference is who answered."""
+    behind = await add_restaurant(
+        db, "behind", "Alpha Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await add_restaurant(
+        db, "ontop", "Beta Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await _overdue_ticket(db, behind.id)
+
+    hits = (await search(db=db, q="kitchen", lat=17.4374, lng=78.4487)).restaurants
+
+    # Alphabetically "Alpha" would win; the overdue ticket is what moves it.
+    assert [r.slug for r in hits] == ["ontop", "behind"]
+
+
+@pytest.mark.asyncio
+async def test_answering_puts_them_straight_back(db):
+    """⚠️ REVERSIBLE, because the penalty is computed from live rows rather than
+    accumulated into a stored score. There is nothing to forgive and nothing to
+    decay — answering is the whole remedy."""
+    from app.support import service as support
+
+    behind = await add_restaurant(
+        db, "behind", "Alpha Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await add_restaurant(
+        db, "ontop", "Beta Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    ticket = await _overdue_ticket(db, behind.id)
+
+    support.answer(ticket, response="Sorry, refunded")
+    await db.commit()
+
+    hits = (await search(db=db, q="kitchen", lat=17.4374, lng=78.4487)).restaurants
+    assert [r.slug for r in hits] == ["behind", "ontop"]
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_ticket_costs_nothing(db):
+    """The SLA is a day. A restaurant is not penalised for not having replied
+    yet — only for not having replied."""
+    behind = await add_restaurant(
+        db, "behind", "Alpha Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await add_restaurant(
+        db, "ontop", "Beta Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await _overdue_ticket(db, behind.id, hours=1.0)
+
+    hits = (await search(db=db, q="kitchen", lat=17.4374, lng=78.4487)).restaurants
+    assert [r.slug for r in hits] == ["behind", "ontop"]
+
+
+@pytest.mark.asyncio
+async def test_somebody_who_typed_the_name_still_gets_that_restaurant(db):
+    """⚠️ THE PENALTY SITS BELOW THE PREFIX MATCH, DELIBERATELY. Being behind on
+    support should cost a kitchen DISCOVERY — being found by people who did not
+    know about them — not the diners who are looking for them by name."""
+    behind = await add_restaurant(
+        db, "behind", "Zaiqa Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await add_restaurant(
+        db, "other", "Aaa Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    await _overdue_ticket(db, behind.id)
+    await _overdue_ticket(db, behind.id, hours=40)
+    await _overdue_ticket(db, behind.id, hours=50)
+
+    hits = (await search(db=db, q="zaiqa", lat=17.4374, lng=78.4487)).restaurants
+
+    assert hits[0].slug == "behind"
+
+
+@pytest.mark.asyncio
+async def test_the_worst_offender_is_ranked_down_and_never_hidden(db):
+    """⚠️ BOUNDED. The worst a restaurant can score sorts it below equivalent
+    kitchens; it is never removed, because nobody could then tell "ranked down"
+    from "closed"."""
+    behind = await add_restaurant(
+        db, "behind", "Alpha Kitchen", latitude=17.4374, longitude=78.4487
+    )
+    for hours in (30, 40, 50, 60, 70, 80):
+        await _overdue_ticket(db, behind.id, hours=hours)
+
+    hits = (await search(db=db, q="kitchen", lat=17.4374, lng=78.4487)).restaurants
+
+    assert [r.slug for r in hits] == ["behind"], "a penalised kitchen must still appear"
