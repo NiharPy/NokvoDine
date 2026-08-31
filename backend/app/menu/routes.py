@@ -26,6 +26,9 @@ from fastapi import BackgroundTasks, HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import SessionLocal
+from app.menu import json_import
+from app.schemas.menu_json import MenuJSONIn, MenuJSONResult
+from pydantic import ValidationError
 from app.menu.importer import ImportError_, MenuImporter
 from app.models import Restaurant
 from app.models.menu_import import ImportStatus, ItemDecision, MenuImportItem
@@ -241,3 +244,65 @@ async def discard_import(db: AsyncSession, rid: int, import_id: int) -> None:
             "record of where those dishes came from.",
         )
     await importer.discard(record)
+
+
+# ------------------------------------------------------------ pasted JSON
+#
+# A different shape from the PDF path above, and deliberately so. That one
+# stages proposals an extractor guessed and waits for somebody to tick them.
+# This one has no extractor: the operator typed the JSON, so the review step
+# would be the same list they just pasted. `app/menu/json_import.py` explains
+# what replaces the safety the review was providing.
+
+
+async def import_json(
+    db: AsyncSession, rid: int, payload: object
+) -> MenuJSONResult:
+    """Validate a pasted menu and add what is new.
+
+    ⚠️ BOTH SHAPES ARE ACCEPTED — a bare array and `{"items": [...]}`. Both are
+    what people actually paste, usually depending on what generated it, and
+    refusing one is a papercut with no upside. Normalised here so the schema and
+    the importer only ever see one.
+    """
+    if isinstance(payload, list):
+        payload = {"items": payload}
+
+    try:
+        parsed = MenuJSONIn.model_validate(payload)
+    except ValidationError as exc:
+        # ⚠️ THE FIRST ERROR, WITH ITS PATH, RATHER THAN PYDANTIC'S FULL DUMP.
+        # A paste of forty dishes with one bad price produces a wall of nested
+        # detail nobody reads; "item 12 (price): must be..." is something an
+        # operator can act on without opening a JSON validator.
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, _first_problem(exc)
+        ) from exc
+
+    return await json_import.import_items(db, rid, parsed.items)
+
+
+def _first_problem(exc: ValidationError) -> str:
+    """One readable sentence out of a validation error."""
+    errors = exc.errors()
+    if not errors:  # pragma: no cover - pydantic always reports at least one
+        return "That JSON could not be read."
+
+    first = errors[0]
+    location = [str(part) for part in first.get("loc", ())]
+    # `('items', 12, 'price')` -> "item 13 (price)". One-based, because the
+    # operator is looking at a list they can count.
+    where = "that menu"
+    if len(location) >= 2 and location[0] == "items":
+        try:
+            where = f"item {int(location[1]) + 1}"
+        except ValueError:  # pragma: no cover
+            pass
+        if len(location) >= 3:
+            where += f" ({location[2]})"
+
+    message = first.get("msg", "is not valid")
+    message = message.replace("Value error, ", "")
+    total = len(errors)
+    more = f" (and {total - 1} more problem{"" if total == 2 else "s"})" if total > 1 else ""
+    return f"{where}: {message}{more}"

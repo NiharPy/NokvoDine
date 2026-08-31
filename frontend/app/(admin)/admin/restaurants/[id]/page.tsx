@@ -9,11 +9,13 @@ import DeliveryPartners from "@/components/admin/DeliveryPartners";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import SelfDeliveryCard from "@/components/admin/SelfDeliveryCard";
 import WalletCard from "@/components/admin/WalletCard";
+import MenuJSONPaste from "@/components/menu/MenuJSONPaste";
 import WhatsAppCard from "@/components/admin/WhatsAppCard";
 import { PageHeader } from "@/components/PageHeader";
 import {
   ApiError,
   getRestaurantWallet,
+  staffMenuJSON,
   type Wallet,
   getRestaurant,
   updateRestaurant,
@@ -184,6 +186,13 @@ export default function RestaurantDetailPage() {
         restaurantId={id}
         enabled={restaurant.self_delivery}
       />
+
+      {/* Onboarding's fastest path to a working menu, and the reason this sits
+          in the staff console at all: a rep filling a restaurant in has the
+          menu in front of them and no owner account to sign into yet. */}
+      <div className="mt-6">
+        <MenuJSONPaste base={staffMenuJSON(id)} />
+      </div>
 
       <WhatsAppCard restaurantId={id} />
 

@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from fastapi import (
+    Body,
     APIRouter,
     BackgroundTasks,
     Depends,
@@ -23,6 +24,7 @@ from app.menu.slugs import unique_slug as _unique_slug
 from app.core.tenancy import RestaurantId
 from app.models import MenuCategory, MenuItem
 from app.models.menu_option import MenuOption, MenuOptionGroup
+from app.schemas.menu_json import MenuJSONResult
 from app.schemas.menu_import import (
     BulkDecision,
     ImportItemUpdate,
@@ -412,6 +414,21 @@ async def create_menu_import(
     file: UploadFile = File(...),
 ) -> ImportOut:
     return await imports.create_import(db, rid, file, background, user.id)
+
+
+@router.post("/import-json", response_model=MenuJSONResult)
+async def import_menu_json(
+    db: SessionDep, rid: RestaurantId, payload: Annotated[object, Body()]
+) -> MenuJSONResult:
+    """Paste a menu as JSON and add everything on it that is new.
+
+    ⚠️ `Body()` UNTYPED, ON PURPOSE. The payload is either an array or an
+    object, and validating it here would mean declaring one of those and
+    rejecting the other before `import_json` can normalise them. The real
+    validation is `MenuJSONIn`, one function later, and it produces an error
+    naming the item and field rather than FastAPI's shape complaint.
+    """
+    return await imports.import_json(db, rid, payload)
 
 
 @router.get("/imports", response_model=list[ImportRow])

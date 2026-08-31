@@ -7470,3 +7470,165 @@ does with message data. The Flow has not been re-provisioned, so no diner has
 seen the new screen, and `CONSENT_VERSION` stays at 1 — the scope of what is
 shared has not changed, only where it is asked, and §26's rule ties a bump to
 the former.
+
+---
+
+## 63. A menu, pasted as JSON (2026-09-01)
+
+The PDF importer (§30) has one job and does it well: a machine reads a menu
+card, guesses at forty dishes, and a human ticks the ones it got right. But it
+answers only the case where the menu exists as a picture. A rep onboarding a
+restaurant that already has a POS export, a spreadsheet, or a menu somebody
+pasted into an LLM has none of that machinery to gain from — they have the data,
+and what they want is for it to be on the board.
+
+So there is a second way in, at `POST /api/menu/import-json` (the owner's
+console) and `POST /api/admin/restaurants/{id}/menu-json` (a rep during
+onboarding). Both are three lines wrapping `app/menu/routes.py:import_json`,
+the same dual-mount arrangement §30 uses, because `app/core/admin.py` keeps the
+two route families apart deliberately and neither this nor the frontend should
+invent a third opinion about which one a caller belongs to.
+
+### ⚠️ There is no review step, and something had to replace it
+
+This is the decision the rest of the section hangs off. §30's review screen
+exists because **an extractor's guess must never reach a diner unchecked**.
+This path has no extractor. The operator typed the JSON, so a review screen
+would show them the list they just pasted — theatre, and theatre that trains
+people to click through review screens.
+
+Three rules stand in for it, and each has a test named after it:
+
+| Rule | What it protects |
+|---|---|
+| **A duplicate is skipped, never updated** | Nothing already on the menu can change. A paste cannot silently move a price a diner is being quoted. |
+| **The price bound refuses paise** | `MAX_PRICE_RUPEES = 10_000`. See below. |
+| **One transaction** | A half-imported menu is worse than none, because the operator cannot tell which half. |
+
+⚠️ **Skipped, not updated, is a real trade and not a free win.** A second paste
+of a *corrected* JSON does nothing to the dish it was correcting — the operator
+has to delete it first. Accepted deliberately: this codebase spends most of its
+rules on not letting a price move under a diner, and an import path that
+overwrites prices in bulk is the largest hole anybody could open in that.
+
+Matching is on **case and whitespace only** (`_fold`), never fuzzy. The same
+reasoning as `app/taste/vocabulary.py`'s refusal to fuzzy-match: there a
+near-miss writes a durable wrong belief about a person, here it silently drops a
+dish the restaurant meant to sell. "Paneer Tikka" and "Paneer Tikka Masala" are
+two dishes, and any matcher loose enough to unify them is one that loses menus.
+
+Duplicates **within a single paste** count too, with their own reason string. A
+JSON listing one dish twice is a mistake in the paste rather than in the menu,
+and importing both produces two rows differing only by a slug suffix.
+
+### ⚠️ Prices are in rupees here — the one exception to §5
+
+Everywhere else in this system money is an integer of paise and never a float.
+`app/schemas/menu_json.py` takes `price` in **rupees**, as a float, and converts
+once. It is the only boundary that does this, and the reason is that a human is
+typing off a menu card that says ₹380. Making them write `38000` for a price
+they can see printed in front of them is the kind of demand that produces a
+₹3.80 biryani on somebody's first day.
+
+Two guards make the exception safe:
+
+- `int(round(price * 100))`, never `int(price * 100)` — `int(3.7 * 100)` is
+  **369**, because 3.7 has no exact binary representation. That is a real
+  one-paise-per-dish error and the sort that survives review because nobody
+  looks at the last digit.
+- `MAX_PRICE_RUPEES = 10_000` refuses `38000`, which is exactly what somebody
+  who has seen `price_paise` in the API will type. The bound is not about
+  expensive food; it is about catching the unit mistake this format invites.
+  Nothing in India's food delivery is a ₹10,000 dish, and a restaurant that
+  genuinely sells one can add it by hand.
+
+`extra="forbid"` on the item schema, so `"pirce": 380` is an error rather than a
+free dish. `spice` outside `none | mild | medium | hot` is **refused rather than
+coerced to null** — that field is read by the cart, the composer and the taste
+mapper, and a silent null drops the dish out of every spice-aware path with
+nothing to show for it.
+
+Validation errors come back as **one sentence naming the item and the field** —
+"item 12 (price): Input should be less than or equal to 10000" — rather than Pydantic's
+nested dump. A forty-dish paste with one bad price otherwise produces a wall of
+detail nobody reads.
+
+### ⚠️ The paste writes tags and ingredients, and that is load-bearing
+
+§30's `publish()` writes only category, name, price, description, veg and spice,
+because a PDF extractor cannot produce anything else. This path writes the full
+dish — `tags`, `ingredients`, `available`, `popular` and the macros.
+
+That is not completeness for its own sake. `app/taste/mapper.py` derives a
+dish's position in the knowledge graph almost entirely from `tags`,
+`ingredients`, `veg` and `spice`. A dish imported without them is **invisible to
+§26 and everything built on it** — the recommendations, the gap analysis in §61,
+the heat grid — while looking perfectly correct on the menu page. That is the
+worst kind of failure this product has: silent, and only visible in a feature
+nobody is looking at when they import a menu.
+
+### ⚠️ And nothing was re-mapping the graph after *any* menu change
+
+Found while building this, and it is wider than the importer.
+`MenuTasteMapper.map_restaurant` is called from exactly one place:
+`python -m app.taste.build`. **Every** console path that adds, edits or deletes a
+dish leaves `menu_item_taste_edges` stale until somebody runs that CLI by hand.
+With §62 having just switched cross-restaurant recommendations on, that is a
+graph quietly drifting away from the menus it describes.
+
+The JSON importer now re-maps on the way out, so a pasted menu is at least never
+*born* invisible. Three properties of how it does that matter:
+
+- **After the commit, and best-effort.** The dishes are already saved. A mapping
+  failure degrades the graph, which is recoverable by rerunning the CLI; failing
+  the import loses work the operator did, which is not.
+- **The `except` rolls back.** `map_restaurant` is delete-then-insert and commits
+  at the end. Catching its failure without a rollback leaves the session holding
+  a dead transaction, and the *caller's* next statement dies on an error that
+  has nothing to do with it — the staff route's audit row did exactly that
+  before this was fixed. The rollback also restores the edges the delete had
+  already removed: a mapping that fails halfway must leave the graph as it was,
+  not empty.
+- **An unseeded vocabulary is skipped, not attempted.** A deployment that has
+  never run `app.taste.build` has no `taste_nodes` rows, so every edge fails its
+  foreign key. One indexed existence check turns a stack trace per import into
+  an honest `taste_mapped: false`.
+
+Re-mapping the other menu paths is still open, and is the right fix rather than
+this one; it belongs wherever a dish is written, not in one importer.
+
+### The console
+
+`components/menu/MenuJSONPaste.tsx`, mounted on the owner's menu page beside
+"Import a menu from PDF" and on the staff restaurant page under the delivery
+cards. Same one-component-two-consoles arrangement as `MenuImport`; the base
+path is a prop.
+
+- The JSON is **parsed in the browser first**, so a missing comma is a caret
+  position from the browser's own message rather than a round trip and a 422.
+  No rewording beats "Unexpected token } in JSON at position 412".
+- "Prices are in rupees" is said **on the screen**, in bold, above the button.
+  The backend bound catches the mistake, but a caught error is worse than one
+  that never happens, and the people most likely to make it are the ones who
+  have seen the API.
+- The result **names every skipped dish and why**. "3 skipped" on a forty-dish
+  paste sends somebody comparing two lists by eye; the names end that in a
+  glance, and the reason says whether it was the menu or the paste.
+- A paste that added nothing **stays in the box**. The operator is about to edit
+  it and try again.
+
+### Verification
+
+`tests/api/test_menu_json_import.py` (14) covers the three rules, both accepted
+JSON shapes, rupee conversion, the paise guard, case-insensitive category
+matching, the error message naming its item, and the staff audit row.
+`tests/taste/test_json_import_mapping.py` (5) lives with the taste suite because
+it needs the seeded vocabulary: a pasted dish reaches the graph, dishes already
+mapped stay mapped across the rebuild, a paste that adds nothing does not touch
+it, **the rebuild stays inside one restaurant** (two-tenant fixture — §26 calls a
+cross-tenant fault the failure that ends the Tech Provider relationship, and
+`test_no_cross_tenant_leak.py` warns that a single-tenant fixture makes that
+assertion vacuous), and an unseeded vocabulary is skipped rather than thrown.
+
+Suite: **2,341 passing, 21 skipped.** No migration — this writes existing
+columns only.

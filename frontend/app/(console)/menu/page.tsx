@@ -4,6 +4,7 @@ import Image from "next/image";
 import { useEffect, useState } from "react";
 
 import MenuImport from "@/components/menu/MenuImport";
+import MenuJSONPaste from "@/components/menu/MenuJSONPaste";
 import MenuItemDialog from "@/components/MenuItemDialog";
 import CatalogNotice from "@/components/CatalogNotice";
 import { PageHeader } from "@/components/PageHeader";
@@ -17,6 +18,7 @@ import {
   deleteMenuItemImage,
   getMenu,
   MERCHANT_IMPORTS,
+  MERCHANT_MENU_JSON,
   moveCategory,
   updateCategory,
   updateMenuItem,
@@ -381,12 +383,19 @@ export default function MenuPage() {
             }}
           />
         ) : (
-          <button
-            onClick={() => setImporting(true)}
-            className="text-sm text-neutral-600 underline underline-offset-4 dark:text-neutral-400"
-          >
-            Import a menu from PDF
-          </button>
+          // Two ways in, on one line, because they are the same errand: get a
+          // menu onto the board without typing forty dishes. Which one you use
+          // depends on what you have in your hand, not on what you are trying
+          // to do.
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <button
+              onClick={() => setImporting(true)}
+              className="text-sm text-neutral-600 underline underline-offset-4 dark:text-neutral-400"
+            >
+              Import a menu from PDF
+            </button>
+            <MenuJSONPaste base={MERCHANT_MENU_JSON} onImported={refresh} />
+          </div>
         )}
       </div>
 

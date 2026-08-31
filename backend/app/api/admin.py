@@ -41,6 +41,7 @@ import logging
 from typing import Annotated
 
 from fastapi import (
+    Body,
     APIRouter,
     BackgroundTasks,
     Depends,
@@ -87,6 +88,7 @@ from app.schemas.admin import (
     derive_slug,
 )
 from app.channels.meta import GRAPH_VERSION
+from app.schemas.menu_json import MenuJSONResult
 from app.schemas.menu_import import (
     BulkDecision,
     ImportItemUpdate,
@@ -1050,6 +1052,35 @@ async def staff_create_menu_import(
     file: UploadFile = File(...),
 ) -> ImportOut:
     return await imports.create_import(db, restaurant_id, file, background, actor.id)
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/menu-json", response_model=MenuJSONResult
+)
+async def staff_import_menu_json(
+    restaurant_id: int,
+    db: SessionDep,
+    actor: SuperAdmin,
+    payload: Annotated[object, Body()],
+) -> MenuJSONResult:
+    """Paste a restaurant's menu during onboarding.
+
+    The same function the console calls, mounted here so a rep can fill a menu
+    before the owner has ever signed in — which is the whole point of doing it
+    at onboarding rather than leaving it for later.
+    """
+    await _restaurant(db, restaurant_id)
+    result = await imports.import_json(db, restaurant_id, payload)
+    record(
+        db,
+        actor=actor,
+        action="menu.json_imported",
+        target_type="restaurant",
+        target_id=restaurant_id,
+        detail={"added": result.added, "skipped": result.skipped},
+    )
+    await db.commit()
+    return result
 
 
 @router.get(

@@ -1346,6 +1346,48 @@ export const MERCHANT_IMPORTS = "/api/menu/imports";
 export const staffImports = (restaurantId: number) =>
   `/api/admin/restaurants/${restaurantId}/menu-imports`;
 
+/* ------------------------------------------------------ a menu, pasted as JSON
+
+   A second way in, beside the PDF import above, and a deliberately blunter
+   one: no extraction, no review queue, no polling. Somebody has the menu as
+   JSON already — from a POS export, a spreadsheet, or an AI that read the
+   menu card — and wants it on the board.
+*/
+
+export type MenuJSONSkipped = {
+  name: string;
+  reason: string;
+};
+
+export type MenuJSONResult = {
+  added: number;
+  skipped: number;
+  categories_created: number;
+  skipped_items: MenuJSONSkipped[];
+  /** Whether the taste graph was rebuilt after the import. */
+  taste_mapped: boolean;
+};
+
+/**
+ * Send a pasted menu.
+ *
+ * The body is passed through as parsed, NOT re-serialised field by field: the
+ * backend owns what a menu item may contain, and a whitelist here would be a
+ * second opinion that goes stale the first time a column is added.
+ */
+export const importMenuJSON = (base: string, payload: unknown) =>
+  request<MenuJSONResult>(base, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+/** The merchant's own console. */
+export const MERCHANT_MENU_JSON = "/api/menu/import-json";
+
+/** A rep filling a menu during onboarding. */
+export const staffMenuJSON = (restaurantId: number) =>
+  `/api/admin/restaurants/${restaurantId}/menu-json`;
+
 export const getRestaurantConnection = (restaurantId: number) =>
   request<WhatsAppConnection>(
     `/api/admin/restaurants/${restaurantId}/whatsapp`,
