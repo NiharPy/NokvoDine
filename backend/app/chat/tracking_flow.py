@@ -3,18 +3,28 @@
 TWO SCREENS. `TRACK` is the order as it stood when the message was sent, plus a
 link out to a live page. `REVIEW` is a rating and a comment.
 
-⚠️ STATIC, NOT DATA-EXCHANGE — THE SAME ARCHITECTURE `app/chat/flow.py` CHOSE
-AND FOR THE SAME REASON. Everything the diner sees is baked into the message at
-send time; nothing is fetched while the form is open. So there is no encrypted
-endpoint, no RSA keypair, no key rotation and no health check to own.
+⚠️ DATA-EXCHANGE, AND THE ONLY FLOW HERE THAT IS. §44 declined this stack for
+the cart and the customize flow and that judgement stands: their data is fresh
+the moment the message leaves, so an endpoint would buy nothing and cost a
+keypair, a rotation procedure and a health check to own.
 
-⚠️ WHICH IS WHY THE LIVE PART IS A LINK AND NOT A SCREEN. Flow JSON has no map
-component at all, and a static flow could not refresh a position even if it did
-— so "where is my rider" is answered at `/t/<token>`, in a browser, where a map
-can actually be drawn. What stays in the flow is what a flow is good at: the
-summary a diner glances at, and a form they fill in once. Trying to do the live
-part here would buy the entire encryption stack in exchange for a position
-rendered as a sentence.
+An order is the case where it does not stand. It moves for forty minutes after
+the tracker is sent, and a baked screen shows what was true when the kitchen
+accepted — which is why there used to be four separate messages (cooking,
+ready, on its way, delivered) carrying the state this surface could not. Those
+are gone. One live surface replaced them, and `app/chat/flow_crypto.py` is what
+that cost.
+
+⚠️ THE PRICE IS THAT THE ENDPOINT HAS TO BE UP. A static flow renders from the
+message itself and cannot fail; this one asks us on every open. That is a real
+regression in failure modes, taken deliberately, and it is why `ping` is
+answered honestly — a deployment that cannot decrypt refuses the health check
+rather than claiming to be live.
+
+⚠️ THE MAP IS STILL A LINK, AND FOR AN UNCHANGED REASON. Flow JSON has no map
+component, live data or not, so "where is my rider" is answered at `/t/<token>`
+where a map can actually be drawn. What became live is the STATUS — the
+sentence that used to arrive as four messages.
 
 ⚠️ THE `flow_token` IS THE ORDER'S TRACKING TOKEN, AND THAT IS DELIBERATE.
 `app/api/webhooks.py` tells two flows apart by a `kind` stored on the diner's
@@ -34,6 +44,11 @@ block rather than one component per line.
 from __future__ import annotations
 
 from app.chat.flow import FLOW_VERSION
+
+#: Meta's data-exchange contract version. Pinned rather than tracking latest,
+#: for `FLOW_VERSION`'s reason: a bump can change what the endpoint must
+#: return, and this JSON is only ever validated by uploading it.
+DATA_API_VERSION = "3.0"
 
 TRACK = "TRACK"
 REVIEW = "REVIEW"
@@ -230,9 +245,24 @@ def _support_screen() -> dict:
 
 
 def flow_json() -> dict:
-    """The Flow definition. Static — the same JSON serves every restaurant."""
+    """The Flow definition. The same JSON serves every restaurant.
+
+    ⚠️ THE ONE FLOW IN THIS PRODUCT WITH A `data_api_version`, and therefore
+    the only one that calls back. §44 declined this stack for the cart and the
+    customize flow and that is still right — their data is fresh the moment the
+    message goes out. An order is not: it moves for forty minutes afterwards,
+    which is why there used to be four separate messages carrying the state
+    this surface could not show.
+    """
     return {
         "version": FLOW_VERSION,
+        # Declaring this is what turns a `data_exchange` action from a
+        # validation error into a call to `app/api/flows.py`.
+        "data_api_version": DATA_API_VERSION,
+        # Which screens may follow which. Meta validates navigation against
+        # this, so a screen reachable in the layout but absent here fails at
+        # upload rather than on somebody's phone.
+        "routing_model": {TRACK: [REVIEW, SUPPORT], REVIEW: [SUPPORT], SUPPORT: []},
         "screens": [_track_screen(), _review_screen(), _support_screen()],
     }
 
@@ -255,4 +285,86 @@ def screen_data(
         "status": status_label,
         "summary": f"{body}\n\nTotal {total}" if body else f"Total {total}",
         "track_url": track_url,
+    }
+
+
+# ============================================================ the live endpoint
+
+
+async def exchange(db, request) -> dict:
+    """Answer one call from an open tracker. `app/api/flows.py` routes here.
+
+    ⚠️ THE ORDER IS RESOLVED FROM `flow_token` AND FROM NOTHING ELSE. That
+    token is the order's own tracking credential — the same hashed value
+    `/t/<token>` opens — so a forged one resolves to nothing and there is no
+    path here that trusts a screen's `data` about which order it is describing.
+
+    Every action that is not a submission answers with TRACK, freshly read.
+    `INIT` is the important one: it fires when the diner opens the flow, which
+    is the moment the old four-message sequence existed to cover.
+    """
+    from app.core.money import rupees
+    from app.models.order import STATUS_LABELS
+    from app.self_delivery import tracking
+
+    token = request.flow_token or ""
+    try:
+        order = await tracking.resolve(db, token)
+    except tracking.TrackingNotFound:
+        # ⚠️ A SCREEN, NOT AN ERROR RESPONSE. Meta renders an error as a dead
+        # end with no explanation; a screen can at least say what happened. The
+        # realistic cause is a link from a very old message.
+        return {
+            "screen": TRACK,
+            "data": _fallback("We can't find that order any more."),
+        }
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+
+    order = (
+        await db.execute(
+            select(Order)
+            .where(Order.id == order.id)
+            .options(selectinload(Order.items))
+        )
+    ).scalars().one()
+    restaurant = await db.get(Restaurant, order.restaurant_id)
+
+    run = await tracking.live_run(db, order.id)
+    position = await tracking.position_of(db, run)
+    distance = tracking.distance_to_door(order, position)
+
+    status = STATUS_LABELS[order.status]
+    if distance is not None:
+        # The one live fact a Flow can express without a map: how far away.
+        status = f"{status} \u00b7 about {distance} km away"
+
+    return {
+        "screen": TRACK,
+        "data": screen_data(
+            code=order.code,
+            status_label=status,
+            lines=[f"{item.qty}\u00d7 {item.name}" for item in order.items],
+            total=rupees(order.total_paise),
+            track_url=tracking.link_for(token),
+        ),
+    }
+
+
+def _fallback(message: str) -> dict:
+    """Every key the TRACK screen binds, so a failure still renders.
+
+    ⚠️ A MISSING KEY IS A BLANK SCREEN, not a graceful degradation: the client
+    binds `${data.summary}` and friends unconditionally, and an absent one
+    renders as nothing with no error anywhere.
+    """
+    return {
+        "heading": "Your order",
+        "status": message,
+        "summary": "",
+        "track_url": "",
     }

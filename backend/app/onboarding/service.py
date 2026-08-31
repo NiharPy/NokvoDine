@@ -59,6 +59,21 @@ CUSTOMIZE_FLOW_NAME = "NOKVO Dine customize"
 TRACKING_FLOW_NAME = "NOKVO Dine tracking"
 
 
+def _tracking_endpoint() -> str | None:
+    """Where Meta calls when a diner opens the tracker.
+
+    Returns None when either half is unconfigured, which makes provisioning
+    skip the tracker rather than register a URI that 503s. One base URL and one
+    path token, both of which the courier callback already needs.
+    """
+    from app.core.config import settings
+
+    base = (settings.public_base_url or "").rstrip("/")
+    if not base or not settings.delivery_callback_token:
+        return None
+    return f"{base}/api/webhooks/flows/{settings.delivery_callback_token}"
+
+
 def provider_for(name: ChannelProvider) -> OnboardingProvider:
     if name is ChannelProvider.gupshup:
         return GupshupOnboardingProvider()
@@ -516,12 +531,28 @@ class OnboardingService:
         """
         from app.chat import tracking_flow as trackingmod
 
+        if _tracking_endpoint() is None:
+            log.warning(
+                "restaurant %s: tracking flow skipped — PUBLIC_BASE_URL or "
+                "DELIVERY_CALLBACK_TOKEN is unset, and a data-exchange flow "
+                "without a reachable endpoint opens to an error",
+                account.restaurant_id,
+            )
+            return
+
         try:
             result = await meta.ensure_order_flow(
                 account.waba_id,
                 token,
                 TRACKING_FLOW_NAME,
                 trackingmod.flow_json(),
+                # ⚠️ THE ONLY FLOW HERE WITH AN ENDPOINT, and it does not work
+                # without one: Meta validates `data_api_version` against a
+                # registered URI and refuses the JSON otherwise. Unset
+                # `PUBLIC_BASE_URL` or `DELIVERY_CALLBACK_TOKEN` therefore fails
+                # provisioning loudly rather than creating a flow that opens to
+                # an error on somebody's phone.
+                endpoint_uri=_tracking_endpoint(),
             )
         except Exception as exc:  # noqa: BLE001 — never fails an onboarding
             log.warning(

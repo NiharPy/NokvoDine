@@ -203,20 +203,23 @@ async def test_the_link_in_the_flow_opens_this_order(
 
     parameters = channel.sent[0]["interactive"]["action"]["parameters"]
     token = parameters["flow_token"]
-    url = parameters["flow_action_payload"]["data"]["track_url"]
 
-    assert url.endswith(f"/t/{token}")
     await db.refresh(order)
     assert order.tracking_token_hash == tokens.fingerprint(token)
     assert (await tracking.resolve(db, token)).id == order.id
 
 
-async def test_the_flow_token_is_the_tracking_token(
+async def test_the_send_opens_the_flow_live_and_bakes_nothing(
     db, sessions, restaurant, account, window_open, make_order
 ):
-    """⚠️ NOT A FRESH RANDOM VALUE, and this is the routing design rather than a
-    shortcut — the feedback submission has to find its order without the diner's
-    session, which the next cart will have overwritten."""
+    """⚠️ `data_exchange`, NOT `navigate`, AND NO BAKED SCREEN DATA.
+
+    This is the whole reason the separate status messages could stop: the
+    screen is read from the order at the moment somebody opens it, rather than
+    frozen when the kitchen accepted. Sending baked data as well would render
+    the stale copy first and replace it — a flicker, and a lie for the instant
+    it is on screen.
+    """
     from app.messaging.notifier import Notifier
 
     order = await make_order(status=OrderStatus.new)
@@ -227,11 +230,65 @@ async def test_the_flow_token_is_the_tracking_token(
     await Notifier(sessions, channel=channel).drain_once()
 
     parameters = channel.sent[0]["interactive"]["action"]["parameters"]
-    url_token = parameters["flow_action_payload"]["data"]["track_url"].rsplit(
-        "/", 1
-    )[-1]
 
-    assert parameters["flow_token"] == url_token
+    assert parameters["flow_action"] == "data_exchange"
+    assert parameters["flow_action_payload"] == {"screen": trackingmod.TRACK}
+
+
+async def test_the_live_screen_reads_the_order_as_it_stands_now(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """The property four separate messages used to provide, in one surface.
+
+    The tracker is sent when the kitchen accepts. By the time a diner opens it
+    the order has usually moved, and what they see is what is true then — not
+    what was true at send.
+    """
+    from app.chat.flow_crypto import Request
+    from app.messaging.notifier import Notifier
+
+    order = await make_order(status=OrderStatus.new)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    channel = Recorder()
+    await Notifier(sessions, channel=channel).drain_once()
+    token = channel.sent[0]["interactive"]["action"]["parameters"]["flow_token"]
+
+    # The order moves on, with no further message sent.
+    for status in (OrderStatus.ready, OrderStatus.out_for_delivery):
+        await OrderService(db).set_status(restaurant.id, order.code, status)
+
+    opened = await trackingmod.exchange(
+        db,
+        Request(
+            action="INIT", screen=None, data={}, flow_token=token,
+            version="3.0", aes_key=b"", iv=b"",
+        ),
+    )
+
+    assert opened["screen"] == trackingmod.TRACK
+    assert "out for delivery" in opened["data"]["status"]
+    assert opened["data"]["track_url"].endswith(f"/t/{token}")
+
+
+async def test_an_unknown_token_gets_a_screen_rather_than_a_dead_end(db):
+    """⚠️ META RENDERS AN ERROR RESPONSE AS A DEAD END WITH NO EXPLANATION. A
+    screen can at least say what happened, and the realistic cause is a link
+    from a very old message."""
+    from app.chat.flow_crypto import Request
+
+    answer = await trackingmod.exchange(
+        db,
+        Request(
+            action="INIT", screen=None, data={}, flow_token="nope",
+            version="3.0", aes_key=b"", iv=b"",
+        ),
+    )
+
+    assert answer["screen"] == trackingmod.TRACK
+    # Every key the screen binds, or it renders blank with no error anywhere.
+    assert set(answer["data"]) == {"heading", "status", "summary", "track_url"}
 
 
 async def test_a_tenant_with_no_tracker_flow_still_gets_plain_text(
@@ -255,22 +312,80 @@ async def test_a_tenant_with_no_tracker_flow_still_gets_plain_text(
     assert "cooking" in channel.sent[0]["text"]["body"]
 
 
-async def test_other_notifications_are_still_plain_text(
+async def test_the_intermediate_statuses_send_nothing_at_all(
     db, sessions, restaurant, account, window_open, make_order
 ):
-    """Only acceptance carries the tracker. A tracker attached to "out for
-    delivery" would be a second copy of a form the diner already has."""
+    """⚠️ THE TRACKER REPLACED THESE MESSAGES, IT DOES NOT ACCOMPANY THEM.
+
+    `ready` and `out_for_delivery` each used to arrive as their own text,
+    because the tracker was baked at send time and could not show them. It reads
+    the order on every open now, so those two said nothing a diner could not
+    already see — three pings for one meal. Sending a second tracker instead
+    would be a duplicate of a form they already have.
+    """
     from app.messaging.notifier import Notifier
 
-    order = await make_order(status=OrderStatus.ready)
+    order = await make_order(status=OrderStatus.preparing)
+    for status in (OrderStatus.ready, OrderStatus.out_for_delivery):
+        await OrderService(db).set_status(restaurant.id, order.code, status)
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    assert channel.sent == []
+
+
+async def test_completion_hands_off_to_the_discovery_bot(
+    db, sessions, restaurant, account, window_open, make_order, monkeypatch
+):
+    """⚠️ THE LAST MESSAGE OF AN ORDER IS THE ONLY ONE THAT POINTS ELSEWHERE.
+
+    It does not announce the delivery — the diner is holding the food, and the
+    tracker says so if they look. It is the one moment they are done with this
+    restaurant and receptive to another, and it comes from the RESTAURANT'S own
+    bot, which is the only reason it is allowed to exist at all.
+    """
+    from app.core.config import settings
+    from app.messaging.notifier import Notifier
+
+    monkeypatch.setattr(settings, "platform_display_number", "919000012345")
+
+    order = await make_order(status=OrderStatus.out_for_delivery)
     await OrderService(db).set_status(
-        restaurant.id, order.code, OrderStatus.out_for_delivery
+        restaurant.id, order.code, OrderStatus.completed
     )
     channel = Recorder()
 
     await Notifier(sessions, channel=channel).drain_once()
 
-    assert channel.sent[0]["type"] == "text"
+    (payload,) = channel.sent
+    body = payload["text"]["body"]
+    assert payload["type"] == "text"
+    assert "NOKVO Dine" in body
+    assert "wa.me/919000012345" in body
+    assert order.code in body
+
+
+async def test_a_cancellation_still_reaches_them_without_opening_anything(
+    db, sessions, restaurant, account, window_open, make_order
+):
+    """⚠️ A FLOW IS PULL, AND SOMEBODY WHOSE ORDER IS NOT COMING HAS NO REASON
+    TO OPEN ONE. This is the product reaching out to say something the diner
+    cannot otherwise learn — that their food is not coming, and that they have
+    not been charged."""
+    from app.messaging.notifier import Notifier
+
+    order = await make_order(status=OrderStatus.preparing)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.cancelled
+    )
+    channel = Recorder()
+
+    await Notifier(sessions, channel=channel).drain_once()
+
+    (payload,) = channel.sent
+    assert payload["type"] == "text"
+    assert "haven't been charged" in payload["text"]["body"]
 
 
 async def test_only_one_message_goes_out_per_notification(

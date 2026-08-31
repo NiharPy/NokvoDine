@@ -29,10 +29,27 @@ from app.models.order import (
 )
 
 # Which transitions earn a message, and what kind.
+# ⚠️ THREE OF THESE WERE REMOVED WHEN THE TRACKER BECAME LIVE, AND THE TWO
+# THAT STAYED ARE NOT AN OVERSIGHT.
+#
+# `ready` and `out_for_delivery` used to arrive as their own messages because
+# the tracker was baked at send time and could not show them. It is now a
+# data-exchange flow (README §60) that reads the order on every open, so those
+# two said nothing the diner could not already see — notification for its own
+# sake, three pings for one meal.
+#
+# `completed` still fires, but it no longer announces the delivery: the tracker
+# says that. It is the one moment a diner is finished with this restaurant and
+# open to another, so it carries the discovery hand-off instead.
+#
+# ⚠️ `cancelled` AND `order_slow` STAY, AND MUST. A flow is PULL — it says
+# what is true when somebody opens it, and somebody whose order is not coming
+# has no reason to open anything. Both of these are the product reaching out to
+# say something the diner cannot otherwise learn: that their food is not coming
+# and they have not been charged, and that an order is running late before it is
+# auto-cancelled. §28 calls the second mandatory for exactly this reason.
 _KINDS: dict[OrderStatus, NotificationKind] = {
     OrderStatus.preparing: NotificationKind.order_preparing,
-    OrderStatus.ready: NotificationKind.order_ready,
-    OrderStatus.out_for_delivery: NotificationKind.order_out_for_delivery,
     OrderStatus.completed: NotificationKind.order_completed,
     OrderStatus.cancelled: NotificationKind.order_cancelled,
 }
@@ -40,6 +57,21 @@ _KINDS: dict[OrderStatus, NotificationKind] = {
 
 # Shared with the WhatsApp composer and discovery — see app/core/money.py.
 _rupees = rupees
+
+
+def _discovery_link() -> str:
+    """Where to find the central bot.
+
+    A `wa.me` link to NOKVO's own number when one is configured, and the web
+    surface otherwise. Never a bare "search for us" — an instruction a diner
+    has to act on from memory is one nobody acts on.
+    """
+    from app.core.config import settings
+
+    if settings.platform_display_number:
+        return f"https://wa.me/{settings.platform_display_number}"
+    base = (settings.public_base_url or "").rstrip("/")
+    return f"{base}/dine" if base else "nokvo.com/dine"
 
 
 def _cancellation_body(order: Order, restaurant_name: str) -> str:
@@ -88,18 +120,21 @@ def for_status_change(
             f"👨‍🍳 {restaurant_name} is cooking order {order.code} now — about "
             f"{prep_time_minutes} minutes."
         )
-    elif order.status is OrderStatus.ready:
-        # Deliberately says nothing about WHO is collecting it. On a
-        # self-delivery order that is the restaurant's own rider and on a
-        # routed one it is a courier, and the diner's answer to "where is my
-        # food" is the same either way.
-        body = f"🍲 Order {order.code} is ready and waiting to be picked up."
-    elif order.status is OrderStatus.out_for_delivery:
-        body = f"🛵 Order {order.code} is on its way to you."
     elif order.status is OrderStatus.completed:
+        # ⚠️ NOT "YOUR ORDER ARRIVED". They know — they are holding it, and
+        # the tracker says so if they look. This is the one moment a diner is
+        # done with this restaurant and receptive to another, so the last
+        # message of an order is the only one that points anywhere else.
+        #
+        # The RESTAURANT'S OWN BOT sends it, which is the only reason it is
+        # allowed to: NOKVO advertising inside a tenant's thread would be
+        # spending their customer relationship. It reads as a recommendation
+        # from the kitchen, because it is one.
         body = (
-            f"✅ Order {order.code} delivered — {_rupees(order.total_paise)}. "
-            f"Enjoy! Message me any time to order again."
+            f"✅ Order {order.code} — {_rupees(order.total_paise)}. Enjoy!\n\n"
+            f"Message me any time to order again. And if you fancy something "
+            f"different next time, *NOKVO Dine* finds kitchens near you: "
+            f"{_discovery_link()}"
         )
     else:
         body = _cancellation_body(order, restaurant_name)

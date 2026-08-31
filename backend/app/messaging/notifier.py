@@ -308,7 +308,19 @@ class Notifier:
             cta="Track order",
             body=row.body,
             screen=trackingmod.TRACK,
+            # ⚠️ CARRIED FOR THE FALLBACK, NOT FOR THE OPEN. A live send does
+            # not use this — the endpoint answers with fresh data when the
+            # diner opens it — but building it costs one query we have already
+            # done and it is what a `navigate` send would need if `live` were
+            # ever turned off.
             data=data,
+            # ⚠️ THE OPEN CALLS US. This is the only flow in the product that
+            # does, and the reason four separate status messages could stop:
+            # the screen is read from the order at the moment somebody looks,
+            # rather than baked when the kitchen accepted. The cost is that
+            # `app/api/flows.py` has to be up — `app/chat/tracking_flow.py`
+            # states that trade rather than hiding it.
+            live=True,
             # PUBLISHED, NOT DRAFT. A draft flow reaches only recipients holding
             # a role on the app; everyone else gets a message id and silence.
             # `app/chat/navigation.py` records the day that cost.

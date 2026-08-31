@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     admin,
+    flows,
     analytics,
     auth,
     delivery,
@@ -219,6 +220,10 @@ app.include_router(diner.router)
 app.include_router(discovery.router)
 app.include_router(whatsapp.router)
 app.include_router(webhooks.router)
+# The data-exchange endpoint for the order tracker — the one Flow that is live
+# rather than baked at send time. Authenticated by a path token and by being
+# unable to decrypt anything else.
+app.include_router(flows.router)
 app.include_router(delivery.router)
 # Public and unauthenticated: a rider holds a link, not a session. Registered
 # beside the courier webhook because both are reached by a token in the path.

@@ -7068,3 +7068,129 @@ every other outbound message — a diner who complained two days ago and has not
 messaged since gets `skipped_window`, and nothing yet tells the restaurant that
 happened. Tickets carry no category and no thread: one message in, one reply
 back. Nothing has run against Postgres.
+
+## 60. The tracker goes live, and three messages stop (2026-09-01)
+
+Four messages used to arrive for one meal: cooking, ready, on its way,
+delivered. They existed because the order tracker was **static** — baked at send
+time, per §44 — so the surface that should have carried the state could not.
+
+The tracker is now a **data-exchange Flow**. It reads the order on every open,
+which is what allowed those messages to stop.
+
+    opened when accepted          ->  "being cooked now"
+    opened when ready             ->  "ready, waiting to be picked up"
+    opened when out for delivery  ->  "out for delivery"
+    opened when delivered         ->  "delivered"
+
+One message, four answers, depending on when somebody looks.
+
+### ⚠️ §44's judgement still stands for every other flow
+
+The cart and the customize flow stay static, and that is not inconsistency. Their
+data is fresh the moment the message leaves, so an endpoint buys nothing and
+costs a keypair, a rotation procedure, a health check and a new failure mode.
+
+An order is the case where it does not hold: it moves for forty minutes after
+the tracker is sent. The stack was worth it here and is worth it nowhere else in
+this product yet.
+
+**The price is a real regression in failure modes.** A static flow renders from
+the message itself and cannot fail. This one asks us on every open, so
+`app/api/flows.py` being down is a flow that will not open. That is why `ping`
+is answered honestly — a deployment that cannot decrypt refuses the health check
+rather than claiming to be live and letting a flow be published against it.
+
+### Three ways to get the encryption wrong that all look like it working
+
+Each produces a well-formed response the client silently cannot open, with
+nothing in our logs. Each has a test.
+
+1. **Encrypting the reply under the request's own IV.** Meta specifies the
+   nonce is the request IV with every byte inverted, precisely because a key
+   must never encrypt twice under one nonce. Reusing it succeeds locally and
+   fails on the phone.
+2. **Returning JSON.** The body is a **raw base64 string** with `text/plain`. A
+   JSON-encoded string is quoted, which is a different body.
+3. **A cheerful `ping` from a deployment with no key.** It tells Meta the
+   endpoint is live and lets a flow be published against it.
+
+Two more that bite once: the last 16 bytes of the payload are the **GCM tag**,
+not ciphertext; and `data.error_message` can arrive on any action — it is the
+client saying it could not render what we last sent, and answering with that
+same screen loops. The only correct reply is `{"data": {"acknowledged": true}}`.
+
+⚠️ **A decryption failure answers 421, not 400.** That is Meta's own "your
+public key is stale" signal: the client re-fetches the key and retries, which is
+exactly the recovery a half-finished rotation needs. Any other code makes it
+give up.
+
+⚠️ **Rotation is two steps and the order is invisible if wrong.** Upload the new
+public key FIRST, then swap `FLOW_PRIVATE_KEY`. Meta encrypts with whatever it
+last accepted, so swapping the private half first makes every in-flight request
+undecryptable — a 421 and a flow that will not open, with nothing naming the
+cause. `python -m app.flow_keys` generates, uploads and reads back; it writes no
+file, because a private key on disk beside the repository reaches a backup, a
+laptop and eventually a screenshot.
+
+### What still gets sent, and why it is not an oversight
+
+    preparing   the tracker itself — this is its delivery vehicle
+    completed   the hand-off (below)
+    cancelled   KEPT
+    order_slow  KEPT
+
+⚠️ **A flow is PULL.** It says what is true when somebody opens it, and somebody
+whose order is not coming has no reason to open anything. `cancelled` and
+`order_slow` are the product reaching out to say what a diner cannot otherwise
+learn — that their food is not coming and they have not been charged, and that
+an order is late before it is auto-cancelled. §28 calls the second mandatory.
+
+Deleting those two would be reading "no separate order updates" past the point
+where it stops describing an update and starts describing the only warning
+somebody gets.
+
+### The last message is the only one that points elsewhere
+
+`completed` no longer announces the delivery — the diner is holding the food,
+and the tracker says so if they look. It is the one moment they are finished
+with this restaurant and receptive to another, so it carries the discovery
+hand-off:
+
+> ✅ Order ND4K2P9 — ₹545. Enjoy!
+>
+> Message me any time to order again. And if you fancy something different next
+> time, *NOKVO Dine* finds kitchens near you: https://wa.me/…
+
+⚠️ **The restaurant's own bot sends it, and that is the only reason it is
+allowed to exist.** NOKVO advertising inside a tenant's thread would be spending
+their customer relationship without asking. It reads as a recommendation from
+the kitchen because it is one — and it is the last message of a completed order,
+not an interruption during one.
+
+`PLATFORM_DISPLAY_NUMBER` is a new setting and is separate from
+`PLATFORM_PHONE_NUMBER_ID` on purpose: the latter is Meta's opaque id and you
+cannot build a `wa.me` link out of it. Unset falls back to the web surface
+rather than printing an id at somebody.
+
+### The endpoint has to be registered, or the JSON is refused
+
+Meta validates `data_api_version` against a registered `endpoint_uri`, so
+provisioning now passes one — built from `PUBLIC_BASE_URL` and
+`DELIVERY_CALLBACK_TOKEN`, both of which the courier callback already needs.
+With either unset the tracker is **skipped with a warning** rather than created
+against a URI that 503s: a flow that opens to an error is worse than one that
+was never sent.
+
+**Verified.** 2,274 passing (24 new). Driven end to end with real Meta-shaped
+encryption: health check answers `active` as `text/plain`; the same message
+opened at four points in one order's life returns four different statuses; a
+forged token gets a screen rather than a dead end; a reply sealed under the
+unflipped IV fails to open, and one sealed under the flipped IV succeeds.
+
+**Not done.** `FLOW_PRIVATE_KEY` is unset, no public key has been uploaded to
+Meta, and the tracker JSON has never been re-provisioned — so the live path has
+run only against a locally generated keypair, and Meta has never validated this
+flow's `routing_model` or its `data_api_version`. §46 records that an upload is
+the only thing that can check that. The three dropped messages are dropped in
+code and have not been observed absent on a real phone.

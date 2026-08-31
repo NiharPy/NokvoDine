@@ -220,6 +220,26 @@ class Settings(BaseSettings):
     whatsapp_login_template: str = ""
     whatsapp_login_template_language: str = "en"
 
+    # ------------------------------------------------ the data-exchange Flow
+    #
+    # ⚠️ THE PRIVATE HALF OF THE FLOW KEYPAIR, AND IT NEVER LEAVES THIS PROCESS.
+    # Only the public half is uploaded to Meta, through
+    # `POST /{phone_number_id}/whatsapp_business_encryption`. A PEM, newlines
+    # and all — env vars carry them fine.
+    #
+    # Unset REFUSES every request rather than degrading. There is no meaningful
+    # fallback for "we could not decrypt what you sent", and answering a health
+    # check that should have failed would tell Meta the endpoint is live when
+    # nothing it sends can be read.
+    #
+    # ⚠️ ROTATING IT IS TWO STEPS AND THE ORDER MATTERS: upload the new public
+    # key FIRST, then swap this. Meta encrypts with whatever it last accepted,
+    # so swapping this first makes every in-flight request undecryptable —
+    # which surfaces as a 421 and a flow that will not open, with nothing in
+    # the logs naming the cause. README §2's trap, in a new place.
+    flow_private_key: str = ""
+    flow_private_key_passphrase: str = ""
+
     # The approved utility template a DELIVERY RIDER's link is sent with.
     #
     # SENT FROM NOKVO'S OWN NUMBER FOR EVERY RESTAURANT, deliberately, and not
@@ -306,6 +326,13 @@ class Settings(BaseSettings):
     # UNSET IS FINE. It means "NOKVO has no number of its own yet", which is
     # the truth, and the fallback carries sign-in until it stops being.
     platform_phone_number_id: str = ""
+
+    # NOKVO's own number in E.164 digits, for a `wa.me` link a diner can tap.
+    #
+    # SEPARATE FROM `platform_phone_number_id`, which is Meta's opaque id and is
+    # not a phone number — you cannot build a link out of it. Unset falls back
+    # to the web surface rather than printing an id at somebody.
+    platform_display_number: str = ""
     platform_access_token: str = ""
 
     # WHICH COUNTRY A BARE NATIONAL NUMBER BELONGS TO. See

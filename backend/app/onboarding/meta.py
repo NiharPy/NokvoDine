@@ -456,7 +456,13 @@ class MetaOnboardingProvider:
         return None
 
     async def ensure_order_flow(
-        self, waba_id: str, token: str, name: str, flow_json: dict
+        self,
+        waba_id: str,
+        token: str,
+        name: str,
+        flow_json: dict,
+        *,
+        endpoint_uri: str | None = None,
     ) -> dict:
         """Create or update NOKVO's order flow on this WABA. Returns its state.
 
@@ -477,10 +483,12 @@ class MetaOnboardingProvider:
         a verified business and healthy messaging quality that are not this
         function's to assert. `publish_flow` below is separate and deliberate.
 
-        NO `endpoint_uri` AND NO `application_id`. Both are only needed by a
-        flow with a data-exchange endpoint, and this one has none by design —
-        see `app/chat/flow.py`. Sending them would attach an endpoint contract
-        nothing implements.
+        ⚠️ `endpoint_uri` IS PASSED ONLY FOR THE FLOW THAT HAS ONE. The cart
+        and the customize flow are static by design (§44) and sending it for
+        them would attach an endpoint contract nothing implements. The order
+        tracker is the exception — README §60 — and it does not work without
+        it: Meta validates a `data_api_version` against a registered endpoint
+        and refuses the JSON otherwise.
         """
         import json as _json
 
@@ -495,6 +503,7 @@ class MetaOnboardingProvider:
                     "name": name,
                     "categories": ["OTHER"],
                     "flow_json": _json.dumps(flow_json),
+                    **({"endpoint_uri": endpoint_uri} if endpoint_uri else {}),
                 },
             )
             flow_id = str(created.get("id") or "")

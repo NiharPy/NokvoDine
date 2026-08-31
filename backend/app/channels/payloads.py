@@ -486,6 +486,7 @@ def flow(
     data: dict,
     footer: str | None = None,
     draft: bool = False,
+    live: bool = False,
 ) -> dict:
     """An interactive Flow message.
 
@@ -498,6 +499,12 @@ def flow(
     publishing clears.
     """
     action_payload: dict[str, Any] = {"screen": screen, "data": data}
+    if live:
+        # A `data_exchange` open carries no baked data — the endpoint answers
+        # with it. Sending both would render the stale copy first and then
+        # replace it, which reads as a flicker and is a lie for the instant it
+        # is on screen.
+        action_payload = {"screen": screen}
 
     interactive: dict[str, Any] = {
         "type": "flow",
@@ -509,7 +516,14 @@ def flow(
                 "flow_token": flow_token,
                 "flow_id": flow_id,
                 "flow_cta": clip(cta, BUTTON_TITLE),
-                "flow_action": "navigate",
+                # ⚠️ `data_exchange` MEANS META CALLS US WHEN IT OPENS, and
+                # `navigate` means it renders what is in this payload. The
+                # difference is whether the screen can be out of date by the
+                # time somebody looks at it — which for an order that moves for
+                # forty minutes is the whole question. See
+                # `app/chat/tracking_flow.py`; every other flow here is
+                # `navigate` and should stay that way.
+                "flow_action": "data_exchange" if live else "navigate",
                 "flow_action_payload": action_payload,
                 **({"mode": "draft"} if draft else {}),
             },
