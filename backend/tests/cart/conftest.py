@@ -74,6 +74,13 @@ _TABLES = [
         # Diners' complaints about this restaurant. Counted by the delete
         # route, and read on every discovery search as a ranking input.
         "support_tickets",
+        # ⚠️ `set_status` ISSUES A TAX INVOICE IN THE SAME TRANSACTION that
+        # completes an order, so omitting these makes completion fail on a
+        # missing table rather than on anything under test. Written for a
+        # registered supplier only; an unregistered one still touches the
+        # `invoices` SELECT that decides so.
+        "invoices",
+        "invoice_lines",
         # The notifier checks it on every `order_preparing` send, to decide
         # whether this tenant has a tracker flow to send instead of plain text.
         "whatsapp_accounts",

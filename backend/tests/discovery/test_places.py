@@ -190,23 +190,59 @@ async def test_a_dish_match_outranks_a_name_match(db):
     assert found[0].slug == "zzz-kitchen"
 
 
-@pytest.mark.asyncio
-async def test_unknown_distance_sorts_last_and_never_as_zero(db):
-    """"We don't know" must not outrank "2 km away" — the rule `/search` uses."""
+async def _three_kitchens(db):
+    """Two inside the radius, one 15 km away, one with no coordinates."""
     for slug, lat, lng in (
-        ("far", 17.50, 78.50),
-        ("near", 17.4001, 78.4001),
+        ("far", 17.50, 78.50),          # ~15 km
+        ("mid", 17.4180, 78.4000),      # ~2 km
+        ("near", 17.4001, 78.4001),     # next door
         ("nowhere", None, None),
     ):
-        kitchen = await add_restaurant(db, slug, slug.title(), latitude=lat, longitude=lng)
+        kitchen = await add_restaurant(
+            db, slug, slug.title(), latitude=lat, longitude=lng
+        )
         await add_item(db, kitchen, f"{slug} biryani", slug=f"{slug}-b")
+
+
+@pytest.mark.asyncio
+async def test_the_radius_binds_the_bots_cards_too(db):
+    """⚠️ EVERY KITCHEN THE BOT NAMES IS A RECOMMENDATION.
+
+    It arrives as a card, under prose telling the diner which one to pick. A
+    bot recommending somewhere 15 km away while the marketplace beneath it caps
+    at 3 would make the cap a decoration. README §64.
+    """
+    await _three_kitchens(db)
 
     found = await find_places(
         db, Craving(terms=("biryani",)), lat=17.40, lng=78.40
     )
 
-    assert [p.slug for p in found] == ["near", "far", "nowhere"]
-    assert found[-1].distance_km is None
+    assert [p.slug for p in found] == ["near", "mid"]
+    assert all(p.distance_km <= 3.0 for p in found)
+
+
+@pytest.mark.asyncio
+async def test_a_kitchen_with_no_coordinates_is_not_placed_at_zero(db):
+    """"We don't know" must never be read as "next door".
+
+    ⚠️ THE CAP IS WHY THIS MATTERS MORE THAN IT USED TO. A null distance read as
+    zero would not merely sort first now — it would pass a radius filter it has
+    no evidence of passing, which is how an unlocated kitchen ends up presented
+    as a nearby recommendation.
+    """
+    await _three_kitchens(db)
+
+    located = await find_places(
+        db, Craving(terms=("biryani",)), lat=17.40, lng=78.40
+    )
+    assert "nowhere" not in [p.slug for p in located]
+
+    # With no coordinates there is no distance to test anything against, so
+    # every kitchen is a candidate again and the unknown one sorts LAST.
+    everywhere = await find_places(db, Craving(terms=("biryani",)))
+    assert everywhere[-1].slug == "nowhere"
+    assert everywhere[-1].distance_km is None
 
 
 @pytest.mark.asyncio

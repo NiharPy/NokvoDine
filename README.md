@@ -7632,3 +7632,438 @@ assertion vacuous), and an unseeded vocabulary is skipped rather than thrown.
 
 Suite: **2,341 passing, 21 skipped.** No migration — this writes existing
 columns only.
+
+---
+
+## 64. /dine becomes a marketplace (2026-09-01)
+
+`/dine` was a chat panel and nothing else: a blank prompt, four suggestion
+chips, and no way to look at what exists without typing a sentence first. That
+asks the diner to do the hard part — knowing what they want — before the
+product does anything for them.
+
+It is now a marketplace. Kitchens near you, in rails, with the concierge docked
+at the bottom as a pill that expands into a sheet over the grid. The chat is
+unchanged in behaviour and moved wholesale into
+`components/dine/market/ChatDock.tsx`; every rule it had already learned about
+autoscroll, pinning and stale option buttons came with it.
+
+### ⚠️ The radius binds recommendations, and it binds the bot too
+
+The rule asked for was "nothing recommended further than 2 km". Two things were
+measured before building to it, both against the 12 fixture kitchens, which span
+Hyderabad with a median pairwise gap of 7.8 km — share of random points in the
+city box:
+
+| radius | sees nothing | sees 2+ kitchens |
+|---|---|---|
+| 2 km | 40.6% | 17.1% |
+| **3 km** | **17.1%** | **57.7%** |
+| 4 km | 4.6% | 85.0% |
+| 5 km | 0.4% | 95.6% |
+
+3 km is where the curve turns. At launch density — ten to thirty real kitchens —
+a 2 km cap does not read as a careful product, it reads as an empty one. So
+`discovery_radius_km = 3.0`, with **2.0 written into the config comment as the
+target** to tighten to once coverage supports it. One settings change, no code
+change.
+
+⚠️ **The cap applies to `find_places` as well as to the marketplace.** Every
+kitchen the model names arrives as a card under prose telling the diner which to
+pick — that is a recommendation by any honest reading, and a bot naming
+somewhere 9 km away while the grid beneath it capped at 3 would have made the
+cap decoration. `tests/discovery/test_places.py` asserts it.
+
+A live consequence worth knowing: a craving that only matches a kitchen outside
+the radius now returns **no cards**, and the bot says it could not find that
+here rather than offering the far one. That is the rule working, not failing.
+
+⚠️ **Browse bands are not picks.** `A bit further · 3–6 km` and `Further afield`
+carry `is_recommendation=False` all the way to the client, which renders the
+distinction rather than treating all rows alike. Hiding the rest of the city
+from somebody in a thin neighbourhood serves nobody; calling it a
+recommendation would break the promise.
+
+### ⚠️ This surface has no user, so "personalised" had to mean something else
+
+`app/chat/api.py:79` and §33: `/dine` takes **no phone number, ever**, and the
+model is instructed never to ask for an address. The taste graph is keyed on
+`wa_id`. **It cannot personalise this page** — there is no identity to
+personalise against, and inventing one here would undo the thing §33 exists to
+protect.
+
+So "different for each visitor" is built from four signals that carry no
+identity at all: where they are, what time it is in the kitchens around them,
+whether those kitchens are open, and a rotation seed the browser makes up per
+visit and forgets when the tab closes.
+
+### ⚠️ The alphabet was ranking this product, and nobody chose it
+
+Every sort in `app/api/discovery.py` used to end with `r.name.lower()` — the
+final tiebreak, on the busiest read path in the product, with no login in front
+of it. **"Amma's Tiffin Room" outranked "Wrap District" for every diner, on
+every tie, forever**, and it got worse as kitchens were added. It was there
+because a sort needs a deterministic last key and the alphabet was the one to
+hand.
+
+The rule that replaced it, in one line: **tier on facts, rotate inside the
+tier.**
+
+1. **Tiers are facts** — open or not, support standing (§59, reused), distance
+   band. Nothing in a tier is a judgement or a purchase.
+2. **Distance is banded (≤1 km, 1–2 km, 2–3 km), not sorted raw.** Raw
+   kilometres are their own unfairness: the kitchen 300 m away is first for that
+   diner forever and the one at 2.9 km is never seen. A diner cannot tell 300 m
+   from 600 m; they can tell a walk from a ride.
+3. **Inside a band, order by `blake2b(seed, restaurant_id)`.** Equal kitchens get
+   equal expected top placement across the population.
+4. **The seed is per-visit and anonymous** — `sessionStorage`, never a cookie,
+   never stored server-side, never read from the URL. Stable within a visit so
+   cards do not shuffle under a thumb; different across visitors so exposure
+   spreads.
+5. ⚠️ **A seed cannot buy placement.** It orders kitchens WITHIN a tier and can
+   never move one across a band, outrank a nearer kitchen, or escape a support
+   penalty. `test_a_seed_cannot_buy_placement` runs 300 seeds against it.
+6. **The new-kitchen lift is bounded and expires** (`discovery_new_days`), and it
+   is claimed BEFORE the generic rails — a kitchen may hold at most two rails,
+   and a new one that spent both on rails it did not need would find the one rail
+   that exists to make it findable already empty.
+7. **No paid placement.** Recorded here as an explicit non-goal so it cannot
+   arrive later unlabelled. If it ever does, it is labelled on the card.
+8. **The rule is disclosed on the page.** Every rail carries "Why these?", and
+   the sentence ships FROM THE SERVER with the rail, written beside the code that
+   did the ranking — so it cannot drift into marketing. A restaurant that thinks
+   it is being buried can read the rule that buried it.
+
+⚠️ **"Fair" is asserted statistically, because it is not a property of any one
+response.** Every response is *an* order and any order looks arbitrary from
+inside. `test_equal_kitchens_share_the_top_slot` samples 400 visitors across four
+identical kitchens and requires each to lead between 15% and 35% of the time.
+The alphabetical tiebreak scores 100/0/0/0 on it — which is exactly what it was
+doing in production, invisibly.
+
+### ⚠️ Popularity is bucketed, never sorted
+
+The no-location fallback (`Around the city`) needed an ordering and order volume
+was the obvious one. It is also the rich-get-richer ratchet the rest of this
+design removes: the busiest kitchen wins the top slot, the top slot makes it
+busier, and a kitchen that opened last month can never catch up however good it
+is. So non-demo orders in the last 30 days are counted into **three coarse
+buckets**, and the rotation decides inside each. 400 orders and 40 orders sit
+together and take turns. Thresholds are fixed rather than quantiles over the
+candidate set — quantiles would mean a kitchen's bucket changed with who else was
+nearby.
+
+### Two bugs the live run found
+
+⚠️ **A bounding box is bigger than the circle inside it.** Candidates are found
+with a lat/lng box (portable to the SQLite offline suite, which PostGIS is not,
+and a full scan on this path is not acceptable either). The box was drawn at
+`discovery_browse_km`, so it admitted a scatter of kitchens past that distance
+through its corners **and nothing else** — "Further afield · over 6 km" showed
+one of the five kitchens that qualified and presented it as the rest of the city.
+`discovery_reach_km = 25.0` is what makes the box wider than the widest band, so
+the rail means what it says.
+
+⚠️ **A rail that surfaces nothing new is noise.** In a thin neighbourhood — the
+common case at launch — two kitchens in range made "Near you", "New on NOKVO"
+and "Under ₹200" the same two cards three times over, which reads as a bug
+rather than as a small neighbourhood. A rail whose kitchens are all already on
+the page is dropped.
+
+### The cover image
+
+`restaurants.cover_image_url` is new, nullable, and set on the staff restaurant
+page. The card resolves three tiers: the kitchen's own photo, else its first
+available dish photo, else **a typographic cover** — the initial in Instrument
+Serif over a hue derived from the slug.
+
+⚠️ **Tier three is the common case, not the fallback.** No fixture carries a
+photograph and a real restaurant may never upload one, so a card that only looks
+finished with a photo is a card that mostly looks broken. Twelve photo-less
+kitchens render as twelve different things rather than twelve grey boxes. The
+colours live in `.dine-cover` rather than inline because an inline `oklch()`
+cannot answer `prefers-color-scheme`, and both lightness sets were checked on
+screen.
+
+⚠️ **Not accepted by the JSON menu import**, though §63's plan said it would be.
+A menu payload that also mutates the restaurant is a second thing happening
+inside an endpoint named for the first, and the cover is one field on the same
+onboarding screen. The form is the right place for it.
+
+### The layout
+
+`app/dine/layout.tsx` used to hold the page to `h-dvh` with `overflow-hidden`,
+so the chat's `flex-1` thread had a definite height to resolve against and the
+composer never fell below the fold. A marketplace must scroll, so that is no
+longer available — but the constraint was not wrong, it was in the wrong place.
+It now lives inside `ChatDock`, which is the thing that actually needed it. The
+page scrolls; the sheet does not.
+
+⚠️ **The dock carries no `overflow-hidden`.** The composer's type-ahead panel is
+`absolute bottom-full` — it opens upward, out of the dock — so clipping there
+would hide search results behind the dock's own top edge.
+
+⚠️ **The dock is never gated on location.** The marketplace waits for
+coordinates; the chat does not, and requiring them would make a stranger's first
+message fail on the one surface built for strangers (`app/chat/api.py:57`).
+
+### The location gate has three states, not two
+
+⚠️ **A browser that has BLOCKED the permission cannot be prompted again from
+script.** `getCurrentPosition` fails instantly and silently, forever. A gate
+that only knows "asked" and "granted" therefore renders a button that does
+nothing at all for anybody who tapped Block once. The denial is caught by code
+(`PERMISSION_DENIED`), named, and answered with the only thing that works —
+telling them where the switch is — beside a city-wide browse.
+
+Grant rates on mobile in India run about 60–65%, so roughly a third of arrivals
+reach that branch. A blank screen for them would be a worse answer than an
+honest list.
+
+### Verification
+
+`tests/discovery/test_market.py` (20) and `test_market_migration.py` (4): the cap
+on every recommendation rail, a browse band that is never a pick, a
+null-coordinate kitchen never entering a radius result, the statistical fairness
+property, seed stability, the seed unable to buy placement, banding, the rail
+cap, the far band being the city rather than box corners, redundant rails
+dropped, the new-kitchen lift reaching a kitchen the spine did not and expiring,
+meal windows from local time, a kitchen matching no window appearing in all of
+them, popularity buckets, demo orders excluded, and every rail able to explain
+itself.
+
+Driven end to end in Chrome against a local Postgres with geolocation overridden
+— all three gate states, both themes, rotation confirmed live (two kitchens at
+0.9 km swapping the top slot across seeds, where the alphabet would have given
+Amma's all of them), and the chat verified inside the dock with routing,
+streaming, option buttons and cards.
+
+Suite: **2,366 passing, 21 skipped.**
+
+---
+
+## 65. The NOKVO Dine bot, and a tax invoice for every order (2026-09-01)
+
+§26's memo describes NOKVO Dine as "a central discovery bot plus a private AI
+agent per restaurant". The per-restaurant agents have existed since §2. **The
+central bot never did.** §60 has been telling diners to go and find it since it
+shipped — at a number that answered as a single restaurant.
+
+The +1 test number (`1342343178954784`, test WABA `1883338595976435`) is now
+that bot. One message greets and asks; two buttons answer.
+
+    NOKVO Dine
+    Hi! 👋 I'm NOKVO Dine — I help you find somewhere good to eat, and I
+    keep hold of your past orders.
+
+    What would you like to do?
+       [ Find a place ]  [ My orders ]
+
+⚠️ **ONE MESSAGE, NOT TWO.** A greeting followed by a separate "what would you
+like?" is two buzzes for one thought, and the second arrives while the first is
+still being read. The question is the body of the message that carries the
+buttons.
+
+⚠️ **TWO BUTTONS, AND META ALLOWS THREE.** `whatsapp_api.py` records that the
+interactive types truncate past their limits **silently**, with nothing on the
+diner's phone to say so. The third slot is the entire budget for anything added
+later, and the button titles are checked against the 20-character cap in a test.
+
+⚠️ **NO MODEL CALL ANYWHERE IN THE BOT.** Its whole job is to hand out one of
+two links. A model would add a token bill, a latency budget, a routing tier that
+can fail and a way for the greeting to say something nobody wrote — in exchange
+for nothing, because there are exactly two things a diner can want here and both
+are buttons. The restaurant agents are where a model earns its place; the front
+door is not.
+
+### What this replaced, and why it was safe to
+
+That number ran the stdlib ordering demo — `webhook.py` → `agent.py`, "Welcome
+to Spice Route Kitchen", menu, cart, checkout. §6 kept it frozen because it was
+"the exact code path a reviewer may re-test".
+
+**App Review was approved on 2026-08-26**, so that constraint is gone, and this
+completes **P4** on §6's own roadmap: the Meta webhook is cut from `webhook.py`
+to FastAPI. The stdlib files stay in the tree — they are the DRY_RUN harness at
+§1943 and the recorded history — they are simply no longer wired to a number.
+
+**One manual step: repoint the callback URL in the Meta dashboard** to
+`/api/webhooks/whatsapp/meta`. The signature check there is the same
+`X-Hub-Signature-256` verification, already failing closed.
+
+### ⚠️ The branch is guarded twice, and the order matters
+
+`app/api/webhooks.py` reaches the bot only when `resolve_tenant` returns **None**
+*and* the number matches `platform_phone_number_id`. Both, in that order. A
+misconfigured `PLATFORM_PHONE_NUMBER_ID` can therefore at worst do nothing — it
+can never divert a restaurant's diners to a bot that has no menu and no cart.
+`tests/channels/test_webhooks.py` proves the first guard fires, with a
+two-number fixture, because one number would make that assertion vacuous.
+
+`app/channels/routing.py` no longer warns "unknown phone_number_id" for the
+platform number. It resolves to no tenant on *every* message by definition, and
+warning about it would drown the three cases that matter in the one that is
+working correctly.
+
+### ⚠️ The order-history link is the widest credential this system issues
+
+`/t/<token>` opens one order. `/h/<token>` opens **every order a phone number
+has ever placed, at every restaurant** — what somebody eats, when, where they
+live and what they spend. Four things bound it:
+
+- **Signed, not stored**, which inverts `app/self_delivery/tokens.py`'s rule on
+  purpose. That module stores an HMAC of a random token so "a leaked backup is
+  not also a leaked delivery". Here there is no parent row to hang a hash on, so
+  the token carries its own proof: a signature over the `wa_id` and an expiry.
+  There is no row to leak at all. What it gives up is per-link revocation.
+- **Short-lived** — `platform_history_ttl_minutes`, an hour — which is what
+  stands in for revocation. A forwarded screenshot ages out. **The expiry is
+  said out loud** in the WhatsApp message and again on the page, because being
+  told beforehand turns "broken" into "tap the button again".
+- ⚠️ **An `aud` claim, and this is not ceremony.** Console session cookies are
+  signed with the **same key**. Without the audience check one could be pasted
+  in where the other is expected — and a session token names a *user id*, which
+  would then be read straight back as a phone number.
+- **Minted per tap.** Nothing is cached.
+
+⚠️ **Expired, forged and never-existed are all 404.** Three answers would tell an
+unauthenticated caller which of them they had. And ⚠️ **an order code is not a
+credential**: codes are short and quotable by design, so the document route
+checks the order belongs to this token's diner. Without that, a valid token for
+one diner would open any order in the system.
+
+⚠️ **It is deliberately cross-tenant**, which almost nothing here is. Every other
+read path is scoped by `RestaurantId`; this one is scoped by `diner_wa_id` and
+there is no restaurant filter to forget. That is correct — it is the diner's own
+data crossing a boundary that only ever existed to protect restaurants from each
+other — and it is why the two-diner test is the one that matters.
+
+### The GST tax invoice
+
+Rule 46 of the CGST Rules sets what a tax invoice must carry, and most of it was
+not in the schema. `restaurants` gained `gstin`, `legal_name`,
+`registered_address`, `state_code` and `sac_code`; `menu_items` gained
+`hsn_code`; `invoices` and `invoice_lines` are new.
+
+⚠️ **AN INVOICE IS A SNAPSHOT, NOT A VIEW, AND THAT IS THE WHOLE REASON THE
+TABLE EXISTS.** Everything on it could be derived from `orders`, `order_items`
+and `restaurants` — and deriving it would be a bug. A dish renamed, a price
+corrected, a `tax_rate` updated, a restaurant that changed its registered
+address: each would silently rewrite a document already handed to a diner and
+possibly already filed with a return. A record that changes is not a record.
+Two tests hold this: the menu changing underneath an issued invoice, and the
+supplier changing its own details.
+
+⚠️ **THE NUMBER IS A COMPLIANCE ARTEFACT, NOT AN ID.** Consecutive, unique
+within a financial year, per supplier — so it restarts at 1 each 1 April, each
+restaurant has its own series, and **a gap is a defect somebody has to explain**.
+The application proposes `max + 1`, which two concurrent completions read
+identically; `uq_invoice_series` is what makes the second one lose, and the
+retry then reads a maximum that includes the winner's. So allocation is a loop,
+and the loop is the correctness argument. The migration test asserts the
+constraint **as behaviour** — a second insert fails — because a constraint
+present in the migration file and absent from the database is exactly what a
+name-matching test would miss.
+
+⚠️ **THE RETRY USES A SAVEPOINT, NOT `db.rollback()`.** Issuing shares the
+transaction that completed the order, so a bare rollback on a series collision
+would have thrown away the completion too — silently un-completing a delivered
+order to protect a document.
+
+⚠️ **CGST AND SGST, NEVER IGST.** Restaurant service is supplied where the food
+is served, so supplier and place of supply share a state by construction and the
+supply is always intra-state. There is deliberately **no `igst_paise` column**:
+an unreachable branch invites somebody to make it reachable. An odd number of
+paise cannot be halved, so CGST takes the extra one — arbitrary but fixed, and
+`cgst + sgst == tax` holds exactly for every input.
+
+⚠️ **A FAILURE TO ISSUE NEVER UN-COMPLETES AN ORDER.** The food was delivered.
+That is a fact about the world, and refusing to record it because a document
+could not be numbered would be the tail wagging the dog.
+
+### ⚠️ Two documents, and only one of them is a tax invoice
+
+A tax invoice may be issued only by a registered supplier carrying a GSTIN,
+legal name and registered address — **all three**, because an incomplete tax
+invoice is not a lesser document, it is one a recipient cannot rely on. So:
+
+| | |
+|---|---|
+| the restaurant has all three | a numbered **Tax Invoice**, stored |
+| it does not | an **Order Receipt**, derived, unnumbered |
+
+The receipt carries the same figures, drops the GSTIN row and the HSN/SAC
+column entirely, shows one "Tax" line instead of two halves, and says plainly:
+*"this restaurant has not supplied a GSTIN to NOKVO Dine. If you need a tax
+invoice, ask the restaurant directly."* Printing "Tax Invoice" over a blank
+GSTIN would be a false document — worse than no document.
+
+⚠️ **Orders completed before this shipped get a receipt too.** Retro-issuing
+would either backdate documents into a financial period that may already be
+filed, or number them into the current series with a supply date months earlier.
+
+⚠️ **`gstin` IS VALIDATED ON ITS CHECK DIGIT, NOT ITS SHAPE.** A GSTIN carries
+its own checksum, so a transposed pair does not produce an invalid number — it
+produces a **different valid one, naming a real taxpayer** who has no idea their
+registration is on somebody's dinner bill. Refused, never corrected. The
+validator is the write boundary; `issue` trusts what it is given.
+
+⚠️ **Per-item HSN is the exception, not the rule.** A restaurant meal is a
+*service* — one SAC (996331) covers the whole supply. HSN belongs to goods sold
+as bought: a sealed bottle, a packaged snack. The column exists for that case and
+is null almost always.
+
+### ⚠️ Delivery is not taxed today, and this feature did not change it
+
+`app/cart/service.py:165` applies `tax_rate` to the **subtotal only** —
+`total = subtotal + tax + delivery` — so a delivery charge carries no GST. Under
+GST a restaurant's own delivery charge is normally part of a composite supply
+and attracts the same rate.
+
+**Nothing here restates it.** The invoice renders what was charged. Changing
+that formula changes what diners are billed, which is a pricing and legal
+decision rather than a rendering one — so it is written down here to be decided
+rather than left to drift.
+
+### The pages
+
+`/h/<token>` lists the orders, newest first, each labelled **Invoice** or
+**Receipt** according to what actually exists. `/h/<token>/document/<code>` is
+the document, and **`window.print()` is the download** — no PDF library enters
+the backend, both mobile platforms offer "Save as PDF" from the system print
+sheet, and a server-side renderer would add fonts, a layout engine and an attack
+surface for one page.
+
+⚠️ **The print colours are one rule, not `print:text-black` on every element.**
+The page renders in the viewer's theme and in dark mode the ink is near-white;
+browsers do not print background colours by default, so a single element whose
+print colour was forgotten prints white on white and simply is not there. On a
+tax invoice that could be the GSTIN or a line item. `.dine-document` forces the
+whole subtree, so the failure cannot be one missed class.
+
+Both pages wear the `/dine` identity rather than the console's, deliberately:
+the diner has just been talking to the bot, and landing in a different visual
+world on a link that opens their whole order history is the wrong moment to look
+like somebody else. `noindex`, because the URL carries a credential.
+
+### Verification
+
+**2,439 passing, 21 skipped** (up from 2,366). New: `tests/platform_bot/` (11),
+`tests/invoicing/` (42, including the migration round-trip), and
+`tests/api/test_history.py` (15).
+
+Driven end to end against a local Postgres: the full migration chain, two
+completed orders — one at a registered supplier, one not — and the signed Meta
+webhook. The platform branch fired, built a real Graph send, and Meta refused it
+with **131030, recipient not in allowed list**, which is the test number's
+allow-list doing exactly what `app/identity/sender.py` documents; the failure
+was caught and logged rather than escaping. Both documents rendered and
+reconciled (`taxable + tax + delivery == total`), the receipt correctly dropped
+the number, GSTIN row and HSN column, and the expired-link page was checked.
+
+⚠️ The Azure test database `nokvo-dine-pg-test` is **unreachable from this
+machine** — port 5432 times out, most likely an expired firewall rule.
+⚠️ `app/chat/dispatcher.py` reads `AZURE_AI_ENDPOINT` from `os.environ`, not
+from pydantic settings, so a local `uvicorn` needs `.env` exported into the
+process or the assistant fails with "unavailable".

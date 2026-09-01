@@ -97,6 +97,16 @@ class MenuItem(Base):
     # An item can be spice="hot" and tagged "tangy".
     tags: Mapped[list[str]] = mapped_column(JSONColumn, default=list)
 
+    #: The HSN code for this dish, when it is genuinely a good.
+    #:
+    #: ⚠️ THE EXCEPTION, NOT THE RULE, AND ALMOST ALWAYS NULL. A restaurant meal
+    #: is a SERVICE — one SAC (996331) covers the whole supply, and putting a
+    #: goods code on a plate of biryani is wrong rather than merely unnecessary.
+    #: HSN belongs to things sold as they were bought: a sealed bottle of water,
+    #: a packaged snack off the counter. Null falls back to the restaurant's
+    #: `sac_code`, which is what an invoice line prints.
+    hsn_code: Mapped[str | None] = mapped_column(String(8))
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )

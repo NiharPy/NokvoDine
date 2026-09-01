@@ -198,6 +198,75 @@ body {
 
 /* Film grain. Without it, large flat gradient fields band visibly on an 8-bit
    panel; with it they read as paper. Generated in CSS so it costs no request. */
+/* A tax invoice or receipt, on paper.
+   ⚠️ ONE RULE FOR THE WHOLE DOCUMENT RATHER THAN `print:text-black` SPRINKLED
+   ON EVERY ELEMENT. The page renders in the viewer's theme, and in dark mode
+   the ink is near-white — but browsers do not print background colours by
+   default, so a single element whose print colour was forgotten prints white
+   on white and simply is not there. On a tax invoice that could be the GSTIN
+   or a line item. Forcing the subtree here means the failure cannot be one
+   missed class. */
+@media print {
+  .dine-document,
+  .dine-document * {
+    color: #000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+
+  .dine-document {
+    background: #fff !important;
+  }
+
+  /* Rules and table borders, which inherit `currentColor` nowhere useful. */
+  .dine-document [class*="border"] {
+    border-color: rgba(0, 0, 0, 0.22) !important;
+  }
+
+  /* A document should start at the top of the sheet, not a third of the way
+     down where the app's chrome used to be. */
+  @page {
+    margin: 14mm;
+  }
+}
+
+/* A cover for a kitchen with no photograph.
+   ⚠️ TIER THREE OF `components/dine/market/Cover.tsx`, and the common case
+   rather than the fallback: no fixture carries a photo and a real restaurant
+   may never upload one. The hue arrives as `--cover-hue`, derived from the
+   slug, so a kitchen's colour is its own and stable between visits — and the
+   two lightness sets below are what keep it legible on both grounds. Written
+   here rather than inline because an inline oklch cannot answer
+   `prefers-color-scheme`, which is exactly how an artifact ends up rendering
+   one theme's ink on the other theme's paper. */
+.dine-cover {
+  --cover-l1: 0.92;
+  --cover-l2: 0.845;
+  --cover-ink: 0.40;
+  --cover-chroma: 0.058;
+  background: linear-gradient(
+    145deg,
+    oklch(var(--cover-l1) var(--cover-chroma) var(--cover-hue)) 0%,
+    oklch(var(--cover-l2) calc(var(--cover-chroma) * 1.35)
+      calc(var(--cover-hue) + 26)) 100%
+  );
+}
+
+.dine-cover-initial {
+  color: oklch(var(--cover-ink) 0.085 var(--cover-hue));
+}
+
+@media (prefers-color-scheme: dark) {
+  .dine-cover {
+    /* Stepped for the dark surface rather than inverted: the same hue, taken
+       down to where it sits beside `--dine-surface` instead of glowing off it. */
+    --cover-l1: 0.335;
+    --cover-l2: 0.265;
+    --cover-ink: 0.80;
+    --cover-chroma: 0.048;
+  }
+}
+
 .dine-grain {
   position: fixed;
   inset: 0;

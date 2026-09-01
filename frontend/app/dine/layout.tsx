@@ -2,12 +2,21 @@ import type { Metadata, Viewport } from "next";
 import { Instrument_Serif } from "next/font/google";
 
 /**
- * The room the conversation sits in.
+ * The room the marketplace sits in.
  *
- * On a phone the panel is the screen. From `lg` up it becomes a framed object
- * — inset, rounded, lifted off a warm ambient wash — rather than a mobile
- * column stranded in the middle of a 1440px void, which is what the first
- * version looked like on a laptop.
+ * ⚠️ THIS USED TO BE A FIXED-HEIGHT FRAME, AND THE CHANGE IS LOAD-BEARING. It
+ * held the page to `h-dvh` with `overflow-hidden` so that the chat's `flex-1`
+ * thread had something definite to resolve against and the composer never fell
+ * below the fold. A marketplace has to scroll, so a page that cannot is no
+ * longer an option.
+ *
+ * The constraint was not wrong, it was in the wrong place: it now lives inside
+ * `ChatDock`, which is the thing that actually needed a definite height. The
+ * page scrolls; the sheet does not.
+ *
+ * The frame is gone with it. A marketplace inset in a rounded card at
+ * `max-w-3xl` would be a shop window rather than a shop — the rails want the
+ * width, and the warm wash and grain still carry the room.
  */
 
 /**
@@ -33,7 +42,7 @@ const displaySerif = Instrument_Serif({
 
 export const metadata: Metadata = {
   title: "NOKVO Dine",
-  description: "Find something worth eating.",
+  description: "Find something worth eating, near you.",
 };
 
 /**
@@ -62,19 +71,24 @@ export const viewport: Viewport = {
 
 export default function DineLayout({ children }: LayoutProps<"/dine">) {
   return (
-    /* `h-dvh`, not `min-h-dvh`, and that distinction is the whole layout.
-       A min-height is a floor, so the panel's `flex-1` had nothing definite to
-       resolve against: it grew to its own `max-h`, the root grew with it, and
-       the PAGE scrolled instead of the thread — which put the composer below
-       the fold the moment an answer ran long. A definite height gives every
-       `flex-1` and `min-h-0` beneath it something real to divide up, and
-       `overflow-hidden` keeps the mistake from creeping back quietly. */
+    /* `min-h-dvh` now, not `h-dvh`: a floor rather than a ceiling, because the
+       content is what decides the height. The aurora and grain are already
+       `position: fixed`, so they stay put while the rails scroll past them
+       rather than scrolling away with the first screen. */
     <div
-      className={`${displaySerif.variable} relative flex h-dvh flex-col justify-center overflow-hidden bg-dine-bg text-dine-ink lg:p-7`}
+      className={`${displaySerif.variable} relative flex min-h-dvh flex-col bg-dine-bg text-dine-ink`}
     >
       <div className="dine-aurora" aria-hidden="true" />
       <div className="dine-grain" aria-hidden="true" />
-      <div className="dine-panel mx-auto flex min-h-0 w-full flex-1 flex-col lg:max-h-[54rem] lg:max-w-3xl">
+      {/* Full width, not a centred column: the sticky header inside has its own
+          background, and a header that stops short of the viewport edges reads
+          as a floating bar rather than as the top of the page. The rails do
+          their own centring.
+
+          `overflow-x-clip`, and it is not decoration: the rails are horizontal
+          scrollers and a card that escapes its own row must not be able to make
+          the PAGE scroll sideways. */}
+      <div className="relative z-[1] flex w-full flex-1 flex-col overflow-x-clip">
         {children}
       </div>
     </div>

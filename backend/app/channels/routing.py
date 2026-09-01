@@ -29,6 +29,7 @@ import time
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.whatsapp import ACTIVE, WhatsAppAccount
 
 log = logging.getLogger("nokvo.channels.routing")
@@ -83,10 +84,17 @@ async def resolve_tenant(db: AsyncSession, phone_number_id: str | None) -> int |
     restaurant_id = account.restaurant_id if account else None
     _cache[phone_number_id] = (now + _CACHE_TTL_SECONDS, restaurant_id)
 
-    if restaurant_id is None:
-        # Warning, not debug. This is either an attacker, a misconfigured
-        # subscription, or a restaurant whose connection was retired while
-        # diners were still messaging it — all three are worth seeing.
+    if restaurant_id is None and phone_number_id != settings.platform_phone_number_id:
+        # ⚠️ NOKVO'S OWN NUMBER IS EXCLUDED, AND IT IS NOT AN EXCEPTION TO THE
+        # RULE — it is the rule. The platform bot's number belongs to no tenant
+        # BY DEFINITION, so it resolves to None on every single message, and
+        # warning about it would drown the three cases below in the one that is
+        # working correctly. `app/api/webhooks.py` handles it a line later.
+        #
+        # Warning, not debug, for everything else. That is either an attacker, a
+        # misconfigured subscription, or a restaurant whose connection was
+        # retired while diners were still messaging it — all three are worth
+        # seeing.
         log.warning(
             "inbound for unknown phone_number_id %s — no active tenant",
             phone_number_id,

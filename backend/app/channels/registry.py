@@ -24,6 +24,7 @@ import time
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.channels.base import Channel, NullChannel
 from app.channels.gupshup import GupshupChannel
 from app.channels.meta import MetaChannel
@@ -78,6 +79,27 @@ def build_channel(account: WhatsAppAccount) -> Channel:
             f"restaurant {account.restaurant_id} has no Meta access token"
         )
     return MetaChannel(creds["access_token"], account.phone_number_id)
+
+
+def platform_channel() -> MetaChannel | None:
+    """The channel that sends from NOKVO's OWN number, not a restaurant's.
+
+    ⚠️ NO DATABASE AND NO CACHE, because there is no row. Every other channel
+    here is built from a `whatsapp_accounts` record belonging to a tenant; the
+    platform number belongs to no tenant by definition, and its credentials
+    live in the environment. `app/identity/sender.py` already spends the same
+    pair for sign-in codes.
+
+    Returns None rather than a `NullChannel` when it is unconfigured: the
+    caller has something specific to log — a diner messaged NOKVO's own number
+    and nothing answered — and a NullChannel would swallow that into the same
+    silence as an offboarded restaurant.
+    """
+    if not (settings.platform_phone_number_id and settings.platform_access_token):
+        return None
+    return MetaChannel(
+        settings.platform_access_token, settings.platform_phone_number_id
+    )
 
 
 async def provider_for(db: AsyncSession, restaurant_id: int | None) -> Channel:

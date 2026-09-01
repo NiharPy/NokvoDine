@@ -213,6 +213,7 @@ async def update_restaurant(
 
     for field, value in sent.items():
         setattr(restaurant, field, value)
+    _derive_state_code(restaurant)
 
     # ⚠️ CHECKED ON THE RESULTING STATE, NOT ON THE REQUEST BODY. "Switch
     # self-delivery on" and "set the fee" can arrive in either order, in one
@@ -354,6 +355,7 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
         slug=body.restaurant.slug or derive_slug(body.restaurant.name),
         **{k: v for k, v in fields.items() if v is not None},
     )
+    _derive_state_code(restaurant)
     db.add(restaurant)
     try:
         await db.flush()
@@ -453,6 +455,20 @@ _CASCADES: tuple[str, ...] = (
     # A diner's complaints about this restaurant. They go with it: a ticket
     # about a kitchen that no longer exists describes nothing.
     "support_tickets",
+    # ⚠️ DELETING A RESTAURANT DESTROYS ITS ISSUED TAX INVOICES, and that is
+    # worth reading twice before anyone presses the button. They are the only
+    # rows here that a tax authority may later ask for, and the series they
+    # belong to cannot be reconstructed from anything that survives. The
+    # cascade is still right — an invoice is a document ABOUT a supplier, and
+    # keeping orphans that name a business no longer on the platform would be
+    # worse — but the count is what the response and the audit row report, and
+    # `admin_audit_log` carries no FK to `restaurants` precisely so it survives
+    # to say the documents existed.
+    #
+    # `invoice_lines` is deliberately absent, for `delivery_pings`' reason
+    # above: it has no link to `restaurants` at all and cascades off
+    # `invoices`, one level further down.
+    "invoices",
 )
 
 #: ⚠️ `diner_taste_edges` CASCADES TOO AND IS DELIBERATELY ABSENT ABOVE. Its
@@ -462,6 +478,17 @@ _CASCADES: tuple[str, ...] = (
 #: counted. Named here so the omission reads as a decision rather than the gap
 #: it looks like, and so nobody "fixes" it by adding the table.
 _UNCOUNTED_CASCADE = ("diner_taste_edges",)
+
+def _derive_state_code(restaurant: Restaurant) -> None:
+    """Keep `state_code` equal to the GSTIN's first two digits.
+
+    ⚠️ DERIVED, NEVER TYPED. A stored copy that disagreed with the GSTIN would
+    put a contradiction on a filed tax document — see
+    `app/models/restaurant.py:state_code`. Called on every path that can write
+    a GSTIN, so the two cannot drift apart.
+    """
+    restaurant.state_code = restaurant.gstin[:2] if restaurant.gstin else None
+
 
 #: Tables whose rows SURVIVE with `restaurant_id` set to NULL. A different fact
 #: from the above and reported separately: "orphaned" is not "deleted", and a

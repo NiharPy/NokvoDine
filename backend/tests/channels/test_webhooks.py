@@ -412,3 +412,133 @@ async def test_a_duplicate_delivery_does_not_reply_twice(
 
     await webhooks.handle_inbound(envelope("pnid-live"), ChannelProvider.gupshup)
     assert sent == []
+
+
+# ------------------------------------------------- NOKVO's own number, not a
+#                                                   restaurant's
+
+
+def button_envelope(phone_number_id: str, reply_id: str, wamid="wamid.B"):
+    """An interactive reply, which is how the platform bot's buttons come back."""
+    payload = envelope(phone_number_id, wamid=wamid)
+    payload["entry"][0]["changes"][0]["value"]["messages"][0] = {
+        "id": wamid,
+        "from": "919000000001",
+        "type": "interactive",
+        "interactive": {
+            "type": "button_reply",
+            "button_reply": {"id": reply_id, "title": "Find a place"},
+        },
+    }
+    return payload
+
+
+@pytest.fixture
+def platform(monkeypatch):
+    """The platform number configured, and its sends captured."""
+    monkeypatch.setattr(settings, "platform_phone_number_id", "platform-pnid")
+    monkeypatch.setattr(settings, "platform_access_token", "tok")
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.example")
+
+    sent: list[dict] = []
+
+    class Capturing:
+        async def send(self, payload):
+            sent.append(payload)
+            return "wamid.out"
+
+        async def mark_read(self, _message_id):
+            return None
+
+    from app.channels import registry
+
+    monkeypatch.setattr(registry, "platform_channel", lambda: Capturing())
+    return sent
+
+
+async def test_the_platform_number_reaches_the_bot(monkeypatch, sessions, platform):
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    await webhooks.handle_inbound(
+        envelope("platform-pnid", text="hi"), ChannelProvider.meta_cloud
+    )
+
+    assert len(platform) == 1
+    assert platform[0]["interactive"]["type"] == "button"
+    assert platform[0]["to"] == "919000000001"
+
+
+async def test_a_restaurants_number_never_reaches_the_platform_bot(
+    monkeypatch, sessions, db, restaurant, make_account, platform
+):
+    """⚠️ THE ASSERTION THAT NEEDS TWO NUMBERS TO MEAN ANYTHING.
+
+    The platform bot has no menu and no cart. A tenant's message reaching it
+    would silently turn that restaurant's ordering into a pair of links — so
+    the branch is guarded by BOTH "resolves to no tenant" and "is the platform
+    id", and this proves the first guard actually fires.
+    """
+    await make_account(restaurant, phone_number_id="tenant-pnid")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    await webhooks.handle_inbound(
+        envelope("tenant-pnid", text="hi"), ChannelProvider.meta_cloud
+    )
+
+    assert platform == [], "a tenant's diner was answered by the platform bot"
+
+
+async def test_a_stranger_number_is_still_dropped(monkeypatch, sessions, platform):
+    """The platform branch must not swallow every unroutable delivery — those
+    still need recording, or the provider redelivers them forever."""
+    from sqlalchemy import select
+
+    from app.models.messaging import MessageStatus, ProcessedMessage
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    await webhooks.handle_inbound(
+        envelope("nobody-owns-this", wamid="wamid.C"), ChannelProvider.gupshup
+    )
+
+    assert platform == []
+    async with sessions() as db:
+        row = (
+            await db.execute(
+                select(ProcessedMessage).where(
+                    ProcessedMessage.provider_message_id == "wamid.C"
+                )
+            )
+        ).scalar_one()
+    assert row.status is MessageStatus.ignored
+
+
+async def test_the_orders_button_returns_a_link_for_that_diner(
+    monkeypatch, sessions, platform
+):
+    from app.platform_bot.handler import ORDERS
+    from app.platform_bot.links import read_history_token
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    await webhooks.handle_inbound(
+        button_envelope("platform-pnid", ORDERS), ChannelProvider.meta_cloud
+    )
+
+    body = platform[0]["text"]["body"]
+    token = body.split("/h/")[1].split()[0]
+    assert read_history_token(token) == "919000000001"
+
+
+async def test_nothing_is_sent_when_the_platform_has_no_credentials(
+    monkeypatch, sessions
+):
+    """A number configured to reach the bot but with no token to answer from is
+    a deployment fault, not a crash: it is logged and the delivery is dropped
+    like any other unroutable one."""
+    monkeypatch.setattr(settings, "platform_phone_number_id", "platform-pnid")
+    monkeypatch.setattr(settings, "platform_access_token", "")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+
+    await webhooks.handle_inbound(
+        envelope("platform-pnid", wamid="wamid.D"), ChannelProvider.meta_cloud
+    )  # must not raise

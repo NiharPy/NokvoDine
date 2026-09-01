@@ -55,6 +55,7 @@ from app.channels import payloads, registry, routing
 from app.identity.whatsapp import WhatsAppLogin
 from app.onboarding.service import OnboardingService
 from app.chat import navigation, render
+from app import platform_bot
 from app.channels.base import SendError
 from app.cart.idempotency import IdempotencyGuard
 from app.cart.options import groups_for
@@ -543,6 +544,32 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
 
             restaurant_id = await routing.resolve_tenant(db, phone_number_id)
             if restaurant_id is None:
+                # ---- NOKVO's own number: the central discovery bot
+                #
+                # ⚠️ REACHED ONLY BY A NUMBER THAT BELONGS TO NO TENANT AND
+                # MATCHES THE CONFIGURED PLATFORM ID. Both conditions, in that
+                # order, so a misconfigured `PLATFORM_PHONE_NUMBER_ID` can at
+                # worst do nothing — it can never divert a restaurant's orders
+                # to a bot that has no menu and no cart.
+                #
+                # The platform bot reads the sender's `wa_id` and writes
+                # nothing; see `app/platform_bot/handler.py` and README §65.
+                if (
+                    phone_number_id
+                    and phone_number_id == settings.platform_phone_number_id
+                ):
+                    channel = registry.platform_channel()
+                    if channel is not None:
+                        if provider_message_id:
+                            await channel.mark_read(provider_message_id)
+                        await platform_bot.handle(
+                            channel, diner_wa_id, reply_id(message)
+                        )
+                        continue
+                    log.warning(
+                        "message on the platform number but no platform "
+                        "credentials are configured"
+                    )
                 await _record_unroutable(db, provider_message_id, phone_number_id)
                 continue
 

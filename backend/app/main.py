@@ -19,6 +19,7 @@ from app.api import (
     delivery,
     discovery,
     diner,
+    history,
     menu,
     orders,
     self_delivery,
@@ -230,6 +231,10 @@ app.include_router(delivery.router)
 app.include_router(self_delivery.router)
 # The restaurant's own wallet, tenant-scoped; and Razorpay's webhook, which is
 # authenticated by a path token and a body signature rather than a session.
+# The diner's own order history and its documents. Public and
+# unauthenticated, authenticated by a signed token in the path — the
+# widest such token in the system; see `app/api/history.py`.
+app.include_router(history.router)
 app.include_router(support.router)
 app.include_router(wallet.router)
 app.include_router(wallet.hooks)

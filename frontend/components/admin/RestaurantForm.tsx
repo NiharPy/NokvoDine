@@ -58,6 +58,10 @@ type Form = {
   tax_rate: string;
   prep_time_minutes: string;
   delivery_radius_km: string;
+  cover_image_url: string;
+  gstin: string;
+  legal_name: string;
+  registered_address: string;
   timezone: string;
   whatsapp_phone: string;
   owner_phone: string;
@@ -82,6 +86,10 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
       tax_rate: "",
       prep_time_minutes: "",
       delivery_radius_km: "",
+      cover_image_url: "",
+      gstin: "",
+      legal_name: "",
+      registered_address: "",
       timezone: "Asia/Kolkata",
       whatsapp_phone: "",
       owner_phone: "",
@@ -100,6 +108,10 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
     min_order: paiseToRupeeInput(restaurant.min_order_paise),
     tax_rate: String(restaurant.tax_rate),
     prep_time_minutes: String(restaurant.prep_time_minutes),
+    cover_image_url: restaurant.cover_image_url ?? "",
+    gstin: restaurant.gstin ?? "",
+    legal_name: restaurant.legal_name ?? "",
+    registered_address: restaurant.registered_address ?? "",
     delivery_radius_km:
       restaurant.delivery_radius_km === null
         ? ""
@@ -216,6 +228,20 @@ export default function RestaurantForm({
 
     // Empty means "no radius", which is a real setting and not a missing one:
     // the kitchen delivers anywhere. Only a value that was typed is validated.
+    // Empty means "no cover", which is NULL — sending "" would store an empty
+    // string that every `card.cover_image_url ? ...` check reads as absent
+    // anyway, but that only agrees by accident.
+    input.cover_image_url = form.cover_image_url.trim() || null;
+
+    // ⚠️ ALL THREE OR NONE, AS FAR AS INVOICING IS CONCERNED — the backend
+    // needs the GSTIN, the legal name AND the registered address before it will
+    // issue a tax invoice. Sent independently anyway, because half-filled is a
+    // real state while somebody is typing and refusing to save it would lose
+    // the other half.
+    input.gstin = form.gstin.trim().toUpperCase() || null;
+    input.legal_name = form.legal_name.trim() || null;
+    input.registered_address = form.registered_address.trim() || null;
+
     if (form.delivery_radius_km.trim()) {
       const km = Number(form.delivery_radius_km);
       if (!Number.isFinite(km) || km <= 0 || km > 100) {
@@ -433,6 +459,69 @@ export default function RestaurantForm({
             <span className="mt-1.5 block text-xs text-neutral-500">
               Orders further than this are refused before the kitchen sees
               them. Leave empty to deliver anywhere.
+            </span>
+          </label>
+          <label className={`${label} sm:col-span-2`}>
+            Cover photo URL
+            <input
+              value={form.cover_image_url}
+              onChange={(event) => set("cover_image_url", event.target.value)}
+              className={field}
+              placeholder="https://…/storefront.jpg"
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              The picture this kitchen is shown by on NOKVO Dine. The room or
+              the counter works better than a plate of food. Leave it empty and
+              the card falls back to a dish photo, then to a lettered cover —
+              it never looks unfinished.
+            </span>
+          </label>
+          {/* ⚠️ THE THREE THAT DECIDE WHETHER A DINER GETS A TAX INVOICE OR A
+              RECEIPT. `app/invoicing/service.py` requires all three, because
+              an incomplete tax invoice is one a recipient cannot rely on —
+              so the hint says so rather than letting somebody fill one field
+              and assume it is done. */}
+          <label className={`${label} sm:col-span-2`}>
+            GSTIN
+            <input
+              value={form.gstin}
+              onChange={(event) => set("gstin", event.target.value)}
+              className={`${field} font-mono uppercase`}
+              placeholder="36AAAAA0000A1Z5"
+              spellCheck={false}
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              Checked against its own check digit, so a mistyped character is
+              refused rather than printed on somebody&rsquo;s bill. Leave it
+              empty and this kitchen&rsquo;s diners get order receipts instead
+              of tax invoices.
+            </span>
+          </label>
+          <label className={label}>
+            Legal name
+            <input
+              value={form.legal_name}
+              onChange={(event) => set("legal_name", event.target.value)}
+              className={field}
+              placeholder="Spice Route Foods LLP"
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              The name on the GST registration, which is often not the name
+              above the door.
+            </span>
+          </label>
+          <label className={label}>
+            Registered address
+            <input
+              value={form.registered_address}
+              onChange={(event) =>
+                set("registered_address", event.target.value)
+              }
+              className={field}
+              placeholder="12 Road No 1, Banjara Hills, Hyderabad 500034"
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              The address on the registration, not the delivery area.
             </span>
           </label>
           <label className={label}>

@@ -43,6 +43,7 @@ from app.core.db import get_session
 from app.core.ratelimit import SlidingWindow, limiter
 from app.support import service as support
 from app.core.similarity import fold, similar
+from app.discovery import market
 from app.discovery.query import Craving, parse
 from app.models.menu import MenuItem
 from app.models.restaurant import Restaurant
@@ -696,15 +697,34 @@ async def _find_places(
         for rid, dishes in matches.items()
     ]
 
+    # ⚠️ THE RADIUS BINDS THE BOT TOO, and this is the line that makes that
+    # true. Every kitchen the model names is a recommendation — it appears as a
+    # card, under prose saying which one to pick — so a bot recommending
+    # somewhere 9 km away while the marketplace beneath it caps at 3 would make
+    # the cap a decoration. Applied only when coordinates exist: without them
+    # there is no distance to test, and refusing everything would be worse than
+    # answering without one. See README §64.
+    if lat is not None and lng is not None:
+        places = [
+            p for p in places
+            if p.distance_km is not None
+            and p.distance_km <= settings.discovery_radius_km
+        ]
+
     places.sort(
         key=lambda p: (
             # What the diner asked for beats what merely shares a word with it.
             0 if p.matched_on == "dish" else 1,
             # Unknown distance sorts LAST, never as zero — "we don't know"
             # must not outrank "2 km away". Same rule as `/search`.
-            p.distance_km if p.distance_km is not None else float("inf"),
+            market._band(p.distance_km),
             0 if any(d.popular for d in p.dishes) else 1,
-            p.name.lower(),
+            # ⚠️ THE ALPHABET USED TO BE HERE, and it was not neutral: it made
+            # "Amma's Tiffin Room" outrank "Wrap District" on every tie, for
+            # every diner, forever. A rotation keyed off the craving spreads
+            # that top slot across kitchens that are genuinely tied, and is
+            # stable for one search so cards do not shuffle under a thumb.
+            market._rotation_key(" ".join(craving.terms), p.slug),
         )
     )
     return places[:limit]
@@ -885,4 +905,139 @@ async def place_menu(db: SessionDep, slug: str) -> PlaceMenu:
         slug=restaurant.slug,
         name=restaurant.name,
         dishes=[_dish(item) for item in items],
+    )
+
+
+# ---------------------------------------------------------------- marketplace
+#
+# `/search` answers a keystroke and `/places` answers a sentence. This answers
+# neither: it is what a diner sees when they arrive having asked for nothing at
+# all, which until now was a blank prompt and four suggestion chips.
+#
+# The ranking lives in `app/discovery/market.py`, including the reason it is
+# built the way it is. Everything here is transport.
+
+
+class MarketCard(BaseModel):
+    """One kitchen on the marketplace."""
+
+    slug: str
+    name: str
+    cuisine: str | None
+    locality: str | None
+    distance_km: float | None
+    whatsapp_phone: str | None
+    is_demo: bool
+
+    open_now: bool | None
+    opens_at: str | None
+    hours: str | None
+
+    #: The three-tier cover, resolved server-side so every client agrees:
+    #: the kitchen's own photo, else the first dish photo that exists, else
+    #: null and the card draws a typographic cover keyed off the slug.
+    cover_image_url: str | None
+    #: Cheapest available dish, for "from ₹120". Null when the menu is empty.
+    from_paise: int | None
+    veg_only: bool
+    #: Joined recently enough to hold a guaranteed slot on the "new" rail.
+    is_new: bool
+
+
+class MarketRail(BaseModel):
+    key: str
+    title: str
+    #: Rendered behind "Why these?". Shipped with every rail rather than
+    #: written into the frontend, so the explanation cannot drift away from the
+    #: code that actually did the ranking.
+    why: str
+    #: ⚠️ False on every browse band. A client must not present, count or log a
+    #: browse band as a recommendation — that distinction is the radius rule.
+    is_recommendation: bool
+    cards: list[MarketCard]
+
+
+class MarketOut(BaseModel):
+    rails: list[MarketRail]
+    radius_km: float
+    browse_km: float
+    window: str
+    located: bool
+
+
+def _card(listing: market.Listing) -> MarketCard:
+    restaurant = listing.restaurant
+    return MarketCard(
+        slug=restaurant.slug,
+        name=restaurant.name,
+        cuisine=restaurant.cuisine,
+        locality=_locality(restaurant.delivery_area),
+        distance_km=listing.distance_km,
+        whatsapp_phone=restaurant.whatsapp_phone,
+        is_demo=restaurant.is_demo,
+        open_now=listing.open_now,
+        opens_at=(
+            restaurant.opens_at.strftime("%H:%M") if restaurant.opens_at else None
+        ),
+        hours=restaurant.hours,
+        cover_image_url=listing.cover_image_url or listing.dish_photo_url,
+        from_paise=listing.from_paise,
+        veg_only=listing.veg_only,
+        is_new=listing.is_new,
+    )
+
+
+@router.get(
+    "/market",
+    response_model=MarketOut,
+    dependencies=[Depends(limiter(_LIMIT, "searches"))],
+)
+async def marketplace(
+    db: SessionDep,
+    lat: Annotated[float | None, Query(ge=-90, le=90)] = None,
+    lng: Annotated[float | None, Query(ge=-180, le=180)] = None,
+    seed: Annotated[str, Query(max_length=64)] = "",
+) -> MarketOut:
+    """The `/dine` marketplace: rails of kitchens, in the order to render them.
+
+    ⚠️ `seed` IS A ROTATION KEY, NOT AN IDENTITY. The browser makes one up per
+    visit and forgets it when the tab closes; nothing is stored against it and
+    nothing about the diner is inferred from it. It orders kitchens WITHIN a
+    tier and can never move one across a distance band, so it cannot be used to
+    buy placement — see `market._rotation_key`.
+
+    Bounded at 64 characters because it is only ever hashed, and an unbounded
+    query parameter on an unauthenticated endpoint is somebody's afternoon.
+
+    Coordinates are optional. Without them the page is a labelled city-wide
+    browse and NOTHING on it is a recommendation — a recommendation this
+    product cannot place inside the radius is not one it is allowed to make.
+    """
+    try:
+        page = await asyncio.wait_for(
+            market.market(db, lat=lat, lng=lng, seed=seed),
+            timeout=QUERY_BUDGET_SECONDS,
+        )
+    except TimeoutError:
+        log.warning("marketplace timed out")
+        raise HTTPException(status_code=503, detail="Search is busy.") from None
+    except SQLAlchemyError:
+        log.exception("marketplace failed")
+        raise HTTPException(status_code=503, detail="Search is busy.") from None
+
+    return MarketOut(
+        rails=[
+            MarketRail(
+                key=rail.key,
+                title=rail.title,
+                why=rail.why,
+                is_recommendation=rail.is_recommendation,
+                cards=[_card(listing) for listing in rail.listings],
+            )
+            for rail in page.rails
+        ],
+        radius_km=page.radius_km,
+        browse_km=page.browse_km,
+        window=page.window,
+        located=page.located,
     )

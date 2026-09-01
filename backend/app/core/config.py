@@ -335,6 +335,18 @@ class Settings(BaseSettings):
     platform_display_number: str = ""
     platform_access_token: str = ""
 
+    # ⚠️ HOW LONG A DINER'S ORDER-HISTORY LINK LIVES.
+    #
+    # That link is a bearer credential to EVERY order the phone number has ever
+    # placed, across every restaurant — a wider disclosure than `/t/<token>`,
+    # which opens exactly one order. It is signed rather than stored (see
+    # `app/platform_bot/links.py`), so there is no row to revoke; a short life
+    # is what stands in for revocation, and a forwarded screenshot ages out.
+    #
+    # An hour is a reading session, not a bookmark. A diner who comes back
+    # taps the button again and gets a fresh one, which costs them nothing.
+    platform_history_ttl_minutes: int = 60
+
     # WHICH COUNTRY A BARE NATIONAL NUMBER BELONGS TO. See
     # `app/identity/phone.py` — a ten-digit number is ambiguous in principle
     # and Indian in practice, the same assumption `admission.py` makes with
@@ -446,10 +458,56 @@ class Settings(BaseSettings):
     # SQL or fetching every row. A window is exact, portable and indexed — and
     # the aggregate is answering a different question anyway. See
     # `app/taste/analytics.py`.
-    taste_window_days: int = 180    # Budget for the profile lookup on a diner's WhatsApp turn. Two indexed
+    taste_window_days: int = 180
+
+    # Budget for the profile lookup on a diner's WhatsApp turn. Two indexed
     # queries; anything approaching this means something is wrong, and the
     # right response is a normal reply rather than a late personalised one.
     taste_profile_timeout_ms: int = 300
+
+    # ------------------------------------------------------------ marketplace
+    #
+    # ⚠️ HOW FAR A RECOMMENDATION MAY REACH. Every rail on `/dine` that the page
+    # calls a pick is capped by this, and so is the bot's own card list — a
+    # kitchen the model names is a recommendation too.
+    #
+    # ⚠️ THE TARGET IS 2.0 AND THE LAUNCH VALUE IS NOT. Measured against the 12
+    # fixture kitchens, from a random point in the city: at 2 km, 40.6% of
+    # points see NOTHING and only 17.1% see two kitchens or more. At 3 km those
+    # are 17.1% and 57.7%. Below launch density a 2 km cap reads as an empty
+    # product rather than an honest one, so this starts at 3 and tightens to 2
+    # once real coverage supports it. One settings change; see README §64.
+    discovery_radius_km: float = 3.0
+
+    # Where BROWSING stops. Kitchens between the cap above and this appear under
+    # their own "a bit further" heading and are never called a pick — the
+    # distinction the radius rule actually protects. Beyond it they are shown as
+    # "further afield" with no ranking claim at all.
+    discovery_browse_km: float = 6.0
+
+    # ⚠️ HOW FAR THE PAGE LOOKS AT ALL, and it must be WIDER than the browse
+    # band above or the last rail lies. Candidates are found with a bounding
+    # box, and a box is bigger than the circle inside it — so a box drawn at
+    # `discovery_browse_km` admits a scatter of kitchens past that distance
+    # through its corners and nothing else. The "further afield" rail would then
+    # show whichever kitchens happened to fall in a corner, presented as if it
+    # were the rest of the city. A city's width, so the rail means what it says.
+    discovery_reach_km: float = 25.0
+
+    # ⚠️ A BOUNDED, EXPIRING LIFT. A restaurant this new is guaranteed a slot on
+    # one rail so it is discoverable in its first weeks rather than starting at
+    # the bottom forever. Self-terminating on purpose: a boost that never
+    # expires is exactly the permanent thumb on the scale §64 removes.
+    discovery_new_days: int = 30
+
+    # How many kitchens a rail carries before "see all".
+    discovery_rail_size: int = 8
+
+    # ⚠️ POPULARITY IS BUCKETED, NEVER SORTED, and this is only the window it is
+    # counted over. Ranking a rail by raw order volume is the rich-get-richer
+    # dynamic the rest of the ranking exists to remove; three coarse buckets and
+    # a seeded rotation inside each keeps it a signal rather than a ratchet.
+    discovery_popular_window_days: int = 30
 
     @property
     def secret_key_is_ephemeral(self) -> bool:

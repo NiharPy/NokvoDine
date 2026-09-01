@@ -80,6 +80,31 @@ class _RestaurantFields(BaseModel):
     # it is configuring.
     delivery_radius_km: float | None = Field(default=None, gt=0, le=100)
 
+    # ----------------------------------------------------------- GST identity
+    #
+    # ⚠️ ALL THREE, OR NO TAX INVOICE. `app/invoicing/service.py:can_invoice`
+    # requires the GSTIN, the legal name AND the registered address, because an
+    # incomplete tax invoice is not a lesser document — it is one a recipient
+    # cannot rely on. A restaurant that supplies none of them keeps trading and
+    # its diners get order receipts.
+
+    #: ⚠️ VALIDATED ON ITS CHECK DIGIT, not just its shape — see the validator
+    #: below. A transposed digit produces a DIFFERENT VALID GSTIN belonging to
+    #: a real taxpayer, and that number would then be printed on somebody's
+    #: dinner bill.
+    gstin: str | None = Field(default=None, max_length=20)
+    legal_name: str | None = Field(default=None, max_length=160)
+    registered_address: str | None = Field(default=None, max_length=400)
+
+    #: The photograph the kitchen is shown by on the `/dine` marketplace.
+    #:
+    #: A URL rather than an upload, because the console already has an upload
+    #: path for dish photos and this is set once during onboarding from a
+    #: picture the restaurant almost always already has online. Length-bounded
+    #: at the column width so a paste that is really a data URI fails here with
+    #: a message rather than at the database with a 500.
+    cover_image_url: str | None = Field(default=None, max_length=500)
+
     #: The delivery router off, the restaurant's own rider on.
     self_delivery: bool | None = None
     #: ⚠️ CAPPED, AND THE CAP LIVES ON THE MODEL. `le=` reads the constant
@@ -183,6 +208,35 @@ class _RestaurantFields(BaseModel):
         if not 8 <= len(cleaned) <= 15:
             raise ValueError("must be between 8 and 15 digits")
         return to_e164(cleaned) or cleaned
+
+    @field_validator("gstin")
+    @classmethod
+    def _gstin(cls, value: str | None) -> str | None:
+        """Shape, state code AND check digit — the one place this is enforced.
+
+        ⚠️ REFUSED, NEVER CORRECTED, and the checksum is the point. A GSTIN
+        carries its own check digit, so a transposed pair does not produce an
+        invalid number — it produces a DIFFERENT VALID ONE, naming a real
+        taxpayer who has no idea their registration is on somebody's dinner
+        bill. `app/invoicing/gstin.py` holds the arithmetic and the reasoning.
+
+        This is the write boundary, so a number that reaches the database has
+        passed it; `invoicing.issue` trusts what it is given rather than
+        re-checking on every completion.
+
+        An empty box clears the registration rather than storing "", which is
+        what `can_invoice` reads as unregistered.
+        """
+        from app.invoicing.gstin import InvalidGSTIN, validate
+
+        if value is None:
+            return None
+        if not value.strip():
+            return None
+        try:
+            return validate(value)
+        except InvalidGSTIN as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("support_email")
     @classmethod
@@ -342,6 +396,10 @@ class RestaurantDetail(BaseModel):
     latitude: float | None
     longitude: float | None
     delivery_radius_km: float | None
+    gstin: str | None
+    legal_name: str | None
+    registered_address: str | None
+    cover_image_url: str | None
     self_delivery: bool
     self_delivery_fee_paise: int | None
     whatsapp_phone: str | None

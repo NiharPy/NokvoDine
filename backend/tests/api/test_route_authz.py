@@ -42,6 +42,15 @@ PUBLIC_PREFIXES = (
     # shape as the courier webhook above, reached by a person instead of a
     # provider.
     "/api/track",
+    # ⚠️ THE WIDEST PUBLIC TOKEN IN THE SYSTEM, AND LISTED HERE DELIBERATELY
+    # RATHER THAN QUIETLY PASSING. A diner reading their own order history has
+    # no console account either, and the signed token in the path is the whole
+    # credential — but unlike `/api/track`, which opens ONE order, this opens
+    # every order a phone number ever placed. What makes it acceptable is in
+    # `app/api/history.py`: the token is signed rather than guessable, carries
+    # an `aud` claim so a session cookie cannot be swapped in, expires within
+    # the hour, and scopes every query by `diner_wa_id`.
+    "/api/history",
     "/health",
 )
 

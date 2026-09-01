@@ -7,6 +7,7 @@ top-level keys of `menu.json`, which is what seeds it.
 from datetime import UTC, datetime, time
 
 from sqlalchemy import (
+    Index,
     BigInteger,
     Boolean,
     DateTime,
@@ -32,6 +33,15 @@ SELF_DELIVERY_FEE_CAP_PAISE = 3_000
 
 class Restaurant(Base):
     __tablename__ = "restaurants"
+
+    __table_args__ = (
+        # ⚠️ WHAT THE MARKETPLACE'S RADIUS SEARCH LEADS WITH. Candidates for
+        # `/dine` are found by a bounding box on these two columns before any
+        # exact distance is computed, on the busiest read path in the product
+        # and the only one with no login in front of it. See README §64 and
+        # `app/discovery/market.py`.
+        Index("ix_restaurants_coords", "latitude", "longitude"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
@@ -158,6 +168,54 @@ class Restaurant(Base):
     #: the check — see `app/chat/address.py:too_far` on why a missing input must
     #: never become a refusal.
     delivery_radius_km: Mapped[float | None] = mapped_column(Float)
+
+    # -------------------------------------------------------- GST identity
+    #
+    # ⚠️ THESE FIVE DECIDE WHETHER A TAX INVOICE MAY BE ISSUED AT ALL. Rule 46
+    # of the CGST Rules requires the supplier's name, address and GSTIN on every
+    # tax invoice, so a restaurant missing any of them gets an order receipt
+    # instead — see `app/invoicing/service.py`. Nullable, because every
+    # restaurant already on the platform has none and must keep taking orders.
+
+    #: 15 characters, validated on shape AND checksum (`app/invoicing/gstin.py`).
+    #: Its absence is what makes a supply un-invoiceable, so it is the single
+    #: field the issuing path tests.
+    gstin: Mapped[str | None] = mapped_column(String(15))
+
+    #: The name on the registration, which is frequently NOT the trading name.
+    #: "NOKVO AI LLP" and "Spice Route Kitchen" are the same business; only the
+    #: first belongs on a tax invoice.
+    legal_name: Mapped[str | None] = mapped_column(String(160))
+
+    #: The address on the registration. `delivery_area` is a sentence a diner
+    #: reads ("Within 6 km of Tolichowki") and is not this.
+    registered_address: Mapped[str | None] = mapped_column(String(400))
+
+    #: ⚠️ DERIVED FROM THE GSTIN'S FIRST TWO DIGITS, NEVER TYPED. It is the
+    #: state code, and a stored copy that disagreed with the GSTIN would put a
+    #: contradiction on a filed document. Stored rather than computed only so a
+    #: query can group by it.
+    state_code: Mapped[str | None] = mapped_column(String(2))
+
+    #: The service accounting code for the supply. 996331 is "services provided
+    #: by restaurants, cafes and similar eating facilities" and is right for
+    #: essentially every kitchen here; a per-item `hsn_code` overrides it for
+    #: the goods case. See `app/models/menu.py`.
+    sac_code: Mapped[str] = mapped_column(String(8), default="996331")
+
+    #: The photograph a kitchen is shown by on the marketplace.
+    #:
+    #: ⚠️ A SEPARATE FIELD FROM ANY DISH PHOTO, and not a convenience. The best
+    #: picture of a restaurant is rarely a picture of one of its dishes — it is
+    #: the room, the counter, the tandoor — and a card built from whichever dish
+    #: happened to be photographed first shows a kitchen at its most arbitrary.
+    #:
+    #: Nullable, and the card is designed for null rather than degraded by it:
+    #: `components/dine/market/Cover.tsx` falls back to the first available dish
+    #: photo, then to a typographic cover keyed off the slug. A restaurant that
+    #: never uploads anything still gets a card that looks made rather than
+    #: broken. See README §64.
+    cover_image_url: Mapped[str | None] = mapped_column(String(500))
 
     # E.164 digits, no '+' — the form `wa.me/<number>` wants.
     #

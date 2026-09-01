@@ -618,6 +618,17 @@ export type AdminRestaurantDetail = {
   /** How far this kitchen delivers, in km. Null means no check — which is what
    *  every restaurant had before the field existed. */
   delivery_radius_km: number | null;
+  /** The photograph this kitchen is shown by on the `/dine` marketplace.
+   *  Null is the common case and is designed for — the card falls back to a
+   *  dish photo, then to a typographic cover. */
+  cover_image_url: string | null;
+  /** The GST registration. All three are needed before a tax invoice can be
+   *  issued — an incomplete one is not a lesser document, it is one a
+   *  recipient cannot rely on. Null means this kitchen's diners get order
+   *  receipts instead, which is deliberate, not degraded. */
+  gstin: string | null;
+  legal_name: string | null;
+  registered_address: string | null;
   /** The delivery router is OFF: the restaurant's own rider carries the food,
    *  so no courier is quoted, booked, or recorded. Not the same as a flat fee,
    *  which still routes and has the restaurant absorb the difference. */
@@ -678,6 +689,10 @@ export type AdminRestaurantInput = {
   latitude?: number | null;
   longitude?: number | null;
   delivery_radius_km?: number | null;
+  cover_image_url?: string | null;
+  gstin?: string | null;
+  legal_name?: string | null;
+  registered_address?: string | null;
   whatsapp_phone?: string | null;
   owner_phone?: string | null;
   support_name?: string | null;

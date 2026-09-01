@@ -108,6 +108,12 @@ _TABLES = [
         # Diners' complaints about this restaurant. Counted by the delete
         # route, and read on every discovery search as a ranking input.
         "support_tickets",
+        # ⚠️ WRITTEN ON EVERY COMPLETION, and counted by the delete route.
+        # `set_status` issues a tax invoice in the same transaction that
+        # completes an order, so omitting these makes completion fail on a
+        # missing table rather than on anything under test.
+        "invoices",
+        "invoice_lines",
         "diner_addresses",
         "diner_sessions",
         # `ON DELETE SET NULL` rather than cascade — these survive the delete
@@ -190,11 +196,17 @@ async def app(db: AsyncSession):
     # families — the tenancy half of that arrangement is only testable with the
     # merchant router present.
     from app.api.menu import router as menu_router
+    # The diner's order history: public, and authenticated only by a signed
+    # token in the path. Mounted here so the tests that matter — the ones about
+    # what a token does NOT open — walk the real route rather than the service
+    # behind it.
+    from app.api.history import router as history_router
 
     application = FastAPI()
     application.include_router(auth_router)
     application.include_router(admin_router)
     application.include_router(menu_router)
+    application.include_router(history_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

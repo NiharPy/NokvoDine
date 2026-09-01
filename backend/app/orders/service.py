@@ -37,6 +37,7 @@ from app.cart.errors import CartError
 from app.cart.options import needs_customization
 from app.cart.spice import SPICE_GROUP_TITLE
 from app.cart.service import CartService
+from app.invoicing import service as invoicing
 from app.models.address import DinerAddress
 from app.models.cart import Cart, CartStatus
 from app.models.delivery import CourierAccount, Delivery, DeliveryStatus
@@ -722,9 +723,46 @@ class OrderService:
         await self._queue_notification(order)
         await self._queue_delivery(order, previous)
         await self._queue_self_delivery(order, previous)
+        await self._issue_invoice(order, status)
         await self._db.commit()
         await self._db.refresh(order)
         return order
+
+    async def _issue_invoice(self, order: Order, status: OrderStatus) -> None:
+        """The tax invoice, in the same transaction as the completion.
+
+        ⚠️ AT COMPLETION, WHICH IS THE TIME OF SUPPLY. That is when the rule
+        says to issue, and it is why this sits here rather than being generated
+        when somebody asks to download one — a document dated the day it was
+        requested would be dated wrongly.
+
+        ⚠️ SAME UNIT OF WORK AS THE STATUS CHANGE, on purpose. An order marked
+        complete with no invoice, and an invoice for an order that rolled back,
+        are both states worth making impossible; `invoicing.issue` adds and
+        flushes but never commits, so the `commit` below owns both.
+
+        ⚠️ A FAILURE HERE MUST NOT UN-COMPLETE THE ORDER. The food was
+        delivered — that is a fact about the world, and refusing to record it
+        because a document could not be numbered would be the tail wagging the
+        dog. The order completes, the failure is logged loudly, and the
+        document can be issued later.
+
+        Returns without doing anything for an unregistered supplier, which is
+        `issue`'s own decision to make; see `app/invoicing/service.py`.
+        """
+        if status is not OrderStatus.completed:
+            return
+
+        restaurant = await self._db.get(Restaurant, order.restaurant_id)
+        if restaurant is None:  # pragma: no cover - FK guarantees it
+            return
+        try:
+            await invoicing.issue(self._db, order, restaurant)
+        except Exception:  # noqa: BLE001 — never fail a delivery for a document
+            log.exception(
+                "could not issue an invoice for order %s; it completed anyway",
+                order.code,
+            )
 
     async def cancel(
         self,
