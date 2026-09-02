@@ -9122,7 +9122,18 @@ python -m app.promote <name> --ultraadmin   the only way to mint the top tier
 python -m app.billing.sync_plans            create/attach this account's plans
 python -m app.billing.sync_plans --check    exits non-zero; belongs in deploy
 scripts/with-db.sh nokvo_prod <command>     run against a database, URI never in argv
+scripts/set-spaces.sh <env-file>            SPACES_* from a prompt, never in argv
+python -m app.storage_check                 prove storage is right, on this host
 ```
+
+⚠️ **`storage_check` runs where the credentials are, because the answer differs
+per host.** Each of the four settings can be wrong in a way that looks fine: a
+stale access key id reads as a deleted key, a capitalised region reads as a bad
+secret, and a bucket in the wrong region answers `NoSuchBucket` exactly as a
+missing one does. It checks **both directions on the one bucket** — a KYC
+document must be refused anonymously, a menu photo must not — because verifying
+only the first makes a disclosure invisible, and only the second makes every
+dish photo silently vanish from diners’ conversations.
 
 `scripts/with-db.sh` fetches the connection URI from `doctl` at run time — never
 an argument, never in `~/.zsh_history`, never a file on the laptop — and reads
