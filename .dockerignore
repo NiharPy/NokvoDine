@@ -1,0 +1,20 @@
+# Keep the build context small and, more importantly, keep secrets out of it.
+#
+# ⚠️ `.env` FIRST. A build context is uploaded to the daemon and anything COPYd
+# from it lands in an image layer forever — an image that ships a .env has
+# shipped every credential in this system.
+**/.env
+**/.env.*
+!.env.production.example
+
+**/.venv
+**/node_modules
+**/.next
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+.git
+.github
+*.db
+*.sqlite3

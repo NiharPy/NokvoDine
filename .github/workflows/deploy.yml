@@ -1,0 +1,105 @@
+# Deploy to the droplet, but only behind a green CI run.
+#
+# ⚠️ `workflow_run` RATHER THAN A JOB DEPENDENCY, so the gate cannot be
+# sidestepped. A `needs:` inside one workflow can be re-run alone from the
+# Actions UI; this fires only after CI has actually concluded successfully.
+
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+concurrency:
+  # ⚠️ NEVER TWO DEPLOYS AT ONCE, AND NOT cancel-in-progress. Two `alembic
+  # upgrade head` runs against one database is how a half-applied schema
+  # happens; cancelling one mid-migration is how it happens faster.
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Authorise
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          # ⚠️ PINNED, NOT `StrictHostKeyChecking=no`. Accepting whatever key
+          # answers makes the deploy trust a man in the middle — on a workflow
+          # that then hands it the code it is about to run.
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Ship the code
+        # ⚠️ RSYNC FROM THE RUNNER, NOT `git pull` ON THE DROPLET. The runner
+        # already has the repository checked out; making the droplet fetch it
+        # would mean putting a GitHub credential on a public-facing box, so a
+        # compromised droplet could then read the source. This way it holds no
+        # repository access at all.
+        #
+        # `.env` is excluded in both directions: the droplet's copies are the
+        # real secrets and must survive every deploy.
+        run: |
+          rsync -az --delete \
+            --exclude '.git' --exclude '.venv' --exclude 'node_modules' \
+            --exclude '.next' --exclude '__pycache__' --exclude '*.pyc' \
+            --exclude '.env' --exclude '.env.*' --exclude '*.db' \
+            -e "ssh -i ~/.ssh/id_ed25519" \
+            ./ ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/nokvo/app/
+
+      - name: Migrate, restart, verify
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/nokvo/app
+
+          docker compose -f docker-compose.prod.yml build
+
+          # One shot, before anything starts. Two API workers racing this
+          # against one database is a half-applied schema.
+          docker compose -f docker-compose.prod.yml run --rm --no-deps \
+            --entrypoint alembic api upgrade head
+
+          docker compose -f docker-compose.prod.yml up -d --remove-orphans
+
+          # ⚠️ `/ready`, NEVER `/health`. `/health` answers 200 the instant
+          # uvicorn binds and would call this a success with the database
+          # unreachable and every background loop dead.
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.prod.yml exec -T api \
+                 python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/ready',timeout=5).status==200 else 1)" 2>/dev/null; then
+              echo "ready after ${i}0s"
+              exit 0
+            fi
+            sleep 10
+          done
+
+          echo "NOT READY after 5 minutes" >&2
+          docker compose -f docker-compose.prod.yml logs --tail=60 api >&2
+          exit 1
+          REMOTE
+
+      - name: Roll back
+        if: failure()
+        # ⚠️ THE CODE ROLLS BACK; THE MIGRATION DOES NOT. Every migration here
+        # has a `downgrade`, and they exist for a developer's local database —
+        # running one against live rows drops columns with data in them. So a
+        # schema change must be backward-compatible with the release before it,
+        # and this step enforces that by refusing the alternative.
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
+            'cd /opt/nokvo/app && docker compose -f docker-compose.prod.yml up -d'
+          echo "::error::Deploy failed. Containers restarted on the previous images; the schema was NOT reverted."

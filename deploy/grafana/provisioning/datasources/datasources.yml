@@ -1,0 +1,16 @@
+# Both data sources, provisioned rather than clicked — so a rebuilt droplet
+# comes up with a working Grafana instead of an empty one somebody has to
+# remember how to configure.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100

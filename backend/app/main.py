@@ -4,12 +4,16 @@ Run from backend/:
     .venv/bin/uvicorn app.main:app --reload --port 8000
 """
 
+import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import CONTENT_TYPE_LATEST
+from sqlalchemy import text
 
 from app.api import (
     admin,
@@ -29,6 +33,9 @@ from app.api import (
     whatsapp,
 )
 from app.core.config import settings
+from app.core.logging import configure_logging
+from app.core.middleware import RequestContextMiddleware
+from app.core import deployment, observability
 from app.core.db import SessionLocal
 from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
@@ -49,10 +56,42 @@ log = logging.getLogger("nokvo")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # ⚠️ FIRST, BEFORE ANYTHING ELSE CAN LOG. Until this runs the 85 loggers in
+    # this application inherit whatever uvicorn happened to configure, which
+    # means unstructured, unredacted lines — and the warning immediately below
+    # is one of them. See `app/core/logging.py`.
+    configure_logging()
+    if observability.init_sentry():
+        log.info("sentry enabled (%s)", settings.sentry_environment)
+
+    # ⚠️ BEFORE A SINGLE LOOP STARTS, AND BEFORE ANY OTHER I/O. Nine loops are
+    # started below and two of them write orders — the SLA sweeper cancels, the
+    # dispatcher books couriers. Checking after any of that has begun would be
+    # checking after the damage. See `app/core/deployment.py`.
+    try:
+        async with SessionLocal() as db:
+            environment = await deployment.verify(db)
+    except deployment.WrongDeployment as exc:
+        # ⚠️ PRINTED, NOT JUST LOGGED, AND TO stderr. This is the one message in
+        # the system that has to be readable by somebody who has just made a
+        # dangerous mistake and is staring at a terminal. Routing it through the
+        # log pipeline made it a JSON-escaped traceback — which is exactly what
+        # happened the first time this fired, and the message was unreadable.
+        print(str(exc), file=sys.stderr, flush=True)
+        raise
+    log.info("running as '%s'", environment)
+
     if settings.secret_key_is_ephemeral:
+        # ⚠️ AND `/ready` REFUSES TO GO GREEN ON THIS. It was a warning when the
+        # only casualty was a console session; it now signs the rider links, the
+        # tracking links and §65's order-history links, so an ephemeral key
+        # means every link this product hands out dies at the next restart and
+        # verifies on no other worker. In production that is a broken deploy,
+        # not a note.
         log.warning(
-            "SECRET_KEY is unset — using a per-process key. Sessions will not "
-            "survive a restart. Set SECRET_KEY outside local development."
+            "SECRET_KEY is unset — using a per-process key. Sessions, rider "
+            "links and order-history links will not survive a restart or reach "
+            "a second worker. Set SECRET_KEY outside local development."
         )
     # Schema is Alembic's job: `alembic upgrade head`. The app never creates
     # tables on boot.
@@ -204,6 +243,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="NOKVO Dine", version="0.1.0", lifespan=lifespan)
 
+# ⚠️ ADDED FIRST, WHICH MEANS IT RUNS OUTERMOST. Starlette applies middleware
+# in reverse, so this wraps CORS and every route — a request rejected by CORS is
+# still a request, and an exception raised inside one still needs a request id
+# on its log lines.
+app.add_middleware(RequestContextMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -244,4 +289,73 @@ app.include_router(chat_api)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
+    """Liveness. Cheap, no I/O, "this process is running".
+
+    ⚠️ THIS USED TO BE THE ONLY HEALTH CHECK, AND IT LIED. It answered 200 with
+    Postgres unreachable, with every background loop dead and with every order
+    failing — so an uptime monitor pointed at it reported green straight through
+    an outage. It is still exactly this cheap on purpose, because a liveness
+    probe that can block is a liveness probe that restarts a healthy container
+    under load. `/ready` is the one that can say no.
+    """
     return {"status": "ok"}
+
+
+@app.get("/ready")
+async def ready(response: Response) -> dict[str, object]:
+    """Readiness. The endpoint that is allowed to say no.
+
+    ⚠️ THIS IS WHAT UPTIME MONITORING WATCHES, not `/health`. Three checks, and
+    each one is a real outage this system can have without noticing:
+
+      database   — everything fails, and nothing else here would tell you
+      loops      — nine of them run inside this process and die silently;
+                   `app/core/observability.py` argues why that is the worst
+                   failure mode the architecture has
+      secret_key — an ephemeral key means every link the product hands out
+                   dies at restart. A deployment fault, not a warning.
+
+    503 with a per-check body rather than a bare status, because "not ready" is
+    not actionable and "database: timed out" is.
+    """
+    checks: dict[str, object] = {}
+
+    # A short timeout on purpose: a readiness probe that waits 30 seconds for a
+    # dead database has already failed, it just has not said so yet.
+    try:
+        async with asyncio.timeout(2.0):
+            async with SessionLocal() as db:
+                await db.execute(text("SELECT 1"))
+        checks["database"] = "ok"
+    except Exception as exc:  # noqa: BLE001 — any failure is a failure
+        checks["database"] = f"unavailable: {type(exc).__name__}"
+
+    stale = observability.stale_loops()
+    checks["loops"] = (
+        "ok" if not stale else {"stale_seconds": stale}
+    )
+
+    checks["secret_key"] = (
+        "ephemeral" if settings.secret_key_is_ephemeral else "ok"
+    )
+
+    ok = all(value == "ok" for value in checks.values())
+    if not ok:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return {"status": "ok" if ok else "degraded", "checks": checks}
+
+
+@app.get("/metrics")
+async def metrics() -> Response:
+    """Prometheus scrape target.
+
+    ⚠️ NOT PUBLISHED. It names model deployments, tenant ids and order volumes,
+    so the Caddyfile does not route it and Prometheus reaches it over the
+    droplet's loopback. Mounted on the app rather than a second port because a
+    second port is a second thing to firewall correctly.
+    """
+    if not settings.metrics_enabled:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return Response(
+        content=observability.render(), media_type=CONTENT_TYPE_LATEST
+    )

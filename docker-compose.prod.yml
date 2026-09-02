@@ -1,0 +1,162 @@
+# The whole droplet, in one file.
+#
+# ⚠️ ONE ORIGIN IS A REQUIREMENT, NOT A LAYOUT PREFERENCE. README §57 recorded
+# it: the rider page `/r/`, the tracker `/t/` and the order-history page `/h/`
+# all call `/api` from the browser, and splitting the frontend onto another host
+# reintroduces the CORS and cookie problems that already cost this project time.
+# Caddy fronts both and is the only container with a published port.
+#
+# ⚠️ PROMETHEUS, GRAFANA AND LOKI BIND TO 127.0.0.1 ONLY. They are reached over
+# an SSH tunnel:
+#
+#     ssh -L 3000:localhost:3001 -L 9090:localhost:9090 root@<droplet>
+#
+# A Grafana on the public internet with its default password is one of the more
+# reliable ways for a droplet to stop being yours.
+
+name: nokvo
+
+x-logging: &logging
+  driver: json-file
+  options:
+    # Promtail tails these files. The caps matter: the droplet's disk is small,
+    # and an unbounded json-file is how a busy night fills it and takes
+    # Postgres connections down with it.
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file: [/opt/nokvo/.env]
+    environment:
+      # The two the dispatcher reads from `os.environ` directly rather than
+      # through pydantic settings — see README §66. They must be in the real
+      # environment, and `env_file` puts them there.
+      SENTRY_ENVIRONMENT: production
+      DEBUG: "false"
+    logging: *logging
+    expose: ["8000"]
+    networks: [edge, observe]
+    depends_on: [redis]
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        # ⚠️ RELATIVE, NOT ABSOLUTE. Same origin means the browser can just ask
+        # for `/api/...`; baking in a hostname is what would break the moment
+        # the domain changes and is unnecessary here.
+        NEXT_PUBLIC_API_URL: ""
+        NEXT_PUBLIC_IMAGE_HOST: ${NEXT_PUBLIC_IMAGE_HOST}
+    restart: unless-stopped
+    logging: *logging
+    expose: ["3000"]
+    networks: [edge]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # ⚠️ NO `ports:`, DELIBERATELY, AND THIS LINE IS THE SECURITY CONTROL.
+    # An exposed Redis with no password is among the most reliably exploited
+    # services on the internet — scanners find one within minutes and it grants
+    # arbitrary key writes and, on many builds, code execution. It is reachable
+    # only from the `observe` network, which nothing outside this file joins.
+    #
+    # No persistence: these are rate-limit counters. Losing them on a restart
+    # costs one window of leniency; an AOF file costs disk and a fsync on the
+    # busiest path in the product.
+    command: >
+      redis-server
+      --save ""
+      --appendonly no
+      --maxmemory 128mb
+      --maxmemory-policy allkeys-lru
+    logging: *logging
+    networks: [observe]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      DOMAIN: ${DOMAIN}
+    logging: *logging
+    networks: [edge]
+    depends_on: [api, web]
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    ports: ["127.0.0.1:9090:9090"]
+    logging: *logging
+    networks: [observe]
+
+  loki:
+    image: grafana/loki:3.3.2
+    restart: unless-stopped
+    command: -config.file=/etc/loki/loki.yml
+    volumes:
+      - ./deploy/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki_data:/loki
+    ports: ["127.0.0.1:3100:3100"]
+    logging: *logging
+    networks: [observe]
+
+  promtail:
+    image: grafana/promtail:3.3.2
+    restart: unless-stopped
+    command: -config.file=/etc/promtail/promtail.yml
+    volumes:
+      - ./deploy/promtail/promtail.yml:/etc/promtail/promtail.yml:ro
+      # Read-only, and it is the container's whole job: tail what the json-file
+      # driver already wrote rather than asking the app to ship anything.
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    logging: *logging
+    networks: [observe]
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      # Nobody signs up for a monitoring dashboard.
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    ports: ["127.0.0.1:3001:3000"]
+    logging: *logging
+    networks: [observe]
+    depends_on: [prometheus, loki]
+
+networks:
+  # ⚠️ TWO NETWORKS, SO THE WEB CONTAINER CANNOT REACH `/metrics`. `api` sits on
+  # both; `web` only on `edge`. Nothing that serves a browser can talk to the
+  # observability stack, which is the point of separating them at all.
+  edge:
+  observe:
+
+volumes:
+  caddy_data:
+  caddy_config:
+  prometheus_data:
+  loki_data:
+  grafana_data:

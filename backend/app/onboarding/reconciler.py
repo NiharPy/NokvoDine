@@ -25,15 +25,32 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import settings
-from app.models.whatsapp import POLLED, WhatsAppAccount
+from app.core.observability import (
+    FLOWS_MISSING,
+    beat,
+    capture_loop_error,
+    register_loop,
+)
+from app.models.whatsapp import ACTIVE, POLLED, WhatsAppAccount
 from app.onboarding.provider import OnboardingProvider
 from app.onboarding.service import OnboardingService
 
 log = logging.getLogger("nokvo.onboarding.reconciler")
+
+#: Advisory-lock namespace for the onboarding reconciler's tick.
+#:
+#: ⚠️ ADDED WHEN THE DEPLOYMENT GAINED A SECOND WORKER. Every other
+#: background loop already guarded itself — the relay, the SLA sweeper,
+#: the delivery dispatcher and the wallet warner with
+#: `pg_try_advisory_xact_lock`, the notifier and rider notifier with
+#: `SKIP LOCKED`. These two did not, which was harmless while exactly
+#: one process existed and becomes polling Gupshup twice for every signup
+#: the moment a second one does.
+LOCK_NAMESPACE = 0x4e4b5306
 
 ACTOR = "reconciler"
 
@@ -45,6 +62,18 @@ BATCH = 20
 # not fast. Polling every account every tick would be pointless load on the
 # partner API, so each account is revisited on its own interval.
 MIN_INTERVAL = timedelta(seconds=20)
+
+# ⚠️ THE REPAIR PASS GETS ITS OWN, MUCH LONGER INTERVAL, AND THE DIFFERENCE IS
+# THE POINT. `MIN_INTERVAL` is 20 seconds because a restaurant is sitting there
+# watching an onboarding finish. A flow repair has nobody waiting: the tenant is
+# already live and already taking orders through the button cart. Reusing 20
+# seconds meant a WABA that genuinely cannot hold flows was retried against Meta
+# roughly 4,300 times a day, forever — a repair that becomes a rate-limit, which
+# would eventually cost the tenants who CAN be repaired.
+#
+# An hour still fixes a transient failure well within the day it happened, and
+# `nokvo_flows_missing` is what surfaces one that is not transient.
+REPAIR_INTERVAL = timedelta(hours=1)
 
 
 class OnboardingReconciler:
@@ -72,6 +101,10 @@ class OnboardingReconciler:
     # ------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         self._stopping.clear()
+        # Declared BEFORE the task exists, so a loop that dies on its
+        # first tick is a STALE heartbeat rather than an absent metric —
+        # an alert cannot fire on a series that was never created.
+        register_loop("onboarding_reconciler", self._idle)
         self._task = asyncio.create_task(self._run(), name="onboarding-reconciler")
         log.info("onboarding reconciler started (every %.0fs)", self._idle)
 
@@ -95,16 +128,139 @@ class OnboardingReconciler:
                 await self.drain_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 — the loop must outlive any error
+            except Exception as exc:  # noqa: BLE001 — outlive any error
                 log.exception("onboarding reconciler tick failed")
+                # Counted, and reported to Sentry at most once an hour for this
+                # loop. See `capture_loop_error` on why the rate limit matters.
+                capture_loop_error("onboarding_reconciler", exc)
+            finally:
+                # ⚠️ `finally`, SO A TICK THAT RAISED STILL COUNTS AS ALIVE.
+                # The heartbeat answers "is this loop running", not "is it
+                # succeeding" — a loop catching an error every tick is very
+                # much still running, and `nokvo_loop_errors_total` is what
+                # says it is unhappy. Conflating the two would hide a dead
+                # loop behind a healthy-looking error rate, or the reverse.
+                beat("onboarding_reconciler")
+
             await asyncio.sleep(self._idle)
 
     # ------------------------------------------------------------------ work
+    async def _owns(self, db) -> bool:
+        """Claim this tick for the current transaction, across replicas.
+
+        ⚠️ `pg_try_advisory_xact_lock`, NOT the blocking form. A second worker
+        that could not get the lock must move on and try again next tick — a
+        loop that queued behind its twin would drift a whole interval every
+        time and eventually run them back to back.
+
+        Non-Postgres returns True: the offline suite runs on SQLite, which has
+        no advisory locks and also no second worker.
+        """
+        from sqlalchemy import text
+
+        if db.bind is None or db.bind.dialect.name != "postgresql":
+            return True
+        got = await db.execute(
+            text("SELECT pg_try_advisory_xact_lock(:ns, 0)"),
+            {"ns": LOCK_NAMESPACE},
+        )
+        return bool(got.scalar())
+
+    async def _repair_flows(self, db, service, cutoff) -> int:
+        """Give LIVE accounts the flows their onboarding failed to provision.
+
+        ⚠️ THE SECOND HALF OF A TRADE THAT ONLY HAD ITS FIRST HALF.
+        `activate()` provisions the three flows best-effort so that a flow which
+        will not build cannot stop a restaurant going live — right. But `POLLED`
+        is `(link_sent, awaiting_meta)`, so a live account is never revisited,
+        and an id that came back null stayed null **forever**. The symptom was
+        "the bot stopped using flows", weeks after the Meta call that failed.
+
+        ⚠️ BACKED OFF BY `polled_at`, THE SAME FIELD AND CUTOFF THE POLL ABOVE
+        USES. A WABA that genuinely cannot hold flows would otherwise be retried
+        against Meta on every tick, forever — turning a repair into a
+        rate-limit. Reusing the field means no migration and one backoff to
+        reason about.
+
+        The gauge is set even when it is zero, so "no tenant is missing a flow"
+        is a value on a dashboard rather than an absent series.
+        """
+        rows = (
+            (
+                await db.execute(
+                    select(WhatsAppAccount)
+                    .where(
+                        WhatsAppAccount.status.in_(ACTIVE),
+                        or_(
+                            WhatsAppAccount.cart_flow_id.is_(None),
+                            WhatsAppAccount.customize_flow_id.is_(None),
+                            WhatsAppAccount.tracking_flow_id.is_(None),
+                        ),
+                        # ⚠️ THE BACKOFF IS IN SQL, NOT PYTHON, matching the
+                        # poll above. SQLite hands back naive datetimes and
+                        # `cutoff` is aware, so comparing in Python raises
+                        # `can't compare offset-naive and offset-aware` — on the
+                        # offline suite only, which is the worst place for a
+                        # difference between test and production to live.
+                        or_(
+                            WhatsAppAccount.polled_at.is_(None),
+                            WhatsAppAccount.polled_at < cutoff,
+                        ),
+                    )
+                    .order_by(WhatsAppAccount.polled_at.asc().nullsfirst())
+                    .limit(self._batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        for flow, column in (
+            ("cart", WhatsAppAccount.cart_flow_id),
+            ("customize", WhatsAppAccount.customize_flow_id),
+            ("tracking", WhatsAppAccount.tracking_flow_id),
+        ):
+            outstanding = await db.scalar(
+                select(func.count())
+                .select_from(WhatsAppAccount)
+                .where(
+                    WhatsAppAccount.status.in_(ACTIVE), column.is_(None)
+                )
+            )
+            FLOWS_MISSING.labels(flow=flow).set(int(outstanding or 0))
+
+        repaired = 0
+        attempted = 0
+        for account in rows:
+            # ⚠️ STAMPED BEFORE THE ATTEMPT AND COMMITTED WHETHER OR NOT IT
+            # WORKED. Committing only on success is what turns a repair into a
+            # rate-limit: a WABA that genuinely cannot hold flows fails, leaves
+            # `polled_at` unwritten, and is retried on the very next tick —
+            # three Meta calls every thirty seconds, forever. The backoff has to
+            # cost the same whether the attempt succeeded or not.
+            account.polled_at = datetime.now(UTC)
+            attempted += 1
+            try:
+                if await service.repair_flows(account):
+                    repaired += 1
+            except Exception:  # noqa: BLE001 — one tenant must not stop the rest
+                log.exception(
+                    "flow repair failed for restaurant %s", account.restaurant_id
+                )
+        if attempted:
+            await db.commit()
+        return repaired
+
     async def drain_once(self) -> int:
         """Poll one batch of mid-onboarding accounts. Returns how many were polled."""
         cutoff = datetime.now(UTC) - MIN_INTERVAL
 
         async with self._sessions() as db:
+            # ⚠️ FIRST, BEFORE ANY WORK. One worker per tick across the whole
+            # deployment; the loser returns 0 and tries again next interval.
+            if not await self._owns(db):
+                return 0
+
             rows = (
                 (
                     await db.execute(
@@ -123,11 +279,14 @@ class OnboardingReconciler:
                 .scalars()
                 .all()
             )
-            if not rows:
-                return 0
-
             service = OnboardingService(db, self._provider)
             polled = 0
+
+            # ⚠️ NO EARLY RETURN WHEN THERE IS NOTHING TO POLL. The repair pass
+            # below runs on LIVE accounts, and a deployment in steady state has
+            # none mid-onboarding — which is precisely when a flow that failed
+            # to provision months ago needs fixing. Returning here made the
+            # repair unreachable in the only situation it exists for.
             for account in rows:
                 was_live = account.went_live_at is not None
                 try:
@@ -143,5 +302,11 @@ class OnboardingReconciler:
                 self.polled_count += 1
                 if not was_live and account.went_live_at is not None:
                     self.promoted_count += 1
+
+            # Its own cutoff — see `REPAIR_INTERVAL`. Nobody is waiting on a
+            # repair, and Meta's API is not free.
+            polled += await self._repair_flows(
+                db, service, datetime.now(UTC) - REPAIR_INTERVAL
+            )
 
             return polled

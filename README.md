@@ -8067,3 +8067,709 @@ machine** — port 5432 times out, most likely an expired firewall rule.
 ⚠️ `app/chat/dispatcher.py` reads `AZURE_AI_ENDPOINT` from `os.environ`, not
 from pydantic settings, so a local `uvicorn` needs `.env` exported into the
 process or the assistant fails with "unavailable".
+
+---
+
+## 66. Observability, and production on DigitalOcean (2026-09-01)
+
+Sixty-five sections of product existed and **none of it could be watched**. No
+Dockerfile, no CI, no logging configuration, no metrics, no error tracking — and
+`start.sh` still launched the stdlib demo §65 retired. Before this holds real
+restaurants' orders, money and tax invoices, it has to be possible to tell from
+outside whether it is working.
+
+### ⚠️ `/health` lied, and everything else was built on it
+
+`app/main.py` returned `{"status": "ok"}` unconditionally. It touched no
+database, checked no loop, and answered 200 with Postgres unreachable and every
+order failing. An uptime monitor pointed at it reported green straight through
+an outage.
+
+Two endpoints now, because they answer different questions:
+
+- **`/health`** — liveness, no I/O, "the process is up". Still exactly that
+  cheap: ⚠️ **a liveness probe that can block restarts healthy containers**, and
+  a container that restart-loops during a database incident turns one outage
+  into two. It is what Docker's `HEALTHCHECK` uses.
+- **`/ready`** — the endpoint allowed to say no. `SELECT 1` on a 2-second
+  timeout, every loop's heartbeat freshness, and whether `SECRET_KEY` is
+  ephemeral. 503 with a per-check body, because "not ready" is not actionable
+  and `"database": "unavailable: OSError"` is. **This is what UptimeRobot and
+  the deploy script watch.**
+
+⚠️ **An ephemeral `SECRET_KEY` is now a readiness failure, not a startup
+warning.** It was a warning when the only casualty was a console session. It now
+signs rider links, tracking links and §65's order-history links — so an
+ephemeral key means every link this product hands out dies at the next restart
+and verifies on no other worker. That is a broken deployment.
+
+### ⚠️ Nine loops die silently, and that was the architecture's real hole
+
+The relay, taste projector, notifier, SLA sweeper, onboarding reconciler,
+catalog syncer, delivery dispatcher, rider notifier and wallet warner all run
+inside the API process, each started in a `try/except` that logs and continues.
+**If the notifier's task dies, orders are still accepted, kitchens still see
+them, and no diner is ever told anything again** — while the process stays up,
+the port stays open, and every signal that existed before today says fine.
+
+Not a crash. A silence. So:
+
+- each loop stamps `beat()` in a **`finally`** — ⚠️ **a tick that raised still
+  counts as alive**, because the heartbeat answers "is this running", not "is it
+  succeeding"; `nokvo_loop_errors_total` is what says it is unhappy, and
+  conflating the two would hide a dead loop behind a healthy error rate;
+- `register_loop()` runs **before** the task exists, so ⚠️ **a loop that dies on
+  its first tick is a stale timestamp rather than an absent metric** — an alert
+  cannot fire on a series that was never created;
+- the interval is published as its own gauge, so **one** alert rule
+  (`time() - heartbeat > 3 * interval`) covers all nine instead of nine
+  hardcoded thresholds drifting from the code;
+- ⚠️ **three intervals, not one.** The backoff loops sleep up to 30s when idle,
+  and a check that flapped on ordinary quiet would be muted within a week.
+
+### ⚠️ Two loops were not safe to run twice
+
+Every other loop already guarded itself — `pg_try_advisory_xact_lock` in the
+relay, sweeper, dispatcher and wallet warner; `SKIP LOCKED` in the notifier and
+rider notifier. **`catalog_syncer` and `onboarding_reconciler` had nothing.**
+Harmless with exactly one process; on a second worker that is every menu change
+pushed to Meta twice and every signup polled twice. Both now take an advisory
+lock before any work. This is what makes `--workers 2` safe, and it had to be
+fixed before the deployment, not after.
+
+### Structured logging, and why redaction is in the pipeline
+
+Nothing configured logging: 85 `getLogger` calls, and `main.py` never called
+`basicConfig`. The app's loggers inherited uvicorn's handlers by luck.
+
+structlog now renders JSON to stdout, and ⚠️ **the 85 call sites did not
+change** — `ProcessorFormatter`'s `foreign_pre_chain` routes stdlib records
+through the same processors, so every `log.warning(...)` already written became
+structured output for free.
+
+⚠️ **REDACTION IS A PROCESSOR, NOT A CONVENTION**, and this is the most
+important line in the section. `app/api/history.py` already stated the rule this
+codebase holds itself to — *"a phone number in a log file is the personal data
+this route exists to protect"* — and it was enforced by hand, one call site at a
+time. Logs now leave the box and are indexed and retained, so "somebody
+remembered" became a bad bet across 85 sites and everything written after today.
+
+Three details that decide whether it actually works:
+
+- ⚠️ **It scans values, not only key names.** The existing sites interpolate —
+  `"could not reach %s"` — so key-based redaction alone would ship the number in
+  the text of the line it just redacted the field of.
+- ⚠️ **`format_exc_info` runs BEFORE redaction.** `exc_info` arrives as live
+  objects; a redactor running first walks straight past the number inside a
+  `ValueError`, in exactly the kind of line somebody pastes into a chat.
+- ⚠️ **It is a stable salted hash, not deletion.** `<redacted>` makes a log
+  useless for the thing logs are for. `ph_4f7e70` is followable across lines,
+  identical whether it came from a field or from free text, different in every
+  deployment, and reveals nothing.
+
+Over-redacting is its own failure: `phone_number_id` is Meta's opaque routing id
+that every debugging session needs, and hashing it because the key contains
+"phone" would ruin the logs in the exact incident they were collected for. Hence
+`SAFE_KEYS`.
+
+⚠️ **Route templates, never paths**, in both metrics and logs — this application
+puts bearer credentials in URLs. Labelling by path would put a live
+order-history token into Prometheus *and* create one time series per request.
+`uvicorn.access` is silenced for the same reason.
+
+### Sentry, bounded
+
+⚠️ **5,000 events a month is about ninety minutes of a loop failing on every
+tick.** A loop ticking every 5s that raises each time is 720 events an hour. So
+`event_level=None` (the default ships every `log.error` as an event, and this
+codebase logs errors deliberately and often), `traces_sample_rate=0.05`,
+`send_default_pii=False`, and **one report per loop per hour**. Sentry's
+`before_send` calls the same `redact` the logs use — one definition, two
+consumers, so they cannot drift and let the looser one decide.
+
+### ⚠️ Token accounting was impossible until the dispatcher changed
+
+`app/chat/dispatcher.py` sent `{"messages": ..., "stream": True}` with **no
+`stream_options`**. A streaming completion returns no usage block unless you ask
+for `{"include_usage": true}` — so "log token usage" without that change records
+nulls forever *and looks like it is working*. The usage arrives as a final chunk
+whose `choices` is empty, which a parser looking only inside `choices` walks
+straight past.
+
+`llm_calls` holds model, deployment, intent, source, both latencies, tokens,
+status and `fell_back`. ⚠️ **No message content, ever** — not the prompt, not
+the reply, not a sample. Everything the table is for is answerable from counts
+and durations, and on `/dine` those words are a diner's food preferences and
+sometimes their address. ⚠️ **And no `wa_id`**: cost analysis works over
+`(model, intent, day)`; attributing spend to a named person is a different
+product with different consent, and the column that would enable it is absent.
+
+Null tokens mean "not reported", never zero — summing zeros for pre-change calls
+would understate a month's spend while looking complete. Rows are written after
+the reply and never block it, and the table is **orphaned rather than cascaded**
+when a restaurant is deleted, because a month's model spend is a fact about what
+NOKVO paid.
+
+### The droplet
+
+```
+Caddy :443 ──┬── /api/*  → api  (uvicorn, 2 workers)
+             └── /*      → web  (next standalone)
+             (loopback)  prometheus · grafana · loki · promtail
+                     └── VPC → DO Managed Postgres 16 + pgvector
+                     └── Spaces + CDN · Azure AI (unchanged)
+```
+
+⚠️ **One origin is a requirement, not a preference.** §57 recorded it: `/r/`,
+`/t/` and `/h/` call `/api` from the browser, and a separate frontend host
+reintroduces the CORS and cookie problems that already cost this project time.
+
+⚠️ **`/metrics` is not routed by Caddy, and that omission IS its access
+control.** It is unauthenticated by design — a probe needing a session cannot
+report that sessions are broken — so what keeps it private is being unreachable
+from outside. It also sits on a separate Docker network from `web`, so nothing
+serving a browser can reach the observability stack. Prometheus, Grafana and
+Loki bind to `127.0.0.1` and are reached over an SSH tunnel.
+
+⚠️ **`PYTHONUNBUFFERED` is load-bearing, not hygiene.** stdout is the log
+transport; a buffered stream means the lines describing a crash are still in the
+buffer when the process dies.
+
+⚠️ **Migrations run once, from a one-shot container, before anything starts** —
+never from the app containers, where two workers would race `alembic upgrade
+head` against one database. `deploy.sh` then polls `/ready`, not `/health`,
+because `/health` answers 200 the instant uvicorn binds and would call a deploy
+successful with the database unreachable.
+
+⚠️ **`NEXT_PUBLIC_*` is baked into the bundle at build time.** Setting it in
+compose alone silently does nothing; changing the image host needs a rebuild.
+
+Images move to Spaces through the seam `app/core/storage.py` promised in its own
+docstring. ⚠️ **Both backends are live at once** — Spaces when `SPACES_*` is set,
+Azure otherwise — so existing `image_url` rows keep resolving while new uploads
+land in Spaces, and the cutover is not a flag day.
+
+### Verification
+
+**2,472 passing, 21 skipped** (up from 2,439), including `tests/observability/`
+(33): a phone number, address, GSTIN, JWT or opaque token does not survive the
+pipeline in a field, in free text, or inside an exception; operational fields
+survive; `/ready` reports a dead database, a stalled loop and an ephemeral key,
+and stays green inside a loop's interval; `/health` opens no session; the
+dispatcher asks for usage and the usage chunk is parsed; the row holds no
+message content and no diner identity; a database failure does not fail a reply.
+
+Driven end to end in Docker against a local Postgres: the full migration chain
+including `llm_calls`; all nine loops registering their intervals; JSON logs
+including uvicorn's own; `/ready` going 503 with `"database": "unavailable"`
+when Postgres was stopped and recovering when it returned; `/health` staying 200
+throughout; and a forged history token in a request URL appearing **zero times**
+in any log line.
+
+⚠️ **Still true and worth knowing.** `app/chat/dispatcher.py` and
+`app/taste/build.py` read `AZURE_AI_ENDPOINT` / `AZURE_AI_API_KEY` from
+`os.environ` directly, contradicting `app/core/config.py`'s docstring that
+"nothing outside this module touches os.environ". They must therefore be in the
+container's real environment — which `env_file` provides — and a deployment that
+sets them only in a settings file will start fine and answer every diner with
+"the assistant is unavailable".
+
+### ⚠️ Run on a tunnel first, and what it did and did not prove
+
+`docker-compose.tunnel.yml` runs the production stack behind ngrok. It needs an
+override or it does not come up at all, and both failures look like something
+else — verified, not assumed:
+
+  * `{$DOMAIN}` as a site address turns on Caddy's automatic HTTPS, so it asks
+    Let's Encrypt for a certificate the moment it starts. Behind a tunnel the
+    domain does not resolve to that host and the challenge cannot complete.
+    ⚠️ **Let's Encrypt rate-limits failed validations** — five per hostname per
+    hour — so pointing a laptop at your REAL domain can lock you out of issuing
+    a certificate for it on the day you deploy.
+  * Port 80 answers **308**, redirecting to `https://<domain>`, so a tunnel
+    forwarding to it sends every visitor to a hostname that is not the tunnel.
+
+`DOMAIN=":80"` is Caddy's own "HTTP, any host, no ACME" and fixes both.
+
+**What the run proved** (2026-09-01, all seven containers): the full migration
+chain against Postgres with pgvector; Caddy routing `/api` and `/` on one
+origin with `/metrics` correctly **404 through the proxy** while Prometheus
+scraped it internally; Meta's verification handshake returning the challenge,
+an unsigned payload refused **403**, a signed one accepted and routed to the
+platform bot; all nine loop heartbeats inside their intervals and six alert
+rules loaded; Loki queryable from Grafana; the marketplace and the assistant
+working over real TLS; and `llm_calls` recording 570 prompt / 88 completion
+tokens with both latencies — the `stream_options` change proven in production
+shape.
+
+**What it cannot prove, and stays untested until a real droplet**: certificate
+issuance and renewal, HSTS (only sent over HTTPS), DNS, the firewall, Managed
+Postgres over the VPC, Spaces and its CDN, and the memory ceiling.
+⚠️ **`COOKIE_SECURE` especially** — a tunnel terminates TLS and forwards plain
+HTTP, so it must be `false` there and `true` in production. A tunnel run cannot
+validate the production value, which is exactly why it is now in the template.
+
+### ⚠️ A wamid base64-encodes the diner's phone number
+
+The most valuable thing the run surfaced. WhatsApp message ids look opaque and
+are not:
+
+    wamid.HBgMOTE5ODc2NTAwMDExFQIAEhgg...
+      ->  b'\x1c\x18\x0c919876500011\x15\x02\x00...'
+
+Every "processed message" and "dropped message" line the webhook writes was
+therefore carrying a diner's number **in a form no phone-number regex could ever
+match, because in that form there are no digits to match**. It is caught only
+because `_OPAQUE` redacts long opaque runs — a rule added for the rider and
+tracking links, which turns out to have been load-bearing for a completely
+different reason.
+
+The wamid stays useful after redaction: the fingerprint is stable, so "did this
+message arrive twice" — the only question a wamid is asked in this system — is
+still answerable from the logs.
+
+**Two settings were also missing from the template entirely**: `COOKIE_SECURE`
+(defaults `false`, so production would have shipped a session cookie without the
+Secure flag) and `CORS_ORIGINS` (defaults to `["http://localhost:3000"]`, so a
+development host would have been allow-listed against production). Both are
+invisible failures — nothing errors, nothing logs.
+
+The full key inventory is `.env.production.example`, grouped by whether the
+system runs without it.
+
+⚠️ **`.gitignore` needed a second negation for it to exist at all.** The rule
+there is `.env.*` — deliberately broad, because §-history records `.env.bak`
+carrying a live WhatsApp token being committed on 2026-08-18 while its own first
+line claimed it was gitignored. That pattern also swallowed the key inventory,
+so a repository would have shipped with the list of required secrets living only
+in somebody's head. The negation is safe only while every value in the file is
+blank, and that is stated beside it.
+
+
+---
+
+## 67. A dish could not be withdrawn once it was in a cart (2026-09-01)
+
+Found from the outside: deleting a restaurant on the tunnel deployment returned
+a 500. The cause was one foreign key, and the restaurant was the *smaller* half
+of the problem.
+
+`cart_items.menu_item_id` was `ON DELETE RESTRICT`. Every other reference onto
+`menu_items` had been reasoned about; this one had not:
+
+| | |
+|---|---|
+| `order_items` | SET NULL — an order is a bill, the line outlives the dish |
+| `catalog_products` | SET NULL |
+| `menu_item_taste_edges` | CASCADE |
+| `menu_option_groups` | CASCADE |
+| **`cart_items`** | **RESTRICT** ← blocked everything |
+
+⚠️ **SO A RESTAURANT COULD NOT DELETE ITS OWN DISH THE MOMENT ANY DINER PUT IT
+IN A CART.** That is a daily operation, and it failed as a
+`ForeignKeyViolationError` surfacing as a 500 with nothing on the console saying
+why — the owner would see a dish that simply refuses to go. Deleting a
+restaurant hit the same wall one level up, because it cascades to its menu, and
+that is how it was noticed at all.
+
+⚠️ **CASCADE, NOT SET NULL, AND THE ASYMMETRY WITH `order_items` IS THE POINT.**
+An order line is a historical record carrying its own snapshotted name and
+price, so it must survive the dish being withdrawn. A cart line is live working
+state with no such claim, and one pointing at a dish that no longer exists can
+never be checked out — keeping it preserves nothing and blocks everything. SET
+NULL was not available regardless: the column is NOT NULL and `uq_cart_line` is
+`(cart_id, menu_item_id, variant_key)`, so a null would break the constraint
+that stops one dish appearing twice in a cart.
+
+A diner whose cart held a withdrawn dish now loses that line rather than the
+restaurant losing the ability to withdraw it. Totals recompute from what
+remains, so the visible effect is the line going away — which is the truth.
+
+⚠️ **The regression test reads the column back with SQL, not through the ORM.**
+`SET NULL` happens in the engine, and the session still holds the row as it was
+before the delete — an ORM read asserts against the identity map and passes even
+with the constraint removed entirely.
+
+Two tests pin both halves: a dish can be withdrawn while it sits in a cart, and
+an order placed from that same cart keeps its line with its name and price
+intact. **2,477 passing, 21 skipped.**
+
+⚠️ **One thing this exposed about §66's logging.** The traceback that would have
+explained the 500 was cut off in Loki: `MAX_STRING = 2_000` in
+`app/core/redaction.py` truncates long strings, and a traceback's useful end —
+the exception type and message — is exactly what falls off. The diagnosis had to
+be reproduced locally instead. Worth revisiting: truncating a traceback from the
+tail throws away the answer and keeps the frames.
+
+
+---
+
+## 68. The bot stopped using WhatsApp Flows (2026-09-02)
+
+Reported as "the bot isn't using the flows when it's supposed to". It was two
+faults with one shape: **provisioning was one-shot, and the fallback was
+silent.**
+
+### ⚠️ A live account was never looked at again
+
+`OnboardingService.activate()` provisions the cart, customize and tracking flows
+once, best-effort — each `_provision_*` catches its own exception, logs a
+warning and returns, so that a flow which will not build can never stop a
+restaurant going live. **That trade is right and it stays.**
+
+What was missing is the other half. `POLLED` is
+`(link_sent, awaiting_meta)`, so `OnboardingReconciler` never revisits a LIVE
+account. An id that came back null therefore stayed null **forever** — no retry,
+no repair path, no console surface. The Meta call that failed and the symptom
+somebody notices are separated by weeks.
+
+`OnboardingService.repair_flows()` now provisions whatever a live account is
+missing, and the reconciler calls it every tick. Idempotent by construction:
+each `_provision_*` returns immediately when its id is set, so it is safe to
+call forever.
+
+⚠️ **Two bugs in that repair, both caught by its own tests rather than by
+review.**
+
+  * The repair sat *after* `if not rows: return 0` — the early exit for "nothing
+    is mid-onboarding", which is the steady state of every healthy deployment
+    and **precisely when a months-old provisioning failure needs fixing**. The
+    repair was unreachable in the only situation it existed for.
+  * The backoff stamp was committed only on success, so a WABA that genuinely
+    cannot hold flows left `polled_at` unwritten and was retried on the very
+    next tick. `polled_at` is now stamped before the attempt and committed
+    either way — **the backoff has to cost the same whether it worked or not**,
+    or a repair becomes a rate-limit.
+
+⚠️ **`REPAIR_INTERVAL` is an hour, not `MIN_INTERVAL`'s twenty seconds**, and
+the difference is the point. A restaurant sits watching an onboarding finish;
+nobody waits on a repair, because the tenant is already live and already taking
+orders through the button cart. Reusing twenty seconds meant ~4,300 Meta calls a
+day against a WABA that would never succeed — which would eventually cost the
+tenants who *can* be repaired. Verified live: it retried at 30s before this
+change.
+
+### ⚠️ The fallback was correct and silent, which made it unfindable
+
+`CartFlow.offer()` returns `None` for four different reasons — no flow id, an
+empty cart, more lines than `MAX_LINES`, or a failed send — and the caller drops
+to the button cart. Every one of those is the right behaviour. Doing it without
+saying which meant "the bot stopped using flows" had four candidate causes and
+no way to tell them apart, and exactly one of them is a fault.
+
+Each reason is now named in a log line and counted as
+`nokvo_flow_skips_total{flow,reason}`, through one helper so the reasons stay a
+closed set. `nokvo_flows_missing{flow}` counts live tenants with a null id — set
+even when zero, so "nobody is missing a flow" is a value rather than an absent
+series — and `FlowsNotProvisioned` alerts after two hours, which the hourly
+repair clears unless the WABA genuinely cannot hold flows.
+
+### ⚠️ A third cause, which looks like the others and is not
+
+The tracker is the only flow with a data-exchange endpoint, and
+`_tracking_endpoint()` returns None unless **both** `PUBLIC_BASE_URL` and
+`DELIVERY_CALLBACK_TOKEN` are set — Meta validates `data_api_version` against a
+registered URI and refuses the JSON otherwise. A deployment missing either has a
+permanently null `tracking_flow_id` while the cart and customize flows work
+fine, which presents as "flows work except the tracker" rather than as a
+provisioning failure. `DELIVERY_CALLBACK_TOKEN` sits under "only when that
+feature is on" in `.env.production.example`; it is also required for the
+tracker, and that is now stated in the test that pins it.
+
+### Verification
+
+`tests/channels/test_flow_repair.py` (11): every flow repaired; only the missing
+ones touched and an existing id never repointed, because repointing one that
+live diners are mid-conversation with is worse than the gap; no API call when
+nothing is missing; a Meta failure leaving the account live and usable; ⚠️ **a
+validation error not storing the id** — Meta answers 200 with the problem in the
+body, and a flow that never renders is strictly worse than the button cart it
+replaced; an unreadable grant skipped; the endpoint case; the reconciler
+repairing unprompted; and the backoff holding across ticks.
+
+Driven on the tunnel deployment: a live account inserted with three null flow
+ids was picked up by the reconciler within one tick, `polled_at` stamped, and
+`nokvo_flows_missing` went to 1 for all three flows — the visibility that was
+missing. **2,488 passing, 21 skipped.**
+
+
+---
+
+## 69. Development cannot touch production (2026-09-02)
+
+Until now **nothing in this application knew which environment it was**.
+`sentry_environment` was a label nothing read. So the failure below was one line
+in a file people copy:
+
+    DATABASE_URL=...production...
+
+A laptop with that line does not read from production — it **acts on it**.
+`app/main.py` starts nine loops unconditionally, and within seconds of `uvicorn`
+starting: the SLA sweeper auto-cancels orders restaurants have not acknowledged,
+the notifier sends WhatsApp messages to real diners, the delivery dispatcher
+books couriers and spends the wallet, the wallet warner messages real owners.
+Silently, with no error, because there was nothing to raise one.
+
+Two environments — `development` and `production` — and two guards.
+
+### ⚠️ The database says what it is, and the process must agree
+
+A convention ("always set ENVIRONMENT correctly") fails exactly when somebody is
+in a hurry, which is when this mistake gets made. So the answer lives where
+copying a file cannot reach it: a one-row `deployment` table inside the database.
+
+    empty database   -> the first process to boot CLAIMS it, writing its own
+                        environment. No manual step; a migration cannot know
+                        which environment it is being run against.
+    stamped database -> every later boot must AGREE, or refuse to start.
+
+⚠️ **Refuses rather than warns, and refuses BEFORE `lifespan` starts a single
+loop** — the only moment at which refusing still costs nothing. A warning is
+what gets scrolled past at 2am.
+
+⚠️ **There is deliberately no environment variable that skips it.** An override
+settable in `.env` puts the guard back inside the file that gets copied, which
+is the failure. Re-stamping is `python -m app.deployment --claim production`, a
+command somebody runs having read why. A test asserts no such setting exists,
+because adding one is a reasonable-looking thing to do.
+
+⚠️ **A missing table reads as unclaimed**, so the deploy that introduces this
+check does not become an outage on a database migrated before it.
+
+### ⚠️ A laptop cannot message a real diner
+
+Tenant credentials come from the **database**, so a developer working against a
+restored dump holds the real ones — a separate Meta test number is not
+protection. In non-production, an outbound message to a number outside
+`DEV_ALLOWED_RECIPIENTS` is logged in full and dropped at the channel.
+
+⚠️ **The guard is at the channel, not the call sites.** Outbound WhatsApp is
+reached from the notifier, the rider notifier, the wallet warner, the webhook
+reply path, sign-in codes and the platform bot — six paths today and more later.
+It lives where they all converge, the moment before the HTTP call.
+
+⚠️ **Production short-circuits before reading the list**, so an empty
+`DEV_ALLOWED_RECIPIENTS` can never mean "message nobody" on the deployment that
+must message everybody. ⚠️ **Compared on digits**, so a number written with a
+`+` does not silently fail open — a guard people believe in and that does not
+hold is worse than none. ⚠️ **Returns cleanly rather than raising**, because the
+notifier treats a raise as a delivery failure and would retry forever.
+
+### ⚠️ The truncation bug, fixed on its second offence
+
+§67 recorded that `MAX_STRING` truncated tracebacks from the tail — keeping the
+frames and discarding the exception. It then hid **this feature's own refusal
+message**: the first live test printed a JSON-escaped, elided traceback instead
+of the text above. Two fixes: strings now keep head *and* tail with the middle
+elided, and the deployment refusal is `print`ed to stderr rather than routed
+through the log pipeline at all — it is the one message that must be readable by
+somebody who has just made a dangerous mistake.
+
+### Verified live
+
+Against the running deployment, database stamped `production`:
+
+    production process -> production database   /ready 200
+    development process -> production database  REFUSING TO START, exits
+    dev  -> your number        SENT
+    dev  -> a real diner       BLOCKED, logged
+    prod -> a real diner       SENT
+
+`tests/deployment/test_environment.py` (13) covers both directions of mismatch,
+the claim-on-first-boot, the missing table, the explicit re-stamp, the absence
+of a skip setting, and the allow-list including formatting.
+
+⚠️ **`tests/channels/` stands the outbound guard down explicitly**, with a
+comment saying so. That suite tests wire format; without it every send test
+would have asserted against a message correctly never sent, and passed for the
+wrong reason the day a payload broke.
+
+**2,501 passing, 21 skipped.** `.env.development.example` and
+`.env.production.example` are both tracked; the real `.env` files stay ignored.
+
+---
+
+## 70. Security, DDoS, CI/CD, and dine.nokvo.org (2026-09-02)
+
+The product was built and observable; it had never been attacked, deployed by a
+pipeline, or reachable at a real domain.
+
+### ⚠️ The rate limiter counted every diner as one diner
+
+`app/core/ratelimit.py:client_key` read `request.client.host` — which behind a
+reverse proxy in Docker is **the proxy's container address, identical for every
+request on the platform**. The per-client `SlidingWindow` was therefore a global
+one: a single abuser spent the whole allowance and **every honest diner got
+429**. A limiter that lets one person deny service to everyone is worse than
+none, because it looks like a control.
+
+The original comment anticipated "everyone behind one proxy shares a bucket" and
+judged it the right way round to be wrong. It *was* right, on an ingress that
+overwrote the header for us. It stopped being right the moment our own Caddy
+became the only thing in front, and nothing re-read the comment when that
+changed.
+
+Three parts to the fix, and each is load-bearing:
+
+- ⚠️ **`X-Forwarded-For` is walked right-to-left, skipping trusted hops** — not
+  "the first entry" and not "the last". The first is what the *client* sent and
+  is forgeable outright; the last is our own proxy, identical for everybody.
+  Both are wrong in opposite directions. The real client is the rightmost
+  address that is not ours. **My first attempt read the last entry and the
+  existing test caught it.**
+- ⚠️ **`CF-Connecting-IP` wins**, because behind Cloudflare the last forwarded
+  hop is a *Cloudflare edge address* shared by thousands of unrelated visitors —
+  reading it would reproduce the same bug with a bigger denominator.
+- ⚠️ **The header is believed only from a trusted socket** (`trusted_proxy_cidrs`
+  plus Caddy's `trusted_proxies`). Believing it from anywhere lets a caller name
+  a fresh bucket per request: not a weaker limit, none at all.
+
+Counters moved to **Redis**, because in-memory ones are per worker — two workers
+meant double every configured limit, and every deploy handed a sustained abuser
+a fresh allowance. ⚠️ **Redis failure admits the request rather than refusing
+it**: a limiter outage must not become an ordering outage, and the in-memory
+window still runs underneath as a backstop.
+
+### ⚠️ A rate limit does not bound a bill
+
+`/api/chat` is unauthenticated by design (§31) and spends real Azure tokens per
+call. The existing ceiling was 600 calls an hour — an unremarkable traffic graph
+attached to an invoice nobody authorised. `app/core/limits.py` adds a **rolling
+24-hour token cap** read from `llm_calls` (§66), so the cap *is* the accounting
+and cannot disagree with it.
+
+Rolling rather than calendar-day: a midnight reset hands an attacker a fresh
+budget at a time they can predict. ⚠️ **Checked after the search, not before**,
+so a diner who arrives at the ceiling still gets kitchens — they lose the prose,
+not the product. ⚠️ **Cached and fails open**, because this runs on the busiest
+unauthenticated path and a database hiccup must not silence the platform.
+
+### ⚠️ Real credentials were still tracked in git
+
+`.env.bak` — the file §-history records as committed on 2026-08-18 while its own
+first line claimed it was gitignored — was **still in `git ls-files` on
+2026-09-02**, sixty README sections later, because nothing ever looked.
+
+Verified rather than assumed: the repository is **private** (`404`
+unauthenticated), and the committed `WHATSAPP_APP_SECRET` was **empty**
+(`e3b0c442…` is the SHA-256 of the empty string), so the webhook signing secret
+never left. The access and verify tokens in it are stale, from the older app.
+The `QWEN_API_KEY` should be rotated regardless.
+
+Untracked, and `tests/security/test_repo_hygiene.py` now asserts it — including
+that the three tracked `.env.*.example` templates hold no values, which is the
+property that makes their `.gitignore` negations safe.
+
+### The edge, and why the firewall is the real control
+
+⚠️ **Nothing written in Python stops a volumetric attack.** 4 GB saturates long
+before application logic runs, and DigitalOcean's answer to a flood is to
+null-route the droplet.
+
+    Cloudflare (proxied, WAF)  ->  only CF ranges may reach :443
+                                   droplet s-2vcpu-4gb blr1
+                                   caddy -> api / web · redis · observability
+                                     └── VPC → nokvo_prod
+
+⚠️ **Cloudflare without origin lockdown is a front door with the back door
+open.** A droplet's IP leaks through certificate transparency logs, old DNS
+records and any outbound request it makes — so the DO firewall admits 443/80
+from Cloudflare's published ranges *only*, and 22 from one address. **Verified:
+both ports time out from this machine while SSH works.**
+
+Port 80 stays open to Cloudflare deliberately — Caddy needs it for the ACME
+HTTP-01 challenge, and closing it makes TLS issuance fail in a way that reads
+like a DNS problem.
+
+⚠️ **Cloudflare's TLS mode must be Full (strict).** "Flexible" makes Cloudflare
+speak plaintext to the origin: the browser shows a padlock while the last hop is
+unencrypted, which is worse than no TLS because it is invisible.
+
+Also: **ufw inside the DO firewall**, belt and braces — a DO firewall detached
+by a console misclick would otherwise expose everything. Redis and the app
+containers publish **no host ports at all**; Grafana, Prometheus and Loki bind
+`127.0.0.1` and are reached over an SSH tunnel.
+
+### Three things that failed silently while looking fine
+
+⚠️ **cloud-init rejected the whole file over one emoji.** A `⚠️` in a comment
+produced `unacceptable character #x009a`, the document failed to parse, and
+**nothing ran** — no Docker, no deploy user, no firewall — while `cloud-init
+status` still reported `done`. A total failure that reports success. The file is
+now pure ASCII and a check asserts it.
+
+⚠️ **`groups: [docker]` on a cloud-init user fails**, because users are created
+before `runcmd` installs Docker. The group is added by `usermod` afterwards.
+
+⚠️ **Compose has two different env files and confusing them is silent.** `.env`
+in the project directory feeds `${VAR}` interpolation in the YAML;
+`env_file:` sets a container's environment. The first was missing, so every
+`docker compose` command on the droplet failed with `GRAFANA_ADMIN_PASSWORD is
+missing a value` — which would have failed the deploy identically.
+
+### CI/CD
+
+`ci.yml` runs the suite, `tsc`, the Next build and both Docker builds on every
+push and PR. `deploy.yml` fires on `workflow_run` — ⚠️ **not a `needs:`, which
+can be re-run alone from the Actions UI and would let a red suite ship.**
+
+⚠️ **The runner rsyncs the code; the droplet never pulls.** Making the droplet
+fetch would put a GitHub credential on a public-facing box, so a compromised
+droplet could read the source. It holds no repository access at all.
+⚠️ **Host keys are pinned**, not `StrictHostKeyChecking=no` — accepting whatever
+answers makes the deploy trust a man in the middle on the workflow that then
+hands it the code to run. ⚠️ **The deploy user has no sudo**: what a compromised
+workflow can do is bounded to `docker compose` in one directory.
+
+⚠️ **Rollback restarts the previous images but does NOT revert the migration.**
+Downgrades exist for a developer's local database; running one against live rows
+drops columns with data in them. Schema changes must therefore stay
+backward-compatible with the release before them.
+
+**2,519 passing, 21 skipped.** `tests/security/` (18) covers two clients getting
+two buckets, one abuser not 429-ing another, the Cloudflare header winning, a
+spoofed header from an untrusted socket being ignored, the forged-prefix case,
+the spend cap in both directions, and repository hygiene.
+
+### ⚠️ The edge was dropped, and the firewall reopened
+
+Cloudflare's free tier requires moving the **whole zone**, and `nokvo.org`
+carries live Google Workspace email, an SPF record, a verification token and two
+Azure Static Web Apps. Moving all of that to gain DDoS absorption for one
+subdomain was the wrong trade, so DNS stayed at the registrar and a single A
+record points `dine.nokvo.org` at the droplet.
+
+⚠️ **`doctl compute domain create --ip-address` POINTS THE ROOT AT THE DROPLET.**
+Creating the DO zone as a fallback silently added `A @ -> 206.189.133.47`, which
+on a nameserver switch would have hijacked the main site. Removed, and the zone
+mirrored from the live records so it is safe if ever used — but the lesson is
+that a zone created by a flag is not a zone anybody reviewed.
+
+The firewall is now `80/443` open to the world and `22` to one address. That is
+a real reduction: **nothing absorbs a volumetric flood any more**, and DO's
+answer to one is to null-route the droplet. What remains is Caddy's body cap and
+timeouts, the Redis-backed limiter, the spend cap, ufw and fail2ban — all of
+which handle abusive *clients* and none of which handle *volume*.
+
+### ⚠️ Two `header` directives setting one field do not override
+
+The token pages — `/r/`, `/t/`, `/h/`, whose URLs *are* bearer credentials —
+were specified to send `Referrer-Policy: no-referrer`. They were serving
+`strict-origin-when-cross-origin` instead, because a matcher-scoped `header`
+does not reliably beat a global `header` block setting the same field, in either
+file order, and moving it inside a `handle` did not help either — `handle` is
+terminal, so a later directive never runs.
+
+The fix is **two mutually exclusive matchers**, so exactly one can apply and
+there is nothing to lose a race. ⚠️ **Caught only by reading the live response
+headers.** The config validated, deployed and looked right at every step.
+
+### Live
+
+`https://dine.nokvo.org`, Let's Encrypt via HTTP-01, valid to 1 December 2026.
+Verified end to end: `/health`, `/ready`, `/dine`, `/login` and the marketplace
+API all 200; `/metrics` **404 through the proxy** while Prometheus scrapes it
+internally; HTTP 308s to HTTPS; Meta's verification handshake echoes its
+challenge and an unsigned POST is **403**; and — the §70 fix, confirmed in
+production — Redis holds `rl:searches:<the real client IP>` rather than one
+bucket for the whole platform.

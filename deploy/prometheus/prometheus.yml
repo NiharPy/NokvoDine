@@ -1,0 +1,25 @@
+# What Prometheus scrapes, which is one target: the API.
+#
+# ⚠️ 15 DAYS OF RETENTION, SET IN compose. Long enough to look at last week's
+# incident, short enough that the droplet's disk is not a surprise. Anything
+# needing a longer view — cost per model per month — is in Postgres, in
+# `llm_calls`, where SQL can answer it.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    deployment: production
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: nokvo-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

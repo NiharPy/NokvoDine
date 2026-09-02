@@ -48,6 +48,10 @@ _TABLES = [
         "whatsapp_accounts",
         "whatsapp_account_events",
         "processed_messages",
+        # `CartFlow.offer` reads the diner's cart to decide whether a flow
+        # fits, so the fallback-reason tests need these.
+        "carts",
+        "cart_items",
         "notifications",
         # Read before the router on every inbound text, to decide whether the
         # message is a delivery address rather than a question.
@@ -329,3 +333,24 @@ class FakeChannel(Channel):
 @pytest.fixture
 def fake_channel() -> FakeChannel:
     return FakeChannel()
+
+
+@pytest.fixture(autouse=True)
+def _sends_are_not_blocked_here(monkeypatch):
+    """Let this suite actually reach the wire.
+
+    ⚠️ THE OUTBOUND GUARD IS REAL AND IS NOT WHAT THIS SUITE TESTS. A
+    non-production process may only message `DEV_ALLOWED_RECIPIENTS`
+    (`app/channels/base.py:blocked_recipient`), and the test suite runs as
+    `development` — so without this every send test would assert against a
+    message that was correctly never sent, and would pass for the wrong reason
+    the day the payload broke.
+
+    The guard has its own tests in `tests/deployment/test_environment.py`,
+    including that production never consults the allow-list. Here the subject is
+    the wire format and the error mapping, so the guard is stood down
+    explicitly rather than worked around at each call site.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "environment", "production")

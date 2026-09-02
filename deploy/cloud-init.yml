@@ -1,0 +1,64 @@
+#cloud-config
+# First boot: Docker, a deploy user, and a locked-down SSH daemon.
+#
+# !! ASCII ONLY IN THIS FILE. cloud-init rejected an earlier version with
+#    "unacceptable character #x009a: special characters are not allowed" because
+#    a comment contained a UTF-8 emoji. The whole document then failed to parse
+#    and NOTHING ran -- no Docker, no user, no firewall -- while
+#    `cloud-init status` still reported "done". A silent total failure that
+#    looks like success, so: plain ASCII, always.
+#
+# !! THE DEPLOY USER IS NOT ROOT AND HAS NO SUDO. CI holds this key, so what a
+#    compromised workflow can do is bounded by what this user can do, which is
+#    drive docker compose in one directory. A root deploy key means a
+#    compromised workflow owns the machine.
+
+package_update: true
+package_upgrade: true
+
+users:
+  - name: deploy
+    shell: /bin/bash
+    # !! NO `groups: [docker]` HERE. cloud-init creates users BEFORE runcmd
+    #    installs Docker, so naming a group that does not exist yet fails the
+    #    user creation. The group is added by `usermod` after the install.
+    ssh_authorized_keys:
+      - SSH_PUBLIC_KEY_PLACEHOLDER
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - ufw
+  - fail2ban
+
+runcmd:
+  # Docker from Docker's own repository: the distro package lags and compose v2
+  # is a plugin there.
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - bash -c 'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list'
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - usermod -aG docker deploy
+
+  # !! A SECOND FIREWALL, INSIDE THE ONE DIGITALOCEAN ALREADY APPLIES. Belt and
+  #    braces: a DO firewall detached by a console misclick would otherwise
+  #    expose everything, and this one survives that.
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw --force enable
+
+  # !! NO PASSWORD SSH. A password prompt on a public IP is a brute-force
+  #    target that never sleeps.
+  - sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+  - sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+  - systemctl restart ssh
+
+  - mkdir -p /opt/nokvo
+  - chown -R deploy:deploy /opt/nokvo
+  - systemctl enable --now fail2ban

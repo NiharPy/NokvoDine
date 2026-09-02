@@ -81,6 +81,12 @@ _TABLES = [
         # `invoices` SELECT that decides so.
         "invoices",
         "invoice_lines",
+        # ⚠️ CHECKED AT STARTUP, BEFORE ANY LOOP RUNS. One row naming the
+        # environment this database serves; see `app/core/deployment.py`.
+        "deployment",
+        # Written after every model call. `restaurant_id` is ON DELETE SET
+        # NULL, so it is created alongside `restaurants` rather than after it.
+        "llm_calls",
         # The notifier checks it on every `order_preparing` send, to decide
         # whether this tenant has a tracker flow to send instead of plain text.
         "whatsapp_accounts",

@@ -440,6 +440,90 @@ class OnboardingService:
         return account
 
     # ------------------------------------------------------- the order flow
+    async def repair_flows(self, account: WhatsAppAccount) -> list[str]:
+        """Provision any flow this LIVE account is missing. Returns what it fixed.
+
+        ⚠️ THIS EXISTS BECAUSE PROVISIONING WAS ONE-SHOT AND FAILURE WAS
+        PERMANENT. `activate()` calls the three `_provision_*` methods once,
+        best-effort — each catches its own exception, logs a warning and moves
+        on, because a flow that will not build must never block a restaurant
+        from going live. That trade is right. What was missing is the other
+        half: `POLLED` is `(link_sent, awaiting_meta)`, so **a live account is
+        never looked at again**, and an id that came back null stayed null
+        forever. The visible symptom was "the bot stopped using flows", with
+        nothing anywhere connecting it to a Meta call that failed weeks earlier.
+
+        Idempotent by construction: each `_provision_*` returns immediately if
+        its id is already set, so this is safe to call on every tick.
+
+        ⚠️ RAISES NOTHING. The caller is a background loop iterating tenants,
+        and one WABA that cannot hold flows must not stop the next tenant being
+        repaired.
+        """
+        missing = [
+            name
+            for name, attr in (
+                ("cart", "cart_flow_id"),
+                ("customize", "customize_flow_id"),
+                ("tracking", "tracking_flow_id"),
+            )
+            if not getattr(account, attr, None)
+        ]
+        if not missing:
+            return []
+
+        try:
+            creds = crypto.decrypt_json(account.credentials_encrypted)
+        except Exception:  # noqa: BLE001 — an unreadable grant is not fixable here
+            log.warning(
+                "restaurant %s: cannot repair flows, credentials unreadable",
+                account.restaurant_id,
+            )
+            return []
+
+        token = creds.get("access_token") or ""
+        if not (token and account.waba_id):
+            return []
+
+        meta = self._meta()
+        before = (
+            account.cart_flow_id,
+            account.customize_flow_id,
+            account.tracking_flow_id,
+        )
+        for name in missing:
+            try:
+                if name == "cart":
+                    await self._provision_order_flow(account, meta, token)
+                elif name == "customize":
+                    await self._provision_customize_flow(account, meta, token)
+                else:
+                    await self._provision_tracking_flow(account, meta, token)
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "restaurant %s: %s flow repair failed",
+                    account.restaurant_id, name,
+                )
+
+        after = (
+            account.cart_flow_id,
+            account.customize_flow_id,
+            account.tracking_flow_id,
+        )
+        fixed = [
+            name
+            for name, was, now in zip(
+                ("cart", "customize", "tracking"), before, after, strict=True
+            )
+            if not was and now
+        ]
+        if fixed:
+            log.info(
+                "restaurant %s: repaired %s flow(s)",
+                account.restaurant_id, ", ".join(fixed),
+            )
+        return fixed
+
     async def _provision_order_flow(self, account, meta, token: str) -> None:
         """Give this WABA NOKVO's order flow. Never fails an onboarding.
 

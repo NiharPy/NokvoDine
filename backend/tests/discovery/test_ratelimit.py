@@ -72,30 +72,37 @@ def test_the_forwarded_header_is_used_when_a_proxy_is_declared(monkeypatch):
     assert client_key(request) == "203.0.113.9"
 
 
-def test_one_client_cannot_drain_the_shared_ceiling():
+@pytest.mark.asyncio
+async def test_one_client_cannot_drain_the_shared_ceiling():
     """The global check runs only for requests the per-client limit allowed, so
-    a single abuser can spend the shared budget no faster than their own."""
+    a single abuser can spend the shared budget no faster than their own.
+
+    ⚠️ `enforce` IS ASYNC NOW because the shared counter lives in Redis. The
+    call sites are FastAPI dependencies, which await either kind — only these
+    direct-call tests had to change.
+    """
     window = SlidingWindow(limit=2, window=60.0)
     ceiling = Ceiling(limit=10, window=3600.0)
     enforce = limiter(window, "messages", ceiling)
     request = FakeRequest()
 
-    enforce(request)
-    enforce(request)
+    await enforce(request)
+    await enforce(request)
     with pytest.raises(HTTPException) as caught:
-        enforce(request)
+        await enforce(request)
     assert caught.value.status_code == 429
     # Two got through, so only two came out of the shared budget.
     assert ceiling.used == 2
 
 
-def test_a_tripped_ceiling_refuses_everyone_including_a_fresh_client():
+@pytest.mark.asyncio
+async def test_a_tripped_ceiling_refuses_everyone_including_a_fresh_client():
     window = SlidingWindow(limit=100, window=60.0)
     ceiling = Ceiling(limit=1, window=3600.0)
     enforce = limiter(window, "messages", ceiling)
 
-    enforce(FakeRequest(host="1.1.1.1"))
+    await enforce(FakeRequest(host="1.1.1.1"))
     with pytest.raises(HTTPException) as caught:
-        enforce(FakeRequest(host="2.2.2.2"))
+        await enforce(FakeRequest(host="2.2.2.2"))
     assert caught.value.status_code == 429
     assert "busy" in caught.value.detail

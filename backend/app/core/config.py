@@ -7,6 +7,7 @@ this module touches os.environ directly.
 import secrets
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +25,77 @@ class Settings(BaseSettings):
     # from the environment anywhere else.
     secret_key: str = ""
     jwt_algorithm: str = "HS256"
+
+    # ---------------------------------------------------------- environment
+    #
+    # ⚠️ WHICH DEPLOYMENT THIS PROCESS IS, AND THE ONLY SETTING THAT CHANGES
+    # WHAT THE CODE IS WILLING TO DO. Until this existed nothing in the
+    # application knew — `sentry_environment` was a label nothing read — so a
+    # laptop pointed at the production `DATABASE_URL` would start all nine
+    # background loops against real data: the SLA sweeper auto-cancelling real
+    # orders, the notifier messaging real diners, the dispatcher booking real
+    # couriers with real money. Silently, within seconds of `uvicorn` starting.
+    #
+    # ⚠️ THE DEFAULT IS `development`, AND IT IS THE SAFE DIRECTION. Forgetting
+    # to set this makes a process CAUTIOUS, not dangerous — and production
+    # cannot forget, because `app/core/deployment.py` refuses to start when this
+    # disagrees with what the database says it is. See README §69.
+    environment: Literal["development", "production"] = "development"
+
+    #: ⚠️ WHO A NON-PRODUCTION PROCESS MAY MESSAGE ON WhatsApp. E.164 digits, no
+    #: '+'. Anything else is logged in full and dropped at the channel, so a
+    #: developer's own phone still receives everything while a real diner cannot
+    #: be messaged by a laptop holding production credentials.
+    #:
+    #: Empty in production, where it is not consulted at all.
+    dev_allowed_recipients: list[str] = []
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment == "production"
+
+    # ------------------------------------------------------ observability
+    #
+    # ⚠️ `debug` DECIDES THE LOG FORMAT, not the behaviour of anything else.
+    # True gives a human-readable console renderer; False gives JSON on stdout,
+    # which is what Promtail ships to Loki. Default False so a deployment that
+    # forgets to set anything still produces machine-readable logs — the wrong
+    # default here means a whole log store of ANSI escape codes.
+    debug: bool = False
+
+    log_level: str = "INFO"
+
+    # Sentry. Unset is inert, which is what development wants.
+    #
+    # ⚠️ THE FREE TIER IS 5,000 EVENTS A MONTH AND A FAILING LOOP CAN SPEND IT
+    # IN AN HOUR. A loop ticking every five seconds that raises on each tick is
+    # 720 events per hour, so `app/core/observability.py` rate-limits errors per
+    # loop. Without that the quota is gone during the one incident it was for.
+    sentry_dsn: str = ""
+    sentry_traces_sample_rate: float = 0.05
+    #: Named on every event so one Sentry project can hold staging and
+    #: production without them being mistaken for each other.
+    sentry_environment: str = "development"
+
+    # ⚠️ `/metrics` NAMES DEPLOYMENTS, TENANTS AND VOLUMES. It is scraped over
+    # the droplet's loopback by Prometheus and must never be published; Caddy
+    # does not route it. This flag exists so the test suite can run without a
+    # global registry accumulating series across tests.
+    metrics_enabled: bool = True
+
+    # ------------------------------------------------------- object storage
+    #
+    # DigitalOcean Spaces, which is S3-compatible — see `app/core/storage.py`,
+    # whose docstring promised this seam. Unset falls back to the Azure
+    # connection string below, so a deployment can cut over one at a time.
+    spaces_key: str = ""
+    spaces_secret: str = ""
+    spaces_bucket: str = ""
+    spaces_region: str = "blr1"
+    #: The CDN hostname images are served from. Separate from the origin
+    #: endpoint because the bucket and its CDN are different hostnames, and it
+    #: is the CDN one that belongs in a URL a diner loads.
+    spaces_cdn_host: str = ""
     session_ttl_minutes: int = 60 * 24 * 7
 
     session_cookie_name: str = "nokvo_session"
@@ -48,6 +120,49 @@ class Settings(BaseSettings):
     # throttles honest traffic instead of ignoring dishonest traffic — the
     # right way round to be wrong.
     trust_proxy_headers: bool = False
+
+    # ⚠️ WHICH SOCKETS MAY ASSERT A CLIENT IP. `trust_proxy_headers` alone is
+    # not enough and never was: it says "believe the header", not "believe it
+    # from whom". Anything that can open a TCP connection to the app could then
+    # name its own bucket, which is worse than no limiter because it looks like
+    # one.
+    #
+    # In the deployment only Caddy can reach the app — it is the sole container
+    # on both networks and the only published port — so this defaults to the
+    # Docker bridge ranges. A request arriving from anywhere else has its
+    # forwarded header IGNORED, not rejected: rejecting would break local
+    # development, ignoring degrades to the socket address, which is correct.
+    #
+    # RFC1918 rather than a single address because Docker assigns the proxy's
+    # IP from a pool that changes when the network is recreated, and a hardcoded
+    # address would fail open on the first `compose down`.
+    trusted_proxy_cidrs: list[str] = [
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "10.0.0.0/8",
+        "127.0.0.0/8",
+    ]
+
+    # ⚠️ SHARED RATE-LIMIT STATE. In-memory counters live per uvicorn worker, so
+    # two workers means DOUBLE every configured limit and the two never agree —
+    # and a deploy resets them, handing a sustained abuser a fresh allowance
+    # every time we ship. Redis makes one view of it.
+    #
+    # Unset falls back to in-memory, which is right for development and for the
+    # test suite: a limiter that REFUSED to work without Redis would make the
+    # offline suite need a server.
+    redis_url: str = ""
+
+    # ⚠️ A SPEND CAP, NOT A RATE CAP, AND THE DISTINCTION IS THE POINT.
+    # `/api/chat` is unauthenticated by design and costs real Azure money per
+    # call. A per-minute limit bounds how fast the bill grows; it does not bound
+    # the bill. This does. Counted over `llm_calls` (README §66), which already
+    # records every call's tokens.
+    #
+    # 2,000,000 tokens a day is far above any plausible real day and far below
+    # a runaway. Reaching it means something is wrong, and refusing is the
+    # cheaper wrong answer.
+    llm_daily_token_cap: int = 2_000_000
 
     # Per client, per minute.
     chat_rate_per_minute: int = 20
@@ -239,6 +354,30 @@ class Settings(BaseSettings):
     # the logs naming the cause. README §2's trap, in a new place.
     flow_private_key: str = ""
     flow_private_key_passphrase: str = ""
+
+    @field_validator("flow_private_key")
+    @classmethod
+    def _pem(cls, value: str) -> str:
+        """Accept a PEM with real newlines OR with `\n` escapes.
+
+        ⚠️ BOTH FORMS ARE IN THE WILD AND ONE OF THEM FAILS UNREADABLY. A PEM is
+        multi-line, and the ordinary way to carry one in an environment variable
+        is to escape the newlines — it is how Google service accounts, Firebase
+        and most CI secret stores hand out private keys, and what anyone will do
+        by reflex. Pydantic does not decode those escapes, so the value arrives
+        as one long line and `cryptography` rejects it with
+
+            ValueError: Unable to load PEM file ... Invalid symbol 92
+
+        which names neither the setting nor the cause. Escape 92 is a backslash;
+        nothing in that message says so.
+
+        Normalising here means the failure cannot happen, rather than being
+        documented somewhere the person hitting it will not be reading.
+        """
+        if "\\n" in value and "BEGIN" in value:
+            return value.replace("\\n", "\n")
+        return value
 
     # The approved utility template a DELIVERY RIDER's link is sent with.
     #

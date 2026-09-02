@@ -12,6 +12,7 @@ prices, but every number it is given was computed in Python (README §5).
 from __future__ import annotations
 
 import json
+import time
 import logging
 import os
 from collections.abc import AsyncIterator
@@ -46,6 +47,16 @@ class Attempt:
     deployment: str
     status: int | None
     error: str | None = None
+
+    # ⚠️ USAGE IS ONLY EVER PRESENT BECAUSE `stream_options` ASKS FOR IT.
+    # A streaming completion returns no usage block by default — see
+    # `_STREAM_OPTIONS` below — so before that was sent these were always None
+    # and any accounting built on them would have silently recorded nothing
+    # while looking like it worked.
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    #: Wall time from request to the stream closing, in milliseconds.
+    latency_ms: float | None = None
 
 
 class Dispatcher:
@@ -99,7 +110,16 @@ class Dispatcher:
             deployment = self._config.deployment_for(model)
             # Per-model, from config. Sending `max_tokens` or `temperature` to
             # a gpt-5 deployment is a hard 400, not a warning.
-            body: dict = {"messages": messages, "stream": True}
+            body: dict = {
+                "messages": messages,
+                "stream": True,
+                # ⚠️ WITHOUT THIS THERE IS NO TOKEN COUNT, AT ALL. A streaming
+                # completion sends deltas and then stops; the usage block is
+                # opt-in, and asking for it adds one final chunk whose
+                # `choices` is empty and whose `usage` is the whole call's.
+                # `_sse_deltas` is what picks it out.
+                "stream_options": _STREAM_OPTIONS,
+            }
             if self._config.uses_max_completion_tokens(model):
                 body["max_completion_tokens"] = max_tokens
             else:
@@ -107,6 +127,7 @@ class Dispatcher:
             if self._config.supports_temperature(model):
                 body["temperature"] = temperature
 
+            started = time.perf_counter()
             try:
                 timeout = httpx.Timeout(REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT)
                 async with httpx.AsyncClient(timeout=timeout) as client:
@@ -137,10 +158,20 @@ class Dispatcher:
                                 f"{model} HTTP {response.status_code}: {detail}"
                             )
 
-                        attempts.append(Attempt(model, deployment, 200))
-                        async for delta in _sse_deltas(response):
+                        usage: dict = {}
+                        async for delta in _sse_deltas(response, usage):
                             yield "delta", delta
 
+                        attempts.append(
+                            Attempt(
+                                model,
+                                deployment,
+                                200,
+                                prompt_tokens=usage.get("prompt_tokens"),
+                                completion_tokens=usage.get("completion_tokens"),
+                                latency_ms=(time.perf_counter() - started) * 1000,
+                            )
+                        )
                         yield "done", attempts
                         return
 
@@ -182,8 +213,23 @@ class Dispatcher:
         return "".join(chunks).strip(), attempts
 
 
-async def _sse_deltas(response: httpx.Response) -> AsyncIterator[str]:
-    """Pull text deltas out of an Azure/OpenAI SSE stream."""
+#: What `stream_options` asks for. Named so the one place that turns token
+#: accounting on is greppable, and so the reason lives beside the value.
+_STREAM_OPTIONS = {"include_usage": True}
+
+
+async def _sse_deltas(
+    response: httpx.Response, usage: dict | None = None
+) -> AsyncIterator[str]:
+    """Pull text deltas out of an Azure/OpenAI SSE stream.
+
+    ⚠️ THE USAGE CHUNK HAS NO `choices` AND IS EASY TO DROP. With
+    `stream_options.include_usage`, the provider sends one final chunk whose
+    `choices` is an empty list and whose `usage` carries the whole call's token
+    counts. Code that only looks inside `choices` — which is what this did —
+    walks straight past it. `usage` is filled in place rather than yielded so
+    the delta stream keeps its single type.
+    """
     async for line in response.aiter_lines():
         if not line.startswith("data:"):
             continue
@@ -194,6 +240,10 @@ async def _sse_deltas(response: httpx.Response) -> AsyncIterator[str]:
             chunk = json.loads(payload)
         except json.JSONDecodeError:
             continue
+
+        # The final chunk. Present only because `stream_options` asked.
+        if usage is not None and chunk.get("usage"):
+            usage.update(chunk["usage"])
 
         for choice in chunk.get("choices") or []:
             # Azure emits an empty first chunk carrying only a role; skip it.

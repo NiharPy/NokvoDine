@@ -44,7 +44,9 @@ from app.models.order import (
     OrderStatus,
     RejectionReason,
 )
+from app.core.deployment import Deployment
 from app.models.invoice import Invoice, InvoiceLine
+from app.models.llm_call import LLMCall
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
 from app.models.restaurant import Restaurant
 from app.models.self_delivery import (
@@ -150,7 +152,9 @@ __all__ = [
     "PreferenceSignal",
     "ProcessedMessage",
     "Restaurant",
+    "Deployment",
     "Invoice",
+    "LLMCall",
     "InvoiceLine",
     "SupportTicket",
     "TicketStatus",

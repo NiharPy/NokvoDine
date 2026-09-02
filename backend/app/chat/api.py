@@ -42,6 +42,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.discovery import Place, find_places
 from app.chat import language
+from app.chat import accounting
+from app.core import limits
 from app.chat.dispatcher import Attempt, DispatchError, Dispatcher
 from app.chat.options import OptionsFilter
 from app.chat.options import payload as options_payload
@@ -337,6 +339,28 @@ async def _stream(
         + turns[-1:]
     )
 
+    # ⚠️ THE SPEND CAP, CHECKED BEFORE THE MODEL IS CALLED AND NOT BEFORE THE
+    # SEARCH. The kitchens have already been found and streamed as cards by this
+    # point, so a diner who arrives at the ceiling still gets somewhere to eat —
+    # they lose the prose, not the product. Refusing at the top of the handler
+    # would have turned a budget control into an outage. See `app/core/limits.py`.
+    if not await limits.within_daily_budget(db):
+        yield _sse(
+            {
+                "type": "text-delta",
+                "id": text_id,
+                "delta": (
+                    "I'm at my limit for today, so I can't write a "
+                    "recommendation — but the kitchens above are a real search "
+                    "of what's near you. Tap one to order."
+                ),
+            }
+        )
+        yield _sse({"type": "text-end", "id": text_id})
+        yield _sse({"type": "finish"})
+        yield "data: [DONE]\n\n"
+        return
+
     dispatcher = Dispatcher()
     attempts: list[Attempt] = []
     # Strips the model's `[[OPTIONS]]` trailer out of the stream before any of
@@ -369,6 +393,11 @@ async def _stream(
         yield _sse({"type": "text-delta", "id": text_id, "delta": tail})
 
     yield _sse({"type": "text-end", "id": text_id})
+
+    # What it cost and how long it took. After the reply is complete and
+    # deliberately never blocking it — `app/chat/accounting.py` argues why, and
+    # why it is handed no message content.
+    await accounting.record(attempts, decision)
 
     # Which deployment actually answered — differs from the decision whenever a
     # 429 forced a fallback, and that divergence is the thing worth alerting on.

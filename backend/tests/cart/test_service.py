@@ -272,3 +272,77 @@ async def test_mark_ordered_frees_the_active_slot_for_a_new_cart(svc, restaurant
 async def test_get_cart_without_create_does_not_create(svc, db, restaurant):
     assert await svc.get_cart(restaurant.id, DINER) is None
     assert (await db.execute(select(Cart))).scalars().all() == []
+
+
+# ------------------------------------------- withdrawing a dish that is in use
+
+
+@pytest.mark.asyncio
+async def test_a_dish_can_be_withdrawn_while_it_sits_in_a_cart(
+    db, restaurant, menu
+):
+    """⚠️ THE REGRESSION. `cart_items.menu_item_id` was `ON DELETE RESTRICT`,
+    so the moment any diner put a dish in a cart the restaurant could no longer
+    delete it — a daily operation, failing as a 500 with a foreign-key violation
+    and nothing on the console explaining why. It made restaurants undeletable
+    too, since deleting one cascades to its menu.
+
+    Every other reference onto `menu_items` had been thought about
+    (`order_items` SET NULL, `menu_option_groups` CASCADE); this one had not.
+    """
+    from app.cart.service import CartService
+
+    carts = CartService(db)
+    item = menu["chicken_biryani"]
+    await carts.add_item(restaurant.id, DINER, item.id, 2)
+
+    await db.delete(item)
+    await db.commit()  # must not raise
+
+    cart = await carts.get_cart(restaurant.id, DINER)
+    assert [line.menu_item_id for line in cart.items] == []
+
+
+@pytest.mark.asyncio
+async def test_an_order_keeps_its_line_when_the_dish_is_withdrawn(
+    db, restaurant, menu
+):
+    """⚠️ THE ASYMMETRY THAT MUST SURVIVE, and the reason the cart rule is
+    CASCADE rather than SET NULL. An order is a historical bill: the line
+    carries its own snapshotted name and price and has to outlive the dish. A
+    cart is live working state with no such claim. Deleting a dish must empty
+    the cart line and leave the order line standing.
+    """
+    from app.cart.service import CartService
+    from app.orders.service import OrderService
+
+    carts, orders = CartService(db), OrderService(db)
+    item = menu["chicken_biryani"]
+    await carts.add_item(restaurant.id, DINER, item.id, 1)
+    await carts.add_item(restaurant.id, DINER, menu["butter_naan"].id, 2)
+    order = await orders.place_order(restaurant.id, DINER)
+    name_at_the_time = next(i.name for i in order.items if i.name == item.name)
+
+    await db.delete(item)
+    await db.commit()
+
+    # ⚠️ READ THE COLUMN BACK FROM THE DATABASE, NOT THROUGH THE ORM. `SET NULL`
+    # happens in the engine; the session is still holding the row as it was
+    # before the delete, so an ORM read here would assert against the identity
+    # map rather than against the schema — and would pass with the constraint
+    # removed entirely.
+    from sqlalchemy import text
+
+    row = (
+        await db.execute(
+            text(
+                "select menu_item_id, name, price_paise from order_items "
+                "where order_id = :o and name = :n"
+            ),
+            {"o": order.id, "n": name_at_the_time},
+        )
+    ).one()
+
+    assert row.menu_item_id is None, "the link is nulled"
+    assert row.name == "Chicken Biryani", "but the bill still reads correctly"
+    assert row.price_paise > 0

@@ -26,6 +26,39 @@ class SendError(RuntimeError):
         self.permanent = permanent
 
 
+def blocked_recipient(payload: dict) -> str | None:
+    """The number a NON-PRODUCTION process must not message, or None to send.
+
+    ⚠️ ONE GUARD, AT THE CHANNEL, BECAUSE A CALL-SITE RULE WOULD BE FORGOTTEN.
+    Outbound WhatsApp is reached from the notifier, the rider notifier, the
+    wallet warner, the webhook reply path, sign-in codes and the platform bot —
+    six places today and more later. Every one of them holds real tenant
+    credentials in development, because credentials come from the database and a
+    developer restoring a dump gets the real ones. So the check lives where
+    every path already converges: the moment before the HTTP call.
+
+    ⚠️ PRODUCTION IS NOT CONSULTED AT ALL. `is_production` short-circuits before
+    the allow-list is read, so an empty `DEV_ALLOWED_RECIPIENTS` can never mean
+    "message nobody" on the deployment that must message everybody.
+
+    Returns the recipient when it should be blocked, so the caller can log it.
+    """
+    from app.core.config import settings
+
+    if settings.is_production:
+        return None
+
+    to = str(payload.get("to") or "")
+    if not to:
+        return None
+
+    allowed = {
+        "".join(ch for ch in entry if ch.isdigit())
+        for entry in settings.dev_allowed_recipients
+    }
+    return None if "".join(ch for ch in to if ch.isdigit()) in allowed else to
+
+
 class Channel(abc.ABC):
     """One tenant's outbound path to WhatsApp."""
 

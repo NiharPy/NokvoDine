@@ -1,0 +1,85 @@
+# Every push and every pull request.
+#
+# ⚠️ THIS IS THE GATE THE DEPLOY WORKFLOW WAITS ON. `deploy.yml` runs only on a
+# green run of this one, so a failing suite stops a release rather than being a
+# notification somebody reads afterwards.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  # A newer commit makes an in-flight run pointless. Cancel it rather than pay
+  # for both and race over which finishes last.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Tests
+        working-directory: backend
+        # ⚠️ NO DATABASE SERVICE, AND THAT IS BY DESIGN. The suite runs on
+        # in-memory SQLite — `tests/cart/conftest.py` and its dependants — so CI
+        # needs no Postgres, no pgvector and no fixture teardown. Adding a
+        # service container would make the pipeline slower and the tests no
+        # more honest.
+        env:
+          # Deliberately development: the deployment guard refuses a mismatch,
+          # and CI must never hold production's identity.
+          ENVIRONMENT: development
+          SECRET_KEY: ci-only-not-a-real-key-000000000000
+        run: python -m pytest -q -p no:warnings
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+
+      - name: Types
+        working-directory: frontend
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: Build
+        working-directory: frontend
+        # ⚠️ `NEXT_PUBLIC_*` IS BAKED IN AT BUILD TIME, so a CI build proves the
+        # code compiles, not that the deployed bundle points anywhere real. The
+        # deploy job rebuilds with the production values.
+        run: npm run build
+
+  images:
+    # Proves the Dockerfiles still build. Not pushed — the droplet builds its
+    # own, so a registry would be a third place for an image to be stale.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f backend/Dockerfile -t nokvo-api:ci .
+      - run: docker build -f frontend/Dockerfile -t nokvo-web:ci .

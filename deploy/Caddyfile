@@ -1,0 +1,110 @@
+# ⚠️ GLOBAL OPTIONS, AND THEY MUST COME FIRST — `servers` and `timeouts` are
+# server-wide settings, not site directives, and Caddy refuses the file
+# outright if they appear inside a site block.
+{
+	servers {
+		# ⚠️ WITHOUT THIS EVERY DINER SHARES ONE RATE-LIMIT BUCKET. Caddy is
+		# the only thing that reaches the app, so with no declared trusted
+		# proxy the app sees Caddy's own container address on every request
+		# and `app/core/ratelimit.py:client_key` collapses the whole platform
+		# into a single client — a limiter one abuser can trip for everybody.
+		#
+		# Declaring the private ranges makes Caddy write a client address the
+		# app can believe, and the app believes it only FROM those ranges.
+		trusted_proxies static private_ranges
+
+		# Slowloris: a connection that dawdles through its headers costs a
+		# worker and almost nothing to open. Caddy's defaults are generous for
+		# a public origin.
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+# TLS, and the one origin everything is served from.
+#
+# ⚠️ `/metrics` IS DELIBERATELY NOT ROUTED HERE, and that omission IS its access
+# control. The endpoint is unauthenticated by design — a probe that needs a
+# session cannot report that sessions are broken — so what keeps it private is
+# that nothing outside the droplet can reach it. Prometheus scrapes it over the
+# internal network. Adding a route for it would silently publish model
+# deployment names, tenant ids and order volumes.
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# ⚠️ A BODY CAP, BECAUSE THE DEFAULT IS UNLIMITED. Without one, a single
+	# request can stream gigabytes into a 4 GB box and take it down without
+	# ever tripping a rate limit — one connection, one request, one outage.
+	# 6 MB clears the 5 MB image upload in `app/core/storage.py` with room for
+	# multipart overhead; everything else here is JSON measured in kilobytes.
+	request_body {
+		max_size 6MB
+	}
+
+	# The API first: a longer prefix must be matched before the catch-all, or
+	# Next answers `/api/*` with a 404 page and every webhook fails.
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	# Meta needs this reachable for the webhook handshake, and an uptime
+	# monitor needs it without a session.
+	handle /health {
+		reverse_proxy api:8000
+	}
+	handle /ready {
+		reverse_proxy api:8000
+	}
+
+	# ⚠️ THE TOKEN PAGES GET THEIR OWN HANDLE, AND THE ORDER IS WHY. These URLs
+	# carry bearer credentials in the path — a rider link, a tracking link, an
+	# order-history link. A `header` directive placed AFTER the catch-all
+	# `handle` below never runs: `handle` is terminal, so the response is
+	# already on its way. Verified live — the site was serving
+	# `strict-origin-when-cross-origin` on `/h/*` while the Caddyfile appeared
+	# to say otherwise.
+	#
+	# `strict-origin-when-cross-origin` would not actually leak the path
+	# cross-origin, only the origin. `no-referrer` is belt and braces on a URL
+	# that IS a credential.
+	@tokenpages path /r/* /t/* /h/*
+	handle @tokenpages {
+		reverse_proxy web:3000
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		# ⚠️ THE TOKEN PAGES EMBED CREDENTIALS IN THE URL, so a permissive
+		# framing or referrer policy leaks them. `no-referrer` is applied per
+		# path below; these two are platform-wide.
+		X-Frame-Options DENY
+		Cross-Origin-Opener-Policy same-origin
+		X-Content-Type-Options nosniff
+		# ⚠️ `no-referrer` ON THE TOKEN PAGES. Their URLs contain bearer
+		# credentials — a rider link, a tracking link, an order-history link —
+		# and a Referer header would hand one to every third-party asset the
+		# page loads. There are none today; this makes sure adding one later
+		# cannot leak a link.
+		-Server
+	}
+
+	# ⚠️ TWO MUTUALLY EXCLUSIVE MATCHERS, NOT AN OVERRIDE. Two `header`
+	# directives both setting `Referrer-Policy` do not reliably override one
+	# another — the global block won regardless of file order, and the site
+	# served `strict-origin-when-cross-origin` on `/h/*` while the config
+	# appeared to say otherwise. Verified live, twice. Making them exclusive
+	# means exactly one can apply and there is nothing to lose a race.
+	#
+	# The token paths carry bearer credentials in the URL, so they get
+	# `no-referrer`; everything else gets the ordinary default.
+	header @tokenpages Referrer-Policy no-referrer
+	@notoken not path /r/* /t/* /h/*
+	header @notoken Referrer-Policy strict-origin-when-cross-origin
+}

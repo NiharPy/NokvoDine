@@ -1,0 +1,32 @@
+# Tail what Docker's json-file driver already wrote, and ship it to Loki.
+#
+# ⚠️ NOTHING IS PARSED OUT OF THE MESSAGE BODY HERE. The application already
+# emits JSON with the fields worth having, and it has already redacted them —
+# see `app/core/logging.py`. A pipeline stage that re-extracted, say, a phone
+# number into a Loki LABEL would put it in an index, which is both a privacy
+# failure and an unbounded-cardinality one.
+
+server:
+  http_listen_port: 9080
+  log_level: warn
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 15s
+    relabel_configs:
+      # Labels are the container and the compose service, and that is all.
+      # Every other useful field is inside the JSON line, queryable with
+      # `| json` at read time and costing nothing to index.
+      - source_labels: [__meta_docker_container_name]
+        regex: "/(.*)"
+        target_label: container
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        target_label: service

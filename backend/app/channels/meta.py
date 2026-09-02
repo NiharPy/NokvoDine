@@ -17,7 +17,7 @@ import logging
 
 import httpx
 
-from app.channels.base import Channel, SendError
+from app.channels.base import Channel, SendError, blocked_recipient
 
 log = logging.getLogger("nokvo.channels.meta")
 
@@ -84,6 +84,19 @@ class MetaChannel(Channel):
         )
 
     async def send(self, payload: dict) -> str:
+        # ⚠️ A NON-PRODUCTION PROCESS MAY ONLY MESSAGE ITS ALLOW-LIST. Tenant
+        # credentials come from the DATABASE, so a developer working against a
+        # restored dump holds the real ones and can reach real diners. Logged in
+        # full rather than dropped quietly: the point is to test the message,
+        # and reading it in the log is how that still works.
+        held = blocked_recipient(payload)
+        if held is not None:
+            log.warning(
+                "development: not sending to %s — not in DEV_ALLOWED_RECIPIENTS."
+                " payload=%s",
+                held, payload,
+            )
+            return ""
         data = await self._post(payload)
         return (data.get("messages") or [{}])[0].get("id", "")
 

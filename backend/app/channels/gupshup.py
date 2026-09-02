@@ -18,7 +18,7 @@ import logging
 
 import httpx
 
-from app.channels.base import Channel, SendError
+from app.channels.base import Channel, SendError, blocked_recipient
 from app.channels.gupshup_partner import encode_meta_payload
 from app.core.config import settings
 
@@ -85,6 +85,19 @@ class GupshupChannel(Channel):
         )
 
     async def send(self, payload: dict) -> str:
+        # ⚠️ A NON-PRODUCTION PROCESS MAY ONLY MESSAGE ITS ALLOW-LIST. Tenant
+        # credentials come from the DATABASE, so a developer working against a
+        # restored dump holds the real ones and can reach real diners. Logged in
+        # full rather than dropped quietly: the point is to test the message,
+        # and reading it in the log is how that still works.
+        held = blocked_recipient(payload)
+        if held is not None:
+            log.warning(
+                "development: not sending to %s — not in DEV_ALLOWED_RECIPIENTS."
+                " payload=%s",
+                held, payload,
+            )
+            return ""
         data = await self._post(payload)
         # Meta's own response shape, because this is a passthrough.
         messages = data.get("messages") or [{}]

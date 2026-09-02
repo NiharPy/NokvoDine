@@ -31,6 +31,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.observability import beat, capture_loop_error, register_loop
 from app.channels import payloads
 from app.channels.base import SendError
 from app.channels.meta import MetaChannel
@@ -110,6 +111,10 @@ class WalletWarner:
 
     async def start(self) -> None:
         self._stopping.clear()
+        # Declared BEFORE the task exists, so a loop that dies on its
+        # first tick is a STALE heartbeat rather than an absent metric —
+        # an alert cannot fire on a series that was never created.
+        register_loop("wallet_warner", self._idle)
         self._task = asyncio.create_task(self._run(), name="wallet-warner")
 
     async def stop(self) -> None:
@@ -128,8 +133,20 @@ class WalletWarner:
                 await self.drain_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 — the loop must outlive any error
+            except Exception as exc:  # noqa: BLE001 — outlive any error
                 log.exception("wallet warner tick failed")
+                # Counted, and reported to Sentry at most once an hour for this
+                # loop. See `capture_loop_error` on why the rate limit matters.
+                capture_loop_error("wallet_warner", exc)
+            finally:
+                # ⚠️ `finally`, SO A TICK THAT RAISED STILL COUNTS AS ALIVE.
+                # The heartbeat answers "is this loop running", not "is it
+                # succeeding" — a loop catching an error every tick is very
+                # much still running, and `nokvo_loop_errors_total` is what
+                # says it is unhappy. Conflating the two would hide a dead
+                # loop behind a healthy-looking error rate, or the reverse.
+                beat("wallet_warner")
+
             await asyncio.sleep(self._idle)
 
     async def _owns(self, db: AsyncSession) -> bool:

@@ -137,8 +137,25 @@ class CartItem(Base):
     # RESTRICT, not SET NULL: unlike `OrderItem` this is live state, not history.
     # A cart line pointing at a deleted menu item cannot be priced or ordered,
     # so the delete should fail loudly rather than leave an unfulfillable line.
+    #: ⚠️ CASCADE, AND IT USED TO BE `RESTRICT` — WHICH MADE A DISH
+    #: UNDELETABLE THE MOMENT ANY DINER PUT IT IN A CART. That is a daily
+    #: operation for a restaurant, and it failed as a 500 with a foreign-key
+    #: violation, so nothing on the console said what was wrong. It also made a
+    #: restaurant undeletable, because deleting one cascades to its menu.
+    #:
+    #: ⚠️ THE ASYMMETRY WITH `order_items` IS THE POINT, NOT AN INCONSISTENCY.
+    #: There the rule is SET NULL, because an order is a HISTORICAL BILL: the
+    #: line carries its own snapshotted name and price and must survive the dish
+    #: being withdrawn (`app/models/order.py:344`). A cart is the opposite —
+    #: live working state, no historical value, and a line pointing at a dish
+    #: that no longer exists can never be checked out. Keeping it would preserve
+    #: nothing and block everything.
+    #:
+    #: SET NULL is not even available here: the column is non-nullable and
+    #: `uq_cart_line` is `(cart_id, menu_item_id, variant_key)`, so a null would
+    #: break the uniqueness that stops one dish appearing twice in a cart.
     menu_item_id: Mapped[int] = mapped_column(
-        ForeignKey("menu_items.id", ondelete="RESTRICT"), index=True
+        ForeignKey("menu_items.id", ondelete="CASCADE"), index=True
     )
 
     quantity: Mapped[int] = mapped_column(Integer, default=1)

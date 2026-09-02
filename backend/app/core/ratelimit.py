@@ -32,6 +32,8 @@ rather than to imply by calling the module `ratelimit`.
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
+from ipaddress import ip_address, ip_network
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -54,6 +56,14 @@ class SlidingWindow:
         # bound, every unique client IP is remembered forever and the limiter
         # becomes the memory leak it was added to prevent.
         self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def window(self) -> float:
+        return self._window
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
@@ -95,21 +105,164 @@ class Ceiling:
         return len(self._hits)
 
 
+@lru_cache(maxsize=1)
+def _trusted_networks() -> tuple[ip_network, ...]:
+    """The CIDRs whose forwarded headers are believed. Parsed once."""
+    out = []
+    for entry in settings.trusted_proxy_cidrs:
+        try:
+            out.append(ip_network(entry, strict=False))
+        except ValueError:
+            log.warning("ignoring unparseable trusted_proxy_cidr %r", entry)
+    return tuple(out)
+
+
+def _from_trusted_proxy(host: str) -> bool:
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return any(address in net for net in _trusted_networks())
+
+
+# --------------------------------------------------------------- shared state
+#
+# ⚠️ IN-MEMORY COUNTERS ARE PER WORKER, AND THE DEPLOYMENT RUNS TWO. That means
+# the effective limit is double what is configured, the two workers never agree
+# about who has spent what, and every deploy resets them — handing a sustained
+# abuser a fresh allowance each time we ship. Redis gives one view of it.
+#
+# ⚠️ UNSET FALLS BACK TO MEMORY RATHER THAN REFUSING. A limiter that demanded a
+# Redis server would make the offline test suite need one, and development too;
+# the fallback is exactly the old behaviour, which is correct for one process.
+
+
+class _RedisWindow:
+    """A sliding window in a Redis sorted set, shared by every worker.
+
+    One round trip per check: the pipeline drops timestamps outside the window,
+    counts what remains, adds this hit and re-arms the TTL. Approximate at the
+    edges under concurrency — two workers can both observe `limit - 1` and both
+    admit — and that is the right trade here: the alternative is a Lua script or
+    a lock on the busiest unauthenticated path in the product, to avoid letting
+    one extra request through.
+    """
+
+    def __init__(self, client, limit: int, window: float, prefix: str) -> None:
+        self._redis = client
+        self._limit = limit
+        self._window = window
+        self._prefix = prefix
+
+    async def allow(self, key: str) -> bool:
+        import time as _time
+
+        now = _time.time()
+        name = f"rl:{self._prefix}:{key}"
+        pipe = self._redis.pipeline()
+        pipe.zremrangebyscore(name, 0, now - self._window)
+        pipe.zcard(name)
+        pipe.zadd(name, {f"{now}:{id(self)}": now})
+        # ⚠️ THE EXPIRY IS WHAT STOPS THIS BEING A MEMORY LEAK IN REDIS. Every
+        # distinct client IP creates a key; without a TTL they accumulate
+        # forever, which is the unbounded growth `max_keys` guards against on
+        # the in-memory path.
+        pipe.expire(name, int(self._window) + 60)
+        _, count, _, _ = await pipe.execute()
+        return int(count) < self._limit
+
+
+_client = None
+
+
+def redis_client():
+    """The shared connection, or None when unconfigured."""
+    global _client
+    if not settings.redis_url:
+        return None
+    if _client is None:
+        import redis.asyncio as aioredis
+
+        _client = aioredis.from_url(
+            settings.redis_url, decode_responses=True,
+            socket_timeout=0.25, socket_connect_timeout=0.25,
+        )
+    return _client
+
+
+def reset_redis_client() -> None:
+    """Test seam."""
+    global _client
+    _client = None
+
+
 def client_key(request: Request) -> str:
     """Who to count against.
 
-    `X-Forwarded-For`'s first entry is the original client — but ONLY where
-    something in front overwrites the header rather than appending to whatever
-    the client sent. `settings.trust_proxy_headers` gates it for that reason,
-    and defaults to off: reading a spoofable header from an untrusted socket
-    hands every request its own bucket, which is not a weaker limit but no
-    limit at all, while looking exactly like a working one.
+    ⚠️ THIS USED TO COLLAPSE EVERY CLIENT INTO ONE BUCKET, AND THAT MADE THE
+    LIMITER AN AMPLIFIER RATHER THAN A DEFENCE. Behind a reverse proxy in
+    Docker, `request.client.host` is the PROXY's container address — identical
+    for every request on the platform. So the per-client window became a global
+    one: a single abuser spent the whole allowance and every honest diner got
+    429. The original comment anticipated "everyone behind one proxy shares a
+    bucket" and judged it the right way round to be wrong. It was, on an ingress
+    that overwrote the header for us. It stopped being acceptable the moment our
+    own Caddy became the only thing in front.
+
+    ⚠️ AND THE HEADER IS ONLY BELIEVED FROM A TRUSTED SOCKET. Trusting it from
+    anywhere lets a caller name its own bucket per request, which is not a
+    weaker limit but no limit at all — while looking exactly like a working one.
+    Two conditions, both required:
+
+        trust_proxy_headers   this deployment has a proxy that OVERWRITES
+        trusted_proxy_cidrs   ...and this connection came from it
+
+    An untrusted socket falls back to its own address rather than being
+    rejected, because rejecting would break every direct local request.
+
+    ⚠️ `CF-Connecting-IP` FIRST, AND WITHOUT IT CLOUDFLARE RE-CREATES THE BUG.
+    The chain is client -> Cloudflare -> Caddy -> here. `X-Forwarded-For` is
+    append-only, so its last hop is whatever the immediate peer was — which
+    behind Cloudflare is a CLOUDFLARE EDGE ADDRESS, shared by thousands of
+    unrelated visitors. Reading it would collapse them into a handful of buckets
+    and reproduce exactly the failure this function was rewritten to fix, just
+    with a bigger denominator. `CF-Connecting-IP` is set by Cloudflare and
+    replaced on every request rather than appended to, so a client cannot forge
+    one past the edge.
+
+    ⚠️ AND `X-Forwarded-For` IS WALKED RIGHT-TO-LEFT, SKIPPING TRUSTED HOPS —
+    not "the first entry" and not "the last". The header lists the original
+    client leftmost with each proxy appending, so:
+
+        the FIRST entry is what the client SENT, and is forgeable outright
+        the LAST entry is our own proxy, identical for everybody
+
+    Both are wrong, in opposite directions. The real client is the rightmost
+    address that is NOT one of our proxies: walking in from the right passes
+    over infrastructure we control and stops at the first hop we do not, which
+    is the furthest point an attacker could have written. Anything they put to
+    the left of it is skipped over rather than believed.
     """
-    if settings.trust_proxy_headers:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    host = request.client.host if request.client else "unknown"
+
+    if not (settings.trust_proxy_headers and _from_trusted_proxy(host)):
+        return host
+
+    # Cloudflare's, which names the real visitor. See above.
+    cf = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf:
+        return cf
+
+    hops = [
+        part.strip()
+        for part in (request.headers.get("x-forwarded-for") or "").split(",")
+        if part.strip()
+    ]
+    for candidate in reversed(hops):
+        if not _from_trusted_proxy(candidate):
+            return candidate
+    # Every hop was ours — a purely internal request. The socket is the truth.
+    return host
 
 
 def limiter(
@@ -125,10 +278,10 @@ def limiter(
     fake HTTP request to test a database query.
     """
 
-    def enforce(request: Request) -> None:
+    async def enforce(request: Request) -> None:
         key = client_key(request)
 
-        if not window.allow(key):
+        if not await _allow(window, key, what):
             # Logged at INFO, not WARNING: one client hitting its own limit is
             # the control working, not an incident.
             log.info("rate limited: %s exceeded the %s limit", key, what)
@@ -154,3 +307,33 @@ def limiter(
             )
 
     return enforce
+
+
+async def _allow(window: SlidingWindow, key: str, what: str) -> bool:
+    """Ask Redis when it is configured, memory otherwise.
+
+    ⚠️ A REDIS FAILURE ADMITS THE REQUEST RATHER THAN REFUSING IT, and that is
+    deliberate. Redis is a rate limiter, not an authority: if it is unreachable
+    the choice is between letting traffic through unlimited for the length of an
+    outage, or turning a limiter outage into a total outage of ordering, sign-in
+    and every diner conversation. The first is recoverable and the second is the
+    incident.
+
+    The in-memory window still runs underneath as a backstop, so a Redis outage
+    degrades to per-worker limits — the old behaviour — rather than to none.
+    """
+    client = redis_client()
+    if client is None:
+        return window.allow(key)
+
+    # The local window first: it is free, it needs no network, and it means a
+    # Redis timeout is never on the path of an already-abusive client.
+    if not window.allow(key):
+        return False
+
+    try:
+        shared = _RedisWindow(client, window.limit, window.window, what)
+        return await shared.allow(key)
+    except Exception as exc:  # noqa: BLE001 — see the docstring
+        log.warning("rate limit backend unavailable (%s); using local counts", exc)
+        return True

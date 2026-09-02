@@ -114,6 +114,9 @@ _TABLES = [
         # missing table rather than on anything under test.
         "invoices",
         "invoice_lines",
+        # Written after every model call, and orphaned rather than cascaded
+        # when a restaurant is deleted — so the delete route counts it.
+        "llm_calls",
         "diner_addresses",
         "diner_sessions",
         # `ON DELETE SET NULL` rather than cascade — these survive the delete

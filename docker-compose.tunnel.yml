@@ -1,0 +1,49 @@
+# Run the production stack behind a tunnel (ngrok, Cloudflare Tunnel).
+#
+#   docker compose -f docker-compose.prod.yml -f docker-compose.tunnel.yml up -d
+#   ngrok http 80
+#
+# ⚠️ WITHOUT THIS OVERRIDE THE STACK DOES NOT WORK BEHIND A TUNNEL, AND IT FAILS
+# IN TWO WAYS THAT LOOK LIKE SOMETHING ELSE. Verified, not assumed:
+#
+#   1. `{$DOMAIN}` as a site address turns on Caddy's automatic HTTPS, so it
+#      immediately asks Let's Encrypt for a certificate. Behind a tunnel the
+#      domain does not resolve to this host, the ACME challenge cannot complete,
+#      and it retries. ⚠️ LET'S ENCRYPT RATE-LIMITS FAILED VALIDATIONS — five per
+#      account per hostname per hour — so pointing this at your REAL domain from
+#      a laptop can lock you out of issuing a certificate for it later, on the
+#      day you actually deploy.
+#
+#   2. Port 80 answers 308, redirecting to https://<your-domain>. A tunnel
+#      forwarding to :80 therefore sends every visitor to a hostname that is not
+#      the tunnel — which reads as a redirect loop rather than as a TLS setting.
+#
+# `:80` is Caddy's own way of saying "HTTP, any host, no ACME". The tunnel
+# terminates TLS, which is what makes the WhatsApp webhook work.
+#
+# ⚠️ WHAT THIS DOES NOT SIMULATE, and what therefore stays untested until a real
+# droplet: certificate issuance and renewal, the HSTS header (it is only sent
+# over HTTPS), DNS, the firewall, Managed Postgres over the VPC, Spaces and its
+# CDN, and the droplet's memory ceiling. Everything ABOVE the proxy — the bot,
+# the Flows, the invoices, the token links, the loops, redaction — is exercised
+# faithfully.
+
+services:
+  caddy:
+    environment:
+      DOMAIN: ":80"
+    ports: ["80:80"]
+
+  api:
+    environment:
+      # ⚠️ THE TUNNEL'S URL, AND IT IS BAKED INTO EVERY LINK THE PRODUCT SENDS —
+      # the rider page, the tracker, the order-history page. On ngrok's free
+      # tier that URL CHANGES ON EVERY RESTART, so links sent before a restart
+      # are dead. Fine for a test; it is the single strongest argument for a
+      # reserved domain before showing this to anybody.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+      # ⚠️ FALSE HERE, TRUE IN PRODUCTION. The tunnel terminates TLS and forwards
+      # plain HTTP, so a Secure cookie would be set over a connection the
+      # application believes is insecure and never come back. This is exactly
+      # the setting a tunnel test cannot validate for you.
+      COOKIE_SECURE: "false"

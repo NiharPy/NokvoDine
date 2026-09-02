@@ -1,0 +1,81 @@
+# ⚠️ THE FIRST RULE IS THE REASON THIS FILE EXISTS.
+#
+# Nine background loops run inside the API process. Each one is started in a
+# `try/except` that logs and continues, and each runs `while not stopping`
+# forever. A loop's task dying does not stop the process, does not close the
+# port and does not fail a health check — the notifier can die and orders keep
+# being accepted while no diner is ever told anything again.
+#
+# `nokvo_loop_heartbeat_seconds` is stamped in a `finally`, so it advances
+# whether the tick succeeded or caught an error. Comparing it against the loop's
+# own published interval means one rule covers all nine and cannot drift from
+# the code the way nine hardcoded thresholds would.
+
+groups:
+  - name: nokvo
+    rules:
+      - alert: BackgroundLoopStalled
+        expr: >
+          time() - nokvo_loop_heartbeat_seconds
+            > 3 * nokvo_loop_interval_seconds
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.loop }} has not ticked"
+          description: >
+            The {{ $labels.loop }} loop is more than three of its own intervals
+            past its last tick. The process is up; this loop is not.
+
+      - alert: ApiDown
+        expr: up{job="nokvo-api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The API is not being scraped"
+
+      - alert: WhatsAppSendsFailing
+        # 131037 (display name unapproved) and 131030 (recipient not
+        # allow-listed) both look like silence from the outside. Months of
+        # sign-in codes were lost to the first before anyone noticed.
+        expr: >
+          sum(rate(nokvo_whatsapp_sends_total{outcome="error"}[10m])) > 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "WhatsApp sends are failing"
+
+      - alert: OutboxBacklog
+        expr: nokvo_outbox_pending > 500
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The outbox is not draining"
+
+      - alert: InvoiceIssueFailing
+        # §65 completes an order even when its tax invoice cannot be issued —
+        # correct, and exactly why it must not be silent.
+        expr: increase(nokvo_invoice_issue_failures_total[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "An order completed without its tax invoice"
+
+      - alert: LlmFallbacksSustained
+        # A 429 pushing turns onto a costlier tier is a quota problem becoming
+        # a bill problem, and the bill is where it is usually noticed.
+        expr: sum(rate(nokvo_llm_fallbacks_total[15m])) > 0.05
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Model calls are falling back to a higher tier"
+
+      - alert: FlowsNotProvisioned
+        # ⚠️ THE SYMPTOM IS "THE BOT STOPPED USING FLOWS", AND THE CAUSE IS A
+        # META CALL THAT FAILED WEEKS EARLIER. Falling back to the button cart
+        # is correct behaviour, so nothing errors and nothing else notices; the
+        # reconciler now retries hourly, and a value that does not fall is a
+        # WABA that cannot hold flows at all.
+        expr: nokvo_flows_missing > 0
+        for: 2h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} live tenant(s) have no {{ $labels.flow }} flow"

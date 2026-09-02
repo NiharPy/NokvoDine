@@ -51,7 +51,19 @@ PUBLIC_PREFIXES = (
     # an `aud` claim so a session cookie cannot be swapped in, expires within
     # the hour, and scopes every query by `diner_wa_id`.
     "/api/history",
+    # Liveness and readiness. Both must answer without credentials — a probe
+    # that needs a session cannot tell you the session machinery is broken.
+    # `/ready` names which check failed and nothing else; it exposes no data.
     "/health",
+    "/ready",
+    # ⚠️ `/metrics` IS SENSITIVE AND IS NOT PROTECTED BY AUTHENTICATION. It is
+    # protected by NOT BEING ROUTED: Caddy publishes `/api/*` and `/*` to the
+    # app and web containers, and nothing routes this — Prometheus scrapes it
+    # over the droplet's loopback. Listing it here records that as a deliberate
+    # arrangement rather than an oversight, and it is why the reverse-proxy
+    # config is part of the security surface. Also gated by
+    # `metrics_enabled`, which the offline suite turns off.
+    "/metrics",
 )
 
 TENANT_GUARDS = ("current_restaurant_id", "current_user")

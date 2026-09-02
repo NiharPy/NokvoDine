@@ -8,6 +8,18 @@
 .env
 .env.*
 !.env.example
+# ⚠️ THE SECOND NEGATION, AND IT EARNS ITS PLACE THE SAME WAY THE FIRST DOES:
+# every value in it is blank. It is the deployment's key inventory — README §66
+# points at it — so a repository without it is one where the list of required
+# secrets lives only in somebody's head.
+#
+# The rule above exists because `.env.bak` carrying a live token was committed
+# on 2026-08-18 while its own first line claimed it was gitignored. Adding a
+# negation is therefore the one edit in this file to make carefully: it is only
+# safe while the file holds NO values, and anything filled in must go to
+# /opt/nokvo/.env on the droplet instead.
+!.env.production.example
+!.env.development.example
 __pycache__/
 
 # backend

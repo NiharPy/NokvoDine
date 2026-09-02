@@ -27,6 +27,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.core.observability import beat, capture_loop_error, register_loop
 from app.catalog.provider import CatalogError, CatalogUnavailable
 from app.catalog.registry import provider_for
 from app.catalog.sync import CatalogSync
@@ -36,6 +37,17 @@ from app.models.restaurant import Restaurant
 from app.models.whatsapp import ACTIVE, WhatsAppAccount
 
 log = logging.getLogger("nokvo.catalog.syncer")
+
+#: Advisory-lock namespace for the catalog syncer's tick.
+#:
+#: ⚠️ ADDED WHEN THE DEPLOYMENT GAINED A SECOND WORKER. Every other
+#: background loop already guarded itself — the relay, the SLA sweeper,
+#: the delivery dispatcher and the wallet warner with
+#: `pg_try_advisory_xact_lock`, the notifier and rider notifier with
+#: `SKIP LOCKED`. These two did not, which was harmless while exactly
+#: one process existed and becomes pushing every menu change to Meta twice
+#: the moment a second one does.
+LOCK_NAMESPACE = 0x4e4b5305
 
 # How often the loop wakes. Menu edits are not urgent — a dish appearing in the
 # catalog a minute after it was saved is fine, and a tighter loop buys nothing
@@ -71,6 +83,10 @@ class CatalogSyncer:
     # ------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         self._stopping.clear()
+        # Declared BEFORE the task exists, so a loop that dies on its
+        # first tick is a STALE heartbeat rather than an absent metric —
+        # an alert cannot fire on a series that was never created.
+        register_loop("catalog_syncer", self._idle)
         self._task = asyncio.create_task(self._run(), name="catalog-syncer")
         log.info("catalog syncer started (every %.0fs)", self._idle)
 
@@ -94,14 +110,52 @@ class CatalogSyncer:
                 await self.drain_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 — the loop must outlive any error
+            except Exception as exc:  # noqa: BLE001 — outlive any error
                 log.exception("catalog syncer tick failed")
+                # Counted, and reported to Sentry at most once an hour for this
+                # loop. See `capture_loop_error` on why the rate limit matters.
+                capture_loop_error("catalog_syncer", exc)
+            finally:
+                # ⚠️ `finally`, SO A TICK THAT RAISED STILL COUNTS AS ALIVE.
+                # The heartbeat answers "is this loop running", not "is it
+                # succeeding" — a loop catching an error every tick is very
+                # much still running, and `nokvo_loop_errors_total` is what
+                # says it is unhappy. Conflating the two would hide a dead
+                # loop behind a healthy-looking error rate, or the reverse.
+                beat("catalog_syncer")
+
             await asyncio.sleep(self._idle)
 
     # ------------------------------------------------------------------ work
+    async def _owns(self, db) -> bool:
+        """Claim this tick for the current transaction, across replicas.
+
+        ⚠️ `pg_try_advisory_xact_lock`, NOT the blocking form. A second worker
+        that could not get the lock must move on and try again next tick — a
+        loop that queued behind its twin would drift a whole interval every
+        time and eventually run them back to back.
+
+        Non-Postgres returns True: the offline suite runs on SQLite, which has
+        no advisory locks and also no second worker.
+        """
+        from sqlalchemy import text
+
+        if db.bind is None or db.bind.dialect.name != "postgresql":
+            return True
+        got = await db.execute(
+            text("SELECT pg_try_advisory_xact_lock(:ns, 0)"),
+            {"ns": LOCK_NAMESPACE},
+        )
+        return bool(got.scalar())
+
     async def drain_once(self) -> int:
         """Sync the restaurants whose menus have moved. Returns how many ran."""
         async with self._sessions() as db:
+            # ⚠️ FIRST, BEFORE ANY WORK. One worker per tick across the whole
+            # deployment; the loser returns 0 and tries again next interval.
+            if not await self._owns(db):
+                return 0
+
             candidates = await self._candidates(db)
             if not candidates:
                 return 0

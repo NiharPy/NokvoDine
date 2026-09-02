@@ -15,6 +15,14 @@ const devOrigins = (process.env.DEV_ALLOWED_ORIGINS ?? "")
   .filter(Boolean);
 
 const nextConfig: NextConfig = {
+  /**
+   * ⚠️ REQUIRED BY `frontend/Dockerfile`, not a size optimisation. The runtime
+   * stage copies `.next/standalone` and runs `node server.js`; without this
+   * Next never emits that directory and the image builds fine and then fails to
+   * start. Harmless in development, where `next dev` ignores it.
+   */
+  output: "standalone",
+
   images: {
     remotePatterns: imageHost
       ? [{ protocol: "https", hostname: imageHost, pathname: "/**" }]

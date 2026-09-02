@@ -665,6 +665,22 @@ from app.models.messaging import DinerSession  # noqa: E402
 # in-flight form would be a table that has to be cleaned up.
 FLOW_STAGE = "cart_flow"
 
+
+def _flow_skipped(flow: str, reason: str, restaurant_id: int) -> None:
+    """Record that a flow was not sent, and why.
+
+    ⚠️ ONE FUNCTION SO THE REASONS STAY A CLOSED SET. Four different `return
+    None`s with four ad-hoc log lines is how "why is it not using flows"
+    becomes unanswerable again in six months.
+    """
+    from app.core.observability import FLOW_SKIPS
+
+    FLOW_SKIPS.labels(flow=flow, reason=reason).inc()
+    log.info(
+        "%s flow not sent for restaurant %s: %s", flow, restaurant_id, reason
+    )
+
+
 # The diner has been asked where to deliver and has not answered yet. Read by
 # `app/api/webhooks.py` BEFORE the router, for the same reason menu taps are:
 # "Flat 402, Sai Residency, Road No 5" is not a question about food, and the
@@ -720,12 +736,36 @@ class CartFlow:
         Returning None rather than raising is deliberate: no flow configured, a
         cart too big for the slots, an empty cart — none of those are errors,
         they are reasons to use the button cart instead.
+
+        ⚠️ BUT IT USED TO RETURN None IN SILENCE, AND THAT WAS THE REAL BUG.
+        Every reason above is legitimate, and exactly one of them —
+        `cart_flow_id` being null — is a provisioning failure that will never
+        heal on its own. Falling back to buttons is the right BEHAVIOUR and was
+        the wrong thing to do QUIETLY: the symptom is "the bot stopped using
+        flows", and nothing anywhere said which of four causes it was. Each
+        reason is now named in a log line and counted, so the question is
+        answerable from a dashboard instead of from a debugger. See README §68.
         """
         if not getattr(account, "cart_flow_id", None):
+            # ⚠️ THE ONE THAT IS A FAULT RATHER THAN A CHOICE. `activate()`
+            # provisions this once, best-effort; if Meta refused that day the
+            # id stays null forever, because a live account is never polled
+            # again. `OnboardingReconciler` now repairs it — this line is how
+            # you find out it needs repairing.
+            _flow_skipped("cart", "not_provisioned", restaurant.id)
             return None
 
         lines, totals = await self._nav._view(restaurant.id, diner_wa_id)  # noqa: SLF001
         if not flowmod.fits(lines):
+            # Either an empty cart (nothing to show) or more lines than the
+            # flow's fixed slots. Both are ordinary; counted so a tenant whose
+            # diners routinely exceed `MAX_LINES` is visible rather than
+            # inferred from complaints.
+            _flow_skipped(
+                "cart",
+                "empty_cart" if not lines else "too_many_lines",
+                restaurant.id,
+            )
             return None
 
         # THE ADDRESSES TRAVEL WITH THE MESSAGE. There is no endpoint, so this

@@ -503,6 +503,12 @@ def _derive_state_code(restaurant: Restaurant) -> None:
 _ORPHANS: tuple[str, ...] = (
     "notifications", "outbox_events", "processed_messages",
     "preference_signals", "whatsapp_account_events",
+    # ⚠️ COST HISTORY OUTLIVES THE RESTAURANT, ON PURPOSE. A month's model
+    # spend is a fact about what NOKVO paid, not about a tenant, and cascading
+    # it would let deleting a restaurant quietly rewrite last month's bill.
+    # `llm_calls` holds no message content and no diner identity, so there is
+    # nothing in it that a departing restaurant has a claim to erase.
+    "llm_calls",
 )
 
 
