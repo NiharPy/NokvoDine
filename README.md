@@ -8764,9 +8764,35 @@ The fix is **two mutually exclusive matchers**, so exactly one can apply and
 there is nothing to lose a race. ⚠️ **Caught only by reading the live response
 headers.** The config validated, deployed and looked right at every step.
 
+### ⚠️ SSH-based deploys could not work, and the fix removed things
+
+The first `deploy.yml` rsynced from a GitHub-hosted runner and timed out on port
+22 — which is admitted from **one** address. GitHub Actions publishes **7,251 IP
+ranges**, so allow-listing them is not merely tedious, it exceeds what a
+DigitalOcean firewall can hold. The real choice was: open 22 to the internet, or
+stop needing it.
+
+A **self-hosted runner on the droplet** polls GitHub outbound. Port 22 stays
+closed to everyone but the operator, and `DEPLOY_KEY`, `DEPLOY_HOST`,
+`DEPLOY_USER` and `DEPLOY_KNOWN_HOSTS` were **deleted** — there is no private
+key in GitHub secrets any more, because there is no SSH connection to make. The
+security improvement came from subtraction.
+
+⚠️ **CI caught a real bug on its very first run**, and one that had been latent
+for the whole of development: `tsc --noEmit` ran *before* `next build`, so
+`LayoutProps` and the `*.png` module shims — generated into gitignored files —
+did not exist. It passed locally only because `.next` was lying around from an
+earlier build. Reordered.
+
+⚠️ **The gate is proven, not assumed.** The run against that red CI shows
+`skipped` in the Actions history rather than deploying. `workflow_run` is used
+rather than a `needs:` dependency precisely because a `needs:` job can be re-run
+alone from the UI and would ship a red suite.
+
 ### Live
 
 `https://dine.nokvo.org`, Let's Encrypt via HTTP-01, valid to 1 December 2026.
+Deployed by the pipeline, verified byte-for-byte against the local tree.
 Verified end to end: `/health`, `/ready`, `/dine`, `/login` and the marketplace
 API all 200; `/metrics` **404 through the proxy** while Prometheus scrapes it
 internally; HTTP 308s to HTTPS; Meta's verification handshake echoes its
