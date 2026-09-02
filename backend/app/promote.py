@@ -3,6 +3,7 @@
     python -m app.promote harish --create --superadmin
     python -m app.promote harish --superadmin
     python -m app.promote harish --create --ultraadmin
+    python -m app.promote harish --set-password
     python -m app.promote raju --restaurant paradise-secunderabad
     python -m app.promote raju --demote
 
@@ -65,6 +66,7 @@ async def promote(
     superadmin: bool = False,
     ultraadmin: bool = False,
     demote: bool = False,
+    set_password: bool = False,
     restaurant_slug: str | None = None,
 ) -> str:
     """Apply the change and return a one-line description of what happened."""
@@ -74,10 +76,12 @@ async def promote(
         raise PromoteError(
             "--superadmin and --ultraadmin are two tiers; pick the one you mean"
         )
-    if not (create or superadmin or ultraadmin or demote or restaurant_slug):
+    if create and set_password:
+        raise PromoteError("--create already sets a password; drop --set-password")
+    if not (create or superadmin or ultraadmin or demote or set_password or restaurant_slug):
         raise PromoteError(
-            "nothing to do: pass --create, --superadmin, --ultraadmin, "
-            "--demote or --restaurant"
+            "nothing to do: pass --create, --set-password, --superadmin, "
+            "--ultraadmin, --demote or --restaurant"
         )
 
     async with SessionLocal() as db:
@@ -163,6 +167,24 @@ async def promote(
                 user.role = UserRole.owner
                 changes.append("role -> owner")
 
+        if set_password:
+            # ⚠️ THE ONLY WAY BACK IN FOR A STAFF ACCOUNT THAT CANNOT SIGN IN.
+            # `POST /api/auth/signup` is gone and the account panel that changes
+            # a password sits BEHIND the login it would fix — so without this,
+            # a forgotten or mistyped staff password had no remedy short of
+            # editing `password_hash` by hand. Same trust boundary as the rest
+            # of this module: whoever can run it can already read every row.
+            #
+            # ⚠️ IT DOES NOT TOUCH THE SECOND FACTOR. Resetting a password is
+            # not a way around MFA — the enrolled authenticator still has to
+            # answer, and `python -m app.mfa revoke` is a separate, deliberate
+            # act. Folding the two together here would make one stolen laptop
+            # enough to defeat both.
+            if not password or len(password) < 8:
+                raise PromoteError("a password of at least 8 characters is required")
+            user.password_hash = hash_password(password)
+            changes.append("password reset")
+
         if restaurant_slug is not None:
             restaurant = (
                 await db.execute(
@@ -208,7 +230,8 @@ def _parse(argv: list[str]) -> dict:
     if not argv or argv[0].startswith("-"):
         raise PromoteError(
             "usage: python -m app.promote <username> [--create] "
-            "[--superadmin | --ultraadmin | --demote] [--restaurant <slug>]"
+            "[--set-password] [--superadmin | --ultraadmin | --demote] "
+            "[--restaurant <slug>]"
         )
     options = {
         "username": argv[0],
@@ -217,9 +240,10 @@ def _parse(argv: list[str]) -> dict:
         "superadmin": "--superadmin" in argv,
         "ultraadmin": "--ultraadmin" in argv,
         "demote": "--demote" in argv,
+        "set_password": "--set-password" in argv,
         "restaurant_slug": None,
     }
-    if options["create"]:
+    if options["create"] or options["set_password"]:
         options["password"] = _read_password()
     if "--restaurant" in argv:
         index = argv.index("--restaurant")

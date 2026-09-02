@@ -421,12 +421,22 @@ async def test_a_facebook_only_account_cannot_be_signed_into_by_password(
     assert response.status_code == 401
 
 
-async def test_password_login_still_works_for_staff(client, make_user):
-    """Owners are refused by role (`test_auth_role.py`); staff are not."""
-    await make_user(
+async def test_password_login_still_works_for_staff(client, db, make_user):
+    """Owners are refused by role (`test_auth_role.py`); staff are not.
+
+    The grace window stands in for a second factor here — see
+    `tests/api/test_mfa_gate.py`, which is where MFA itself is pinned. Without
+    it a staff account with no enrolment is refused, which is correct and is
+    not what this test is about.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    user = await make_user(
         "harish", role=UserRole.superadmin,
         password_hash=hash_password("correct horse"),
     )
+    user.mfa_grace_ends_at = datetime.now(UTC) + timedelta(days=7)
+    await db.commit()
 
     response = await client.post(
         "/api/auth/login", json={"name": "harish", "password": "correct horse"}

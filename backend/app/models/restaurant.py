@@ -182,6 +182,13 @@ class Restaurant(Base):
     #: field the issuing path tests.
     gstin: Mapped[str | None] = mapped_column(String(15))
 
+    #: The business's PAN. ⚠️ COMPULSORY AT ONBOARDING, NULLABLE IN THE COLUMN,
+    #: and the two are not in conflict: every restaurant onboarded before KYC
+    #: existed has none, and a NOT NULL here would have meant inventing one for
+    #: them. The requirement lives at the gate that creates a restaurant, where
+    #: it can be stated to a human who can go and fetch the document.
+    business_pan: Mapped[str | None] = mapped_column(String(10))
+
     #: The name on the registration, which is frequently NOT the trading name.
     #: "NOKVO AI LLP" and "Spice Route Kitchen" are the same business; only the
     #: first belongs on a tax invoice.

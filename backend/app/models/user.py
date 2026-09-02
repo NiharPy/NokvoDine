@@ -132,6 +132,22 @@ class User(Base):
         """
         return bool(self.password_hash)
 
+    #: Until when this account may sign in with a password alone.
+    #:
+    #: ⚠️ NULL MEANS NO GRACE, WHICH IS THE STRICT READING. An unenrolled staff
+    #: account with a null here cannot sign in at all once enforcement is live —
+    #: so nothing accidentally grants a window, and a migration that set a
+    #: helpful default would have quietly opened one on every staff account.
+    #:
+    #: ⚠️ IT IS IGNORED ENTIRELY ONCE THE ACCOUNT IS ENROLLED. Grace answers
+    #: "you have not set this up yet", never "you may skip it today" — otherwise
+    #: an enrolled person who lost their phone could wait for a window instead
+    #: of using a recovery code, and the second factor would be optional in
+    #: practice while looking mandatory in the code.
+    mfa_grace_ends_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )

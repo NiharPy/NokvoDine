@@ -46,6 +46,13 @@ export default function AuthForm() {
 
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
+  // ⚠️ A SEPARATE FIELD FROM THE WHATSAPP `code` ABOVE, deliberately. They are
+  // both six digits arriving at a login form and they authenticate entirely
+  // different things — one is a diner proving a phone number, the other is
+  // staff proving a second factor. Sharing the state would have a half-typed
+  // WhatsApp code submitted as an authenticator code.
+  const [mfaCode, setMfaCode] = useState("");
+  const [needsCode, setNeedsCode] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -113,12 +120,28 @@ export default function AuthForm() {
       setError("Enter your name and password.");
       return;
     }
+    if (needsCode && !mfaCode.trim()) {
+      setError("Enter the code from your authenticator app.");
+      return;
+    }
     setPending(true);
     setError(null);
     try {
-      await login(name.trim(), password);
+      await login(name.trim(), password, needsCode ? mfaCode.trim() : undefined);
       land();
     } catch (err) {
+      // 428 means the password was RIGHT and one more thing is needed. It is
+      // deliberately not a 401, so it must not be shown as one: the password
+      // field stays filled and the form grows a code field instead.
+      if (err instanceof ApiError && err.status === 428) {
+        setNeedsCode(true);
+        setError(null);
+        setPending(false);
+        return;
+      }
+      // A wrong code is a 401 like a wrong password, but the person is already
+      // past the password — clearing the code alone is what they expect.
+      if (needsCode) setMfaCode("");
       failed(err);
     }
   }
@@ -282,12 +305,42 @@ export default function AuthForm() {
                 className={field}
               />
 
+              {needsCode && (
+                <>
+                  <label
+                    htmlFor="mfa-code"
+                    className="mt-5 block text-sm font-medium"
+                  >
+                    Authenticator code
+                  </label>
+                  <input
+                    id="mfa-code"
+                    name="mfa-code"
+                    // `text` with a numeric hint rather than `type="number"`,
+                    // which strips leading zeros — and a TOTP code can start
+                    // with one. `one-time-code` lets a password manager fill it.
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    disabled={pending}
+                    autoFocus
+                    className={field}
+                  />
+                  <p className="mt-2 text-xs text-neutral-500">
+                    Six digits from your authenticator app, or one of your
+                    recovery codes.
+                  </p>
+                </>
+              )}
+
               <button
                 type="submit"
                 disabled={pending}
                 className="mt-6 w-full rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
               >
-                {pending ? "Signing in…" : "Sign in"}
+                {pending ? "Signing in…" : needsCode ? "Verify" : "Sign in"}
               </button>
             </form>
           )}

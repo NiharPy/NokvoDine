@@ -118,6 +118,9 @@ _TABLES = [
         "users",
         "mfa_credentials",
         "mfa_recovery_codes",
+        # `app/discovery/market.py` reads a restaurant's subscription on every
+        # search, to decide whether it bought a promoted placement.
+        "subscriptions",
     )
 ]
 

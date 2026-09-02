@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 
 import { useAuth } from "@/components/AuthContext";
+import MfaCard from "@/components/MfaCard";
 import FacebookButton from "@/components/FacebookButton";
 import { NokvoLockup } from "@/components/Logo";
 import {
@@ -169,6 +170,15 @@ export default function AccountPanel() {
             )
           }
         />
+      )}
+
+      {/* Directly under the password, because it is the other half of the same
+          credential — and because somebody who just came here to change their
+          password is exactly the person who should see this. */}
+      {staff && (
+        <div className="mt-6">
+          <MfaCard />
+        </div>
       )}
 
       <div className="mt-8 flex items-center justify-between text-sm">

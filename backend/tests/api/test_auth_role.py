@@ -93,15 +93,28 @@ async def test_an_owner_cannot_sign_in_with_a_password(client, make_user):
     assert "Facebook" in response.json()["detail"]
 
 
-async def test_staff_still_sign_in_with_a_password(client, make_user):
-    """The deliberate exception: whoever fixes a broken deployment gets in."""
+async def test_staff_still_sign_in_with_a_password(client, db, make_user):
+    """The deliberate exception: whoever fixes a broken deployment gets in.
+
+    ⚠️ A PASSWORD IS NO LONGER SUFFICIENT ON ITS OWN, and this test now says so
+    by granting the window that makes it sufficient. Staff sign-in takes a
+    second factor; an account that has not enrolled yet gets a bounded
+    password-only window instead of being locked out, which is the whole reason
+    the window exists. The three-way behaviour is pinned in
+    `tests/api/test_mfa_gate.py`; this test's job is only to show that the role
+    check still admits staff where it refuses owners.
+    """
+    from datetime import UTC, datetime, timedelta
+
     from app.core.security import hash_password
 
-    await make_user(
+    user = await make_user(
         "nokvo-rep",
         role=UserRole.superadmin,
         password_hash=hash_password("correct horse"),
     )
+    user.mfa_grace_ends_at = datetime.now(UTC) + timedelta(days=7)
+    await db.commit()
 
     response = await client.post(
         "/api/auth/login", json={"name": "nokvo-rep", "password": "correct horse"}

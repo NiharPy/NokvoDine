@@ -21,9 +21,11 @@ against.
 
 from __future__ import annotations
 
+import enum
 import logging
 import secrets
 import time
+from datetime import UTC, datetime, timedelta
 
 import pyotp
 from sqlalchemy import select
@@ -52,9 +54,93 @@ RECOVERY_CODES = 8
 #: What the authenticator app shows above the code.
 ISSUER = "NOKVO Dine"
 
+#: How long a newly granted grace window lasts by default.
+#:
+#: ⚠️ SHORT ON PURPOSE. A grace window is a period in which a staff PASSWORD
+#: ALONE reaches the console — it is a real weakening, accepted because the
+#: alternative was worse. Two weeks is long enough to survive a broken phone and
+#: a holiday, and short enough that nobody plans around it.
+DEFAULT_GRACE_DAYS = 14
+
+
+class Gate(str, enum.Enum):
+    """What the second factor demands of this sign-in."""
+
+    #: Not staff. Owners are out of scope entirely.
+    not_required = "not_required"
+    #: Enrolled. A code is required and no window changes that.
+    code_required = "code_required"
+    #: Not enrolled, but inside a granted window. Password alone, loudly.
+    grace = "grace"
+    #: Not enrolled and no window. Refused.
+    blocked = "blocked"
+
 
 def requires_mfa(user: User) -> bool:
     return user.role in ENFORCED_ROLES
+
+
+def in_grace(user: User, *, now: datetime | None = None) -> bool:
+    """Whether this account still has a password-only window open.
+
+    ⚠️ NULL IS NOT A WINDOW. An account that was never granted grace has none,
+    which is the strict reading and the one a migration cannot accidentally
+    loosen.
+    """
+    ends = user.mfa_grace_ends_at
+    if ends is None:
+        return False
+    # ⚠️ THE STORED VALUE MAY COME BACK NAIVE, AND COMPARING IT RAISES. The
+    # column is `DateTime(timezone=True)`, but what a driver hands back is a
+    # driver's decision: SQLite has no timezone type at all and returns naive
+    # datetimes regardless. An unguarded comparison is then a TypeError on the
+    # sign-in path — a 500 where a yes/no was wanted, and one that would not
+    # reproduce on Postgres. Same trap as the one `app/discovery/market.py`
+    # already hit; treat a naive value as the UTC it was written as.
+    if ends.tzinfo is None:
+        ends = ends.replace(tzinfo=UTC)
+    return (now or datetime.now(UTC)) < ends
+
+
+async def gate(
+    db: AsyncSession, user: User, *, now: datetime | None = None
+) -> Gate:
+    """What sign-in must ask of this account.
+
+    ⚠️ ENROLMENT BEATS GRACE, ALWAYS, AND THAT ORDER IS THE WHOLE POINT. Asking
+    about the window first would let somebody who is already enrolled skip their
+    code while a window happened to be open — so a lost phone would be answered
+    by waiting rather than by a recovery code, and the second factor would be
+    optional in practice while looking mandatory in the code.
+    """
+    if not requires_mfa(user):
+        return Gate.not_required
+    if await is_enrolled(db, user):
+        return Gate.code_required
+    if in_grace(user, now=now):
+        return Gate.grace
+    return Gate.blocked
+
+
+async def grant_grace(
+    db: AsyncSession, user: User, *, days: int = DEFAULT_GRACE_DAYS
+) -> datetime:
+    """Open a password-only window for an account that cannot enrol yet.
+
+    ⚠️ AN ULTRAADMIN ACT, NOT A SELF-SERVICE ONE. This is how a locked-out
+    colleague is let back in, so the ability to call it is the ability to reduce
+    somebody else's account to one factor. `app/api/ultra.py` gates it and
+    `admin_audit_log` records it.
+    """
+    ends = (datetime.now(UTC)) + timedelta(days=days)
+    user.mfa_grace_ends_at = ends
+    await db.commit()
+    log.warning(
+        "mfa grace granted to user %s until %s — password alone until then",
+        user.id,
+        ends.isoformat(),
+    )
+    return ends
 
 
 def new_secret() -> str:

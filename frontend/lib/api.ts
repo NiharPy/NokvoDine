@@ -340,10 +340,45 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 /** NOKVO STAFF ONLY. The server answers 403 for a restaurant account even when
  *  the password is right — owners sign in with `facebookLogin`. */
-export const login = (name: string, password: string) =>
+/** Sign in. `code` is the authenticator's six digits, or a recovery code.
+ *
+ *  ⚠️ THE CODE IS SENT ONLY ON THE SECOND ATTEMPT, AND THAT IS THE SERVER'S
+ *  DESIGN SHOWING THROUGH. The browser cannot know whether an account needs one
+ *  until the password has been checked — asking everybody up front would answer
+ *  "is this account staff with MFA?" to anyone who typed a name. So the first
+ *  request omits it, a 428 comes back, and the form asks. */
+export const login = (name: string, password: string, code?: string) =>
   request<User>("/api/auth/login", {
     method: "POST",
-    body: JSON.stringify({ name, password }),
+    body: JSON.stringify(code ? { name, password, code } : { name, password }),
+  });
+
+// ------------------------------------------------------------ second factor
+
+export type MfaStatus = {
+  required: boolean;
+  enrolled: boolean;
+  grace_ends_at: string | null;
+  recovery_codes_left: number;
+};
+
+export type MfaEnrolment = {
+  uri: string;
+  secret: string;
+  recovery_codes: string[];
+};
+
+export const mfaStatus = () => request<MfaStatus>("/api/auth/mfa");
+
+/** ⚠️ REPLACES ANY EXISTING ENROLMENT, and returns the only readable copy of
+ *  the secret and the recovery codes that will ever exist. Ask before calling. */
+export const mfaEnrol = () =>
+  request<MfaEnrolment>("/api/auth/mfa/enrol", { method: "POST" });
+
+export const mfaConfirm = (code: string) =>
+  request<MfaStatus>("/api/auth/mfa/confirm", {
+    method: "POST",
+    body: JSON.stringify({ code }),
   });
 
 export const logout = () => request<void>("/api/auth/logout", { method: "POST" });

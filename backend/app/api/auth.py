@@ -35,7 +35,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.channels.meta import GRAPH_VERSION
 from app.core.config import settings
+from app.core import mfa
 from app.core.db import get_session
+from app.core.ratelimit import SlidingWindow, allow as rate_allow
 from app.core.security import (
     create_session_token,
     hash_password,
@@ -51,7 +53,7 @@ from app.identity.facebook import (
     FacebookNotConfigured,
 )
 from app.identity.sender import deliver
-from app.models import User, normalize_name
+from app.models import RecoveryCode, User, normalize_name
 from app.models.whatsapp import ACTIVE, ChannelProvider, WhatsAppAccount
 from app.identity.whatsapp import (
     CODE_TTL,
@@ -59,6 +61,9 @@ from app.identity.whatsapp import (
     WhatsAppLoginError,
 )
 from app.schemas.auth import (
+    MfaStatusOut,
+    MfaEnrolOut,
+    MfaConfirmRequest,
     FacebookCodeRequest,
     FacebookConfig,
     LoginRequest,
@@ -164,12 +169,86 @@ async def login(body: LoginRequest, response: Response, db: SessionDep) -> User:
             "\u201cContinue with Facebook\u201d button.",
         )
 
+    # ⚠️ THE SECOND FACTOR, AND IT IS CHECKED HERE — AFTER THE PASSWORD, BEFORE
+    # THE COOKIE. Both halves of that placement matter. Checking earlier would
+    # answer "does this account exist, is it staff, and does it have MFA?" to
+    # anyone who typed a name, for the same reason the staff check above sits
+    # where it does. Checking later would mean a session already existed.
+    await _require_second_factor(db, user, body.code)
+
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(body.password)
         await db.commit()
 
     _set_session_cookie(response, user.id)
     return user
+
+
+async def _require_second_factor(
+    db: AsyncSession, user: User, code: str | None
+) -> None:
+    """Refuse unless this account has satisfied MFA, or has a window open.
+
+    ⚠️ 428 RATHER THAN 401 FOR "CODE NEEDED", because the two mean different
+    things to the form in front of the person. A 401 says the credentials were
+    wrong and the password field should be cleared; 428 says the credentials
+    were RIGHT and one more thing is needed. Collapsing them would have the
+    browser tell somebody their correct password was incorrect.
+    """
+    decision = await mfa.gate(db, user)
+
+    if decision is mfa.Gate.not_required:
+        return
+
+    if decision is mfa.Gate.blocked:
+        # ⚠️ NOT RECOVERABLE BY THE PERSON HOLDING THE PASSWORD, ON PURPOSE.
+        # This is the state the grace window exists to keep rare, and the way
+        # out is another human — an ultraadmin granting a window, or
+        # `python -m app.mfa enrol` from a machine with database access.
+        log.warning("mfa: refused %s — staff, unenrolled, no grace window", user.name)
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "This account needs two-factor authentication and has not set it "
+            "up. Ask an UltraAdmin to open an enrolment window for you.",
+        )
+
+    if decision is mfa.Gate.grace:
+        # The password alone is enough, and the console will say so loudly.
+        log.warning(
+            "mfa: %s signed in on a grace window expiring %s",
+            user.name,
+            user.mfa_grace_ends_at.isoformat() if user.mfa_grace_ends_at else "?",
+        )
+        return
+
+    # Gate.code_required
+    if not code:
+        raise HTTPException(
+            status.HTTP_428_PRECONDITION_REQUIRED,
+            "Enter the six-digit code from your authenticator app.",
+        )
+
+    # ⚠️ RATE-LIMITED PER ACCOUNT, NOT PER CLIENT. Six digits is a million
+    # guesses, and `client_key` — which every other limit in the system keys on
+    # — is an address an attacker rotates for free. The account is the thing
+    # being attacked, so the account is the thing that gets the budget.
+    if not await rate_allow(_MFA_ATTEMPTS, f"mfa:{user.id}", "codes"):
+        log.warning("mfa: attempt limit reached for %s", user.name)
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many codes tried. Wait a minute and try again.",
+        )
+
+    if not await mfa.verify(db, user, code):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "That code is not right. Try the next one."
+        )
+
+
+#: The per-ACCOUNT budget for authenticator codes. Ten a minute is generous for
+#: a human retyping a code and nowhere near enough to walk a million of them —
+#: at this rate the space takes about two centuries.
+_MFA_ATTEMPTS = SlidingWindow(limit=10, window=60.0)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -186,6 +265,127 @@ async def logout(response: Response) -> None:
 @router.get("/me", response_model=UserOut)
 async def me(user: CurrentUser) -> User:
     return user
+
+
+# --------------------------------------------------------------- second factor
+#
+# ⚠️ THIS SURFACE EXISTS BECAUSE THE GRACE WINDOW DEMANDS IT. Enforcement began
+# as "enrol out of band with `python -m app.mfa`, then deploy", which made
+# correct operation depend on process being perfect exactly once — one person
+# who had not enrolled, or whose phone broke the day before, was locked out with
+# no repair short of editing `users` in production.
+#
+# The grace window fixes that, and immediately creates its own obligation: a
+# banner telling somebody to enrol is worthless if enrolment only exists as a
+# terminal command on a machine holding database credentials. So enrolment is
+# something a signed-in person can complete in the browser they are already in.
+#
+# ⚠️ AND ONLY FOR THEMSELVES. There is no user parameter anywhere below. A route
+# that enrolled somebody else would be a route that replaces their second factor
+# — which is precisely how you take an account over rather than protect one.
+# `python -m app.mfa` remains the break-glass path, for the account that cannot
+# sign in at all to reach this.
+
+
+@router.get("/mfa", response_model=MfaStatusOut)
+async def mfa_status(user: CurrentUser, db: SessionDep) -> MfaStatusOut:
+    """Whether this account still owes an enrolment, and how long it has."""
+    enrolled = await mfa.is_enrolled(db, user)
+    left = 0
+    if enrolled:
+        left = len(
+            (
+                await db.execute(
+                    select(RecoveryCode).where(
+                        RecoveryCode.user_id == user.id,
+                        RecoveryCode.used_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return MfaStatusOut(
+        required=mfa.requires_mfa(user),
+        enrolled=enrolled,
+        # Reported even when enrolled, so the console can say the window closed
+        # rather than silently dropping the subject.
+        grace_ends_at=user.mfa_grace_ends_at,
+        recovery_codes_left=left,
+    )
+
+
+@router.post("/mfa/enrol", response_model=MfaEnrolOut)
+async def mfa_enrol(user: CurrentUser, db: SessionDep) -> MfaEnrolOut:
+    """Mint a secret and recovery codes for the signed-in account.
+
+    ⚠️ UNCONFIRMED ON PURPOSE. `confirmed_at` stays null until `/mfa/confirm`
+    proves a code this secret generates, because a mistyped or half-scanned QR
+    otherwise produces a perfectly healthy-looking row attached to an
+    authenticator that cannot answer — an account locked out of itself by the
+    act of securing it.
+
+    ⚠️ AND IT REPLACES ANY EXISTING ENROLMENT, which is why re-enrolling is not
+    a way to bypass anything: the caller already holds a session for this
+    account. What it does mean is that a stray call costs somebody their working
+    authenticator, so the console asks before sending it.
+    """
+    if not mfa.requires_mfa(user):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Two-factor authentication is for NOKVO staff accounts.",
+        )
+
+    try:
+        secret, codes = await mfa.enrol(db, user)
+    except RuntimeError as exc:
+        # `enrol` refuses without an encryption key rather than storing a TOTP
+        # secret in the clear. That is a server misconfiguration, not a bad
+        # request, and it must not read as one.
+        log.error("mfa enrolment unavailable: %s", exc)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Two-factor enrolment is unavailable. Tell your administrator.",
+        ) from None
+
+    return MfaEnrolOut(
+        uri=mfa.provisioning_uri(secret, user.name),
+        secret=secret,
+        recovery_codes=codes,
+    )
+
+
+@router.post("/mfa/confirm", response_model=MfaStatusOut)
+async def mfa_confirm(
+    body: MfaConfirmRequest, user: CurrentUser, db: SessionDep
+) -> MfaStatusOut:
+    """Prove a code, completing enrolment.
+
+    ⚠️ THE SAME PER-ACCOUNT LIMIT AS SIGN-IN. This route verifies codes against
+    the same secret, so leaving it unlimited would simply move the guessing here.
+    """
+    if not await rate_allow(_MFA_ATTEMPTS, f"mfa:{user.id}", "codes"):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many codes tried. Wait a minute and try again.",
+        )
+
+    if not await mfa.verify(db, user, body.code):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "That code is not right. Check the clock on your phone and try the "
+            "next one.",
+        )
+
+    # ⚠️ THE WINDOW CLOSES THE MOMENT IT IS NO LONGER NEEDED. Leaving it open
+    # would keep a password-only path alive behind a now-working second factor,
+    # which is the weaker of the two credentials outliving its reason to exist.
+    if user.mfa_grace_ends_at is not None:
+        user.mfa_grace_ends_at = None
+        await db.commit()
+
+    log.info("mfa: %s completed enrolment", user.name)
+    return await mfa_status(user, db)
 
 
 def _staff_only(user: User) -> None:

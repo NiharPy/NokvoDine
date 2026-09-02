@@ -65,6 +65,16 @@ class SlidingWindow:
     def window(self) -> float:
         return self._window
 
+    def reset(self) -> None:
+        """Forget every key. A test seam.
+
+        ⚠️ NEEDED BECAUSE THE WINDOW IS PROCESS-GLOBAL AND TEST DATABASES ARE
+        NOT. Each test gets a fresh in-memory database whose ids restart at 1,
+        so a limiter keyed on a user id sees one test's attempts as the next
+        test's — which shows up as an unrelated test failing with 429.
+        """
+        self._hits.clear()
+
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         window = self._hits.setdefault(key, deque())
@@ -307,6 +317,18 @@ def limiter(
             )
 
     return enforce
+
+
+async def allow(window: SlidingWindow, key: str, what: str) -> bool:
+    """Public entry point for callers that supply their own key.
+
+    ⚠️ EXISTS BECAUSE `limiter` KEYS ON THE CLIENT ADDRESS, AND SOMETIMES THAT
+    IS THE WRONG THING TO COUNT. An MFA code guess attacks one ACCOUNT; the
+    address it comes from is free to rotate, so budgeting per address would
+    leave six digits effectively unlimited. Callers in that position key on the
+    thing actually under attack and come through here.
+    """
+    return await _allow(window, key, what)
 
 
 async def _allow(window: SlidingWindow, key: str, what: str) -> bool:

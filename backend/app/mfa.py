@@ -2,22 +2,23 @@
 
     python -m app.mfa status
     python -m app.mfa enrol nihar
+    python -m app.mfa grace nihar [days]
     python -m app.mfa revoke nihar
 
-⚠️ THIS EXISTS BECAUSE ENFORCEMENT HAS NO GRACE PERIOD. A superadmin or
-ultraadmin without a second factor cannot sign in at all — no half-authenticated
-session, no enrolment screen reachable without a code. That is the stricter and
-safer choice, and it has exactly one consequence: **the accounts that exist
-today would be locked out the moment the enforcing code ships.**
+⚠️ THIS IS THE BREAK-GLASS PATH, NOT THE ORDINARY ONE. Staff enrol from the
+browser now — `/api/auth/mfa/enrol`, reachable from any signed-in session. This
+module is for the account that cannot sign in AT ALL to reach that, which is the
+one case a web flow structurally cannot serve.
 
-So enrolment happens here, out of band, BEFORE that code is deployed. The order
-is not reversible by a rollback: §70's pipeline restores containers, not your
-ability to sign in to the console that manages them.
+It began as the only path, when enforcement had no grace period and every staff
+account would have been locked out the moment the enforcing code shipped. That
+design made correct operation depend on process being perfect exactly once, so
+it was replaced: `users.mfa_grace_ends_at` gives an unenrolled account a bounded
+password-only window, and `grace` below is how one is opened.
 
-    1. deploy this module and the tables            nothing is enforced yet
-    2. `python -m app.mfa enrol <you>`              scan the QR, keep the codes
-    3. `python -m app.mfa status`                   confirm every staff account
-    4. only then deploy the enforcement
+    python -m app.mfa status            who is enrolled, who is on a window
+    python -m app.mfa grace <name>      open a window for somebody locked out
+    python -m app.mfa enrol <name>      out-of-band enrolment, prints the QR
 
 ⚠️ THE SAME TRUST BOUNDARY AS `app/promote.py`, AND FOR ITS REASON: "whoever can
 run this can already read every row directly, so the CLI grants nothing they did
@@ -66,8 +67,9 @@ async def status(db) -> int:
         print("no superadmin or ultraadmin accounts exist")
         return 0
 
-    print(f"{'account':<20} {'role':<12} {'mfa':<12} recovery codes left")
+    print(f"{'account':<20} {'role':<12} {'mfa':<12} {'codes':<7} grace")
     blocked = 0
+    on_grace: list[str] = []
     for user in rows:
         enrolled = await mfa.is_enrolled(db, user)
         left = len(
@@ -82,20 +84,41 @@ async def status(db) -> int:
             .scalars()
             .all()
         )
-        if not enrolled:
+        # ⚠️ GRACE IS SHOWN EVEN WHEN ENROLLED, because "enrolled AND carrying an
+        # open window" is a state worth seeing rather than one to hide. It is
+        # harmless — `gate` ignores the window once enrolled — but a window left
+        # open on a working account is still a window somebody should close.
+        window = "-"
+        if user.mfa_grace_ends_at is not None:
+            open_now = mfa.in_grace(user)
+            window = (
+                f"until {user.mfa_grace_ends_at:%Y-%m-%d %H:%M}"
+                if open_now
+                else "expired"
+            )
+            if open_now and not enrolled:
+                on_grace.append(user.name)
+
+        if not enrolled and not mfa.in_grace(user):
             blocked += 1
         print(
             f"{user.name:<20} {user.role.value:<12} "
-            f"{'enrolled' if enrolled else 'NOT ENROLLED':<12} {left if enrolled else '-'}"
+            f"{'enrolled' if enrolled else 'NOT ENROLLED':<12} "
+            f"{(left if enrolled else '-'):<7} {window}"
         )
 
-    if blocked:
-        # ⚠️ THE WHOLE REASON THIS SUBCOMMAND EXISTS. Deploying the enforcement
-        # with a row in this state locks that person out permanently.
+    if on_grace:
+        # A password alone reaches the console for these accounts right now.
         print()
         print(
-            f"⚠️  {blocked} account(s) would be LOCKED OUT by the enforcement.\n"
-            f"    Enrol them before deploying it."
+            f"⚠️  {len(on_grace)} account(s) sign in with a PASSWORD ALONE until "
+            f"their window closes:\n    {', '.join(on_grace)}"
+        )
+    if blocked:
+        print()
+        print(
+            f"⚠️  {blocked} account(s) CANNOT SIGN IN — no second factor and no "
+            f"open window.\n    `python -m app.mfa grace <name>` opens one."
         )
     return 0
 
@@ -146,6 +169,44 @@ async def enrol(db, name: str) -> int:
     return 0
 
 
+async def grace(db, name: str, days: int = mfa.DEFAULT_GRACE_DAYS) -> int:
+    """Open a password-only window for somebody who cannot enrol yet.
+
+    ⚠️ THIS REDUCES AN ACCOUNT TO ONE FACTOR FOR THE LENGTH OF THE WINDOW. It is
+    the repair for a lost phone or a missed enrolment, and it is deliberately a
+    thing a human does on purpose, to one named account, for a stated number of
+    days — never a default, never a global setting, and never longer than the
+    problem it is solving.
+    """
+    user = await _user(db, name)
+    if user is None:
+        print(f"refused: no account named {normalize_name(name)!r}", file=sys.stderr)
+        return 1
+    if user.role not in mfa.ENFORCED_ROLES:
+        print(
+            f"refused: {user.name} is {user.role.value}; MFA does not apply, so "
+            f"a window would mean nothing",
+            file=sys.stderr,
+        )
+        return 1
+    if await mfa.is_enrolled(db, user):
+        # Not refused — just useless, and saying so beats appearing to work.
+        print(
+            f"{user.name} is already enrolled; a window would be ignored. Use "
+            f"`revoke` first if they have lost their authenticator."
+        )
+        return 0
+
+    ends = await mfa.grant_grace(db, user, days=days)
+    print(
+        f"{user.name} may sign in with a PASSWORD ALONE until "
+        f"{ends:%Y-%m-%d %H:%M} UTC ({days} days).\n"
+        f"They should enrol from the console before then; the window closes "
+        f"itself the moment they do."
+    )
+    return 0
+
+
 async def revoke(db, name: str) -> int:
     """Remove a second factor.
 
@@ -188,6 +249,9 @@ async def main(argv: list[str]) -> int:
             return await status(db)
         if command in ("enrol", "enroll") and rest:
             return await enrol(db, rest[0])
+        if command == "grace" and rest:
+            days = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else mfa.DEFAULT_GRACE_DAYS
+            return await grace(db, rest[0], days)
         if command == "revoke" and rest:
             return await revoke(db, rest[0])
 

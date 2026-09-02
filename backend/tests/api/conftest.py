@@ -48,6 +48,15 @@ _TABLES = [
         # Staff second factors. `app/core/mfa.py`.
         "mfa_credentials",
         "mfa_recovery_codes",
+        # ⚠️ THE DELETE ROUTE COUNTS THESE IN THE SAME TRANSACTION that removes
+        # a restaurant, and reads `restaurant_documents.blob_name` before the
+        # cascade so the files can be removed from the bucket afterwards. They
+        # are genuine dependencies of the route, not just of their own tests —
+        # omitting one makes every delete test fail on a missing table rather
+        # than on anything under test.
+        "subscriptions",
+        "restaurant_documents",
+        "terms_acceptances",
         # The admin list outer-joins it, so the table has to exist even when
         # no test creates a connection.
         "whatsapp_accounts",

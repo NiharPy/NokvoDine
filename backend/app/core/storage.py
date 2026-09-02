@@ -50,19 +50,30 @@ def _client() -> BlobServiceClient:
     )
 
 
-async def _read_capped(upload: UploadFile) -> bytes:
+async def _read_capped(
+    upload: UploadFile,
+    *,
+    limit: int = MAX_UPLOAD_BYTES,
+    what: str = "Image",
+) -> bytes:
     """Read the upload, aborting once it exceeds the cap.
 
     Chunked deliberately: `await upload.read()` would pull an arbitrarily large
     body into memory *before* any size check could reject it.
+
+    ⚠️ THE CAP IS A PARAMETER BECAUSE THERE ARE NOW TWO OF THEM, AND THEY ARE
+    NOT INTERCHANGEABLE. 5 MB is sized for a menu photograph; a scanned
+    certificate from a phone is routinely larger. Reading the document path
+    against the image cap would reject legitimate uploads, and reading the image
+    path against the document cap would let a 15 MB image into `_to_jpeg`.
     """
     buffer = bytearray()
     while chunk := await upload.read(CHUNK):
         buffer.extend(chunk)
-        if len(buffer) > MAX_UPLOAD_BYTES:
+        if len(buffer) > limit:
             raise HTTPException(
                 status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                f"Image must be under {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+                f"{what} must be under {limit // (1024 * 1024)} MB.",
             )
     return bytes(buffer)
 
@@ -223,3 +234,165 @@ async def delete_blob(blob_name: str) -> None:
             await container.delete_blob(blob_name)
         except ResourceNotFoundError:
             pass
+
+
+# --------------------------------------------------------------------- private
+#
+# ⚠️ EVERYTHING BELOW THIS LINE IS DELIBERATELY NOT LIKE EVERYTHING ABOVE IT.
+# The image path is public-read because WhatsApp fetches media by URL,
+# unauthenticated, and it transcodes to JPEG because a menu photo has no other
+# job. A KYC document is the opposite on both counts, and reusing the image path
+# for one would have done two irreversible things at once: destroyed a PDF in
+# `_to_jpeg`, and published somebody's business PAN to anyone who guessed a UUID.
+
+#: Documents are scans, and a phone camera makes bigger files than a menu photo
+#: does. Still bounded — this is an upload endpoint reachable by staff.
+MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
+
+#: What a certificate or a PAN card actually arrives as. No transcoding happens,
+#: so this list is the whole defence against storing something unexpected.
+DOCUMENT_TYPES = {
+    "application/pdf": ".pdf",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+}
+
+#: ⚠️ A SEPARATE PREFIX, SO A MISTAKE IS VISIBLE RATHER THAN SILENT. Everything
+#: under it is written without an ACL and is therefore private; a bucket policy
+#: or lifecycle rule can be scoped to exactly this path.
+DOCUMENT_PREFIX = "kyc"
+
+#: How long a download link lives. Long enough for a reviewer to open it, short
+#: enough that a URL pasted into a chat is dead before it is read.
+DOCUMENT_URL_TTL_SECONDS = 300
+
+
+class DocumentStorageUnavailable(RuntimeError):
+    """Private storage is not configured, so nothing may be stored.
+
+    ⚠️ THIS EXISTS TO PREVENT A FALLBACK, NOT TO REPORT ONE. `upload_image`
+    falls back to Azure when `SPACES_*` is empty, and the Azure container is
+    public-read for the same WhatsApp reason. A document path that inherited
+    that behaviour would publish a PAN card the first time a setting was
+    missing — a misconfiguration becoming a disclosure. So this refuses instead.
+    """
+
+
+def documents_configured() -> bool:
+    """Whether a KYC document can be stored at all right now."""
+    return _spaces_configured()
+
+
+async def upload_document(upload: UploadFile, prefix: str) -> tuple[str, str, int]:
+    """Store a document privately. Returns (blob_name, content_type, size).
+
+    ⚠️ RETURNS NO URL, AND THAT IS THE DESIGN. There is no durable address for
+    this object — `document_url` mints a short-lived one per reader. Handing
+    back a URL here would invite it into a database column and turn "private"
+    into "unlisted".
+    """
+    if not documents_configured():
+        raise DocumentStorageUnavailable(
+            "SPACES_KEY, SPACES_SECRET, SPACES_BUCKET and SPACES_REGION must be "
+            "set before a KYC document can be stored. Refusing rather than "
+            "falling back to public-read storage."
+        )
+
+    raw = await _read_capped(upload, limit=MAX_DOCUMENT_BYTES, what="Document")
+    if not raw:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Empty upload.")
+
+    content_type = (upload.content_type or "").split(";")[0].strip().lower()
+    suffix = DOCUMENT_TYPES.get(content_type)
+    if suffix is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "A document must be a PDF or a photograph (JPEG, PNG or HEIC).",
+        )
+
+    # ⚠️ THE DECLARED TYPE IS CHECKED AGAINST THE BYTES. `content_type` is
+    # supplied by whatever posted the form, so on its own it says nothing — a
+    # `.exe` announced as `application/pdf` would otherwise be stored as one.
+    if not _looks_like(raw, content_type):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "That file's contents do not match its type. Re-export it and try "
+            "again.",
+        )
+
+    # Random name, same reason as `upload_image`: a user-supplied filename is a
+    # path-traversal and an overwrite-somebody-else's-object vector.
+    blob_name = f"{DOCUMENT_PREFIX}/{prefix}/{uuid.uuid4().hex}{suffix}"
+
+    async with _spaces() as client:
+        await client.put_object(
+            Bucket=settings.spaces_bucket,
+            Key=blob_name,
+            Body=raw,
+            ContentType=content_type,
+            # ⚠️ NO ACL ARGUMENT AT ALL, WHICH IS HOW AN OBJECT STAYS PRIVATE.
+            # Spaces defaults to private; `upload_image` has to ASK for
+            # public-read. Passing nothing here is the safe direction, and
+            # spelling that out is the point of this comment — a future edit
+            # that "makes it consistent" with the image path above would be a
+            # disclosure, not a tidy-up.
+            #
+            # Documents are never cached at an edge either: no CacheControl,
+            # and `document_url` never returns a CDN hostname.
+        )
+    return blob_name, content_type, len(raw)
+
+
+def _looks_like(raw: bytes, content_type: str) -> bool:
+    """Whether the bytes match the type they claim to be.
+
+    Magic numbers only — enough to catch a mislabelled or hostile upload, and
+    deliberately not a full parse: this file is stored, never rendered by us.
+    """
+    if content_type == "application/pdf":
+        return raw[:5] == b"%PDF-"
+    if content_type == "image/jpeg":
+        return raw[:3] == b"\xff\xd8\xff"
+    if content_type == "image/png":
+        return raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if content_type in ("image/heic", "image/heif"):
+        # ISO base media: a `ftyp` box at offset 4, brand `heic`/`heix`/`mif1`.
+        return raw[4:8] == b"ftyp"
+    return False
+
+
+async def document_url(blob_name: str) -> str:
+    """A short-lived link one reviewer can open once.
+
+    ⚠️ THE ORIGIN, NEVER THE CDN. `_public_url` prefers `spaces_cdn_host`
+    because a menu photo should be served from an edge; a signed URL is bound to
+    the origin host it was signed for, and an edge would also cache a response
+    that is supposed to be per-reader and short-lived.
+    """
+    if not documents_configured():
+        raise DocumentStorageUnavailable(
+            "Private storage is not configured, so there is nothing to link to."
+        )
+    async with _spaces() as client:
+        return await client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": settings.spaces_bucket, "Key": blob_name},
+            ExpiresIn=DOCUMENT_URL_TTL_SECONDS,
+        )
+
+
+async def head_bucket() -> None:
+    """Prove the bucket exists and the credentials reach it.
+
+    ⚠️ THE ONLY WAY TO ESTABLISH THIS. An unauthenticated GET on a Spaces bucket
+    returns `404 NoSuchBucket` whether or not the bucket exists — verified
+    against a name that cannot exist, which produced a byte-identical response.
+    Existence is not observable without credentials, so anything that reasons
+    about it from the outside is reasoning about nothing.
+    """
+    if not documents_configured():
+        raise DocumentStorageUnavailable("SPACES_* is not configured.")
+    async with _spaces() as client:
+        await client.head_bucket(Bucket=settings.spaces_bucket)

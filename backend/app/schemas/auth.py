@@ -22,6 +22,46 @@ class LoginRequest(BaseModel):
     name: str = Field(min_length=1, max_length=32)
     password: str = Field(min_length=1, max_length=128)
 
+    #: The six-digit authenticator code, or a recovery code.
+    #:
+    #: ⚠️ OPTIONAL IN THE SCHEMA, REQUIRED BY THE ROUTE, AND THAT SPLIT IS
+    #: DELIBERATE. The browser cannot know whether an account needs one until
+    #: the password has been checked — asking every visitor for a code would
+    #: answer "is this account staff with MFA?" to anyone who typed a name. So
+    #: the first request omits it, the route answers 428, and the form asks.
+    code: str | None = Field(default=None, max_length=32)
+
+
+class MfaEnrolOut(BaseModel):
+    """A fresh secret, shown exactly once.
+
+    ⚠️ EVERY FIELD HERE IS A SECRET AND NONE OF IT IS RECOVERABLE. The secret is
+    encrypted at rest and the recovery codes are hashed, so this response is the
+    only moment either exists in a readable form. It is never logged and never
+    returned a second time.
+    """
+
+    #: The `otpauth://` URI, for the QR the browser draws.
+    uri: str
+    #: The same secret as text, for typing in by hand when a camera will not
+    #: cooperate. Authenticator apps all accept it.
+    secret: str
+    recovery_codes: list[str]
+
+
+class MfaConfirmRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaStatusOut(BaseModel):
+    """What the console needs to decide whether to nag."""
+
+    required: bool
+    enrolled: bool
+    #: When the password-only window closes, if one is open.
+    grace_ends_at: datetime | None = None
+    recovery_codes_left: int = 0
+
 
 class FacebookCodeRequest(BaseModel):
     """What Meta's popup hands the browser, and the whole of what we accept.

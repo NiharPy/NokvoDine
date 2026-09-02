@@ -65,7 +65,8 @@ from app.wallet.service import wallet_for
 from app.core.db import get_session
 from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
-from app.models import DeliveryPartner, Restaurant, User
+from app.core.storage import delete_blob
+from app.models import DeliveryPartner, Restaurant, RestaurantDocument, User
 from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
 from app.models.order import Order, OrderStatus
 from app.models.user import UserRole
@@ -469,6 +470,17 @@ _CASCADES: tuple[str, ...] = (
     # above: it has no link to `restaurants` at all and cascades off
     # `invoices`, one level further down.
     "invoices",
+    # The commercial relationship: the plan they bought, the documents proving
+    # who they are, and the agreement they accepted.
+    #
+    # ⚠️ THE DOCUMENT ROWS CASCADE BUT THE FILES DO NOT. `restaurant_documents`
+    # holds a `blob_name`, not the bytes, so the database forgetting the row
+    # leaves a business PAN sitting in the bucket that NOTHING references any
+    # more — personal data with no record of whose it was and no route to
+    # deleting it. `_document_blobs` below collects the keys before the cascade
+    # and the route removes them after it, which is the only moment both the
+    # rows and the reason to delete them still exist.
+    "subscriptions", "restaurant_documents", "terms_acceptances",
 )
 
 #: ⚠️ `diner_taste_edges` CASCADES TOO AND IS DELIBERATELY ABSENT ABOVE. Its
@@ -617,6 +629,23 @@ async def delete_restaurant(
     deleted = await _tally(db, _CASCADES, restaurant_id)
     orphaned = await _tally(db, _ORPHANS, restaurant_id)
 
+    # ⚠️ AND THE KYC OBJECT KEYS, FOR THE SAME REASON — AFTERWARDS THERE IS
+    # NOTHING TO READ THEM FROM. The cascade removes the rows that name these
+    # files; the files themselves live in Spaces and would survive forever,
+    # unreferenced. An orphaned menu photograph is litter. An orphaned business
+    # PAN is somebody's identity document that nobody can find to delete.
+    blobs = (
+        (
+            await db.execute(
+                select(RestaurantDocument.blob_name).where(
+                    RestaurantDocument.restaurant_id == restaurant_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
     # Owners go with the restaurant; staff never do.
     #
     # ⚠️ SELECTED BY WHAT AN OWNER IS, NOT BY WHAT ONE STAFF ROLE IS NOT. This
@@ -656,6 +685,11 @@ async def delete_restaurant(
             "deleted": deleted,
             "orphaned": orphaned,
             "live_orders_forced": int(live) if force else 0,
+            # Object keys, not contents. Written here because `admin_audit_log`
+            # carries no FK to `restaurants` and therefore survives — so if the
+            # blob deletion below fails, the only durable record of what is left
+            # in the bucket is this row.
+            "kyc_blobs": list(blobs),
         },
     )
 
@@ -673,6 +707,23 @@ async def delete_restaurant(
         "restaurant %s (%s) hard-deleted by admin:%s — %s",
         restaurant_id, summary.slug, actor.id, deleted,
     )
+
+    # ⚠️ AFTER THE COMMIT, AND BEST-EFFORT, AND THAT ORDER IS THE SAFE ONE.
+    # Deleting the files first would destroy a live restaurant's documents if
+    # the transaction then rolled back — unrecoverable. Doing it after leaves,
+    # at worst, a file nobody references, which the audit row above names well
+    # enough to clean up by hand. One of those failures is recoverable and the
+    # other is not.
+    for blob in blobs:
+        try:
+            await delete_blob(blob)
+        except Exception:  # noqa: BLE001 — the restaurant is already gone
+            log.exception(
+                "KYC OBJECT LEFT IN THE BUCKET: %s, from deleted restaurant %s. "
+                "It is named in admin_audit_log; remove it by hand.",
+                blob, restaurant_id,
+            )
+
     return summary
 
 
