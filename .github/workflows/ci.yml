@@ -64,16 +64,29 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Types
-        working-directory: frontend
-        run: npx tsc --noEmit -p tsconfig.json
-
       - name: Build
         working-directory: frontend
-        # ⚠️ `NEXT_PUBLIC_*` IS BAKED IN AT BUILD TIME, so a CI build proves the
-        # code compiles, not that the deployed bundle points anywhere real. The
-        # deploy job rebuilds with the production values.
+        # ⚠️ BUILD BEFORE TYPE-CHECK, AND THE ORDER IS NOT COSMETIC. `next
+        # build` GENERATES `next-env.d.ts` and `.next/types/*`, which declare
+        # `LayoutProps` and the `*.png` module shims. Both are gitignored, so on
+        # a clean checkout `tsc` runs against types that do not exist yet and
+        # fails with `Cannot find name 'LayoutProps'`.
+        #
+        # It passed locally for the whole of development purely because `.next`
+        # was already lying around from an earlier build — which is exactly the
+        # class of thing CI exists to catch, and it caught it on its first run.
+        #
+        # ⚠️ `NEXT_PUBLIC_*` IS BAKED IN AT BUILD TIME, so this proves the code
+        # compiles, not that the deployed bundle points anywhere real. The
+        # droplet rebuilds with the production values.
         run: npm run build
+
+      - name: Types
+        working-directory: frontend
+        # `next build` already fails on type errors; this runs the checker
+        # directly so a failure names the file and line rather than being one
+        # line inside a build log.
+        run: npx tsc --noEmit -p tsconfig.json
 
   images:
     # Proves the Dockerfiles still build. Not pushed — the droplet builds its
