@@ -1,8 +1,20 @@
-# Deploy to the droplet, but only behind a green CI run.
+# Deploy, on the droplet itself, behind a green CI run.
 #
-# ⚠️ `workflow_run` RATHER THAN A JOB DEPENDENCY, so the gate cannot be
-# sidestepped. A `needs:` inside one workflow can be re-run alone from the
-# Actions UI; this fires only after CI has actually concluded successfully.
+# ⚠️ A SELF-HOSTED RUNNER RATHER THAN SSH FROM GITHUB'S. The first version
+# rsynced from a GitHub-hosted runner and timed out on port 22: SSH is admitted
+# from one address, and GitHub Actions publishes 7,251 IP ranges — far past what
+# a DigitalOcean firewall can hold. The alternatives were opening 22 to the
+# internet, or this.
+#
+# This is the better trade and it removes things rather than adding them:
+#
+#     port 22 stays closed to everyone but the operator
+#     there is no DEPLOY_KEY secret to steal, because there is no SSH
+#     the runner reaches GitHub OUTBOUND; nothing reaches the droplet
+#
+# ⚠️ THE CHECKOUT IS THE DEPLOY. The runner works in its own directory, so the
+# job copies the tree to /opt/nokvo/app rather than the droplet pulling from a
+# repository it has no credentials for.
 
 name: Deploy
 
@@ -13,16 +25,16 @@ on:
     types: [completed]
 
 concurrency:
-  # ⚠️ NEVER TWO DEPLOYS AT ONCE, AND NOT cancel-in-progress. Two `alembic
-  # upgrade head` runs against one database is how a half-applied schema
-  # happens; cancelling one mid-migration is how it happens faster.
+  # ⚠️ NEVER TWO AT ONCE, AND NOT cancel-in-progress. Two `alembic upgrade head`
+  # runs against one database is how a half-applied schema happens; cancelling
+  # one mid-migration is how it happens faster.
   group: deploy-production
   cancel-in-progress: false
 
 jobs:
   deploy:
     if: github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, production]
     environment: production
 
     steps:
@@ -30,41 +42,21 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Authorise
-        run: |
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "${{ secrets.DEPLOY_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          # ⚠️ PINNED, NOT `StrictHostKeyChecking=no`. Accepting whatever key
-          # answers makes the deploy trust a man in the middle — on a workflow
-          # that then hands it the code it is about to run.
-          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-
       - name: Ship the code
-        # ⚠️ RSYNC FROM THE RUNNER, NOT `git pull` ON THE DROPLET. The runner
-        # already has the repository checked out; making the droplet fetch it
-        # would mean putting a GitHub credential on a public-facing box, so a
-        # compromised droplet could then read the source. This way it holds no
-        # repository access at all.
-        #
-        # `.env` is excluded in both directions: the droplet's copies are the
-        # real secrets and must survive every deploy.
+        # ⚠️ `.env` IS EXCLUDED IN BOTH DIRECTIONS. `/opt/nokvo/app/.env` holds
+        # the compose interpolation values and `/opt/nokvo/.env` the container
+        # secrets; both must survive every deploy, and `--delete` would take
+        # them otherwise.
         run: |
-          rsync -az --delete \
+          rsync -a --delete \
             --exclude '.git' --exclude '.venv' --exclude 'node_modules' \
             --exclude '.next' --exclude '__pycache__' --exclude '*.pyc' \
             --exclude '.env' --exclude '.env.*' --exclude '*.db' \
-            -e "ssh -i ~/.ssh/id_ed25519" \
-            ./ ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/nokvo/app/
+            ./ /opt/nokvo/app/
 
       - name: Migrate, restart, verify
+        working-directory: /opt/nokvo/app
         run: |
-          ssh -i ~/.ssh/id_ed25519 \
-            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} 'bash -s' <<'REMOTE'
-          set -euo pipefail
-          cd /opt/nokvo/app
-
           docker compose -f docker-compose.prod.yml build
 
           # One shot, before anything starts. Two API workers racing this
@@ -89,17 +81,15 @@ jobs:
           echo "NOT READY after 5 minutes" >&2
           docker compose -f docker-compose.prod.yml logs --tail=60 api >&2
           exit 1
-          REMOTE
 
       - name: Roll back
         if: failure()
-        # ⚠️ THE CODE ROLLS BACK; THE MIGRATION DOES NOT. Every migration here
-        # has a `downgrade`, and they exist for a developer's local database —
-        # running one against live rows drops columns with data in them. So a
-        # schema change must be backward-compatible with the release before it,
-        # and this step enforces that by refusing the alternative.
+        working-directory: /opt/nokvo/app
+        # ⚠️ THE CONTAINERS ROLL BACK; THE MIGRATION DOES NOT. Downgrades exist
+        # for a developer's local database — running one against live rows drops
+        # columns with data in them. So a schema change must stay
+        # backward-compatible with the release before it, and this enforces that
+        # by refusing the alternative.
         run: |
-          ssh -i ~/.ssh/id_ed25519 \
-            ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
-            'cd /opt/nokvo/app && docker compose -f docker-compose.prod.yml up -d'
-          echo "::error::Deploy failed. Containers restarted on the previous images; the schema was NOT reverted."
+          docker compose -f docker-compose.prod.yml up -d
+          echo "::error::Deploy failed. Containers restarted; the schema was NOT reverted."
