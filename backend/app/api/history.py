@@ -78,6 +78,7 @@ class HistoryOrder(BaseModel):
     subtotal_paise: int
     tax_paise: int
     delivery_paise: int
+    service_paise: int
     total_paise: int
     lines: list[HistoryLine]
 
@@ -136,6 +137,10 @@ class DocumentOut(BaseModel):
     cgst_paise: int
     sgst_paise: int
     delivery_paise: int
+    #: ⚠️ NOKVO'S FEE, ON A DOCUMENT IN THE RESTAURANT'S NAME. Its own field so
+    #: a client renders it as its own attributed line and can never total it
+    #: into the restaurant's taxable value.
+    service_paise: int
     total_paise: int
     tax_rate_percent: float
 
@@ -236,6 +241,7 @@ async def history(db: SessionDep, token: str) -> HistoryOut:
                 subtotal_paise=order.subtotal_paise,
                 tax_paise=order.tax_paise,
                 delivery_paise=order.delivery_paise,
+                service_paise=getattr(order, "service_paise", 0) or 0,
                 total_paise=order.total_paise,
                 lines=[
                     HistoryLine(
@@ -325,6 +331,7 @@ async def document(db: SessionDep, token: str, code: str) -> DocumentOut:
             cgst_paise=invoice.cgst_paise,
             sgst_paise=invoice.sgst_paise,
             delivery_paise=invoice.delivery_paise,
+            service_paise=invoice.service_paise,
             total_paise=invoice.total_paise,
             tax_rate_percent=invoice.tax_rate_percent,
         )
@@ -372,6 +379,7 @@ async def document(db: SessionDep, token: str, code: str) -> DocumentOut:
         cgst_paise=0,
         sgst_paise=0,
         delivery_paise=order.delivery_paise,
+        service_paise=getattr(order, "service_paise", 0) or 0,
         total_paise=order.total_paise,
         tax_rate_percent=0.0,
     )

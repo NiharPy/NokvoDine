@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, type ReactNode } from "react";
 
 import { useAuth } from "@/components/AuthContext";
+import { isStaff } from "@/lib/api";
 
 /**
  * Renders the staff console only for staff.
@@ -22,7 +23,7 @@ import { useAuth } from "@/components/AuthContext";
 export default function AdminGate({ children }: { children: ReactNode }) {
   const { user } = useAuth();
   const router = useRouter();
-  const allowed = user.role === "superadmin";
+  const allowed = isStaff(user.role);
 
   useEffect(() => {
     if (!allowed) router.replace("/orders");

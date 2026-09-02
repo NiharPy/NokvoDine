@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.cart.pipeline import CartPipeline, Effect
-from app.cart.service import CartService
+from app.cart.service import SERVICE_CHARGE_PAISE, CartService
 from app.models.cart import CartItem
 from app.router.schemas import RoutingDecision
 from app.router.taxonomy import Complexity, Intent
@@ -99,7 +99,7 @@ async def test_totals_are_returned_with_every_mutation(pipeline, restaurant, men
     assert out.totals is not None
     assert out.totals.subtotal_paise == 32000
     assert out.totals.tax_paise == 1600
-    assert out.totals.total_paise == 32000 + 1600 + 3900
+    assert out.totals.total_paise == 32000 + 1600 + 3900 + SERVICE_CHARGE_PAISE
 
 
 # --------------------------------------------------- ambiguity must not mutate

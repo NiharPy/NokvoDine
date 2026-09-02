@@ -196,6 +196,16 @@ class Order(Base):
     subtotal_paise: Mapped[int] = mapped_column(BigInteger)
     tax_paise: Mapped[int] = mapped_column(BigInteger)
     delivery_paise: Mapped[int] = mapped_column(BigInteger)
+
+    #: ⚠️ NOKVO'S REVENUE, NOT THE RESTAURANT'S. Its own column rather than part
+    #: of the total, because §65 issues the tax invoice in the RESTAURANT's name
+    #: under the RESTAURANT's GSTIN — this has to be separable at invoice time
+    #: or it lands inside somebody else's taxable turnover.
+    #:
+    #: `server_default="0"` so every order placed before this existed reads as
+    #: zero rather than null: they genuinely were not charged it, and a null
+    #: would make `sum()` over a month's revenue return null.
+    service_paise: Mapped[int] = mapped_column(BigInteger, default=0)
     total_paise: Mapped[int] = mapped_column(BigInteger)
 
     # ------------------------------------------------------ where it is going

@@ -213,6 +213,10 @@ class _Line:
 
 class _Totals:
     subtotal_paise = 32000
+    # ⚠️ THE DOUBLE MUST CARRY EVERY FIELD THE REAL `CartTotals` DOES, or it
+    # passes while the code under test would fail on a real one. It gained
+    # `service_paise` when NOKVO's per-order fee did.
+    service_paise = 750
     total_paise = 39500
 
 

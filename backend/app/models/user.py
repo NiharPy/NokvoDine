@@ -30,15 +30,25 @@ from app.core.db import Base
 class UserRole(str, enum.Enum):
     """Who this account is, not what it owns.
 
-    TWO VALUES, NOT THREE. A `staff` tier with nothing behind it is a lie the
-    type system tells: it would read as a real permission level while granting
-    exactly what `owner` grants. `native_enum=False` renders this as VARCHAR
-    with no CHECK constraint, so adding one later is a one-line change and NO
-    migration — there is no cost to waiting until something actually needs it.
+    THREE VALUES NOW, AND THE THIRD EARNED IT. This said "two values, not
+    three" and warned that a tier "with nothing behind it is a lie the type
+    system tells" — a level that reads as a permission while granting what the
+    one below it grants. It also predicted the cost of adding one: none.
+    `native_enum=False` renders this as VARCHAR with no CHECK constraint, so
+    `ultraadmin` needed no migration, exactly as written.
+
+    It is not a lie because it grants something `superadmin` cannot do:
+
+        create and disable superadmin accounts
+        read every restaurant at full depth, across tenants
+        read the audit log of what other staff did
+
+    A superadmin operates the platform. An ultraadmin decides who may.
     """
 
     owner = "owner"
     superadmin = "superadmin"
+    ultraadmin = "ultraadmin"
 
 
 def normalize_name(name: str) -> str:
@@ -84,7 +94,29 @@ class User(Base):
 
     @property
     def is_superadmin(self) -> bool:
-        return self.role is UserRole.superadmin
+        """Whether this account may act across all restaurants.
+
+        ⚠️ TRUE FOR ULTRAADMIN TOO, AND THAT IS NOT A LOOSENING. `ultraadmin`
+        sits ABOVE `superadmin`, so an ultraadmin that failed this check would
+        be refused by `require_superadmin`, by `login`, and by the console's own
+        gate — a tier that grants strictly more would have granted nothing at
+        all, and the first symptom would have been a locked-out account rather
+        than an error.
+
+        Read it as "is staff", which is the question every caller is actually
+        asking. `is_ultraadmin` below is the narrower one, for the two things
+        only an ultraadmin may do.
+        """
+        return self.role in (UserRole.superadmin, UserRole.ultraadmin)
+
+    @property
+    def is_ultraadmin(self) -> bool:
+        """Whether this account may decide WHO operates the platform.
+
+        The narrow gate: creating and disabling superadmins, reading every
+        tenant at full depth, reading other staff's audit trail.
+        """
+        return self.role is UserRole.ultraadmin
 
     @property
     def facebook_linked(self) -> bool:

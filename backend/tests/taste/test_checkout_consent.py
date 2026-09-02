@@ -117,6 +117,7 @@ def test_the_box_is_seeded_from_what_they_answered_before():
 
     totals = SimpleNamespace(
         subtotal_paise=50_000, total_paise=54_500, tax_paise=2_500,
+        service_paise=750,
         delivery_paise=2_000, meets_minimum=True, minimum_paise=20_000,
     )
 

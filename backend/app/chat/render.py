@@ -276,6 +276,11 @@ def cart_summary(lines: list, totals) -> dict:
         body += f"Tax {rupees(totals.tax_paise)}\n"
     if totals.delivery_paise:
         body += f"Delivery {rupees(totals.delivery_paise)}\n"
+    # ⚠️ NAMED AND SHOWN BEFORE THEY CONFIRM. A charge a diner meets for the
+    # first time on the bill is one the RESTAURANT has to answer a complaint
+    # about, and it is not even theirs.
+    if totals.service_paise:
+        body += f"Service fee {rupees(totals.service_paise)}\n"
     body += f"*Total {rupees(totals.total_paise)}*"
 
     if not totals.meets_minimum:

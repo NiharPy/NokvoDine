@@ -404,10 +404,12 @@ def screen_data(
         "heading": "Your order",
         "subheading": (
             f"Subtotal {rupees(totals.subtotal_paise)} · "
-            f"total {rupees(totals.total_paise)} with tax and delivery."
+            f"total {rupees(totals.total_paise)} with tax, delivery and the "
+            f"{rupees(totals.service_paise)} service fee."
         ),
         "total_line": (
-            f"Total {rupees(totals.total_paise)}, including tax and delivery."
+            f"Total {rupees(totals.total_paise)}, including tax, delivery and "
+            f"the {rupees(totals.service_paise)} service fee."
         ),
     }
     slots: dict[str, int] = {}

@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
-import { ApiError, me } from "@/lib/api";
+import { ApiError, isStaff, me } from "@/lib/api";
 
 /**
  * Entry point. There is no signed-out landing page yet, so `/` is purely a
@@ -25,7 +25,7 @@ export default function Home() {
         (user) =>
           active &&
           router.replace(
-            user.role === "superadmin" ? "/admin/restaurants" : "/orders",
+            isStaff(user.role) ? "/admin/restaurants" : "/orders",
           ),
       )
       .catch((err) => {

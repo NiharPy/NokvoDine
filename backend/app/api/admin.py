@@ -618,11 +618,18 @@ async def delete_restaurant(
     orphaned = await _tally(db, _ORPHANS, restaurant_id)
 
     # Owners go with the restaurant; staff never do.
+    #
+    # ⚠️ SELECTED BY WHAT AN OWNER IS, NOT BY WHAT ONE STAFF ROLE IS NOT. This
+    # read `role != superadmin`, which was correct while `superadmin` was the
+    # only staff tier and became a way to delete an ultraadmin the moment a
+    # second one existed — deleting a restaurant would have taken the platform's
+    # highest-privilege account with it if that account were ever attached to
+    # one. Naming the role that is actually meant cannot rot as tiers are added.
     owners = (
         await db.execute(
             select(User).where(
                 User.restaurant_id == restaurant_id,
-                User.role != UserRole.superadmin,
+                User.role == UserRole.owner,
             )
         )
     ).scalars().all()

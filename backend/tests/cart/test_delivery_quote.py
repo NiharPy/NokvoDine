@@ -135,7 +135,7 @@ async def test_with_no_courier_the_flat_fee_stands(db, restaurant, menu):
 
     order = await _order(db)
     assert order.delivery_paise == restaurant.delivery_fee_paise == 3900
-    assert order.total_paise == order.subtotal_paise + order.tax_paise + 3900
+    assert order.total_paise == order.subtotal_paise + order.tax_paise + 3900 + order.service_paise
 
 
 async def test_an_ungeocoded_address_takes_the_flat_fee(
@@ -208,7 +208,7 @@ async def test_a_cheaper_quote_is_applied_without_asking(
     assert order.delivery_paise == 2500
     # THE §5 CHECK: the bill is still `calculate_totals`'s arithmetic, with the
     # quote as an input rather than a number this path added up itself.
-    assert order.total_paise == order.subtotal_paise + order.tax_paise + 2500
+    assert order.total_paise == order.subtotal_paise + order.tax_paise + 2500 + order.service_paise
     assert order.code in _body(replies[0])
 
 
@@ -267,7 +267,7 @@ async def test_confirming_places_at_the_fee_that_was_agreed(
 
     order = await _order(db)
     assert order.delivery_paise == 9400
-    assert order.total_paise == order.subtotal_paise + order.tax_paise + 9400
+    assert order.total_paise == order.subtotal_paise + order.tax_paise + 9400 + order.service_paise
     assert order.delivery_address_text == HOME
     assert order.code in _body(replies[0])
     # ⚠️ QUOTED ONCE, NOT TWICE. Asking a courier again on the way through

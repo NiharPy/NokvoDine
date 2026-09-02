@@ -19,6 +19,7 @@ from app.orders.events import (
     EVENT_ORDER_PLACED,
     EVENT_ORDER_STATUS_CHANGED,
 )
+from app.cart.service import SERVICE_CHARGE_PAISE
 from app.orders import service
 from app.orders.service import (
     BelowMinimum,
@@ -57,7 +58,8 @@ async def test_placing_an_order_persists_it(orders, carts, restaurant, menu):
     assert order.subtotal_paise == 44000
     assert order.tax_paise == 2200
     assert order.delivery_paise == 3900
-    assert order.total_paise == 50100
+    assert order.service_paise == SERVICE_CHARGE_PAISE
+    assert order.total_paise == 50100 + SERVICE_CHARGE_PAISE
     assert {i.name for i in order.items} == {"Chicken Biryani", "Butter Naan"}
 
 
@@ -197,7 +199,7 @@ async def test_the_envelope_is_versioned_and_complete(orders, carts, db, restaur
     assert envelope["schema_version"] == 1
     payload = envelope["payload"]
     assert payload["order_code"] == order.code
-    assert payload["total_paise"] == 50100
+    assert payload["total_paise"] == 50100 + SERVICE_CHARGE_PAISE
     assert payload["item_count"] == 3
     assert len(payload["items"]) == 2
     # Money stays integer paise all the way onto the wire.

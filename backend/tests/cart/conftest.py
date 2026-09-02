@@ -112,6 +112,12 @@ _TABLES = [
         "courier_accounts",
         "deliveries",
         "courier_stats",
+        # Staff accounts and their second factors. The order path never reads
+        # them, but `tests/security/` reuses this fixture and MFA is
+        # meaningless without a `users` row to hang a credential off.
+        "users",
+        "mfa_credentials",
+        "mfa_recovery_codes",
     )
 ]
 

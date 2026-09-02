@@ -29,6 +29,12 @@ never restates it**, because changing that formula changes what diners are
 billed and is a pricing decision, not a rendering one. It is recorded in README
 §65 so somebody decides it rather than it drifting.
 
+⚠️ THE SERVICE CHARGE IS NOT THE RESTAURANT'S TURNOVER. This document is issued
+in the restaurant's name under their GSTIN, so `taxable_paise` is revenue they
+declare. NOKVO's ₹7.50 per order rides on its own column and prints as its own
+line, attributed to NOKVO AI LLP. Folding it into the taxable value would
+overstate their turnover and file a third party's income in their return.
+
 ⚠️ CGST AND SGST, NEVER IGST. Restaurant service is supplied where the food is
 served, so the place of supply and the supplier share a state by construction
 and the supply is always intra-state. The rate splits in half. There is no IGST
@@ -154,6 +160,7 @@ async def issue(
             cgst_paise=split.cgst_paise,
             sgst_paise=split.sgst_paise,
             delivery_paise=int(order.delivery_paise or 0),
+            service_paise=int(getattr(order, "service_paise", 0) or 0),
             total_paise=int(order.total_paise),
             tax_rate_percent=rate_percent,
         )

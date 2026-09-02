@@ -17,7 +17,11 @@ from app.cart.errors import (
     MenuItemNotFound,
     MenuItemUnavailable,
 )
-from app.cart.service import CartService, variant_key_for
+from app.cart.service import (
+    SERVICE_CHARGE_PAISE,
+    CartService,
+    variant_key_for,
+)
 from app.models.cart import Cart, CartItem, CartStatus
 
 from .conftest import DINER, OTHER_DINER
@@ -206,16 +210,22 @@ async def test_totals_match_the_agents_arithmetic(svc, restaurant, menu):
     assert totals.subtotal_paise == 44000
     assert totals.tax_paise == 2200
     assert totals.delivery_paise == 3900
-    assert totals.total_paise == 50100
+    assert totals.total_paise == 50100 + SERVICE_CHARGE_PAISE
     assert totals.item_count == 3
 
 
-async def test_empty_cart_is_charged_no_delivery_fee(svc, restaurant):
+async def test_an_empty_cart_is_charged_neither_delivery_nor_service(
+    svc, restaurant
+):
+    """⚠️ THE SERVICE CHARGE FOLLOWS DELIVERY'S RULE. There is no order to
+    charge for, and a ₹7.50 total on an empty cart would be a bill for
+    nothing."""
     totals = await svc.calculate_totals(None, restaurant.id)
     assert totals == type(totals)(
         subtotal_paise=0,
         tax_paise=0,
         delivery_paise=0,
+        service_paise=0,
         total_paise=0,
         item_count=0,
         meets_minimum=False,

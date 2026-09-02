@@ -2,6 +2,7 @@
 
     python -m app.promote harish --create --superadmin
     python -m app.promote harish --superadmin
+    python -m app.promote harish --create --ultraadmin
     python -m app.promote raju --restaurant paradise-secunderabad
     python -m app.promote raju --demote
 
@@ -62,15 +63,21 @@ async def promote(
     create: bool = False,
     password: str | None = None,
     superadmin: bool = False,
+    ultraadmin: bool = False,
     demote: bool = False,
     restaurant_slug: str | None = None,
 ) -> str:
     """Apply the change and return a one-line description of what happened."""
-    if superadmin and demote:
-        raise PromoteError("--superadmin and --demote are opposites; pick one")
-    if not (create or superadmin or demote or restaurant_slug):
+    if (superadmin or ultraadmin) and demote:
+        raise PromoteError("--demote is the opposite of granting a role; pick one")
+    if superadmin and ultraadmin:
         raise PromoteError(
-            "nothing to do: pass --create, --superadmin, --demote or --restaurant"
+            "--superadmin and --ultraadmin are two tiers; pick the one you mean"
+        )
+    if not (create or superadmin or ultraadmin or demote or restaurant_slug):
+        raise PromoteError(
+            "nothing to do: pass --create, --superadmin, --ultraadmin, "
+            "--demote or --restaurant"
         )
 
     async with SessionLocal() as db:
@@ -106,28 +113,48 @@ async def promote(
             # that connects them, keyed to the Facebook identity they proved —
             # one made here would have a password they never chose and no way
             # to sign in with it, since `login` refuses non-staff.
+            role = UserRole.owner
+            if ultraadmin:
+                role = UserRole.ultraadmin
+            elif superadmin:
+                role = UserRole.superadmin
+
             user = User(
                 name=name,
                 password_hash=hash_password(password),
-                role=UserRole.superadmin if superadmin else UserRole.owner,
+                role=role,
                 restaurant_id=None,
             )
             db.add(user)
             await db.flush()
-            changes.append(
-                f"created (id {user.id}, "
-                f"{'superadmin' if superadmin else 'owner'})"
-            )
+            changes.append(f"created (id {user.id}, {role.value})")
             # Recorded by the create itself; saying "role -> superadmin" as
             # well would read as two changes to one new row.
-            superadmin = False
+            superadmin = ultraadmin = False
 
         if superadmin:
-            if user.is_superadmin:
+            if user.role is UserRole.superadmin:
                 changes.append("already a superadmin")
             else:
+                # ⚠️ THIS CAN BE A DEMOTION. `is_superadmin` is true for an
+                # ultraadmin too, so testing it here would silently report
+                # "already a superadmin" while leaving the higher tier in place
+                # — and an operator trying to take the tier away would believe
+                # they had. The role is compared exactly, and a step down is
+                # named as one.
+                was = user.role
                 user.role = UserRole.superadmin
-                changes.append("role -> superadmin")
+                changes.append(
+                    "role -> superadmin"
+                    + (" (DOWN from ultraadmin)" if was is UserRole.ultraadmin else "")
+                )
+
+        if ultraadmin:
+            if user.role is UserRole.ultraadmin:
+                changes.append("already an ultraadmin")
+            else:
+                user.role = UserRole.ultraadmin
+                changes.append("role -> ultraadmin")
 
         if demote:
             if not user.is_superadmin:
@@ -181,13 +208,14 @@ def _parse(argv: list[str]) -> dict:
     if not argv or argv[0].startswith("-"):
         raise PromoteError(
             "usage: python -m app.promote <username> [--create] "
-            "[--superadmin | --demote] [--restaurant <slug>]"
+            "[--superadmin | --ultraadmin | --demote] [--restaurant <slug>]"
         )
     options = {
         "username": argv[0],
         "create": "--create" in argv,
         "password": None,
         "superadmin": "--superadmin" in argv,
+        "ultraadmin": "--ultraadmin" in argv,
         "demote": "--demote" in argv,
         "restaurant_slug": None,
     }

@@ -46,6 +46,7 @@ from app.models.order import (
 )
 from app.core.deployment import Deployment
 from app.models.invoice import Invoice, InvoiceLine
+from app.models.mfa import MFACredential, RecoveryCode
 from app.models.llm_call import LLMCall
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
 from app.models.restaurant import Restaurant
@@ -154,6 +155,8 @@ __all__ = [
     "Restaurant",
     "Deployment",
     "Invoice",
+    "MFACredential",
+    "RecoveryCode",
     "LLMCall",
     "InvoiceLine",
     "SupportTicket",

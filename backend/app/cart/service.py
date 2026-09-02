@@ -49,6 +49,13 @@ from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.cart")
 
+#: What NOKVO charges the diner on every order, in paise. ₹7.50.
+#:
+#: ⚠️ ONE DEFINITION, BECAUSE IT REACHES FOUR SURFACES — the cart Flow, the
+#: button cart, the WhatsApp summary and the tax invoice. A second copy is a
+#: second number to keep in step with a printed pricing sheet.
+SERVICE_CHARGE_PAISE = 750
+
 
 @dataclass(frozen=True)
 class CartTotals:
@@ -57,6 +64,14 @@ class CartTotals:
     subtotal_paise: int
     tax_paise: int
     delivery_paise: int
+    #: ⚠️ NOKVO'S REVENUE, NOT THE RESTAURANT'S, AND THE ONLY LINE HERE THAT IS.
+    #: The pricing sheet promises the diner pays "menu price + delivery charge +
+    #: ₹7.5 service charge per order". It is carried separately all the way to
+    #: the tax invoice, where §65 issues the document in the RESTAURANT's name
+    #: under the RESTAURANT's GSTIN — folding this into the taxable value would
+    #: overstate their turnover and put NOKVO's income inside somebody else's
+    #: GST return.
+    service_paise: int
     total_paise: int
     item_count: int
     meets_minimum: bool
@@ -189,13 +204,22 @@ class CartService:
             delivery = max(0, int(delivery_paise_override))
         else:
             delivery = int(restaurant.delivery_fee_paise or 0)
+        # ⚠️ FLAT, PER ORDER, AND NOT SCALED BY ANYTHING. A percentage would
+        # make this a commission — a different commercial relationship and a
+        # different conversation with a restaurant. One constant, one place.
+        #
+        # Not charged on an empty cart, for delivery's reason directly above:
+        # there is no order to charge for.
+        service = 0 if not items else SERVICE_CHARGE_PAISE
+
         minimum = int(restaurant.min_order_paise or 0)
 
         return CartTotals(
             subtotal_paise=subtotal,
             tax_paise=tax,
             delivery_paise=delivery,
-            total_paise=subtotal + tax + delivery,
+            service_paise=service,
+            total_paise=subtotal + tax + delivery + service,
             item_count=sum(i.quantity for i in items),
             meets_minimum=subtotal >= minimum,
             minimum_paise=minimum,

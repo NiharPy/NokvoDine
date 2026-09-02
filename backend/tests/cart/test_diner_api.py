@@ -13,7 +13,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from app.api.diner import router as diner_router
-from app.cart.service import CartService
+from app.cart.service import SERVICE_CHARGE_PAISE, CartService
 from app.core.config import settings
 from app.core.db import get_session
 from app.router.schemas import RoutingDecision
@@ -141,7 +141,10 @@ async def test_add_through_http_changes_the_database(api, db, restaurant, menu):
     assert body["cart"]["items"][0]["name"] == "Chicken Biryani"
     # Price is the menu's, and arrived without the caller supplying one.
     assert body["cart"]["items"][0]["unit_price_paise"] == 32000
-    assert body["cart"]["totals"]["total_paise"] == 64000 + 3200 + 3900
+    assert (
+        body["cart"]["totals"]["total_paise"]
+        == 64000 + 3200 + 3900 + SERVICE_CHARGE_PAISE
+    )
 
     cart = await CartService(db).get_cart(restaurant.id, DINER)
     assert cart.items[0].quantity == 2

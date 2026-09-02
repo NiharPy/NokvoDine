@@ -126,6 +126,16 @@ class Invoice(Base):
     #: Carried on its own line because it is charged and, today, untaxed —
     #: see `app/invoicing/service.py` and README §65.
     delivery_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+
+    #: ⚠️ NOKVO'S FEE, ON A DOCUMENT ISSUED IN THE RESTAURANT'S NAME. This
+    #: invoice carries the restaurant's GSTIN and its legal name, so anything
+    #: inside `taxable_paise` is turnover THEY declare. The ₹7.50 is NOKVO AI
+    #: LLP's income, collected alongside — so it sits in its own column, prints
+    #: as its own labelled line, and is never added to the taxable value.
+    #:
+    #: Putting it in the wrong place would overstate a restaurant's revenue and
+    #: put a third party's income inside their GST return.
+    service_paise: Mapped[int] = mapped_column(BigInteger, default=0)
     total_paise: Mapped[int] = mapped_column(BigInteger)
 
     #: The combined rate that produced the two halves, e.g. 5.0 for 2.5+2.5.

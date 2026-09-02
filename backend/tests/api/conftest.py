@@ -45,6 +45,9 @@ _TABLES = [
     for name in (
         "restaurants",
         "users",
+        # Staff second factors. `app/core/mfa.py`.
+        "mfa_credentials",
+        "mfa_recovery_codes",
         # The admin list outer-joins it, so the table has to exist even when
         # no test creates a connection.
         "whatsapp_accounts",

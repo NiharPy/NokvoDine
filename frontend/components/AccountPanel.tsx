@@ -8,6 +8,7 @@ import FacebookButton from "@/components/FacebookButton";
 import { NokvoLockup } from "@/components/Logo";
 import {
   ApiError,
+  isStaff,
   linkFacebook,
   setPassword,
   unlinkFacebook,
@@ -45,7 +46,7 @@ import {
 export default function AccountPanel() {
   const { user: initial, signOut } = useAuth();
   const [user, setUser] = useState<User>(initial);
-  const staff = user.role === "superadmin";
+  const staff = isStaff(user.role);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);

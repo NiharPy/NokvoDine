@@ -9,7 +9,26 @@
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
-export type Role = "owner" | "superadmin";
+export type Role = "owner" | "superadmin" | "ultraadmin";
+
+/**
+ * Whether this role reaches the staff console at all.
+ *
+ * ⚠️ ONE PREDICATE, NOT A COMPARISON REPEATED IN FOUR PLACES. `ultraadmin` sits
+ * ABOVE `superadmin`, so every `role === "superadmin"` written before it existed
+ * silently excluded the higher tier — the console, the account panel and the
+ * post-login redirect each had their own copy of that comparison, and each would
+ * have had to be found and fixed independently. Mirrors `User.is_superadmin` on
+ * the backend, which answers the same question and is the one that enforces it.
+ */
+export function isStaff(role: Role): boolean {
+  return role === "superadmin" || role === "ultraadmin";
+}
+
+/** The narrow tier: deciding who operates the platform. */
+export function isUltraAdmin(role: Role): boolean {
+  return role === "ultraadmin";
+}
 
 export type User = {
   id: number;

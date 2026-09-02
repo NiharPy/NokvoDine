@@ -343,6 +343,7 @@ class OrderService:
             subtotal_paise=totals.subtotal_paise,
             tax_paise=totals.tax_paise,
             delivery_paise=totals.delivery_paise,
+            service_paise=totals.service_paise,
             total_paise=totals.total_paise,
             is_demo=False,
             **(address.snapshot() if address is not None else {}),

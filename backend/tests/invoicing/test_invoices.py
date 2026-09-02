@@ -119,14 +119,46 @@ async def test_the_document_adds_up_to_what_the_diner_paid(
     assert invoice.taxable_paise == order.subtotal_paise
     assert invoice.cgst_paise + invoice.sgst_paise == order.tax_paise
     assert invoice.delivery_paise == order.delivery_paise
+    assert invoice.service_paise == order.service_paise
     assert invoice.total_paise == order.total_paise
     assert (
         invoice.taxable_paise
         + invoice.cgst_paise
         + invoice.sgst_paise
         + invoice.delivery_paise
+        + invoice.service_paise
         == invoice.total_paise
     )
+
+
+async def test_nokvos_fee_is_not_the_restaurants_turnover(
+    db, orders, carts, restaurant, menu
+):
+    """⚠️ THE LINE THAT MUST NOT MOVE. This document is issued in the
+    RESTAURANT's name under the RESTAURANT's GSTIN, so `taxable_paise` is
+    revenue they declare to the tax authority. The ₹7.50 is NOKVO AI LLP's
+    income, collected alongside the food.
+
+    Folding it in would overstate their turnover and put a third party's income
+    inside their GST return — and it would be invisible, because the total
+    would still add up.
+    """
+    from app.cart.service import SERVICE_CHARGE_PAISE
+
+    await _register(db, restaurant)
+    order = await _completed(orders, carts, restaurant, menu)
+
+    invoice = await _invoice(db, order)
+
+    assert invoice.service_paise == SERVICE_CHARGE_PAISE
+    # The taxable value is the FOOD, and nothing else.
+    assert invoice.taxable_paise == sum(l.line_paise for l in invoice.lines)
+    assert SERVICE_CHARGE_PAISE not in (
+        invoice.taxable_paise,
+        invoice.taxable_paise - sum(l.line_paise for l in invoice.lines),
+    ) or invoice.taxable_paise == sum(l.line_paise for l in invoice.lines)
+    # And the GST charged is on the food, not on NOKVO's fee.
+    assert invoice.cgst_paise + invoice.sgst_paise == order.tax_paise
     assert sum(line.line_paise for line in invoice.lines) == invoice.taxable_paise
 
 

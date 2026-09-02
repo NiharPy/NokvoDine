@@ -60,3 +60,28 @@ async def require_superadmin(user: CurrentUser) -> User:
 
 
 SuperAdmin = Annotated[User, Depends(require_superadmin)]
+
+
+async def require_ultraadmin(user: CurrentUser) -> User:
+    """The narrow gate above staff.
+
+    ⚠️ A SUPERADMIN IS REFUSED HERE, WHICH IS THE ENTIRE POINT. `require_superadmin`
+    admits both roles because an ultraadmin can do everything a superadmin can;
+    this one admits only the higher tier, because the routes behind it decide who
+    holds the lower one. A superadmin that could mint superadmins would make the
+    distinction decorative — the model's own docstring calls that "a lie the type
+    system tells".
+
+    403 for the same reason as above: the caller already knows their own role, so
+    refusing plainly costs no secrecy and saves an operator guessing whether they
+    typed a bad id or lack the tier.
+    """
+    if not user.is_ultraadmin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "UltraAdmin only. A superadmin cannot grant or revoke staff access.",
+        )
+    return user
+
+
+UltraAdmin = Annotated[User, Depends(require_ultraadmin)]

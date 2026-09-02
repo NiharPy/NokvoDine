@@ -118,6 +118,11 @@ class TotalsOut(BaseModel):
     subtotal_paise: int
     tax_paise: int
     delivery_paise: int
+    #: ⚠️ ITS OWN FIELD, NOT ROLLED INTO THE TOTAL. `agent.py` renders this cart
+    #: for the diner, and a charge that only appears as a bigger total is one
+    #: they meet for the first time on the bill — which the RESTAURANT then
+    #: answers a complaint about, for a fee that is not even theirs.
+    service_paise: int
     total_paise: int
     item_count: int
     meets_minimum: bool
