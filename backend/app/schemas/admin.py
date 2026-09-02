@@ -469,6 +469,23 @@ class OnboardIn(BaseModel):
     # never logged, never put in a query string, never persisted.
     code: str = Field(min_length=1, max_length=1024)
 
+    #: Which plan the owner chose. One of `app/models/plan.py:PLANS`.
+    #:
+    #: ⚠️ REQUIRED. A restaurant on the platform without a plan is one nobody
+    #: agreed a price with, and the gap only surfaces when somebody tries to
+    #: bill it. The five plans differ only in term length, so this is a real
+    #: choice the owner makes rather than a field with an obvious default.
+    plan_code: str = Field(min_length=1, max_length=32)
+
+    #: Handles from `POST /api/admin/documents/stage`, one per document.
+    #:
+    #: ⚠️ INCORPORATION CERTIFICATE AND BUSINESS PAN ARE BOTH REQUIRED, and the
+    #: route refuses without them rather than creating a restaurant that owes
+    #: them. GSTIN is accepted and optional — §65 already treats a missing GSTIN
+    #: as "issue receipts, not tax invoices", so a restaurant without one is a
+    #: supported case rather than an incomplete one.
+    documents: list[str] = Field(default_factory=list, max_length=8)
+
     # HINTS, NOT INPUTS. The popup hands the browser these alongside the code
     # and they are only ever cross-checked against what the token itself
     # grants — see `MetaOnboardingProvider.resolve_waba`. Trusting them would
@@ -500,3 +517,12 @@ class OnboardOut(BaseModel):
     restaurant: RestaurantDetail
     whatsapp: ConnectionOut
     owner: OwnerAccountOut
+
+    #: The link the OWNER opens on their OWN phone to accept the terms.
+    #:
+    #: ⚠️ THE REP READS THIS OUT OR SHOWS THE QR; THEY DO NOT CLICK IT. The whole
+    #: design of `app/api/terms.py` is that the counterparty agrees, not that
+    #: NOKVO's employee asserts they did. The restaurant exists at this point
+    #: and CANNOT TAKE AN ORDER until the link is used.
+    terms_url: str | None = None
+    plan_code: str | None = None

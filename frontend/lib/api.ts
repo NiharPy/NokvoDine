@@ -390,6 +390,154 @@ export type Accepted = {
  *  read it before anyone is asked to sign. */
 export const terms = () => request<Terms>("/api/terms");
 
+// -------------------------------------------------------------------- plans
+
+/** The five plans, as the pricing sheet states them. Mirrors
+ *  `backend/app/models/plan.py` — kept here rather than fetched because it is a
+ *  closed list that changes with a deploy, and the picker should render before
+ *  any network call resolves. */
+export type Plan = {
+  code: string;
+  months: number;
+  label: string;
+  unlock: string;
+  perks: string[];
+  priority: boolean;
+};
+
+export const MONTHLY_PAISE = 750_000;
+
+export const PLANS: Plan[] = [
+  {
+    code: "basic_1",
+    months: 1,
+    label: "1 Month",
+    unlock: "Basic",
+    perks: ["Nokvo Dine access"],
+    priority: false,
+  },
+  {
+    code: "marketing_3",
+    months: 3,
+    label: "3 Months",
+    unlock: "Marketing",
+    perks: [
+      "Restaurant marketed at least once per week",
+      "Marketing through the Nokvo Dine WhatsApp network",
+      "Customer activity/performance analytics",
+    ],
+    priority: false,
+  },
+  {
+    code: "reminders_6",
+    months: 6,
+    label: "6 Months",
+    unlock: "Marketing + Reminders",
+    perks: [
+      "Restaurant marketed at least twice per week",
+      "Order reminders at least twice per week to eligible customers",
+      "Customer activity/performance analytics",
+    ],
+    priority: false,
+  },
+  {
+    code: "visibility_9",
+    months: 9,
+    label: "9 Months",
+    unlock: "Visibility + Priority",
+    perks: [
+      "Top placement/listing on Nokvo Dine website",
+      "Featured on Nokvo's Instagram",
+      "Priority Recommendation in relevant results",
+      "Twice-weekly marketing and reminders",
+      "Customer activity/performance analytics",
+    ],
+    priority: true,
+  },
+  {
+    code: "growth_12",
+    months: 12,
+    label: "12 Months",
+    unlock: "Full Growth Package",
+    perks: [
+      "At least 2x weekly marketing",
+      "At least 2x weekly order reminders",
+      "Customer activity/performance analytics",
+      "Top website placement",
+      "Instagram feature",
+      "Priority Recommendation",
+      "3 professionally shot reels per year",
+      "Reels published on Nokvo's social platforms",
+      "Restaurant receives the final video files",
+      "Video/reel content featured on Nokvo website",
+      "Professional menu photo catalogue 3x per year",
+    ],
+    priority: true,
+  },
+];
+
+// ---------------------------------------------------------------- documents
+
+export type DocumentKind = "incorporation" | "business_pan" | "gstin";
+
+export type StagedDocument = {
+  handle: string;
+  kind: DocumentKind;
+  filename: string | null;
+  size_bytes: number;
+  content_type: string;
+};
+
+export type RestaurantDocument = {
+  id: number;
+  kind: DocumentKind;
+  filename: string | null;
+  content_type: string;
+  size_bytes: number;
+  uploaded_at: string;
+  uploaded_by: string | null;
+  verified_at: string | null;
+  verified_by: string | null;
+  rejected_reason: string | null;
+};
+
+/** Upload a KYC document before the restaurant exists. Returns a signed handle
+ *  the create call redeems — see `backend/app/kyc/staging.py`. */
+export async function stageDocument(
+  kind: DocumentKind,
+  file: File,
+): Promise<StagedDocument> {
+  const form = new FormData();
+  form.append("kind", kind);
+  form.append("file", file);
+  // No Content-Type header: the browser must set the multipart boundary, and
+  // setting it by hand produces a body the server cannot parse.
+  return request<StagedDocument>("/api/admin/documents/stage", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export const restaurantDocuments = (restaurantId: number) =>
+  request<RestaurantDocument[]>(
+    `/api/admin/restaurants/${restaurantId}/documents`,
+  );
+
+export const documentLink = (documentId: number) =>
+  request<{ url: string; expires_in_seconds: number }>(
+    `/api/admin/documents/${documentId}/link`,
+  );
+
+export const verifyDocument = (
+  documentId: number,
+  verified: boolean,
+  reason?: string,
+) =>
+  request<RestaurantDocument>(`/api/admin/documents/${documentId}/verify`, {
+    method: "POST",
+    body: JSON.stringify({ verified, reason }),
+  });
+
 /** What the owner opens on their own phone. */
 export const agreement = (token: string) =>
   request<Agreement>(`/api/terms/${encodeURIComponent(token)}`);
@@ -1334,6 +1482,12 @@ export const getSignupConfig = () =>
 export type OnboardInput = {
   restaurant: AdminRestaurantInput & { name: string };
   code: string;
+  /** One of `PLANS`. Required — a restaurant nobody agreed a price with is a
+   *  gap that only surfaces when somebody tries to bill it. */
+  plan_code: string;
+  /** Signed handles from `stageDocument`. Incorporation certificate and
+   *  business PAN are both required; GSTIN is accepted and optional. */
+  documents: string[];
   waba_id?: string;
   phone_number_id?: string;
 };
@@ -1359,6 +1513,10 @@ export type OnboardResult = {
   restaurant: AdminRestaurantDetail;
   whatsapp: WhatsAppConnection;
   owner: OwnerAccount;
+  /** The link the OWNER opens on their OWN phone. The rep shows it; they do
+   *  not click it. The restaurant cannot take an order until it is used. */
+  terms_url: string | null;
+  plan_code: string | null;
 };
 
 export const onboardRestaurant = (body: OnboardInput) =>

@@ -404,3 +404,48 @@ def sign_in():
         return client
 
     return _sign_in
+
+
+# ---------------------------------------------------------------- onboarding
+
+
+def staged_documents(*kinds, uploaded_by: int = 1) -> list[str]:
+    """Handles for KYC documents, without touching object storage.
+
+    ⚠️ A HANDLE IS A SIGNED JWT, NOT A DATABASE ROW, which is exactly why this
+    works: `app/kyc/staging.py` mints one from a blob name, a type and a size,
+    and `onboard` redeems it. Nothing here needs Spaces configured, so the
+    onboarding tests stay about onboarding rather than about storage — the
+    storage rules have their own suite in `tests/kyc/`.
+    """
+    from app.kyc import staging
+    from app.models import REQUIRED_KINDS, DocumentKind
+
+    chosen = kinds or REQUIRED_KINDS
+    return [
+        staging.mint(
+            kind=DocumentKind(k) if isinstance(k, str) else k,
+            blob_name=f"kyc/pending/{(DocumentKind(k) if isinstance(k, str) else k).value}.pdf",
+            content_type="application/pdf",
+            size_bytes=1024,
+            uploaded_by=uploaded_by,
+        )
+        for k in chosen
+    ]
+
+
+def onboard_body(**over) -> dict:
+    """A valid onboarding payload.
+
+    Every onboarding test goes through here so that adding a required field to
+    the gate is one edit rather than one per call site — and so that a test
+    which deliberately omits something says so, by overriding it.
+    """
+    body = {
+        "restaurant": {"name": "Paradise Biryani", "owner_phone": "919000000001"},
+        "code": "the-code",
+        "plan_code": "basic_1",
+        "documents": staged_documents(),
+    }
+    body.update(over)
+    return body

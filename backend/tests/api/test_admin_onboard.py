@@ -33,13 +33,7 @@ async def staff(client, make_user, sign_in):
     return client, user
 
 
-def _body(**over):
-    body = {
-        "restaurant": {"name": "Paradise Biryani", "owner_phone": "919000000001"},
-        "code": "the-code",
-    }
-    body.update(over)
-    return body
+from tests.api.conftest import onboard_body as _body  # noqa: E402
 
 
 async def _accounts(db) -> list[WhatsAppAccount]:

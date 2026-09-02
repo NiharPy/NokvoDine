@@ -36,7 +36,11 @@ async def staff(client, make_user, sign_in, graph):
 
 
 async def onboard(staff, name: str = "Paradise Biryani", **extra):
-    body = {"restaurant": {"name": name, **extra}, "code": "signup-code"}
+    from tests.api.conftest import onboard_body
+
+    body = onboard_body(
+        restaurant={"name": name, **extra}, code="signup-code"
+    )
     return await staff.post("/api/admin/restaurants/onboard", json=body)
 
 

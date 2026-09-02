@@ -66,7 +66,18 @@ from app.core.db import get_session
 from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
 from app.core.storage import delete_blob
-from app.models import DeliveryPartner, Restaurant, RestaurantDocument, User
+from app.models import (
+    REQUIRED_KINDS,
+    DeliveryPartner,
+    Restaurant,
+    RestaurantDocument,
+    Subscription,
+    SubscriptionStatus,
+    User,
+)
+from app.models import plan as plan_catalog
+from app.kyc import staging
+from app.api import terms as terms_api
 from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
 from app.models.order import Order, OrderStatus
 from app.models.user import UserRole
@@ -339,6 +350,38 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
     """
     service = OnboardingService(db)
 
+    # 0. THE CHEAP REFUSALS FIRST, BEFORE META IS CALLED AT ALL.
+    #
+    # ⚠️ ORDER MATTERS HERE FOR A REASON THAT COSTS REAL MONEY. Meta's `code` is
+    # SINGLE-USE. Spending it and then discovering the rep forgot a PAN card
+    # means the owner has to walk back through the Embedded Signup popup — so
+    # everything answerable without a network call is answered first.
+    plan = plan_catalog.get(body.plan_code)
+    if plan is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{body.plan_code!r} is not a plan. Choose one of: "
+            f"{', '.join(p.code for p in plan_catalog.PLANS)}.",
+        )
+
+    try:
+        staged = [staging.read(handle) for handle in body.documents]
+    except staging.BadHandle as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+
+    present = {item["kind"] for item in staged}
+    missing = [k for k in REQUIRED_KINDS if k not in present]
+    if missing:
+        # ⚠️ FAIL CLOSED. "Compulsory" that can be skipped is a field, not a
+        # requirement — and the moment to insist is while the owner is standing
+        # there with their phone, not in a chase-up a fortnight later.
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Upload the "
+            + " and the ".join(k.value.replace("_", " ") for k in missing)
+            + " before creating this restaurant.",
+        )
+
     # 1-3. No database. Nothing exists yet if this refuses.
     try:
         grant = await service.exchange(
@@ -357,9 +400,46 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
         **{k: v for k, v in fields.items() if v is not None},
     )
     _derive_state_code(restaurant)
+    # ⚠️ CREATED SHUT. The owner has not agreed to anything yet — the terms link
+    # below goes to their phone and the restaurant starts serving only when they
+    # use it. Creating it open would mean a kitchen taking money under an
+    # agreement nobody had accepted, which is the thing the agreement is for.
+    restaurant.accepts_orders = False
     db.add(restaurant)
     try:
         await db.flush()
+
+        # The plan, unpaid and unmandated so far. `pending_mandate` is a normal
+        # state: UPI Autopay is approved on the owner's phone, minutes or a day
+        # from now, and blocking go-live on it would strand a working kitchen.
+        db.add(
+            Subscription(
+                restaurant_id=restaurant.id,
+                plan_code=plan.code,
+                term_months=plan.months,
+                status=SubscriptionStatus.pending_mandate,
+            )
+        )
+
+        for item in staged:
+            db.add(
+                RestaurantDocument(
+                    restaurant_id=restaurant.id,
+                    kind=item["kind"],
+                    blob_name=item["blob_name"],
+                    content_type=item["content_type"],
+                    size_bytes=item["size_bytes"],
+                    uploaded_by_user_id=item["uploaded_by"],
+                    # ⚠️ NOT VERIFIED. Nobody has looked at these yet, and the
+                    # rep who uploaded them is not the check — see
+                    # `app/models/document.py`.
+                )
+            )
+
+        terms_token, _ = await terms_api.mint(
+            db, restaurant, sent_by_user_id=actor.id
+        )
+
         account = await service.attach(restaurant, grant, actor=f"admin:{actor.id}")
         outcome, owner = await provision_owner(
             db, restaurant, grant.owner_facebook_user_id
@@ -379,14 +459,20 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
                 # durable identifier for a third party's Meta profile.
                 "owner_account": outcome.value,
                 "owner_user_id": owner.id if owner else None,
+                "plan": plan.code,
+                # Kinds, never blob names: the audit log is read during
+                # incidents and should not be a directory of object keys.
+                "documents": sorted(k.value for k in present),
             },
         )
         await db.commit()
     except PhoneNumberTaken as exc:
         await db.rollback()
+        await _discard_staged(staged)
         raise _fail(exc) from None
     except IntegrityError:
         await db.rollback()
+        await _discard_staged(staged)
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             f"A restaurant already uses the slug "
@@ -394,6 +480,7 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
         ) from None
     except OnboardingError as exc:
         await db.rollback()
+        await _discard_staged(staged)
         raise _fail(exc) from None
 
     # 5-8. The grant is durable now; a failure here is recoverable via retry.
@@ -419,7 +506,31 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             # else's restaurant, would be worse than saying nothing.
             name=owner.name if (owner is not None and outcome in SIGNS_IN) else None,
         ),
+        terms_url=terms_api.link_for(terms_token) if terms_token else None,
+        plan_code=plan.code,
     )
+
+
+async def _discard_staged(staged: list[dict]) -> None:
+    """Remove documents uploaded for a restaurant that was never created.
+
+    ⚠️ THE ROLLBACK UNDOES THE ROWS, NOT THE OBJECTS. The files went to Spaces
+    before the transaction opened — they had to, because a handle cannot name an
+    object that does not exist yet — so a failed create would otherwise leave
+    business PAN cards in the bucket with nothing referencing them. Best-effort
+    and loud: an object that survives is listed by name in the log, because the
+    only thing worse than an orphaned identity document is an orphaned identity
+    document nobody knows about.
+    """
+    for item in staged:
+        try:
+            await delete_blob(item["blob_name"])
+        except Exception:  # noqa: BLE001 — the create already failed
+            log.exception(
+                "KYC OBJECT LEFT IN THE BUCKET after a failed onboarding: %s. "
+                "Remove it by hand.",
+                item["blob_name"],
+            )
 
 
 #: Tables the database erases along with a restaurant, and the column that

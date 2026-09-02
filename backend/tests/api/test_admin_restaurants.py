@@ -10,6 +10,7 @@ never appear in a response.
 
 from __future__ import annotations
 
+from tests.api.conftest import onboard_body
 import pytest
 
 from app.models import Restaurant, UserRole
@@ -96,20 +97,20 @@ async def staff(client, make_user, sign_in, graph):
 
 
 async def test_create_derives_a_slug_from_the_name(staff):
-    response = await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Paradise Biryani Secunderabad"}, "code": "c"})
+    response = await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Paradise Biryani Secunderabad"}, code="c"))
 
     assert response.status_code == 201
     assert response.json()["restaurant"]["slug"] == "paradise-biryani-secunderabad"
 
 
 async def test_an_explicit_slug_is_kept(staff):
-    response = await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Shah Ghouse", "slug": "shah-ghouse-tn"}, "code": "c"})
+    response = await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Shah Ghouse", "slug": "shah-ghouse-tn"}, code="c"))
     assert response.json()["restaurant"]["slug"] == "shah-ghouse-tn"
 
 
 async def test_a_duplicate_slug_is_a_409_not_a_500(staff):
-    await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Bawarchi"}, "code": "c"})
-    response = await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Bawarchi"}, "code": "c"})
+    await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Bawarchi"}, code="c"))
+    response = await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Bawarchi"}, code="c"))
 
     assert response.status_code == 409
     assert "bawarchi" in response.json()["detail"]
@@ -119,7 +120,7 @@ async def test_is_demo_cannot_be_set_through_the_api(staff):
     """A real restaurant marked demo vanishes from discovery; a demo one marked
     real offers a diner a kitchen that cannot cook. Neither is a staff decision.
     """
-    response = await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Real Place", "is_demo": True}, "code": "c"})
+    response = await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Real Place", "is_demo": True}, code="c"))
     assert response.status_code == 201
     assert response.json()["restaurant"]["is_demo"] is False
 
@@ -130,7 +131,7 @@ async def test_an_unknown_timezone_is_refused(staff):
     """
     response = await staff.post(
             "/api/admin/restaurants/onboard",
-            json={"restaurant": {"name": "Typo Place", "timezone": "Asia/Hyderabad"}, "code": "c"},
+            json=onboard_body(restaurant={"name": "Typo Place", "timezone": "Asia/Hyderabad"}, code="c"),
         )
     assert response.status_code == 422
 
@@ -138,20 +139,20 @@ async def test_an_unknown_timezone_is_refused(staff):
 async def test_a_valid_timezone_is_accepted(staff):
     response = await staff.post(
             "/api/admin/restaurants/onboard",
-            json={"restaurant": {"name": "Good Place", "timezone": "Asia/Kolkata"}, "code": "c"},
+            json=onboard_body(restaurant={"name": "Good Place", "timezone": "Asia/Kolkata"}, code="c"),
         )
     assert response.status_code == 201
 
 
 @pytest.mark.parametrize("phone", ["+919000000001", "90000 00001", "abc", "12345"])
 async def test_a_badly_formatted_phone_is_refused(staff, phone):
-    response = await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Phone Place", "whatsapp_phone": phone}, "code": "c"})
+    response = await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Phone Place", "whatsapp_phone": phone}, code="c"))
     assert response.status_code == 422
 
 
 async def test_a_tax_rate_above_one_is_refused(staff):
     """The column is Numeric(5, 4) — a rate, not a percentage."""
-    response = await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Taxy", "tax_rate": 5}, "code": "c"})
+    response = await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Taxy", "tax_rate": 5}, code="c"))
     assert response.status_code == 422
 
 
@@ -166,7 +167,7 @@ async def test_patch_applies_only_what_was_sent(staff):
     created = (
         await staff.post(
             "/api/admin/restaurants/onboard",
-            json={"restaurant": {"name": "Half Set", "cuisine": "Biryani", "prep_time_minutes": 45}, "code": "c"},
+            json=onboard_body(restaurant={"name": "Half Set", "cuisine": "Biryani", "prep_time_minutes": 45}, code="c"),
         )
     ).json()["restaurant"]
 
@@ -185,7 +186,7 @@ async def test_patch_applies_only_what_was_sent(staff):
 async def test_the_slug_cannot_be_changed(staff):
     """It names the provider app and scopes every menu slug beneath it."""
     created = (
-        await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Fixed Slug"}, "code": "c"})
+        await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Fixed Slug"}, code="c"))
     ).json()["restaurant"]
 
     updated = (
@@ -203,7 +204,7 @@ async def test_the_slug_cannot_be_changed(staff):
 async def test_the_list_hides_demo_restaurants_by_default(staff, db):
     db.add(Restaurant(slug="seeded-demo", name="Seeded Demo", is_demo=True))
     await db.commit()
-    await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Real One"}, "code": "c"})
+    await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Real One"}, code="c"))
 
     names = [r["name"] for r in (await staff.get("/api/admin/restaurants")).json()]
     assert names == ["Real One"]
@@ -213,12 +214,12 @@ async def test_the_list_hides_demo_restaurants_by_default(staff, db):
 
 
 async def test_the_list_can_be_searched_by_name_or_slug(staff, graph):
-    await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Paradise Biryani"}, "code": "c"})
+    await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Paradise Biryani"}, code="c"))
     # A second restaurant needs a second number — `phone_number_id` is UNIQUE
     # because it is the key inbound messages are routed on.
     graph.waba, graph.pnid = "waba-2", "pnid-2"
     graph._posted = False
-    await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Chutneys"}, "code": "c"})
+    await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Chutneys"}, code="c"))
 
     hits = (await staff.get("/api/admin/restaurants?q=paradise")).json()
     assert [r["name"] for r in hits] == ["Paradise Biryani"]
@@ -246,7 +247,7 @@ async def test_no_response_can_carry_a_credential(staff):
     `from_attributes` for convenience.
     """
     created = (
-        await staff.post("/api/admin/restaurants/onboard", json={"restaurant": {"name": "Secret Keeper"}, "code": "c"})
+        await staff.post("/api/admin/restaurants/onboard", json=onboard_body(restaurant={"name": "Secret Keeper"}, code="c"))
     ).json()["restaurant"]
 
     for path in ("/api/admin/restaurants", f"/api/admin/restaurants/{created['id']}"):
@@ -274,8 +275,7 @@ async def test_no_response_can_carry_a_credential(staff):
 async def test_tags_round_trip(staff, db):
     created = (await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Bawarchi", "tags": ["tiffin", "late-night"]},
-              "code": "c"},
+        json=onboard_body(restaurant={"name": "Bawarchi", "tags": ["tiffin", "late-night"]}, code="c"),
     )).json()["restaurant"]
 
     assert created["tags"] == ["tiffin", "late-night"]
@@ -289,9 +289,8 @@ async def test_tags_are_lowercased_and_deduplicated(staff):
     """
     created = (await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Shah Ghouse",
-                             "tags": ["Biryani", "biryani", "  TIFFIN  "]},
-              "code": "c"},
+        json=onboard_body(restaurant={"name": "Shah Ghouse",
+                             "tags": ["Biryani", "biryani", "  TIFFIN  "]}, code="c"),
     )).json()["restaurant"]
 
     assert created["tags"] == ["biryani", "tiffin"]
@@ -301,9 +300,8 @@ async def test_the_order_a_kitchen_typed_is_kept(staff):
     """A `set` would shuffle these, and the first tag is the one it leads with."""
     created = (await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Mehfil",
-                             "tags": ["zzz", "aaa", "mmm"]},
-              "code": "c"},
+        json=onboard_body(restaurant={"name": "Mehfil",
+                             "tags": ["zzz", "aaa", "mmm"]}, code="c"),
     )).json()["restaurant"]
 
     assert created["tags"] == ["zzz", "aaa", "mmm"]
@@ -312,8 +310,7 @@ async def test_the_order_a_kitchen_typed_is_kept(staff):
 async def test_too_many_tags_is_refused(staff):
     response = await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Greedy", "tags": [f"tag{n}" for n in range(13)]},
-              "code": "c"},
+        json=onboard_body(restaurant={"name": "Greedy", "tags": [f"tag{n}" for n in range(13)]}, code="c"),
     )
     assert response.status_code == 422
 
@@ -322,8 +319,7 @@ async def test_a_long_tag_is_trimmed_not_refused(staff):
     """Bounded, but not at the cost of a 422 for one over-enthusiastic word."""
     created = (await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Verbose", "tags": ["x" * 200]},
-              "code": "c"},
+        json=onboard_body(restaurant={"name": "Verbose", "tags": ["x" * 200]}, code="c"),
     )).json()["restaurant"]
 
     assert created["tags"] == ["x" * 24]
@@ -333,7 +329,7 @@ async def test_tags_can_be_cleared(staff, db):
     """An empty list is a real edit, not an absent field."""
     created = (await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Bawarchi", "tags": ["tiffin"]}, "code": "c"},
+        json=onboard_body(restaurant={"name": "Bawarchi", "tags": ["tiffin"]}, code="c"),
     )).json()["restaurant"]
 
     updated = (await staff.patch(
@@ -347,7 +343,7 @@ async def test_a_restaurant_with_no_tags_gets_an_empty_list_not_null(staff):
     """One state for one thing — every read does `r.tags or []` otherwise."""
     created = (await staff.post(
         "/api/admin/restaurants/onboard",
-        json={"restaurant": {"name": "Plain"}, "code": "c"},
+        json=onboard_body(restaurant={"name": "Plain"}, code="c"),
     )).json()["restaurant"]
 
     assert created["tags"] == []

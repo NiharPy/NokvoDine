@@ -4,7 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import DocumentUpload, {
+  missingRequired,
+} from "@/components/admin/DocumentUpload";
 import EmbeddedSignup from "@/components/admin/EmbeddedSignup";
+import PlanPicker from "@/components/admin/PlanPicker";
 import MenuImport from "@/components/menu/MenuImport";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import { PageHeader } from "@/components/PageHeader";
@@ -14,6 +18,7 @@ import {
   staffImports,
   type AdminRestaurantInput,
   type OnboardResult,
+  type StagedDocument,
 } from "@/lib/api";
 
 /**
@@ -37,6 +42,15 @@ import {
 export default function NewRestaurantPage() {
   const router = useRouter();
   const [details, setDetails] = useState<AdminRestaurantInput | null>(null);
+  const [plan, setPlan] = useState<string | null>(null);
+  const [staged, setStaged] = useState<Record<string, StagedDocument>>({});
+  // ⚠️ THE PLAN AND THE DOCUMENTS ARE HELD HERE, NOT POSTED AS THEY ARE
+  // CHOSEN, for the same reason the details are: nothing is saved until the
+  // owner has connected their number. The FILES are already in storage by then
+  // — they have to be, because a handle cannot name an object that does not
+  // exist — and the server discards them if the create fails.
+  const ready = Boolean(details?.name) && Boolean(plan) &&
+    missingRequired(staged).length === 0;
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<OnboardResult | null>(null);
@@ -52,6 +66,8 @@ export default function NewRestaurantPage() {
       const result = await onboardRestaurant({
         restaurant: { ...details, name: details.name },
         code,
+        plan_code: plan!,
+        documents: Object.values(staged).map((d) => d.handle),
         // Hints only. The server derives the real WABA from the token and
         // refuses one these name but the grant does not cover.
         waba_id: hints.waba_id,
@@ -90,20 +106,20 @@ export default function NewRestaurantPage() {
       {!details ? (
         <>
           <p className="mb-5 max-w-prose text-sm text-neutral-600 dark:text-neutral-400">
-            <strong>Step 1 of 2.</strong> Nothing is saved yet — the restaurant
+            <strong>Step 1 of 4.</strong> Nothing is saved yet — the restaurant
             is created only once the owner has connected their number.
           </p>
           <RestaurantForm
             restaurant={null}
             onSubmit={async (input) => setDetails(input)}
             onCancel={() => router.push("/admin/restaurants")}
-            submitLabel="Next: connect WhatsApp"
+            submitLabel="Next: choose a plan"
           />
         </>
       ) : (
-        <div className="max-w-2xl">
-          <p className="mb-5 text-sm text-neutral-600 dark:text-neutral-400">
-            <strong>Step 2 of 2.</strong> {details.name} —{" "}
+        <div className="max-w-3xl space-y-8">
+          <p className="text-sm text-neutral-600 dark:text-neutral-400">
+            {details.name} —{" "}
             <button
               onClick={() => setDetails(null)}
               className="underline underline-offset-4"
@@ -112,11 +128,44 @@ export default function NewRestaurantPage() {
             </button>
           </p>
 
-          <EmbeddedSignup
-            restaurantName={details.name ?? "this restaurant"}
-            onCode={onCode}
-            disabled={busy}
-          />
+          <section>
+            <p className="mb-3 text-xs font-medium uppercase tracking-wide text-neutral-500">
+              Step 2 of 4
+            </p>
+            <PlanPicker value={plan} onChange={setPlan} />
+          </section>
+
+          <section>
+            <p className="mb-3 text-xs font-medium uppercase tracking-wide text-neutral-500">
+              Step 3 of 4
+            </p>
+            <DocumentUpload staged={staged} onChange={setStaged} />
+          </section>
+
+          <section>
+            <p className="mb-3 text-xs font-medium uppercase tracking-wide text-neutral-500">
+              Step 4 of 4
+            </p>
+            {/* ⚠️ THE SIGNUP IS DISABLED UNTIL THE REST IS DONE, and that is
+                not politeness. Meta's code is SINGLE-USE: letting the rep
+                complete the popup with a plan or a PAN card missing spends it
+                on a request the server will refuse, and the owner has to walk
+                back through the whole popup. */}
+            {!ready && (
+              <p className="mb-3 rounded-lg border border-amber-500/40 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                {!plan
+                  ? "Choose a plan first."
+                  : `Still needed: ${missingRequired(staged).join(", ")}.`}{" "}
+                The WhatsApp signup can only be used once, so finish these
+                before starting it.
+              </p>
+            )}
+            <EmbeddedSignup
+              restaurantName={details.name ?? "this restaurant"}
+              onCode={onCode}
+              disabled={busy || !ready}
+            />
+          </section>
 
           {busy && (
             <p className="mt-4 text-sm text-neutral-500">
@@ -139,7 +188,7 @@ export default function NewRestaurantPage() {
  * in the console would otherwise say it had happened.
  */
 function Finished({ result }: { result: OnboardResult }) {
-  const { restaurant, whatsapp, owner } = result;
+  const { restaurant, whatsapp, owner, terms_url } = result;
 
   const REFUSALS: Record<string, string> = {
     is_staff: "The signup was completed with a NOKVO staff Facebook account — probably this laptop's, rather than the owner's. Nothing was attached to that staff account. Reconnect WhatsApp with the owner signing in as themselves.",
@@ -155,6 +204,39 @@ function Finished({ result }: { result: OnboardResult }) {
       />
 
       <div className="max-w-2xl">
+        {/* ⚠️ FIRST ON THE PAGE, BECAUSE THE KITCHEN IS SHUT UNTIL IT IS DONE.
+            The restaurant is created with `accepts_orders = false` and stays
+            that way until the OWNER accepts on their OWN phone. A rep who
+            closes the laptop here leaves a restaurant that looks connected and
+            cannot take a single order — so this cannot be below the fold. */}
+        {terms_url && (
+          <section className="mb-5 rounded-xl border border-amber-500/40 bg-amber-50 p-5 dark:bg-amber-950/25">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-amber-900 dark:text-amber-200">
+              One thing left — the owner has to do this
+            </h2>
+            <p className="mt-2 text-sm text-amber-900 dark:text-amber-100">
+              <strong>{restaurant.name} cannot take orders yet.</strong> The
+              owner must accept the terms on their own phone. Send them this
+              link, or let them scan it — do not open it yourself.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <code className="min-w-0 flex-1 truncate rounded-lg bg-white/70 px-3 py-2 font-mono text-xs dark:bg-black/30">
+                {terms_url}
+              </code>
+              <button
+                onClick={() => navigator.clipboard?.writeText(terms_url)}
+                className="rounded-lg border border-amber-700/30 px-3 py-2 text-sm font-medium text-amber-900 dark:text-amber-100"
+              >
+                Copy
+              </button>
+            </div>
+            <p className="mt-2 text-xs text-amber-800 dark:text-amber-300">
+              The link works for 24 hours. Orders switch on the moment they
+              accept.
+            </p>
+          </section>
+        )}
+
         {owner.can_sign_in ? (
           <section className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-5">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">

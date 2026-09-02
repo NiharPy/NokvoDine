@@ -1,0 +1,106 @@
+"use client";
+
+import { MONTHLY_PAISE, PLANS, type Plan } from "@/lib/api";
+
+const rupees = (paise: number) =>
+  `₹${(paise / 100).toLocaleString("en-IN")}`;
+
+/**
+ * Choosing the plan, during onboarding, with the owner watching.
+ *
+ * ⚠️ THE MONTHLY PRICE IS THE SAME ON EVERY CARD AND IS SHOWN THAT WAY. All
+ * five plans are ₹7,500/month; what differs is the term committed to and what
+ * that unlocks. Presenting longer terms as cheaper per month would be a
+ * discount nobody is offering, and the owner would find out on the first
+ * invoice.
+ *
+ * ⚠️ AND THE CONTRACT VALUE IS LABELLED AS A COMMITMENT, NOT A BILL. Nothing is
+ * collected upfront — the pricing sheet says so twice — so ₹90,000 on the
+ * 12-month card is what they are agreeing to pay over a year, not what is about
+ * to be charged. A number that large, unexplained, next to a payment step, is
+ * how somebody walks away from a deal they had already agreed to.
+ */
+export default function PlanPicker({
+  value,
+  onChange,
+}: {
+  value: string | null;
+  onChange: (code: string) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-sm font-semibold">Choose a plan</h2>
+        <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          Every plan is {rupees(MONTHLY_PAISE)} a month, billed monthly on the
+          1st. Nothing is charged upfront — a longer term unlocks more, it does
+          not cost more per month.
+        </p>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {PLANS.map((plan) => (
+          <Card
+            key={plan.code}
+            plan={plan}
+            selected={value === plan.code}
+            onSelect={() => onChange(plan.code)}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Card({
+  plan,
+  selected,
+  onSelect,
+}: {
+  plan: Plan;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      aria-pressed={selected}
+      className={`rounded-xl border p-4 text-left transition ${
+        selected
+          ? "border-neutral-900 ring-2 ring-neutral-900/15 dark:border-white dark:ring-white/20"
+          : "border-black/10 hover:border-black/25 dark:border-white/10 dark:hover:border-white/25"
+      }`}
+    >
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-sm font-semibold">{plan.label}</span>
+        {plan.priority && (
+          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+            Priority
+          </span>
+        )}
+      </div>
+
+      <p className="mt-2 text-lg font-semibold tabular-nums">
+        {rupees(MONTHLY_PAISE)}
+        <span className="text-xs font-normal text-neutral-500"> / month</span>
+      </p>
+      <p className="text-xs text-neutral-500">
+        {rupees(MONTHLY_PAISE * plan.months)} committed over {plan.months}{" "}
+        {plan.months === 1 ? "month" : "months"}
+      </p>
+
+      <p className="mt-3 text-xs font-medium">{plan.unlock}</p>
+      <ul className="mt-1.5 space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
+        {plan.perks.slice(0, 4).map((perk) => (
+          <li key={perk}>· {perk}</li>
+        ))}
+        {plan.perks.length > 4 && (
+          <li className="text-neutral-500">
+            · and {plan.perks.length - 4} more
+          </li>
+        )}
+      </ul>
+    </button>
+  );
+}

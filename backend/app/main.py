@@ -26,6 +26,7 @@ from app.api import (
     history,
     menu,
     orders,
+    documents,
     self_delivery,
     terms,
     support,
@@ -260,6 +261,7 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(admin.router)
+app.include_router(documents.router)
 app.include_router(menu.router)
 app.include_router(orders.router)
 app.include_router(analytics.router)
