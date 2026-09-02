@@ -96,6 +96,23 @@ class Settings(BaseSettings):
     #: endpoint because the bucket and its CDN are different hostnames, and it
     #: is the CDN one that belongs in a URL a diner loads.
     spaces_cdn_host: str = ""
+
+    @field_validator("spaces_region", mode="before")
+    @classmethod
+    def _lowercase_region(cls, value):
+        """⚠️ DIGITALOCEAN PRINTS REGIONS IN CAPS AND ACCEPTS THEM IN LOWERCASE.
+
+        The console shows `SFO3`, so that is what gets copied into an env file.
+        The endpoint hostname is lowercase, and — the part that actually bites —
+        the region name is an input to the SigV4 signature, so a capitalised one
+        produces `SignatureDoesNotMatch`, an error that says nothing whatsoever
+        about capitalisation and sends whoever hit it looking at their secret.
+
+        Normalising here rather than at each use site means every caller
+        (`_spaces`, `_public_url`, and anything added later) gets it right
+        without having to know.
+        """
+        return value.strip().lower() if isinstance(value, str) else value
     session_ttl_minutes: int = 60 * 24 * 7
 
     session_cookie_name: str = "nokvo_session"

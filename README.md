@@ -9138,3 +9138,33 @@ its production confirmation from `/dev/tty` so it cannot eat the stdin that
 answers `404 NoSuchBucket` to an unauthenticated caller either way — verified
 against a name that cannot exist, which produced a byte-identical response.
 Existence is only establishable with credentials, via `storage.head_bucket`.
+
+**Confirmed live, 2026-09-02**, against `nokvo-dine-media` in `sfo3`:
+
+| check | result |
+|---|---|
+| authenticated `ListBuckets` | the bucket exists |
+| KYC document stored | 42 bytes, `application/pdf`, byte-identical — no transcoding |
+| ⚠️ **unsigned read of the object URL** | **HTTP 403 — refused** |
+| pre-signed read | HTTP 200, bytes match |
+| after `delete_blob` | HTTP 404 |
+| menu photo, same bucket | HTTP 200 — still public, which WhatsApp requires |
+
+The last two rows are the pair that matters: **both paths now write to the same
+bucket**, so "documents are private" had to be true without making menu photos
+private, which would leave Meta unable to render them.
+
+⚠️ **Two credential traps, both found the hard way and both now handled.**
+
+- **The region is capitalised in the console and lowercase in the signature.**
+  DigitalOcean displays `SFO3`; the endpoint hostname is lowercase and the
+  region is an input to SigV4, so a capitalised value fails with
+  `SignatureDoesNotMatch` — an error that says nothing about capitalisation and
+  sends whoever hit it looking at their secret key. `spaces_region` is
+  normalised by a validator so no call site has to know.
+- **A regenerated Spaces key changes the ACCESS KEY ID, not just the secret.**
+  Pairing a new secret with the old id fails as `InvalidAccessKeyId`, which
+  reads like a deleted key rather than a mismatched pair. `doctl spaces keys
+  list` shows the id that currently exists; the secret is shown once, at
+  creation, and `doctl spaces keys get` returns an empty Secret Key column
+  forever after.

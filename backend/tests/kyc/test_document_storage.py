@@ -158,3 +158,21 @@ async def test_no_durable_url_is_returned_by_upload(spaces):
 
     assert len(result) == 3
     assert not any(isinstance(x, str) and x.startswith("http") for x in result)
+
+
+async def test_the_region_is_normalised_to_lowercase(monkeypatch):
+    """⚠️ DIGITALOCEAN PRINTS REGIONS IN CAPS AND SIGNS THEM IN LOWERCASE.
+
+    The console shows `SFO3`, so that is what gets copied into an env file. The
+    endpoint hostname is lowercase, and — the part that actually bites — the
+    region is an input to the SigV4 signature, so a capitalised one fails with
+    `SignatureDoesNotMatch`: an error that says nothing about capitalisation and
+    sends whoever hit it looking at their secret key instead.
+
+    Verified against the real bucket: `SFO3` in the env, `sfo3` at the endpoint.
+    """
+    from app.core.config import Settings
+
+    assert Settings(spaces_region="SFO3").spaces_region == "sfo3"
+    assert Settings(spaces_region="  BLR1 ").spaces_region == "blr1"
+    assert Settings(spaces_region="nyc3").spaces_region == "nyc3"
