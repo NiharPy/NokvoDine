@@ -1661,3 +1661,74 @@ export const disconnectRestaurantWhatsApp = (restaurantId: number) =>
     `/api/admin/restaurants/${restaurantId}/whatsapp`,
     { method: "DELETE" },
   );
+
+
+// ------------------------------------------------------------- ultra admin
+//
+// ⚠️ EVERY CALL HERE IS REFUSED FOR A SUPERADMIN. `isUltraAdmin` decides what
+// to draw; the server decides what is allowed, and `/api/ultra/*` sits behind a
+// router-level dependency that admits only the higher tier.
+
+export type Staff = {
+  id: number;
+  name: string;
+  role: Role;
+  created_at: string;
+  mfa_enrolled: boolean;
+  mfa_grace_ends_at: string | null;
+  recovery_codes_left: number;
+  has_password: boolean;
+  facebook_linked: boolean;
+};
+
+export type CreatedStaff = {
+  staff: Staff;
+  /** Shown once, stored only as a hash. */
+  temporary_password: string;
+  mfa_grace_ends_at: string;
+};
+
+export type Tenant = {
+  id: number;
+  slug: string;
+  name: string;
+  accepts_orders: boolean;
+  plan_code: string | null;
+  subscription_status: string | null;
+  charges_collected: number;
+  documents_verified: boolean;
+  terms_accepted: boolean;
+  orders_30d: number;
+};
+
+export type AuditRow = {
+  id: number;
+  actor_name: string;
+  action: string;
+  target_type: string;
+  target_id: number | null;
+  detail: Record<string, unknown> | null;
+  created_at: string;
+};
+
+export const ultraStaff = () => request<Staff[]>("/api/ultra/staff");
+
+export const createStaff = (name: string) =>
+  request<CreatedStaff>("/api/ultra/staff", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+
+export const disableStaff = (id: number) =>
+  request<Staff>(`/api/ultra/staff/${id}/disable`, { method: "POST" });
+
+export const grantGrace = (id: number, days: number) =>
+  request<Staff>(`/api/ultra/staff/${id}/grace`, {
+    method: "POST",
+    body: JSON.stringify({ days }),
+  });
+
+export const ultraTenants = () => request<Tenant[]>("/api/ultra/restaurants");
+
+export const ultraAudit = (limit = 100) =>
+  request<AuditRow[]>(`/api/ultra/audit?limit=${limit}`);

@@ -33,6 +33,10 @@ _TABLES = [
         "menu_items",
         "orders",
         "support_tickets",
+        # ⚠️ READ ON EVERY SEARCH, to decide whether a kitchen bought a promoted
+        # placement. `_promoted` filters on `status == active` in SQL, so the
+        # table is a genuine dependency of the ranking rather than of its tests.
+        "subscriptions",
     )
 ]
 

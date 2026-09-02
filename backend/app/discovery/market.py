@@ -119,6 +119,12 @@ class Listing:
     is_new: bool
     popularity: int  # a BUCKET, 0-2. Never an order count. See `_popularity`.
     penalty: int
+    #: ⚠️ THIS KITCHEN PAID FOR PLACEMENT. True only where an ACTIVE
+    #: subscription names a plan whose sheet promises "Priority Recommendation"
+    #: — the 9 and 12 month terms. `Subscription.has_priority` requires the
+    #: mandate to be live, so "choose the plan, never approve the mandate" is
+    #: not a way to buy ranking for free.
+    promoted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,18 +197,37 @@ def rotate(listings: list[Listing], seed: str) -> list[Listing]:
 
 
 def _tiered(listings: list[Listing], seed: str) -> list[Listing]:
-    """The house ranking: facts first, then the rotation.
+    """The house ranking: facts first, then what was paid for, then rotation.
 
     Read top to bottom, this is the entire ordering policy of the marketplace:
 
         1. open now            a shut kitchen is not a useful recommendation
         2. support standing    §59, reused — bounded at 2, reversible
         3. distance BAND       not raw km; see `_band`
-        4. the rotation        everything genuinely tied, spread fairly
+        4. PAID PRIORITY       within the band only; see below
+        5. the rotation        everything genuinely tied, spread fairly
 
-    ⚠️ THERE IS NO FIFTH KEY. The rotation is total over the candidate set, so
-    nothing after it could ever be consulted — which is the point. The alphabet
-    used to sit here.
+    ⚠️ THIS SAID "THERE IS NO FIFTH KEY", AND THAT IS NO LONGER TRUE. §64 wrote
+    down "no paid placement" as an explicit non-goal and removed an alphabetical
+    tiebreak precisely because an unearned advantage compounds. The 9- and
+    12-month plans sell "Priority Recommendation", so the non-goal changed. What
+    has NOT changed is why the old key was removed, so the new one is bounded by
+    three properties that keep it honest:
+
+      * ⚠️ **IT SITS BELOW `_band`, NEVER ABOVE IT.** Money moves a kitchen
+        WITHIN its distance band and never across one. A paying restaurant 2.8km
+        away still cannot outrank a free one 400m away, the 3km radius rule
+        still binds, and "nothing further is ever recommended" still holds.
+        Putting this key above `_band` would sell the one property the
+        marketplace is actually built on.
+      * **It promotes, it never suppresses.** Nothing is removed from the
+        results and no cap is applied; a promoted kitchen rises past ties, and
+        the kitchens it passes are still all there.
+      * ⚠️ **THE PAGE SAYS SO.** `Rail.why` — the "Why these?" text §64 added so
+        that fairness could be inspected rather than claimed — now names the
+        promotion wherever a promoted kitchen can appear. A ranking that takes
+        money and hides it is the exact thing §64 was built to prevent; the
+        disclosure is what makes taking the money honest.
     """
     return sorted(
         listings,
@@ -210,6 +235,7 @@ def _tiered(listings: list[Listing], seed: str) -> list[Listing]:
             0 if l.open_now is not False else 1,
             l.penalty,
             _band(l.distance_km),
+            0 if l.promoted else 1,
             _rotation_key(seed, l.restaurant.id),
         ),
     )
@@ -391,6 +417,7 @@ async def _listings(
     ids = [r.id for r in restaurants]
     penalties = await support.penalties_for(db, ids, now=now)
     popularity = await _popularity(db, ids, now=now)
+    promoted = await _promoted(db, ids)
 
     # Menu facts for every candidate in ONE grouped query rather than one per
     # kitchen. This runs on a public page load; a per-restaurant lookup here is
@@ -459,9 +486,43 @@ async def _listings(
                 is_new=created is not None and created >= fresh_after,
                 popularity=popularity.get(restaurant.id, 0),
                 penalty=penalties.get(restaurant.id, 0),
+                promoted=restaurant.id in promoted,
             )
         )
     return listings
+
+
+async def _promoted(db: AsyncSession, ids: list[int]) -> set[int]:
+    """Which of these kitchens bought a promoted placement.
+
+    ⚠️ `active`, NOT MERELY SUBSCRIBED. A 12-month plan whose UPI mandate was
+    never approved has bought nothing yet — otherwise "select the plan, never
+    approve the mandate" would be a way to buy ranking for free. The status is
+    filtered in SQL rather than in Python so a restaurant in `pending_mandate`
+    or `past_due` never reaches the sort at all.
+
+    One query for the whole page, like every other annotation here. A
+    per-restaurant lookup on a public page load is how a marketplace becomes the
+    slowest screen in the product.
+    """
+    if not ids:
+        return set()
+
+    from app.models import Subscription, SubscriptionStatus
+    from app.models.plan import BY_CODE
+
+    paying = [code for code, plan in BY_CODE.items() if plan.priority]
+    if not paying:
+        return set()
+
+    rows = await db.execute(
+        select(Subscription.restaurant_id).where(
+            Subscription.restaurant_id.in_(ids),
+            Subscription.plan_code.in_(paying),
+            Subscription.status == SubscriptionStatus.active,
+        )
+    )
+    return set(rows.scalars().all())
 
 
 # --------------------------------------------------------------------- rails
@@ -476,6 +537,31 @@ UNDER_PAISE = 20_000  # ₹200, the "cheap dinner" line a diner actually uses.
 
 def _budget(listing: Listing) -> bool:
     return listing.from_paise is not None and listing.from_paise <= UNDER_PAISE
+
+
+#: Appended to a rail's "Why these?" when a paid placement is actually in it.
+#:
+#: ⚠️ SAID ONLY WHEN IT IS TRUE, which is why this is a function of the rail's
+#: contents rather than a fixed sentence on every rail. A disclosure that
+#: appears everywhere is read nowhere, and it would also be a lie on the rails
+#: that contain no promoted kitchen at all.
+PROMOTED_NOTE = (
+    " One or more of these has a plan that includes priority placement — that "
+    "moves a kitchen up among others the same distance away, never ahead of one "
+    "closer to you."
+)
+
+
+def _disclose(why: str, listings: tuple[Listing, ...]) -> str:
+    """The rail's reason, plus the paid-placement note if one applies.
+
+    ⚠️ §64 ADDED "Why these?" SO THAT FAIRNESS COULD BE INSPECTED RATHER THAN
+    CLAIMED, and then wrote down "no paid placement" as a non-goal. The non-goal
+    changed when the 9- and 12-month plans began selling Priority
+    Recommendation; the inspectability did not. A ranking that takes money and
+    does not say so is precisely what that text was built to prevent.
+    """
+    return why + PROMOTED_NOTE if any(l.promoted for l in listings) else why
 
 
 async def market(
@@ -566,11 +652,11 @@ async def market(
             Rail(
                 key="near",
                 title="Near you",
-                why=(
+                why=_disclose((
                     f"Open now and within {radius} km of you. Kitchens the same "
                     "distance away are shown in a different order to every "
                     "diner, so each one gets a turn at the top."
-                ),
+                ), spine),
                 is_recommendation=True,
                 listings=spine,
             )
@@ -587,12 +673,12 @@ async def market(
             Rail(
                 key="new",
                 title="New on NOKVO",
-                why=(
+                why=_disclose((
                     f"Joined in the last {settings.discovery_new_days} days and "
                     f"within {radius} km. A new kitchen gets a guaranteed place "
                     "here for its first weeks so it is findable at all — the "
                     "lift expires, it is not permanent."
-                ),
+                ), fresh),
                 is_recommendation=True,
                 listings=fresh,
             )
@@ -604,11 +690,11 @@ async def market(
             Rail(
                 key="window",
                 title=f"Good for {window}",
-                why=(
+                why=_disclose((
                     f"It is {window} where these kitchens are, and each of them "
                     "serves it — by their own menu sections, not our guess. "
                     "Order is rotated per visitor."
-                ),
+                ), now_rail),
                 is_recommendation=True,
                 listings=now_rail,
             )
@@ -620,10 +706,10 @@ async def market(
             Rail(
                 key="budget",
                 title="Under ₹200",
-                why=(
+                why=_disclose((
                     "Something on the menu costs ₹200 or less, and they are "
-                    f"within {radius} km. Nobody pays to be here."
-                ),
+                    f"within {radius} km."
+                ), cheap),
                 is_recommendation=True,
                 listings=cheap,
             )
@@ -635,10 +721,10 @@ async def market(
             Rail(
                 key="veg",
                 title="Pure veg",
-                why=(
+                why=_disclose((
                     "Every available dish on their menu is vegetarian, and they "
                     f"are within {radius} km."
-                ),
+                ), veg),
                 is_recommendation=True,
                 listings=veg,
             )
@@ -681,28 +767,46 @@ def _browse_rails(listings: list[Listing], seed: str, size: int) -> list[Rail]:
         seed,
     )
 
+    # ⚠️ THE SLICES ARE TAKEN FIRST, SO THE DISCLOSURE DESCRIBES WHAT IS
+    # ACTUALLY SHOWN. Asking whether a promoted kitchen exists in `near_ish`
+    # rather than in the visible `near_ish[:size]` would print the note on a
+    # rail whose promoted entry was cut off — a disclosure about something the
+    # diner cannot see is noise, and noise is how a real one gets ignored.
     rails = []
     if near_ish:
+        shown = tuple(near_ish[:size])
         rails.append(
             Rail(
                 key="further",
                 title=f"A bit further · {radius:g}–{browse:g} km",
-                why=(
+                why=_disclose(
                     "Outside the distance we will recommend, so these are here "
-                    "to browse rather than as picks."
+                    "to browse rather than as picks.",
+                    shown,
                 ),
                 is_recommendation=False,
-                listings=tuple(near_ish[:size]),
+                listings=shown,
             )
         )
     if far:
+        shown = tuple(far[:size])
         rails.append(
             Rail(
                 key="far",
                 title=f"Further afield · over {browse:g} km",
-                why="Everything else on NOKVO near this city. Not a ranking.",
+                # ⚠️ "Not a ranking" WAS TRUE AND IS NOT ANY MORE when a paid
+                # kitchen is in the band — priority reorders within a band, and
+                # these bands are bands. Saying "not a ranking" over a list that
+                # money reordered is exactly the claim §64's disclosure exists
+                # to stop, so the sentence goes and `_disclose` says what is
+                # actually happening.
+                why=_disclose(
+                    "Everything else on NOKVO near this city, in no particular "
+                    "order.",
+                    shown,
+                ),
                 is_recommendation=False,
-                listings=tuple(far[:size]),
+                listings=shown,
             )
         )
     return rails

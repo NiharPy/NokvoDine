@@ -1,0 +1,335 @@
+"""The tier above staff: what it can do that a superadmin cannot.
+
+⚠️ THE WHOLE FILE IS ABOUT ONE DISTINCTION. `app/models/user.py` warns that a
+tier "with nothing behind it is a lie the type system tells" — so every test
+here needs BOTH roles in the fixture to mean anything. A suite that only signed
+in as an ultraadmin would pass identically if `require_ultraadmin` were an alias
+for `require_superadmin`.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+
+from app.core import mfa
+from app.core.security import verify_password
+from app.models import Subscription, SubscriptionStatus, User, UserRole
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+async def ultra(client, make_user, sign_in):
+    user = await make_user("boss", role=UserRole.ultraadmin)
+    sign_in(client, user)
+    return client, user
+
+
+@pytest.fixture
+async def superadmin(client, make_user, sign_in):
+    user = await make_user("rep", role=UserRole.superadmin)
+    sign_in(client, user)
+    return client, user
+
+
+# ------------------------------------------------------------- the boundary
+
+
+async def test_a_superadmin_is_refused_everywhere(superadmin):
+    """⚠️ IF THIS EVER PASSES FOR A SUPERADMIN, THE TIER IS DECORATIVE."""
+    client, _ = superadmin
+
+    for method, path in (
+        ("get", "/api/ultra/staff"),
+        ("get", "/api/ultra/restaurants"),
+        ("get", "/api/ultra/audit"),
+        ("post", "/api/ultra/staff"),
+        ("post", "/api/ultra/staff/1/disable"),
+    ):
+        r = await getattr(client, method)(
+            path, **({"json": {"name": "someone"}} if method == "post" else {})
+        )
+        assert r.status_code == 403, f"{method} {path} -> {r.status_code}"
+
+
+async def test_an_owner_is_refused_too(client, make_user, sign_in, restaurant):
+    owner = await make_user("kitchen", role=UserRole.owner, restaurant=restaurant)
+    sign_in(client, owner)
+
+    assert (await client.get("/api/ultra/staff")).status_code == 403
+
+
+async def test_an_ultraadmin_is_admitted(ultra):
+    client, _ = ultra
+
+    assert (await client.get("/api/ultra/staff")).status_code == 200
+
+
+# --------------------------------------------------------- creating a staffer
+
+
+async def test_only_an_ultraadmin_can_create_a_superadmin(
+    ultra, superadmin, client, make_user, sign_in, db
+):
+    """⚠️ THE ONE THING THAT MAKES THE TIER REAL."""
+    _, rep = superadmin
+    sign_in(client, rep)
+    assert (
+        await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    ).status_code == 403
+
+    _, boss = ultra
+    sign_in(client, boss)
+    r = await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    assert r.status_code == 201, r.text
+    assert r.json()["staff"]["role"] == "superadmin"
+
+
+async def test_the_new_account_can_actually_sign_in(ultra, client, db, sign_in):
+    """A created account that cannot be used is a row, not an account."""
+    _, boss = ultra
+    body = (
+        await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    ).json()
+
+    client.cookies.clear()
+    r = await client.post(
+        "/api/auth/login",
+        json={"name": "new-rep", "password": body["temporary_password"]},
+    )
+    # ⚠️ IT WORKS BECAUSE CREATION OPENED A WINDOW. Without one they would need
+    # a second factor to sign in, and a session to enrol one — a circle nobody
+    # inside the product can break.
+    assert r.status_code == 200, r.text
+    assert r.json()["role"] == "superadmin"
+
+
+async def test_the_password_is_generated_and_hashed(ultra, client, db):
+    body = (
+        await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    ).json()
+
+    user = await db.scalar(select(User).where(User.name == "new-rep"))
+    assert len(body["temporary_password"]) >= 16
+    assert user.password_hash != body["temporary_password"]
+    assert verify_password(body["temporary_password"], user.password_hash)
+
+
+async def test_the_new_account_gets_a_window_that_expires(ultra, client, db):
+    body = (
+        await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    ).json()
+
+    user = await db.scalar(select(User).where(User.name == "new-rep"))
+    assert user.mfa_grace_ends_at is not None
+    assert mfa.in_grace(user) is True
+
+
+async def test_it_cannot_create_its_own_tier(ultra, client, db):
+    """⚠️ A TIER THAT CAN REPLICATE ITSELF THROUGH AN HTTP CALL is one
+    compromised session away from being permanent."""
+    await client.post("/api/ultra/staff", json={"name": "new-rep"})
+
+    user = await db.scalar(select(User).where(User.name == "new-rep"))
+    assert user.role is UserRole.superadmin
+
+
+async def test_a_duplicate_name_is_refused(ultra, client, make_user):
+    await make_user("taken", role=UserRole.superadmin)
+
+    r = await client.post("/api/ultra/staff", json={"name": "taken"})
+
+    assert r.status_code == 409
+
+
+async def test_the_password_never_reaches_the_audit_log(ultra, client, db):
+    from app.models import AdminAuditEvent
+
+    body = (
+        await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    ).json()
+
+    row = await db.scalar(
+        select(AdminAuditEvent).where(AdminAuditEvent.action == "staff.created")
+    )
+    assert body["temporary_password"] not in str(row.detail)
+
+
+# ---------------------------------------------------------------- disabling
+
+
+async def test_disabling_takes_staff_access_away(ultra, client, make_user, db):
+    victim = await make_user("old-rep", role=UserRole.superadmin)
+
+    r = await client.post(f"/api/ultra/staff/{victim.id}/disable")
+
+    assert r.status_code == 200
+    await db.refresh(victim)
+    assert victim.role is UserRole.owner
+    assert victim.is_superadmin is False
+
+
+async def test_a_disabled_account_cannot_sign_in(
+    ultra, client, make_user, db
+):
+    from app.core.security import hash_password
+
+    victim = await make_user(
+        "old-rep",
+        role=UserRole.superadmin,
+        password_hash=hash_password("a-long-enough-password"),
+    )
+    await client.post(f"/api/ultra/staff/{victim.id}/disable")
+
+    client.cookies.clear()
+    r = await client.post(
+        "/api/auth/login",
+        json={"name": "old-rep", "password": "a-long-enough-password"},
+    )
+    assert r.status_code == 403
+
+
+async def test_it_demotes_rather_than_deletes(ultra, client, make_user, db):
+    """⚠️ THE AUDIT TRAIL IS THE REASON. Deleting the row would orphan every
+    action they ever took."""
+    victim = await make_user("old-rep", role=UserRole.superadmin)
+
+    await client.post(f"/api/ultra/staff/{victim.id}/disable")
+
+    assert await db.get(User, victim.id) is not None
+
+
+async def test_an_ultraadmin_cannot_disable_themselves(ultra, client):
+    """⚠️ NOT PATERNALISM — A LOCKOUT. They would lose the tier that undoes it."""
+    _, boss = ultra
+
+    r = await client.post(f"/api/ultra/staff/{boss.id}/disable")
+
+    assert r.status_code == 409
+
+
+# ------------------------------------------------------------- the MFA window
+
+
+async def test_a_window_can_be_opened_for_a_locked_out_colleague(
+    ultra, client, make_user, db
+):
+    stuck = await make_user("stuck", role=UserRole.superadmin)
+
+    r = await client.post(f"/api/ultra/staff/{stuck.id}/grace", json={"days": 3})
+
+    assert r.status_code == 200
+    await db.refresh(stuck)
+    assert mfa.in_grace(stuck) is True
+
+
+async def test_a_window_is_refused_for_somebody_already_enrolled(
+    ultra, client, make_user, db
+):
+    """It would be ignored anyway — saying so beats appearing to work."""
+    fine = await make_user("fine", role=UserRole.superadmin)
+    await mfa.enrol(db, fine, confirmed=True)
+
+    r = await client.post(f"/api/ultra/staff/{fine.id}/grace", json={"days": 3})
+
+    assert r.status_code == 409
+
+
+async def test_the_staff_list_shows_who_is_unprotected(
+    ultra, client, make_user, db
+):
+    """An open window is an account reduced to one credential; it belongs on the
+    row rather than a click away."""
+    enrolled = await make_user("enrolled", role=UserRole.superadmin)
+    await mfa.enrol(db, enrolled, confirmed=True)
+    windowed = await make_user("windowed", role=UserRole.superadmin)
+    windowed.mfa_grace_ends_at = datetime.now(UTC) + timedelta(days=2)
+    await db.commit()
+
+    rows = {r["name"]: r for r in (await client.get("/api/ultra/staff")).json()}
+
+    assert rows["enrolled"]["mfa_enrolled"] is True
+    assert rows["enrolled"]["recovery_codes_left"] == mfa.RECOVERY_CODES
+    assert rows["windowed"]["mfa_enrolled"] is False
+    assert rows["windowed"]["mfa_grace_ends_at"] is not None
+
+
+# --------------------------------------------------------------- the tenants
+
+
+async def test_the_tenant_list_carries_the_compliance_facts(
+    ultra, client, db, restaurant
+):
+    db.add(
+        Subscription(
+            restaurant_id=restaurant.id,
+            plan_code="growth_12",
+            term_months=12,
+            status=SubscriptionStatus.active,
+            charges_collected=3,
+        )
+    )
+    await db.commit()
+
+    rows = (await client.get("/api/ultra/restaurants")).json()
+
+    row = next(r for r in rows if r["id"] == restaurant.id)
+    assert row["plan_code"] == "growth_12"
+    assert row["subscription_status"] == "active"
+    assert row["charges_collected"] == 3
+    # Nothing uploaded and nothing accepted, and the row says so rather than
+    # rounding up.
+    assert row["documents_verified"] is False
+    assert row["terms_accepted"] is False
+
+
+async def test_documents_count_only_when_a_human_ticked_them(
+    ultra, client, db, restaurant
+):
+    """⚠️ UPLOADED IS NOT VERIFIED, and the panel must not blur the two."""
+    from app.models import DocumentKind, RestaurantDocument
+
+    for kind in (DocumentKind.incorporation, DocumentKind.business_pan):
+        db.add(
+            RestaurantDocument(
+                restaurant_id=restaurant.id,
+                kind=kind,
+                blob_name=f"kyc/{kind.value}.pdf",
+                content_type="application/pdf",
+                size_bytes=10,
+            )
+        )
+    await db.commit()
+
+    rows = (await client.get("/api/ultra/restaurants")).json()
+    assert next(r for r in rows if r["id"] == restaurant.id)[
+        "documents_verified"
+    ] is False
+
+    # Tick one only — still not verified, because both are required.
+    doc = (await db.execute(select(RestaurantDocument))).scalars().first()
+    doc.verified_at = datetime.now(UTC)
+    await db.commit()
+
+    rows = (await client.get("/api/ultra/restaurants")).json()
+    assert next(r for r in rows if r["id"] == restaurant.id)[
+        "documents_verified"
+    ] is False
+
+
+# ----------------------------------------------------------------- the audit
+
+
+async def test_the_audit_view_shows_other_staffs_actions(
+    ultra, client, make_user, db
+):
+    """⚠️ THE THIRD THING THAT MAKES THE TIER REAL."""
+    await client.post("/api/ultra/staff", json={"name": "new-rep"})
+
+    rows = (await client.get("/api/ultra/audit")).json()
+
+    assert any(r["action"] == "staff.created" for r in rows)
+    assert rows[0]["actor_name"] == "boss"

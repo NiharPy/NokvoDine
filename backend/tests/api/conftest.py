@@ -221,6 +221,11 @@ async def app(db: AsyncSession):
     # that matter are about what a token does NOT open, which only the real
     # route can answer.
     from app.api.terms import router as terms_router
+    # The tier above staff. Mounted alongside the admin router because the
+    # tests that matter compare the two — a suite that only ever signed in as an
+    # ultraadmin would pass identically if the guard were an alias.
+    from app.api.ultra import router as ultra_router
+    from app.api.documents import router as documents_router
 
     application = FastAPI()
     application.include_router(auth_router)
@@ -228,6 +233,8 @@ async def app(db: AsyncSession):
     application.include_router(menu_router)
     application.include_router(history_router)
     application.include_router(terms_router)
+    application.include_router(ultra_router)
+    application.include_router(documents_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

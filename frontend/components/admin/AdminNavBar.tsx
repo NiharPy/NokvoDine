@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 import { useAuth } from "@/components/AuthContext";
+import { isUltraAdmin } from "@/lib/api";
 import { NokvoLockup } from "@/components/Logo";
 
 /**
@@ -16,6 +17,11 @@ import { NokvoLockup } from "@/components/Logo";
  * you are in is a change made to the wrong tenant.
  */
 const LINKS = [{ href: "/admin/restaurants", label: "Restaurants" }] as const;
+
+//: Shown only to the tier that can use it. ⚠️ A NAV LINK IS NOT A PERMISSION —
+//: `/api/ultra/*` refuses a superadmin at the router, and this only decides
+//: whether to draw a link that would otherwise lead to three tables of 403s.
+const ULTRA_LINK = { href: "/ultra", label: "UltraAdmin" } as const;
 
 export default function AdminNavBar() {
   const pathname = usePathname();
@@ -37,7 +43,7 @@ export default function AdminNavBar() {
         </span>
 
         <nav className="flex flex-1 flex-wrap items-center gap-1">
-          {LINKS.map(({ href, label }) => {
+          {[...LINKS, ...(isUltraAdmin(user.role) ? [ULTRA_LINK] : [])].map(({ href, label }) => {
             const active = pathname === href || pathname.startsWith(`${href}/`);
             return (
               <Link
