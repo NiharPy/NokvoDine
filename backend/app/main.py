@@ -27,6 +27,7 @@ from app.api import (
     menu,
     orders,
     self_delivery,
+    terms,
     support,
     wallet,
     webhooks,
@@ -281,6 +282,7 @@ app.include_router(self_delivery.router)
 # widest such token in the system; see `app/api/history.py`.
 app.include_router(history.router)
 app.include_router(support.router)
+app.include_router(terms.router)
 app.include_router(wallet.router)
 app.include_router(wallet.hooks)
 app.include_router(router_api)

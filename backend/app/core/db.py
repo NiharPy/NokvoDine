@@ -1,5 +1,6 @@
 """Async SQLAlchemy engine, session factory, and declarative base."""
 
+from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 
 from sqlalchemy import JSON
@@ -94,3 +95,30 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 # There is deliberately no create_all() here any more. The schema is owned by
 # Alembic (`alembic upgrade head`). Letting the app create tables on boot means
 # two sources of truth, and the one that runs first silently wins.
+
+
+def as_utc(value: "datetime | None") -> "datetime | None":
+    """Make a stored timestamp safe to compare against `datetime.now(UTC)`.
+
+    ⚠️ THIS EXISTS BECAUSE THE SAME BUG HAS NOW LANDED THREE TIMES, and each
+    time it looked like a different bug. `DateTime(timezone=True)` describes the
+    COLUMN, not what the driver hands back: asyncpg returns aware datetimes and
+    SQLite — which has no timezone type at all — returns naive ones. Comparing a
+    naive value against an aware `now` raises `TypeError`, so the failure is:
+
+        * invisible in development against Postgres,
+        * a 500 on whatever path did the comparison,
+        * and reproducible only under the driver nobody was looking at.
+
+    `app/discovery/market.py` hit it and moved the comparison into SQL.
+    `mfa.in_grace` hit it on the sign-in path. `TermsAcceptance.live` hit it on
+    the acceptance path. Three fixes in three places is how a fourth gets
+    written, so it is one function now.
+
+    Everything this system stores is written as UTC, so a naive value IS UTC —
+    it has simply lost the label. Attaching it back is a correction, not a
+    guess.
+    """
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=UTC)

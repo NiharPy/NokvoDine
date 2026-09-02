@@ -51,6 +51,21 @@ PUBLIC_PREFIXES = (
     # an `aud` claim so a session cookie cannot be swapped in, expires within
     # the hour, and scopes every query by `diner_wa_id`.
     "/api/history",
+    # ⚠️ THE RESTAURANT OWNER HAS NO ACCOUNT YET, WHICH IS THE WHOLE POINT.
+    # Terms are accepted DURING onboarding, before the Embedded Signup that
+    # creates an owner's account exists — and owners sign in with Facebook even
+    # afterwards, so there is never a password session to authenticate this
+    # with. Requiring one would leave only the rep able to accept, which is the
+    # exact design `app/api/terms.py` exists to avoid: NOKVO's own employee
+    # asserting that the counterparty agreed.
+    #
+    # The token is the credential, on the `/api/track` model — 32 random bytes,
+    # stored only as an HMAC, single-use, expiring in 24 hours, and scoped to
+    # one restaurant's agreement. `GET /api/terms` alone carries no token
+    # because it returns the public contract text and nothing else; a document
+    # a restaurant is asked to sign should be readable by their lawyer without
+    # one.
+    "/api/terms",
     # Liveness and readiness. Both must answer without credentials — a probe
     # that needs a session cannot tell you the session machinery is broken.
     # `/ready` names which check failed and nothing else; it exposes no data.

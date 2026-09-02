@@ -216,12 +216,18 @@ async def app(db: AsyncSession):
     # what a token does NOT open — walk the real route rather than the service
     # behind it.
     from app.api.history import router as history_router
+    # The restaurant agreement. Public and authenticated only by a token in the
+    # path, like `history` above — and mounted for the same reason: the tests
+    # that matter are about what a token does NOT open, which only the real
+    # route can answer.
+    from app.api.terms import router as terms_router
 
     application = FastAPI()
     application.include_router(auth_router)
     application.include_router(admin_router)
     application.include_router(menu_router)
     application.include_router(history_router)
+    application.include_router(terms_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

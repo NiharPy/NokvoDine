@@ -36,7 +36,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.db import Base
+from app.core.db import Base, as_utc
 
 #: The version a new restaurant must accept. Bumping this makes every existing
 #: acceptance historical rather than invalid — see `app/api/terms.py`, which
@@ -115,4 +115,6 @@ class TermsAcceptance(Base):
         """
         if self.accepted_at is not None:
             return False
-        return (now or datetime.now(UTC)) < self.expires_at
+        # `as_utc` because what a driver returns is the driver's decision, not
+        # the column's — see its docstring; this is the third place that bit.
+        return (now or datetime.now(UTC)) < as_utc(self.expires_at)

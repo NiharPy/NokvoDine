@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import crypto
+from app.core.db import as_utc
 from app.identity.whatsapp import hash_code
 from app.models import MFACredential, RecoveryCode, User, UserRole
 
@@ -87,18 +88,13 @@ def in_grace(user: User, *, now: datetime | None = None) -> bool:
     which is the strict reading and the one a migration cannot accidentally
     loosen.
     """
-    ends = user.mfa_grace_ends_at
+    # ⚠️ `as_utc` BECAUSE THE STORED VALUE MAY COME BACK NAIVE, and comparing
+    # it raises. The column is `DateTime(timezone=True)`, but what a driver
+    # hands back is a driver's decision — see `app/core/db.py:as_utc`, which
+    # exists because this exact bug has landed three times in three places.
+    ends = as_utc(user.mfa_grace_ends_at)
     if ends is None:
         return False
-    # ⚠️ THE STORED VALUE MAY COME BACK NAIVE, AND COMPARING IT RAISES. The
-    # column is `DateTime(timezone=True)`, but what a driver hands back is a
-    # driver's decision: SQLite has no timezone type at all and returns naive
-    # datetimes regardless. An unguarded comparison is then a TypeError on the
-    # sign-in path — a 500 where a yes/no was wanted, and one that would not
-    # reproduce on Postgres. Same trap as the one `app/discovery/market.py`
-    # already hit; treat a naive value as the UTC it was written as.
-    if ends.tzinfo is None:
-        ends = ends.replace(tzinfo=UTC)
     return (now or datetime.now(UTC)) < ends
 
 

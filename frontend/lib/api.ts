@@ -370,6 +370,36 @@ export type MfaEnrolment = {
 
 export const mfaStatus = () => request<MfaStatus>("/api/auth/mfa");
 
+// ------------------------------------------------------------------- terms
+
+export type Terms = { version: string; markdown: string };
+
+export type Agreement = Terms & {
+  restaurant_name: string;
+  plan_code: string | null;
+  already_accepted: boolean;
+};
+
+export type Accepted = {
+  version: string;
+  accepted_at: string;
+  restaurant_name: string;
+};
+
+/** The contract as it stands. Public — a restaurant's lawyer should be able to
+ *  read it before anyone is asked to sign. */
+export const terms = () => request<Terms>("/api/terms");
+
+/** What the owner opens on their own phone. */
+export const agreement = (token: string) =>
+  request<Agreement>(`/api/terms/${encodeURIComponent(token)}`);
+
+export const acceptTerms = (token: string, name: string) =>
+  request<Accepted>(`/api/terms/${encodeURIComponent(token)}/accept`, {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+
 /** ⚠️ REPLACES ANY EXISTING ENROLMENT, and returns the only readable copy of
  *  the secret and the recovery codes that will ever exist. Ask before calling. */
 export const mfaEnrol = () =>

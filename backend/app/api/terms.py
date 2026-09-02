@@ -1,0 +1,304 @@
+"""The agreement: showing it, and recording who accepted it.
+
+⚠️ THE OWNER ACCEPTS, ON THE OWNER'S OWN DEVICE, AND THAT IS THE WHOLE DESIGN.
+Onboarding happens on a NOKVO rep's laptop with the owner standing beside them.
+The easy build — a checkbox the rep ticks — produces a record saying NOKVO's own
+employee asserted that the counterparty agreed. In the one situation this record
+exists for, that is worth nothing: it is NOKVO attesting to itself.
+
+So the rep's screen shows a link and a QR, the owner opens it on their phone, and
+what gets stored is what a dispute would actually ask about — which version, at
+what time, from which address, in which browser, under whose typed name.
+
+⚠️ THESE ROUTES ARE UNAUTHENTICATED BY NECESSITY. The owner has no console
+account yet — accounts are created by the Embedded Signup that happens later in
+onboarding, and even then owners sign in with Facebook. The token IS the
+authorisation, which is why it is 32 random bytes, hashed at rest, single-use
+and short-lived. Same shape and same reasoning as the rider and tracker links.
+
+⚠️ AND THEY ARE RATE-LIMITED. An unauthenticated route that looks up a token is
+a route somebody can guess at. The token space makes guessing hopeless, but the
+limit is what makes that true of the SERVER as well as of the arithmetic.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from typing import Annotated
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.db import as_utc, get_session
+from app.core.ratelimit import SlidingWindow, limiter
+from app.models import Restaurant, TermsAcceptance
+from app.models.terms import CURRENT_VERSION
+from app.self_delivery import tokens
+
+log = logging.getLogger("nokvo.terms")
+
+#: How long the owner has to open the link. Long enough to cover "my phone is in
+#: the car", short enough that it has to happen in the sitting the rep is
+#: present for — which is the sitting somebody can explain the document in.
+LINK_TTL = timedelta(hours=24)
+
+#: Generous for a person reading a contract on a phone, restrictive for anything
+#: enumerating tokens.
+_LOOKUPS = SlidingWindow(limit=30, window=60.0)
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+router = APIRouter(prefix="/api/terms", tags=["terms"])
+
+
+# ------------------------------------------------------------------ the text
+
+
+def _document() -> tuple[str, str]:
+    """The current agreement, as (version, markdown).
+
+    ⚠️ READ FROM THE REPOSITORY, NOT FROM THE DATABASE. The terms are code: they
+    are reviewed, diffed and versioned with everything else, and a copy in a
+    table would be a second definition that could drift from the one anybody
+    reviewed. `docs/terms/v{n}.md` is the only source.
+    """
+    path = Path(__file__).resolve().parents[3] / "docs" / "terms" / f"{CURRENT_VERSION}.md"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:  # pragma: no cover - a packaging error, not a runtime one
+        log.exception("terms document missing at %s", path)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The agreement could not be loaded. Tell your NOKVO rep.",
+        ) from None
+
+    # Strip the YAML front matter — it is metadata for us, not for the reader.
+    if raw.startswith("---"):
+        _, _, rest = raw.partition("---")
+        _, _, raw = rest.partition("---")
+    return CURRENT_VERSION, raw.strip()
+
+
+class TermsOut(BaseModel):
+    version: str
+    markdown: str
+
+
+class AgreementOut(BaseModel):
+    """What the owner's phone shows."""
+
+    version: str
+    markdown: str
+    restaurant_name: str
+    #: Which plan they are agreeing to, named so the agreement is about
+    #: something concrete rather than about terms in the abstract.
+    plan_code: str | None = None
+    already_accepted: bool = False
+
+
+class AcceptIn(BaseModel):
+    #: Typed by the person accepting. Not verified against anything, and not
+    #: treated as if it were — it is here so the record names a human and so
+    #: that accepting is a deliberate act rather than one tap.
+    name: str = Field(min_length=2, max_length=120)
+
+
+class AcceptedOut(BaseModel):
+    version: str
+    accepted_at: datetime
+    restaurant_name: str
+
+
+@router.get("", response_model=TermsOut)
+async def current_terms() -> TermsOut:
+    """The agreement as it stands. Public, and deliberately readable by anyone.
+
+    A contract a restaurant is asked to sign should be readable before they are
+    asked, and by their lawyer, without a token.
+    """
+    version, markdown = _document()
+    return TermsOut(version=version, markdown=markdown)
+
+
+# ------------------------------------------------------------- the token link
+
+
+def link_for(token: str) -> str:
+    """The URL the owner opens. Same origin as the tracker and rider links."""
+    return f"{settings.public_base_url.rstrip('/')}/a/{token}"
+
+
+async def mint(
+    db: SessionDep, restaurant: Restaurant, *, sent_by_user_id: int | None
+) -> tuple[str, TermsAcceptance]:
+    """A fresh acceptance link for this restaurant. Returns the plaintext ONCE.
+
+    ⚠️ ONE LIVE LINK PER RESTAURANT PER VERSION. Re-minting REPLACES rather than
+    adds: two live links would mean revoking one revoked nothing, and it would
+    also make "was this accepted?" a question with two possible rows behind it.
+    """
+    existing = await db.scalar(
+        select(TermsAcceptance).where(
+            TermsAcceptance.restaurant_id == restaurant.id,
+            TermsAcceptance.version == CURRENT_VERSION,
+        )
+    )
+    if existing is not None and existing.accepted:
+        # Already agreed. Nothing to re-send, and re-sending would invite
+        # somebody to overwrite a signature that already exists.
+        return "", existing
+
+    token = tokens.mint()
+    if existing is None:
+        existing = TermsAcceptance(
+            restaurant_id=restaurant.id, version=CURRENT_VERSION
+        )
+        db.add(existing)
+    existing.token_hash = tokens.fingerprint(token)
+    existing.expires_at = datetime.now(UTC) + LINK_TTL
+    existing.sent_by_user_id = sent_by_user_id
+    await db.flush()
+    return token, existing
+
+
+async def _by_token(db: SessionDep, token: str) -> TermsAcceptance:
+    row = await db.scalar(
+        select(TermsAcceptance).where(
+            TermsAcceptance.token_hash == tokens.fingerprint(token)
+        )
+    )
+    if row is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "This link is not valid. Ask your NOKVO rep to send a new one.",
+        )
+    return row
+
+
+@router.get(
+    "/{token}",
+    response_model=AgreementOut,
+    dependencies=[Depends(limiter(_LOOKUPS, "requests"))],
+)
+async def agreement(token: str, db: SessionDep) -> AgreementOut:
+    """What the owner sees when they open the link."""
+    row = await _by_token(db, token)
+    restaurant = await db.get(Restaurant, row.restaurant_id)
+    if restaurant is None:  # pragma: no cover - cascade removes the row with it
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This link is not valid.")
+
+    # ⚠️ AN EXPIRED LINK AND AN ALREADY-ACCEPTED ONE ARE DIFFERENT ANSWERS. Both
+    # refuse the accept below, but one means "ask for a new link" and the other
+    # means "you are done" — telling somebody to chase a rep when they have
+    # already signed is a small cruelty and a support ticket.
+    if not row.accepted and not row.live():
+        raise HTTPException(
+            status.HTTP_410_GONE,
+            "This link has expired. Ask your NOKVO rep to send a new one.",
+        )
+
+    version, markdown = _document()
+    subscription = await _subscription(db, restaurant.id)
+    return AgreementOut(
+        version=version,
+        markdown=markdown,
+        restaurant_name=restaurant.name,
+        plan_code=subscription.plan_code if subscription else None,
+        already_accepted=row.accepted,
+    )
+
+
+@router.post(
+    "/{token}/accept",
+    response_model=AcceptedOut,
+    dependencies=[Depends(limiter(_LOOKUPS, "requests"))],
+)
+async def accept(
+    token: str, body: AcceptIn, request: Request, db: SessionDep
+) -> AcceptedOut:
+    """Record the acceptance, with the evidence that makes it one."""
+    row = await _by_token(db, token)
+    restaurant = await db.get(Restaurant, row.restaurant_id)
+    if restaurant is None:  # pragma: no cover
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This link is not valid.")
+
+    if row.accepted:
+        # ⚠️ NOT AN ERROR, AND NOT A SECOND SIGNATURE. Somebody double-tapping,
+        # or re-opening the link out of a WhatsApp history, must not overwrite
+        # the timestamp and address of the acceptance that actually happened.
+        return AcceptedOut(
+            version=row.version,
+            # ⚠️ `as_utc` OR THE SAME FIELD SERIALISES TWO DIFFERENT WAYS. A
+            # value just written in Python is aware and renders with a `Z`; the
+            # same value read back is whatever the driver returns, and a naive
+            # one renders without it. A client would then read the second as
+            # local time — a silent hours-wide error on the one timestamp this
+            # record exists to prove.
+            accepted_at=as_utc(row.accepted_at),
+            restaurant_name=restaurant.name,
+        )
+
+    if not row.live():
+        raise HTTPException(
+            status.HTTP_410_GONE,
+            "This link has expired. Ask your NOKVO rep to send a new one.",
+        )
+
+    row.accepted_at = datetime.now(UTC)
+    # ⚠️ THE CLIENT ADDRESS AS THE PROXY CHAIN ACTUALLY REPORTS IT.
+    # `client_key` already solved this — Cloudflare's header first, then a
+    # right-to-left walk of X-Forwarded-For skipping trusted hops. Reading
+    # `request.client.host` here would record Caddy's address for every
+    # acceptance, which is the one value that proves nothing.
+    from app.core.ratelimit import client_key
+
+    row.accepted_ip = client_key(request)[:45]
+    row.accepted_user_agent = (request.headers.get("user-agent") or "")[:300]
+    row.accepted_name = body.name.strip()
+    await db.commit()
+
+    log.info(
+        "terms %s accepted for restaurant %s by %r",
+        row.version, restaurant.id, row.accepted_name,
+    )
+    return AcceptedOut(
+        version=row.version,
+        accepted_at=as_utc(row.accepted_at),
+        restaurant_name=restaurant.name,
+    )
+
+
+# ------------------------------------------------------------------- helpers
+
+
+async def _subscription(db: SessionDep, restaurant_id: int):
+    from app.models import Subscription
+
+    return await db.scalar(
+        select(Subscription).where(Subscription.restaurant_id == restaurant_id)
+    )
+
+
+async def accepted_version(db: SessionDep, restaurant_id: int) -> str | None:
+    """The version this restaurant has accepted, if any.
+
+    Used by the onboarding gate. Returns the version rather than a boolean so a
+    restaurant on an OLD version is distinguishable from one that never agreed —
+    they need different things said to them.
+    """
+    row = await db.scalar(
+        select(TermsAcceptance)
+        .where(
+            TermsAcceptance.restaurant_id == restaurant_id,
+            TermsAcceptance.accepted_at.is_not(None),
+        )
+        .order_by(TermsAcceptance.accepted_at.desc())
+    )
+    return row.version if row else None
