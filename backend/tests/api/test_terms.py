@@ -70,7 +70,41 @@ async def test_accepting_records_the_evidence(client, db, restaurant):
     assert row.version == CURRENT_VERSION
     assert row.accepted_name == "Nihar Reddy"
     assert "iPhone" in row.accepted_user_agent
-    assert row.accepted_ip
+
+
+async def test_a_proxy_address_is_recorded_as_unknown(client, db, restaurant):
+    """⚠️ FALSE EVIDENCE IS WORSE THAN NO EVIDENCE.
+
+    This column exists to distinguish the OWNER'S PHONE from the REP'S LAPTOP.
+    Caddy's container address distinguishes nothing — and stored as "the
+    accepting party's address" it would look like a real answer in a dispute.
+    `TRUST_PROXY_HEADERS` is deliberately off outside production (README §70),
+    so this is the ordinary local case, not an exotic one.
+    """
+    token = await _link(db, restaurant)
+
+    await client.post(f"/api/terms/{token}/accept", json={"name": "Owner One"})
+
+    row = await db.scalar(select(TermsAcceptance))
+    await db.refresh(row)
+    assert row.accepted_ip is None
+    # The acceptance still stands — an unknown address does not void it.
+    assert row.accepted_at is not None
+    assert row.accepted_name == "Owner One"
+
+
+async def test_a_real_client_address_is_recorded(client, db, restaurant, monkeypatch):
+    """And when the proxy chain does report one, it is kept."""
+    from app.api import terms as terms_api
+
+    monkeypatch.setattr(terms_api, "client_key", lambda request: "49.43.225.63")
+    token = await _link(db, restaurant)
+
+    await client.post(f"/api/terms/{token}/accept", json={"name": "Owner One"})
+
+    row = await db.scalar(select(TermsAcceptance))
+    await db.refresh(row)
+    assert row.accepted_ip == "49.43.225.63"
 
 
 async def test_the_token_is_never_stored_in_the_clear(db, restaurant):
@@ -171,3 +205,31 @@ async def test_a_name_is_required_to_accept(client, db, restaurant):
     assert (
         await client.post(f"/api/terms/{token}/accept", json={"name": "x"})
     ).status_code == 422
+
+
+async def test_the_document_ships_inside_the_package(client):
+    """⚠️ THE REGRESSION THIS FILE COULD NOT HAVE CAUGHT ON ITS OWN.
+
+    The terms lived at `docs/terms/` first. Every test passed — they run from a
+    checkout, where the file is right there — and the live container returned
+    503, because the Dockerfile copies `backend/` to `/app/` and a file at the
+    repository root is simply not in the image. The path arithmetic that
+    resolved to the repo root from a checkout resolved to `/` inside it.
+
+    So this asserts the property that actually failed: the document is resolved
+    relative to the PACKAGE, and is therefore wherever the package is.
+    """
+    from pathlib import Path
+
+    import app.api.terms as terms_module
+    from app.models.terms import CURRENT_VERSION
+
+    package = Path(terms_module.__file__).resolve().parent.parent
+    document = package / "legal" / "terms" / f"{CURRENT_VERSION}.md"
+
+    assert document.is_file(), f"{document} is not in the package"
+
+    # And the route actually serves it, rather than a file that happens to sit
+    # somewhere else in a checkout.
+    body = (await client.get("/api/terms")).json()
+    assert body["markdown"] in document.read_text(encoding="utf-8")

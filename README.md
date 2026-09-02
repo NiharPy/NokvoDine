@@ -8799,3 +8799,342 @@ internally; HTTP 308s to HTTPS; Meta's verification handshake echoes its
 challenge and an unsigned POST is **403**; and — the §70 fix, confirmed in
 production — Redis holds `rl:searches:<the real client IP>` rather than one
 bucket for the whole platform.
+
+---
+
+## 71. Plans, KYC, the agreement, UltraAdmin, and MFA (2026-09-02)
+
+A restaurant could be trading on NOKVO Dine without NOKVO holding a single
+document about who it was, a plan it had selected, or an agreement it had
+accepted. This closes that, adds the tier that oversees it, and enforces a
+second factor on staff sign-in.
+
+### 71.1 The ₹7.5 service charge sits outside the restaurant's taxable value
+
+The pricing sheet promised it and nothing charged it. It is a flat 750 paise per
+ORDER — not per item, and not a percentage, because a percentage would make it a
+commission, which is a different commercial relationship and a different
+conversation with a restaurant. Not charged on an empty cart, the rule delivery
+already follows, and shown to the diner in the Flow, the button cart and the
+WhatsApp summary before they confirm.
+
+⚠️ **It is NOKVO AI LLP's revenue on a document issued in the restaurant's
+name.** §65 issues that tax invoice under the *restaurant's* GSTIN, so anything
+inside `taxable_paise` is turnover **they** declare. The ₹7.50 has its own
+column, prints as its own labelled line, and is never added to the taxable
+value. Folding it in would overstate a restaurant's turnover and put a third
+party's income inside somebody else's GST return.
+
+### 71.2 KYC documents are private where menu photos are public
+
+`app/core/storage.py` is public-read on purpose, and its docstring is right
+about why: WhatsApp's Cloud API fetches media **by URL, unauthenticated**, so a
+private object is one Meta cannot render. That reasoning covers photographs of
+food. It does not cover a business PAN card.
+
+`upload_document` is therefore not `upload_image` and must never become it:
+
+| | `upload_image` | `upload_document` |
+|---|---|---|
+| transcodes | to JPEG | never — bytes stored as they arrive |
+| ACL | `public-read`, explicitly | **none passed at all** |
+| read by | a durable CDN URL | a 5-minute pre-signed origin URL |
+| unconfigured | falls back to Azure | **refuses outright** |
+
+⚠️ **Passing no ACL is what keeps an object private**, because Spaces defaults
+to private and the image path has to *ask* for public-read. A test asserts no
+ACL argument is passed at all, because an absence is exactly what an edit
+"making it consistent with the image path" would remove.
+
+⚠️ **And the fallback had to be removed, not inherited.** `upload_image` falls
+back to Azure when `SPACES_*` is empty, and that container is public-read for
+the same WhatsApp reason. A document path that kept that behaviour would publish
+a PAN card the first time a setting was missing — a misconfiguration becoming a
+disclosure.
+
+**A restaurant delete now takes the files with it.** The cascade removes
+`restaurant_documents` rows, but the objects live in Spaces — so without this a
+deleted restaurant left business PANs in the bucket that nothing referenced any
+more: personal data with no record of whose it was and no route to deleting it.
+The route collects the keys before the cascade, removes them **after** the
+commit (deleting first would destroy a live restaurant's documents on a
+rollback), and names them in the audit row, which survives by design. The
+existing schema-parity test caught the missing counts.
+
+### 71.3 The circular requirement, and the signed handle that breaks it
+
+Documents are compulsory *before* a restaurant exists, but
+`restaurant_documents.restaurant_id` is NOT NULL. Three designs were possible:
+
+- **multipart onboarding** — atomic, and it would have rewritten all 57 existing
+  calls to `/restaurants/onboard` across four test files, none of which are
+  about documents;
+- **a drafts table** with a nullable FK and a sweeper — the wrong shape on the
+  one table whose job is "this document belongs to that business";
+- **a signed handle**, which shipped. Bytes go to Spaces immediately under their
+  final private prefix; a short-lived JWT names the object; `onboard` redeems it
+  inside the transaction that creates the restaurant.
+
+The handle is signed rather than merely opaque: both endpoints are
+superadmin-only so the threat is small, but an unsigned blob name is a free-text
+field on the create call, and one copied line would attach one restaurant's
+incorporation certificate to another. It carries its own `aud`, so a session
+cookie cannot be presented as a document handle or the reverse.
+
+⚠️ **A failed create deletes what it uploaded.** The rollback undoes rows, not
+objects. `_discard_staged` is best-effort and loud — anything that survives is
+logged by name, because the only thing worse than an orphaned identity document
+is one nobody knows about.
+
+⚠️ **The refusals run before Meta is called, and that ordering costs money if it
+is wrong.** Meta's authorization code is single-use: spending it and then
+discovering a missing PAN card sends the owner back through the whole Embedded
+Signup popup. A test asserts Meta was never reached on a refused payload.
+
+### 71.4 The owner accepts the agreement, on the owner's device
+
+Onboarding happens on a rep's laptop with the owner beside them, and the easy
+build is a checkbox the rep ticks. That produces a record saying **NOKVO's own
+employee asserted the counterparty agreed** — worth nothing in the one situation
+the record exists for, because it is NOKVO attesting to itself.
+
+So the rep's screen carries a link, the owner opens it on their own phone at
+`/a/<token>`, and what is stored is what a dispute actually asks about: version,
+time, address, browser, typed name. `accepted_ip` comes from `client_key`, not
+`request.client.host` — the latter would have recorded Caddy's address for every
+acceptance, the one value that proves nothing.
+
+⚠️ **And a proxy address is stored as NULL rather than as an answer.** This
+column exists to distinguish the owner's phone from the rep's laptop; Caddy's
+container address distinguishes nothing while *looking* like a real answer in a
+dispute. False evidence is worse than none, so `_client_address` returns None
+when the value it would store is one of our own proxies, and logs why. **That
+makes the record depend on `TRUST_PROXY_HEADERS`** (§70), which is on in
+production and deliberately off locally — if acceptances start arriving with no
+address, that setting is the thing to check.
+
+`app/legal/terms/v1.md` is written for **NOKVO AI LLP** and says plainly what was
+asked: NOKVO is an aggregator and technology provider and not a party to the
+sale; food quality, safety, hygiene, labelling and FSSAI compliance are the
+restaurant's alone; delivery is not NOKVO's performance obligation whether by
+the restaurant's own rider or a courier booked through the platform; and **Meta's
+decisions are Meta's** — a banned number, a rejected template, a restricted WABA
+or a changed policy is not NOKVO's liability and does not suspend the obligation
+to pay. Liability capped at one month's fees, with indemnity for claims arising
+from the food.
+
+⚠️ **The terms are read from the repository, not from a table.** They are
+reviewed, diffed and versioned with everything else; a copy in the database
+would be a second definition that could drift from the one somebody reviewed.
+`GET /api/terms` is public and un-gated, because a contract a restaurant is
+asked to sign should be readable by their lawyer without a token.
+
+⚠️ **Every restaurant is created shut.** `accepts_orders` starts false and flips
+in the same transaction as the acceptance, so there is no state where a kitchen
+is serving under an agreement nobody accepted.
+
+### 71.5 The Razorpay plan id is a per-database column, not a constant
+
+A plan id like `plan_Lskd8392jf` is issued **per Razorpay account**, so Test and
+Live mode produce different ids for the same plan. Hardcoding one means whichever
+environment it did not come from charges against a plan that does not exist
+there — and the first evidence is a **failed charge on a real restaurant**, not a
+failing test.
+
+So the two halves live where they belong: the definition (code, months, ₹7,500,
+what it unlocks) stays a closed constant in `app/models/plan.py`; the
+`razorpay_plan_id` is a column on the `plans` row. §69 already gives `nokvo_dev`
+and `nokvo_prod` separate databases, so the test id and the live id never meet
+and no mapping is maintained by hand. `python -m app.billing.sync_plans` is the
+idempotent seeder, matching on `notes.nokvo_plan_code` rather than on a display
+name that anybody with dashboard access can edit.
+
+⚠️ **`period=monthly` for every term, including the 12-month one.** The sheet is
+explicit — *"payment is made monthly on the 1st. No full upfront payment
+required"* — so a 12-month plan is twelve monthly charges. Creating it as
+`yearly` would bill ₹90,000 in one go to somebody who agreed to ₹7,500 a month.
+
+⚠️ **The boot check logs and does not block, which is the opposite of §69's
+deployment check.** That one refuses to start because pointing a dev process at
+the production database is a danger the process itself creates. This one depends
+on somebody else's API being reachable, so blocking would let a Razorpay outage
+take down ordering, WhatsApp, delivery and the console. A wrong plan id breaks
+one recoverable monthly charge; an unbootable application breaks every kitchen.
+The blocking gate is `sync_plans --check`, in a deploy step, where failing is
+the point.
+
+### 71.6 A failed charge does not switch a kitchen off
+
+`pending_mandate` is a **normal state and a restaurant trades in it**. UPI
+Autopay is approved in the owner's own UPI app, minutes or a day later, possibly
+never — blocking go-live on it would strand a restaurant whose owner is standing
+right there with a working kitchen.
+
+`past_due` is a marker and a warning, not a shutdown. A charge fails for reasons
+unrelated to willingness to pay — a bank outage, a daily limit, a mandate that
+lapsed when a card was reissued — and a kitchen discovering mid-dinner that its
+bot has stopped answering is far worse than a week of unpaid service. **It is the
+diners who notice first, and they did nothing wrong.**
+
+⚠️ **A late `charged` does not revive a cancelled plan.** Razorpay delivers
+events out of order, and a stale success arriving after a cancellation must not
+put a restaurant back on a plan somebody ended. An event naming a subscription
+this deployment does not hold returns **200 and does nothing** — an error would
+make Razorpay retry forever over the other environment's data.
+
+### 71.7 §64's no-paid-placement non-goal changed, and what constrains it now
+
+§64 removed an alphabetical tiebreak because an unearned advantage compounds,
+and wrote **no paid placement** down as an explicit non-goal. The 9- and
+12-month plans sell "Priority Recommendation", so the non-goal changed. The
+reasoning did not, so the new key is bounded:
+
+- ⚠️ **it sits below `_band`, never above it.** Money moves a kitchen *within*
+  its distance band and never across one, so a paying restaurant 2.8 km away
+  still cannot outrank a free one 400 m away, and "nothing further is ever
+  recommended" still holds. Putting it above `_band` would sell the one property
+  the marketplace is built on — silently, because the page would still look
+  reasonable;
+- it promotes and never suppresses: nothing is removed, no cap applied;
+- `Subscription.has_priority` requires an **active** mandate, so "choose the
+  plan, never approve the mandate" is not free ranking;
+- ⚠️ **the page says so.** "Why these?" names the promotion, but only on rails
+  that actually contain one — a disclosure that appears everywhere is read
+  nowhere, and would be a lie on the rails that have none.
+
+Two sentences became false the moment this shipped and are gone: the budget
+rail's *"Nobody pays to be here"* and the far rail's *"Not a ranking."* Saying
+either over a list that money reordered is exactly the claim §64's disclosure
+exists to prevent. A test asserts neither phrase can return.
+
+### 71.8 UltraAdmin: a tier with three things behind it
+
+`app/models/user.py` warned that a tier "with nothing behind it is a lie the
+type system tells". `ultraadmin` grants what `superadmin` cannot: **creating and
+disabling staff accounts**, **every restaurant at full depth**, and **the audit
+log of what other staff did**. Every test signs in as both roles, because one
+that only ever signed in as an ultraadmin would pass identically if the guard
+were an alias.
+
+⚠️ **The panel cannot create its own tier.** A tier that replicates itself
+through an HTTP call is one compromised session away from being permanent.
+Minting an ultraadmin stays with `python -m app.promote --ultraadmin`, which
+needs database access and therefore somebody who already holds everything.
+
+⚠️ **And it cannot disable itself** — not paternalism, a lockout: it would lose
+the tier that undoes it. Disabling **demotes rather than deletes**, so
+`admin_audit_log.actor_user_id` keeps pointing at a row that exists; an
+owner-role account with no restaurant cannot sign in at all, so demotion *is*
+revocation.
+
+Two bugs found wiring the role in, both of which would have bitten on first use:
+
+- `User.is_superadmin` tested the role exactly, so an ultraadmin — a strictly
+  *higher* tier — failed `login`, failed `require_superadmin`, and was bounced
+  by the console's own gate. **The most privileged account on the platform could
+  not sign in.** It now means "is staff"; `is_ultraadmin` is the narrow one. The
+  same comparison had been copied into four frontend files, now one `isStaff()`.
+- `DELETE /api/admin/restaurants/{id}` reaped users by `role != superadmin`,
+  correct while superadmin was the only staff tier and a way to delete an
+  ultraadmin the moment a second existed. It now selects `role == owner`, which
+  is what the comment above it already said.
+
+### 71.9 ⚠️ Hard MFA enforcement was a trap, and was replaced
+
+The first design was "enrol out of band with `python -m app.mfa`, then deploy",
+gated on `app.mfa status` reading `enrolled` everywhere. **That makes correct
+operation depend on process being perfect exactly once.** One colleague who had
+not enrolled, or whose phone broke the day before the deploy, is locked out
+permanently, and the only repair is hand-editing `users` in production.
+
+`users.mfa_grace_ends_at` replaces it:
+
+| state | result |
+|---|---|
+| enrolled | a code, always — the window is ignored |
+| unenrolled, window open | password alone, with a loud banner |
+| unenrolled, no window | refused, told to ask an ultraadmin |
+
+⚠️ **Enrolment beats grace, and that order is the point.** Checking the window
+first would let an enrolled person skip their code whenever one happened to be
+open — so a lost phone would be answered by waiting rather than by a recovery
+code, and the second factor would be optional in practice while looking
+mandatory in the code. Confirming an enrolment also **closes** any open window,
+so the weaker credential never outlives its reason to exist.
+
+⚠️ **The window forced a web enrolment flow into existence.** A banner telling
+somebody to enrol is worthless if enrolment is a terminal command on a machine
+holding database credentials. `/api/auth/mfa/{enrol,confirm}` and `MfaCard` let a
+signed-in person finish it in the browser they are already in — **for themselves
+only**; a route that enrolled somebody else is a route that takes their account.
+
+**428, not 401, for "code needed."** 401 says the password was wrong and should
+be cleared; 428 says it was right and one more thing is needed. Collapsing them
+tells somebody their correct password was incorrect.
+
+**Rate-limited per account, not per address.** Six digits is a million guesses
+and an IP is free to rotate, so `client_key` — which every other limit uses — is
+the wrong key. `ratelimit.allow` exposes the shared check for callers with their
+own key.
+
+`NULL` means **no grace**, which is the strict reading — so the migration alone
+cannot let anybody in, and a helpful default would have quietly opened a
+password-only window on every staff account.
+
+### 71.10 The naive-datetime trap, for the third time
+
+`DateTime(timezone=True)` describes the **column**; what a driver hands back is
+the driver's decision, and SQLite has no timezone type at all. Comparing a naive
+value against an aware `now` raises `TypeError` — invisible against Postgres, a
+500 on whatever path did the comparison.
+
+It landed three times: `app/discovery/market.py` (fixed by moving the comparison
+into SQL), `mfa.in_grace` (the sign-in path), and `TermsAcceptance.live` (the
+acceptance path). Three fixes in three places is how a fourth gets written, so
+it is now one function: **`app/core/db.py:as_utc`**.
+
+A related one: `accepted_at` serialised two different ways — aware with a `Z`
+when freshly written, naive without one when read back. A client would have
+parsed the second as local time, a silent hours-wide error on the single
+timestamp that record exists to prove.
+
+### 71.11 Recovery codes were unusable, and only a test knew
+
+They were hashed in their printed form (`ABCDE-FGHJK`) and verified after
+normalisation, so **every recovery code would have failed** — discoverable only
+on the day somebody was locked out and reaching for one. Both sides now go
+through one `_normalise`. The hyphen is a reading aid, not part of the secret.
+
+### 71.12 What is deliberately not automated
+
+- **Verifying a document.** Uploaded is not verified; a human ticks it and the
+  row records which human. Rejecting one demands a reason, because whoever
+  re-uploads needs to know what was wrong.
+- **Minting an ultraadmin.** CLI only, for §71.8's reason.
+- **Downgrading a `past_due` restaurant.** A deliberate, later act by a person.
+
+### 71.13 Operational
+
+```
+python -m app.mfa status                    who is enrolled, who is on a window
+python -m app.mfa grace <name> [days]       open a window for somebody locked out
+python -m app.promote <name> --ultraadmin   the only way to mint the top tier
+python -m app.billing.sync_plans            create/attach this account's plans
+python -m app.billing.sync_plans --check    exits non-zero; belongs in deploy
+scripts/with-db.sh nokvo_prod <command>     run against a database, URI never in argv
+```
+
+`scripts/with-db.sh` fetches the connection URI from `doctl` at run time — never
+an argument, never in `~/.zsh_history`, never a file on the laptop — and reads
+its production confirmation from `/dev/tty` so it cannot eat the stdin that
+`app.promote --create` needs for the password.
+
+**Still required before billing or KYC work in production:** `SPACES_KEY`,
+`SPACES_SECRET`, `SPACES_BUCKET`, `SPACES_REGION`, `RAZORPAY_KEY_ID`,
+`RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and one run of
+`sync_plans`. Both surfaces fail closed until then.
+
+⚠️ **An anonymous probe cannot confirm a Spaces bucket exists.** DigitalOcean
+answers `404 NoSuchBucket` to an unauthenticated caller either way — verified
+against a name that cannot exist, which produced a byte-identical response.
+Existence is only establishable with credentials, via `storage.head_bucket`.

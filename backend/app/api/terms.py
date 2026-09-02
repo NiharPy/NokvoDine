@@ -37,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.db import as_utc, get_session
-from app.core.ratelimit import SlidingWindow, limiter
+from app.core.ratelimit import SlidingWindow, client_key, limiter
 from app.models import Restaurant, TermsAcceptance
 from app.models.terms import CURRENT_VERSION
 from app.self_delivery import tokens
@@ -67,9 +67,21 @@ def _document() -> tuple[str, str]:
     ⚠️ READ FROM THE REPOSITORY, NOT FROM THE DATABASE. The terms are code: they
     are reviewed, diffed and versioned with everything else, and a copy in a
     table would be a second definition that could drift from the one anybody
-    reviewed. `docs/terms/v{n}.md` is the only source.
+    reviewed. `app/legal/terms/v{n}.md` is the only source.
+
+    ⚠️ AND IT LIVES INSIDE THE PACKAGE, NOT AT THE REPOSITORY ROOT, BECAUSE IT
+    HAS TO SHIP. It was `docs/terms/` first, which read better in a directory
+    listing and did not survive contact with the image: the Dockerfile copies
+    `backend/` to `/app/`, so a file at the repository root is simply not there
+    — and the path arithmetic that resolved correctly from a checkout
+    (`parents[3]` = repo root) resolved to `/` inside the container. Every test
+    passed, because tests run from the checkout. The live stack returned 503.
+
+    Anchoring on this module's own directory removes both failures at once:
+    there is no root to be wrong about, and a file inside the package is a file
+    inside the image.
     """
-    path = Path(__file__).resolve().parents[3] / "docs" / "terms" / f"{CURRENT_VERSION}.md"
+    path = Path(__file__).resolve().parent.parent / "legal" / "terms" / f"{CURRENT_VERSION}.md"
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:  # pragma: no cover - a packaging error, not a runtime one
@@ -252,14 +264,10 @@ async def accept(
         )
 
     row.accepted_at = datetime.now(UTC)
-    # ⚠️ THE CLIENT ADDRESS AS THE PROXY CHAIN ACTUALLY REPORTS IT.
-    # `client_key` already solved this — Cloudflare's header first, then a
-    # right-to-left walk of X-Forwarded-For skipping trusted hops. Reading
-    # `request.client.host` here would record Caddy's address for every
-    # acceptance, which is the one value that proves nothing.
-    from app.core.ratelimit import client_key
-
-    row.accepted_ip = client_key(request)[:45]
+    # The client address as the proxy chain actually reports it — `client_key`
+    # already solved this, and `_client_address` refuses to store an answer that
+    # would be a proxy rather than a person.
+    row.accepted_ip = _client_address(request)
     row.accepted_user_agent = (request.headers.get("user-agent") or "")[:300]
     row.accepted_name = body.name.strip()
 
@@ -287,6 +295,37 @@ async def accept(
         accepted_at=as_utc(row.accepted_at),
         restaurant_name=restaurant.name,
     )
+
+
+def _client_address(request: Request) -> str | None:
+    """The accepting party's address, or None if we genuinely do not know.
+
+    ⚠️ RECORDING A PROXY'S ADDRESS AS THE OWNER'S WOULD BE FALSE EVIDENCE, WHICH
+    IS WORSE THAN NO EVIDENCE. `client_key` falls back to the immediate peer
+    when `TRUST_PROXY_HEADERS` is off — correct for a rate limiter, where a
+    shared bucket is a degraded limit — but this column exists to distinguish
+    the OWNER'S PHONE from the REP'S LAPTOP, and Caddy's container address
+    distinguishes nothing while looking like a real answer in a dispute.
+
+    So a value that is one of our own proxies is stored as NULL. "We do not
+    know" is honest and visibly incomplete; `172.19.0.4` presented as somebody's
+    signature address is neither.
+
+    ⚠️ THIS MAKES THE RECORD DEPEND ON `TRUST_PROXY_HEADERS`, which README §70
+    already requires in production and which is deliberately off locally. If
+    acceptances start arriving with no address, that setting is the thing to
+    check — not this function.
+    """
+    from app.core.ratelimit import _from_trusted_proxy
+
+    value = (client_key(request) or "").strip()
+    if not value or value == "unknown" or _from_trusted_proxy(value):
+        log.warning(
+            "terms accepted with no usable client address — is "
+            "TRUST_PROXY_HEADERS set? (README §70)"
+        )
+        return None
+    return value[:45]
 
 
 # ------------------------------------------------------------------- helpers

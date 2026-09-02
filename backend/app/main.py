@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST
 from sqlalchemy import text
 
+from app.billing import plans as billing_plans
 from app.api import (
     admin,
     flows,
@@ -26,6 +27,7 @@ from app.api import (
     history,
     menu,
     orders,
+    billing,
     documents,
     self_delivery,
     terms,
@@ -83,6 +85,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         print(str(exc), file=sys.stderr, flush=True)
         raise
     log.info("running as '%s'", environment)
+
+    # ⚠️ AFTER the deployment check and DELIBERATELY NON-FATAL. A Test-mode
+    # Razorpay plan id in production misbills one monthly charge, which is
+    # recoverable; an application that refuses to boot because somebody else's
+    # API is unreachable takes ordering, WhatsApp and delivery down with it.
+    # `app/billing/plans.py` explains the asymmetry. The blocking gate is
+    # `python -m app.billing.sync_plans --check`, in a deploy step.
+    try:
+        async with SessionLocal() as db:
+            await billing_plans.verify(db)
+    except Exception:  # noqa: BLE001 — see above
+        log.exception("billing: plan verification failed; continuing")
 
     if settings.secret_key_is_ephemeral:
         # ⚠️ AND `/ready` REFUSES TO GO GREEN ON THIS. It was a warning when the
@@ -264,6 +278,8 @@ app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(documents.router)
 app.include_router(ultra.router)
+app.include_router(billing.router)
+app.include_router(billing.hooks)
 app.include_router(menu.router)
 app.include_router(orders.router)
 app.include_router(analytics.router)
