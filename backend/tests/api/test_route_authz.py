@@ -31,7 +31,7 @@ from app.main import app
 # `test_every_route_is_accounted_for` — which is the point: a new unguarded
 # surface has to be argued for in review, not merged quietly.
 PUBLIC_PREFIXES = (
-    "/api/auth",       # signup, login, logout, me — the way in
+    "/api/auth",       # google, whatsapp, facebook, logout, me — the way in
     "/api/discovery",  # a diner searching is a stranger (README §29)
     "/api/chat",       # the /dine surface, rate-limited instead
     "/api/diner",      # server-to-server, guarded by diner_api_key
@@ -53,7 +53,7 @@ PUBLIC_PREFIXES = (
     "/api/history",
     # ⚠️ THE RESTAURANT OWNER HAS NO ACCOUNT YET, WHICH IS THE WHOLE POINT.
     # Terms are accepted DURING onboarding, before the Embedded Signup that
-    # creates an owner's account exists — and owners sign in with Facebook even
+    # creates an owner's account exists — and owners have no password even
     # afterwards, so there is never a password session to authenticate this
     # with. Requiring one would leave only the rep able to accept, which is the
     # exact design `app/api/terms.py` exists to avoid: NOKVO's own employee

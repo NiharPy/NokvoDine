@@ -57,10 +57,10 @@ ISSUER = "NOKVO Dine"
 
 #: How long a newly granted grace window lasts by default.
 #:
-#: ⚠️ SHORT ON PURPOSE. A grace window is a period in which a staff PASSWORD
-#: ALONE reaches the console — it is a real weakening, accepted because the
-#: alternative was worse. Two weeks is long enough to survive a broken phone and
-#: a holiday, and short enough that nobody plans around it.
+#: ⚠️ SHORT ON PURPOSE. A grace window is a period in which GOOGLE ALONE — no
+#: second factor — reaches the console; it is a real weakening, accepted
+#: because the alternative was worse. Two weeks is long enough to survive a
+#: broken phone and a holiday, and short enough that nobody plans around it.
 DEFAULT_GRACE_DAYS = 14
 
 
@@ -71,7 +71,7 @@ class Gate(str, enum.Enum):
     not_required = "not_required"
     #: Enrolled. A code is required and no window changes that.
     code_required = "code_required"
-    #: Not enrolled, but inside a granted window. Password alone, loudly.
+    #: Not enrolled, but inside a granted window. Google alone, loudly.
     grace = "grace"
     #: Not enrolled and no window. Refused.
     blocked = "blocked"
@@ -82,7 +82,7 @@ def requires_mfa(user: User) -> bool:
 
 
 def in_grace(user: User, *, now: datetime | None = None) -> bool:
-    """Whether this account still has a password-only window open.
+    """Whether this account still has a Google-alone window open.
 
     ⚠️ NULL IS NOT A WINDOW. An account that was never granted grace has none,
     which is the strict reading and the one a migration cannot accidentally
@@ -121,7 +121,7 @@ async def gate(
 async def grant_grace(
     db: AsyncSession, user: User, *, days: int = DEFAULT_GRACE_DAYS
 ) -> datetime:
-    """Open a password-only window for an account that cannot enrol yet.
+    """Open a Google-alone window for an account that cannot enrol yet.
 
     ⚠️ AN ULTRAADMIN ACT, NOT A SELF-SERVICE ONE. This is how a locked-out
     colleague is let back in, so the ability to call it is the ability to reduce
@@ -132,7 +132,7 @@ async def grant_grace(
     user.mfa_grace_ends_at = ends
     await db.commit()
     log.warning(
-        "mfa grace granted to user %s until %s — password alone until then",
+        "mfa grace granted to user %s until %s — Google alone until then",
         user.id,
         ends.isoformat(),
     )

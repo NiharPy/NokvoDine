@@ -369,8 +369,9 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------- google
     #
-    # README §74. NOKVO staff sign in with Google; owners never do — this
-    # section is unrelated to `whatsapp_*`/`google_places_api_key` above.
+    # README §76. NOKVO staff sign in with Google AND NOTHING ELSE; owners
+    # never do — this section is unrelated to `whatsapp_*` /
+    # `google_places_api_key` above.
     #
     # A standalone Google Cloud OAuth client, unlike Facebook: it needs no App
     # Review, and `http://localhost:3000` IS a valid authorized JavaScript
@@ -378,15 +379,24 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     google_client_secret: str = ""
 
-    # ⚠️ FALSE UNTIL `python -m app.promote --audit` SHOWS EVERY STAFF ROW
-    # BOUND. This is the whole cutover, and it is a flag rather than a
-    # migration on purpose — §71.9's lesson about hard MFA enforcement applies
-    # identically to a credential switch: a migration that refused passwords
-    # outright would lock out every staff member who had not yet signed in
-    # with Google once, and the only repair would be production database
-    # access. False: `POST /api/auth/login` still accepts a staff password.
-    # True: it refuses one, and Google is the only way in.
-    staff_google_only: bool = False
+    # ⚠️ HALF OF WHAT MAKES SOMEBODY STAFF, AND ONLY HALF. §76: an account
+    # reaches the console when the address is on one of these domains AND an
+    # ultraadmin entered it. The domain alone would hand the console to
+    # everyone the organisation has ever hired; the allowlist alone would let a
+    # mistyped `@gmail.com` address be redeemed by a stranger who happened to
+    # own it. Neither is sufficient, which is why both are checked.
+    #
+    # ⚠️ CONSULTED WHEN PRIVILEGE IS GRANTED, NEVER WHEN IT IS EXERCISED.
+    # `_google_account_for` checks this on the sign-in that BINDS a Google
+    # subject and on no sign-in after it, so a typo here cannot lock out a
+    # staff member who is already bound — the same rule §71.9 and §74.5 both
+    # arrived at from lockouts of their own.
+    #
+    # A JSON list in the environment, like `cors_origins`:
+    #     STAFF_EMAIL_DOMAINS=["nokvo.org"]
+    # Empty refuses every new provisioning, which is the safe direction to
+    # fail: nobody NEW gets in, everybody already bound still does.
+    staff_email_domains: list[str] = ["nokvo.org"]
 
     # ------------------------------------------------ the data-exchange Flow
     #

@@ -9885,3 +9885,207 @@ watch `nokvo_address_verification_retries_total{reason="unconfigured"}`, or
 just place one order after the key is set.
 
 Suite: 2,669 passing, 21 skipped.
+
+---
+
+## 76. Staff sign in with Google and nothing else (2026-09-03)
+
+§74 replaced the staff password with Google OAuth but left it as a **second**
+door: `POST /api/auth/login` still checked an argon2 hash, `PUT
+/api/auth/password` still let a signed-in staff member set one, and
+`settings.staff_google_only` was a flag that started `False` and stayed there
+until an operator flipped it. §74.5 called retiring all three "a follow-up
+change, not this one." This is that change. There is no password anywhere in
+this system now — not on `users`, not in any route, not in `python -m
+app.promote` — and creating a superadmin is one field: an ultraadmin types an
+email on the organisation's domain.
+
+Restaurant owners are untouched. They sign in with a WhatsApp one-time code
+and never had a password to begin with.
+
+### 76.1 A flag was the wrong end state, and the fix is to have no second door
+
+A flag that starts `False` is a promise an operator keeps by checking
+`--audit` before flipping it — correct, and exactly the discipline §71.9
+and §74.5 both describe, but a promise all the same: nothing stopped
+`POST /api/auth/login` from answering a staff password forever if the flag
+were never flipped. Deleting the route removes the thing the flag was
+protecting rather than trusting the flag to keep protecting it.
+
+`login`, `PUT /password`, `POST`/`DELETE /facebook/link`, and the helpers
+that existed only for them (`_get_by_name`, `_staff_only`,
+`_require_second_factor`) are gone from `app/api/auth.py`. `hash_password`,
+`verify_password`, `needs_rehash`, and the argon2 dependency are gone from
+`app/core/security.py`, which is session tokens only now. `users.password_hash`
+is gone from the model and the column.
+
+### ⚠️ 76.2 Making a superadmin is the intersection of two facts, never either alone
+
+"Anyone having the organisation domain and only emails entered by ultraadmin
+is given superadmin account access" is two conditions, and the whole design
+is refusing to collapse them into one:
+
+  * the domain alone would hand the console to every address the
+    organisation has ever issued — a departed contractor's Workspace account,
+    a shared inbox, anyone the domain admin created;
+  * the ultraadmin allowlist alone — no domain check — would let a
+    mistyped `@gmail.com` address be redeemed by a stranger who happened to
+    register it.
+
+`app/identity/google.py:is_org_address` checks the first; an
+ultraadmin-provisioned `users` row (`google_email` set, `google_sub` null) *is*
+the second — no separate allowlist table, the row is the allowlist entry.
+`_google_account_for` (`app/api/auth.py`) keeps §74.4's two-step shape and
+adds the domain check to exactly one of them:
+
+  * `google_sub` already matches → sign in, **no domain check at all**. An
+    account already bound is already staff; re-checking the domain on every
+    return trip would mean a config typo — a domain dropped from
+    `STAFF_EMAIL_DOMAINS` by accident — locks out somebody already proven,
+    the exact failure §74.5 and §71.9 both built grace windows to avoid;
+  * no subject bound, but the verified email matches a `google_sub IS NULL`
+    row **and** is `is_org_address` → bind and sign in;
+  * otherwise: the same refusal sentence every case in this function already
+    used, so a stranger cannot use the difference to learn which domains this
+    deployment trusts.
+
+The domain is checked at the moment a subject BINDS — the moment privilege is
+actually granted — and never again. That is the one place failing closed is
+correct; everywhere else it would just be a way to lock out people who did
+nothing wrong.
+
+### 76.3 Nobody types a username any more
+
+`POST /api/ultra/staff` used to ask an ultraadmin for a name alongside the
+email — one more thing to get right, for a value nothing downstream reads
+except a display column. `CreateStaffIn` is one field now.
+`app/api/ultra.py:derive_username` picks the console name from the address's
+local part — lower-cased, stripped to `NAME_PATTERN`'s alphabet, suffixed
+`-2`, `-3`… on collision — and `python -m app.promote --create` imports the
+same function rather than growing a second rule for what a derived name looks
+like.
+
+⚠️ **That also closed a repair a password used to make unnecessary.** With no
+password anywhere, a staff member whose Workspace address changes — a rename,
+an offboarded-and-reissued account — had no console repair at all, only
+`python -m app.promote --google-email` from a machine holding database
+credentials. `POST /api/ultra/staff/{id}/email` is that command's console
+equivalent: it re-points `google_email` and clears `google_sub`, the same
+"clears the bound subject so the next matching sign-in rebinds" rule
+`--google-email` already followed, audited as `staff.reprovisioned`.
+
+### 76.4 The bootstrap CLI keeps pace
+
+`--set-password` and `_read_password` are gone from `python -m app.promote`.
+`--create` now requires `--google-email` and validates it against
+`STAFF_EMAIL_DOMAINS` the same way the console route does — an account with
+no credential at all would be exactly the trap this module's own "refuses
+rather than creates" rule exists to close, applied to the credential instead
+of the username. The username argument is now optional: omit it and the CLI
+derives one the identical way `/ultra` does, so an operator bootstrapping the
+first ultraadmin from a terminal gets the same account a console form would
+have produced.
+
+`--audit` stopped being "the cutover gate" — there is no cutover left to
+gate — and is now what it always read as to a human: the standing report of
+who can actually sign in right now.
+
+### 76.5 The migration found two heads, and merged them
+
+`alembic/versions` had **two unmerged heads** going into this change —
+`10eec4108bf9` (google_login, landed with §74) and `a3e17f4c82b9`
+(delivery_router, landed independently the same week) — so `alembic upgrade
+head` in `scripts/deploy.sh:45` was one production deploy away from failing
+with "Multiple head revisions are present." Nothing had run after both, so
+nothing had noticed. `9a5651f6a8ac_drop_password_hash.py` sets
+`down_revision = ("10eec4108bf9", "a3e17f4c82b9")` — a merge, not a pick —
+which is also the fix.
+
+⚠️ **The drop is guarded, and the guard is `--audit` made mechanical.**
+Dropping `password_hash` while a staff row has neither a bound `google_sub`
+nor even a promised `google_email` would delete that account's only
+credential with no repair short of production database access — precisely
+the failure §74.5 and §71.9 both drew the same line against, except
+irreversible where a boolean flag was not. `upgrade()` counts staff rows in
+that state before touching the column and refuses outright, naming each one
+and the exact `python -m app.promote --google-email` command that closes it,
+rather than dropping an operator into an incident silently.
+
+### Migration
+
+```
+cd backend && alembic heads     # one, now: 9a5651f6a8ac
+```
+
+The guard was verified directly against a raw SQLite table shaped like
+`users` (id, name, password_hash, facebook_user_id, google_sub, google_email,
+restaurant_id, role) rather than through the full chain — the chain has been
+Postgres-only since an earlier migration started using `postgresql.JSONB`
+directly, a pre-existing gap this change did not introduce and did not need
+to touch to verify its own guard. A staff row with `google_sub` bound, one
+with only `google_email` provisioned, and one with neither: the guard query
+named only the third. Fixing it, then dropping the column, both ran clean.
+Round-tripping the full 48-revision chain against Postgres remains the
+verification §73/§74 already established as the pattern for a hand-written
+migration; this one was not run against a live Azure database for the same
+reason §65 gives.
+
+### Verification
+
+```
+cd backend && python -m pytest -q -p no:warnings
+```
+
+**2752 passed, 21 skipped, 0 failed** (2773 collected — the progress-line-dot
+method §73/§74 already used, since this pytest version prints no final
+summary line under this harness's output capture). `tests/api/test_mfa_gate.py` was
+rewritten wholesale onto `POST /api/auth/google` +
+`POST /api/auth/google/mfa` — every case it pinned before (replay, drift,
+recovery codes, grace open/expired/absent, the per-account rate limit, owner
+exclusion, ultraadmin gating) still holds, driven through the two-request
+shape instead of a single password POST. `test_auth_role.py`'s three
+password-door tests became one: `POST /api/auth/login` is 404, the same
+shape `test_there_is_no_signup_route` already used for the deleted signup
+route. `test_facebook_login.py` lost its link/unlink/password sections
+entirely — those routes are gone — and kept everything about owner sign-in
+and token verification. `test_google_login.py` and `test_ultra.py` gained
+domain-refusal, derived-name, name-collision-suffix, and re-provisioning
+cases. Every staff fixture across the suite moved from `nokvo.ai` to
+`nokvo.org`, matching `STAFF_EMAIL_DOMAINS`'s real default — the repo's own
+examples had the wrong domain throughout §74.
+
+`tests/security/test_repo_hygiene.py` caught the new `.env*.example` lines
+directly: `STAFF_EMAIL_DOMAINS=["nokvo.org"]` in the DEVELOPMENT and
+PRODUCTION templates read as a value a secret-scanning test refuses on sight,
+same as any other. It is not a secret — a domain name, not a credential, the
+identical case `CORS_ORIGINS` already argues — so it joins that test's `SAFE`
+set rather than going blank, which is the fix `CORS_ORIGINS` itself would
+need if this test were being written today.
+
+```
+cd frontend && npx tsc --noEmit && npm run lint && npm run build
+```
+
+Type-checks clean. Build completes; all 22 routes render, `/ultra` and
+`/account` included. Lint reports the same 8 errors / 7 warnings across the same
+files as a `git stash`-verified baseline on `main` before this change (mostly
+`react-hooks/set-state-in-effect` and one impure `Date.now()` call, none in a
+file this change created) — confirmed by running lint before and after these
+edits and diffing the two runs, not just noting the count matched.
+
+`promote.py`'s new behaviour — `--create` requiring and validating
+`--google-email`, the derived-name path, the collision suffix, the
+now-guarded duplicate-email flush, and `--google-email` re-provisioning an
+existing row — was smoke-tested end to end against a disposable SQLite
+database before the automated tests were written, the same way §73 verified
+its own migration against a throwaway container first.
+
+⚠️ **Not done.** `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` were never added to
+any `.env*.example` despite §74 introducing them — added now, alongside the
+new `STAFF_EMAIL_DOMAINS`, but nothing here changes whether a real Google
+Cloud OAuth client exists in production; §74's own "Not done" about that is
+still the current state. And the migration's guard is a refusal, not an
+auto-fix: whoever deploys this still has to run `python -m app.promote
+--audit` first and provision any row it flags, exactly the operator sequence
+§74.5 always described — this change makes skipping that step loud (the
+migration refuses to run) rather than making the step unnecessary.

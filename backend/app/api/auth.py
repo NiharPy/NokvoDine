@@ -1,25 +1,26 @@
 """Login, logout, Facebook sign-in, and the current-user probe.
 
-TWO PROOFS, ONE CLAIM, AND THEY ARE NOT OFFERED TO THE SAME PEOPLE.
+README §76. TWO PROOFS, ONE CLAIM, AND THEY ARE NOT OFFERED TO THE SAME
+PEOPLE.
 
-    restaurant owners  ->  Facebook only
-    NOKVO staff        ->  name and password
+    restaurant owners  ->  WhatsApp one-time code (Facebook exists, unused)
+    NOKVO staff        ->  Google, then a TOTP code
 
-A restaurant's account is created by the Embedded Signup that connects them
-(`app/identity/owner.py`), from the Facebook identity the owner proved at the
-table. They never chose a password, there is no route that would let them, and
-`login` refuses one even when it is correct. What a merchant can prove about
-themselves is exactly what they proved to Meta.
-
-Staff keep passwords deliberately. They are the people who fix a broken
-deployment, and a wrong `WHATSAPP_APP_SECRET` that locked every human out of
-the platform — including whoever would repair it — is not a failure mode worth
-the tidiness of one login method.
+Neither proof is a password. There is no password anywhere in this system —
+not on `users`, not in any request this file accepts, not in `python -m
+app.promote`. A restaurant's account is created by the Embedded Signup that
+connects them (`app/identity/owner.py`), from the Facebook identity the owner
+proved at the table; what a merchant can prove about themselves is exactly
+what they proved to Meta. A staff account is created by an ultraadmin, who
+enters an email on the organisation's domain (`app/identity/google.py`); what
+a staff member can prove about themselves is exactly what they proved to
+Google, then to an authenticator app.
 
 THERE IS NO SIGNUP ROUTE. Owners get an account from onboarding; staff get one
-from `python -m app.promote <name> --create`, which needs database access. An
-open endpoint that mints console accounts serves neither and was, until this
-file changed, the way anyone on the internet could create a row in `users`.
+from an ultraadmin in `/ultra` or from `python -m app.promote <name> --create`,
+which needs database access. An open endpoint that mints console accounts
+serves neither and was, until 2026-08-27, the way anyone on the internet could
+create a row in `users`.
 
 Neither proof establishes anything beyond identity. `role` and `restaurant_id`
 decide what a session can do, and no route in this file writes either.
@@ -42,11 +43,8 @@ from app.core.ratelimit import SlidingWindow, allow as rate_allow
 from app.core.security import (
     create_mfa_pending_token,
     create_session_token,
-    hash_password,
-    needs_rehash,
     read_mfa_pending_token,
     read_session_token,
-    verify_password,
 )
 from app.identity.facebook import (
     LOGIN_SCOPE,
@@ -60,9 +58,10 @@ from app.identity.google import (
     GoogleIdentityError,
     GoogleIdentityProvider,
     GoogleNotConfigured,
+    is_org_address,
 )
 from app.identity.sender import deliver
-from app.models import RecoveryCode, User, normalize_name
+from app.models import RecoveryCode, User
 from app.models.whatsapp import ACTIVE, ChannelProvider, WhatsAppAccount
 from app.identity.whatsapp import (
     CODE_TTL,
@@ -78,8 +77,6 @@ from app.schemas.auth import (
     GoogleCodeRequest,
     GoogleConfig,
     GoogleMfaRequest,
-    LoginRequest,
-    PasswordRequest,
     UserOut,
     WhatsAppCodeRequest,
     WhatsAppLoginConfig,
@@ -105,11 +102,6 @@ def _set_session_cookie(response: Response, user_id: int) -> None:
     )
 
 
-async def _get_by_name(db: AsyncSession, name: str) -> User | None:
-    result = await db.execute(select(User).where(User.name == normalize_name(name)))
-    return result.scalar_one_or_none()
-
-
 async def current_user(
     db: SessionDep,
     nokvo_session: Annotated[str | None, Cookie()] = None,
@@ -128,21 +120,25 @@ async def current_user(
 CurrentUser = Annotated[User, Depends(current_user)]
 
 
-# THERE IS NO SIGNUP ROUTE, SINCE 2026-08-27.
+# THERE IS NO SIGNUP ROUTE, SINCE 2026-08-27, AND NO LOGIN ROUTE EITHER, SINCE
+# 2026-09-03 (README §76).
 #
-# It created a name-and-password account for anyone who asked, and its comment
-# recorded the vulnerability that had already been closed inside it: attaching
-# a stranger to the only restaurant. What remained afterwards was an
-# unauthenticated endpoint that could create `users` rows which — now that
-# owners sign in with Facebook and staff are minted by `app.promote` — nobody
-# could ever sign into.
+# Signup created a name-and-password account for anyone who asked, and its
+# comment recorded the vulnerability that had already been closed inside it:
+# attaching a stranger to the only restaurant. Login outlived it briefly as
+# the staff-only door, until the second door closed too — every account this
+# file can sign in now proves itself to a third party (Meta, Google) that
+# NOKVO does not control the credentials of, and there is no password left in
+# `users` for a route like this one to check.
 #
 # Owners:  created by `POST /api/admin/restaurants/onboard`, from the Facebook
 #          identity proved during Embedded Signup. See `app/identity/owner.py`.
-# Staff:   `python -m app.promote <name> --create --superadmin`, which requires
-#          database access — the same trust boundary that mints the first one.
+# Staff:   an ultraadmin in `/ultra`, or `python -m app.promote <name>
+#          --create --superadmin --google-email <addr>@<org domain>`, which
+#          requires database access — the same trust boundary that mints the
+#          first one.
 #
-# The deleted route's real lesson is kept because it is still true of every
+# The deleted signup route's real lesson is kept because it is still true of every
 # route here: signup used to call `_sole_restaurant_id()`, attaching each new
 # account to the only restaurant whenever exactly one existed. On a
 # one-restaurant deployment — which is every deployment before the first sales
@@ -151,126 +147,6 @@ CurrentUser = Annotated[User, Depends(current_user)]
 # menu and prices; its WhatsApp connection. Demonstrated against this
 # application on 2026-08-23, not theorised. Attaching an account is an explicit
 # act by somebody who already has authority, and nothing in this file does it.
-
-
-@router.post("/login", response_model=UserOut)
-async def login(body: LoginRequest, response: Response, db: SessionDep) -> User:
-    user = await _get_by_name(db, body.name)
-
-    # Runs against a dummy hash when there's no such user, so the timing
-    # doesn't reveal which names exist.
-    if not verify_password(body.password, user.password_hash if user else None):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Incorrect name or password")
-
-    assert user is not None  # verify_password can only pass with a real user
-
-    # THE PASSWORD WAS RIGHT AND THIS STILL REFUSES, for a restaurant account.
-    #
-    # Checked AFTER verification on purpose. Refusing earlier — on the name
-    # alone — would answer "is this account staff?" to anyone who typed a name,
-    # turning the login form into a directory of NOKVO employees. Whoever gets
-    # this far already knew the password to an account they own.
-    #
-    # In practice an owner will not see this at all: accounts made by
-    # onboarding have no password, so they fail verification above. It catches
-    # the accounts that predate the rule, which is exactly what it is for.
-    if not user.is_superadmin:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Restaurant accounts sign in with Facebook. Use the "
-            "\u201cContinue with Facebook\u201d button.",
-        )
-
-    # ⚠️ README §74. CHECKED HERE — AFTER THE PASSWORD, LIKE THE STAFF CHECK
-    # ABOVE, FOR THE SAME REASON: refusing on the name alone would answer "is
-    # this account staff, and has it moved to Google?" to anyone who typed a
-    # name. Whoever reaches this line already knew a working password; telling
-    # them the door has moved costs nothing further.
-    #
-    # Not the migration's job — `staff_google_only` starts False and is flipped
-    # by an operator only once `python -m app.promote --audit` shows every
-    # staff row bound. See `app/core/config.py`.
-    if settings.staff_google_only:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "NOKVO staff sign in with Google now. Use the \u201cContinue with "
-            "Google\u201d button.",
-        )
-
-    # ⚠️ THE SECOND FACTOR, AND IT IS CHECKED HERE — AFTER THE PASSWORD, BEFORE
-    # THE COOKIE. Both halves of that placement matter. Checking earlier would
-    # answer "does this account exist, is it staff, and does it have MFA?" to
-    # anyone who typed a name, for the same reason the staff check above sits
-    # where it does. Checking later would mean a session already existed.
-    await _require_second_factor(db, user, body.code)
-
-    if needs_rehash(user.password_hash):
-        user.password_hash = hash_password(body.password)
-        await db.commit()
-
-    _set_session_cookie(response, user.id)
-    return user
-
-
-async def _require_second_factor(
-    db: AsyncSession, user: User, code: str | None
-) -> None:
-    """Refuse unless this account has satisfied MFA, or has a window open.
-
-    ⚠️ 428 RATHER THAN 401 FOR "CODE NEEDED", because the two mean different
-    things to the form in front of the person. A 401 says the credentials were
-    wrong and the password field should be cleared; 428 says the credentials
-    were RIGHT and one more thing is needed. Collapsing them would have the
-    browser tell somebody their correct password was incorrect.
-    """
-    decision = await mfa.gate(db, user)
-
-    if decision is mfa.Gate.not_required:
-        return
-
-    if decision is mfa.Gate.blocked:
-        # ⚠️ NOT RECOVERABLE BY THE PERSON HOLDING THE PASSWORD, ON PURPOSE.
-        # This is the state the grace window exists to keep rare, and the way
-        # out is another human — an ultraadmin granting a window, or
-        # `python -m app.mfa enrol` from a machine with database access.
-        log.warning("mfa: refused %s — staff, unenrolled, no grace window", user.name)
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "This account needs two-factor authentication and has not set it "
-            "up. Ask an UltraAdmin to open an enrolment window for you.",
-        )
-
-    if decision is mfa.Gate.grace:
-        # The password alone is enough, and the console will say so loudly.
-        log.warning(
-            "mfa: %s signed in on a grace window expiring %s",
-            user.name,
-            user.mfa_grace_ends_at.isoformat() if user.mfa_grace_ends_at else "?",
-        )
-        return
-
-    # Gate.code_required
-    if not code:
-        raise HTTPException(
-            status.HTTP_428_PRECONDITION_REQUIRED,
-            "Enter the six-digit code from your authenticator app.",
-        )
-
-    # ⚠️ RATE-LIMITED PER ACCOUNT, NOT PER CLIENT. Six digits is a million
-    # guesses, and `client_key` — which every other limit in the system keys on
-    # — is an address an attacker rotates for free. The account is the thing
-    # being attacked, so the account is the thing that gets the budget.
-    if not await rate_allow(_MFA_ATTEMPTS, f"mfa:{user.id}", "codes"):
-        log.warning("mfa: attempt limit reached for %s", user.name)
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "Too many codes tried. Wait a minute and try again.",
-        )
-
-    if not await mfa.verify(db, user, code):
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED, "That code is not right. Try the next one."
-        )
 
 
 #: The per-ACCOUNT budget for authenticator codes. Ten a minute is generous for
@@ -406,7 +282,7 @@ async def mfa_confirm(
         )
 
     # ⚠️ THE WINDOW CLOSES THE MOMENT IT IS NO LONGER NEEDED. Leaving it open
-    # would keep a password-only path alive behind a now-working second factor,
+    # would keep a Google-alone path alive behind a now-working second factor,
     # which is the weaker of the two credentials outliving its reason to exist.
     if user.mfa_grace_ends_at is not None:
         user.mfa_grace_ends_at = None
@@ -416,73 +292,14 @@ async def mfa_confirm(
     return await mfa_status(user, db)
 
 
-def _staff_only(user: User) -> None:
-    """Account self-service is a staff feature. Owners have nothing to manage.
-
-    THIS CLOSES A LOCKOUT I OPENED. Owners sign in with Facebook and `login`
-    refuses them a password, so an owner allowed to set one would gain a
-    credential nothing accepts — and then be allowed to unlink Facebook,
-    because `unlink` only checks that *a* password exists. The result is an
-    account with one unusable proof and no way in at all, recoverable only from
-    the database.
-
-    So the rule is drawn one level up, at who may manage an account rather than
-    at each operation: a restaurant's identity is managed by the Embedded
-    Signup that created it, and by nothing else. Staff keep every control,
-    since a password is genuinely their way in.
-    """
-    if not user.is_superadmin:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Restaurant accounts sign in with Facebook, and it is managed by "
-            "your NOKVO rep. There is nothing to change here.",
-        )
-
-
-@router.put("/password", response_model=UserOut)
-async def set_password(
-    body: PasswordRequest, user: CurrentUser, db: SessionDep
-) -> User:
-    """Set or change this account's password.
-
-    EXISTS BECAUSE `unlink_facebook` PROMISES IT. That route refuses to remove
-    the last way into an account and tells the caller to set a password first;
-    without somewhere to do that, the refusal would be a dead end rather than
-    an instruction, and a Facebook-only account could never leave Facebook.
-
-    THE CURRENT PASSWORD IS REQUIRED WHENEVER THERE IS ONE. A session alone
-    must not be enough to overwrite a password that exists: a borrowed cookie
-    expires, while a changed password locks the owner out of their own console.
-    An account with no password has nothing to re-prove, and its session was
-    itself minted by Facebook a moment ago, so it may simply set one.
-    """
-    _staff_only(user)
-
-    if user.has_password:
-        if not body.current_password:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST, "Enter your current password."
-            )
-        if not verify_password(body.current_password, user.password_hash):
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED, "That current password is not right."
-            )
-
-    user.password_hash = hash_password(body.new_password)
-    await db.commit()
-    await db.refresh(user)
-    log.info("user %s set a password", user.id)
-    return user
-
-
 # ------------------------------------------------------------ facebook login
 #
-# THE SECOND PROOF, AND NOTHING MORE. A verified Facebook identity resolves to
-# a `users` row and mints the same session cookie a password would. It never
-# sets `role` and never sets `restaurant_id`: a Facebook account that could
-# grant either would make Meta's account-recovery flow into NOKVO's, and staff
-# access would be one recovered profile away. Privilege stays where it was —
-# `python -m app.promote`, or a superadmin in the admin console.
+# ONE PROOF, AND NOTHING MORE. A verified Facebook identity resolves to a
+# `users` row and mints a session cookie. It never sets `role` and never sets
+# `restaurant_id`: a Facebook account that could grant either would make
+# Meta's account-recovery flow into NOKVO's, and staff access would be one
+# recovered profile away. Privilege stays where it was — `python -m
+# app.promote`, or an ultraadmin in `/ultra`.
 
 
 def _fail(exc: FacebookIdentityError) -> HTTPException:
@@ -586,14 +403,14 @@ async def facebook_login(
     """Sign in with Facebook, creating the account on first arrival.
 
     ⚠️ REFUSED FOR STAFF. README §74 found this route minted a session for ANY
-    linked account with no MFA gate at all — `_require_second_factor` has
-    exactly one other call site, inside password `login`, and this route never
-    called it. Latent rather than exploited (Facebook Login for Business
-    cannot request `public_profile` on NOKVO's app in production, and nothing
-    in the frontend calls this route), but reachable, and exactly the trap a
-    second OAuth provider would have inherited by being written as a copy of
-    it. Owners were never staff to begin with, so this changes nothing for the
-    one audience that can actually use the route.
+    linked account with no MFA gate at all — nothing here ever checked a
+    second factor, unlike the Google path below. Latent rather than exploited
+    (Facebook Login for Business cannot request `public_profile` on NOKVO's
+    app in production, and nothing in the frontend calls this route), but
+    reachable, and exactly the trap a second OAuth provider would have
+    inherited by being written as a copy of it. Owners were never staff to
+    begin with, so this changes nothing for the one audience that can actually
+    use the route.
     """
     user = await _account_for(db, await _identify(body.code))
     if user.is_superadmin:
@@ -606,98 +423,14 @@ async def facebook_login(
     return user
 
 
-@router.post("/facebook/link", response_model=UserOut)
-async def link_facebook(
-    body: FacebookCodeRequest, user: CurrentUser, db: SessionDep
-) -> User:
-    """Attach a Facebook account to the one already signed in.
-
-    WITHOUT THIS, THE BUTTON IS A TRAP for exactly the people most likely to
-    press it. A rep whose account was made with a password and then promoted
-    with `app.promote` would click "Continue with Facebook", land in a
-    brand-new unattached `owner` row, and reasonably conclude that their staff
-    access had been revoked. Linking is how an existing account — with its role
-    and its restaurant — gains the second proof.
-
-    The session is the authority for WHICH account: it is never named in the
-    body, so there is no parameter to point at somebody else's row.
-    """
-    _staff_only(user)
-
-    identity = await _identify(body.code)
-
-    if user.facebook_user_id == identity.user_id:
-        return user  # Idempotent: linking what is already linked is not an error.
-
-    if user.facebook_user_id is not None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "This account is already linked to a different Facebook account. "
-            "Unlink that one first.",
-        )
-
-    holder = await _by_facebook_id(db, identity.user_id)
-    if holder is not None:
-        # Which account holds it is deliberately not named. The caller has
-        # proved they control the Facebook account, not that they should be
-        # told about a NOKVO account they are not signed into.
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "That Facebook account is already linked to another NOKVO account.",
-        )
-
-    user.facebook_user_id = identity.user_id
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "That Facebook account is already linked to another NOKVO account.",
-        ) from None
-
-    await db.refresh(user)
-    log.info("user %s linked a facebook account", user.id)
-    return user
-
-
-@router.delete("/facebook/link", response_model=UserOut)
-async def unlink_facebook(user: CurrentUser, db: SessionDep) -> User:
-    """Detach Facebook, provided something is left to sign in with.
-
-    REFUSING THE LAST PROOF IS THE POINT. An account created through the button
-    has no password, and unlinking it would leave a row nobody can ever
-    authenticate as — recoverable only by somebody with database access, which
-    is not a support flow, it is an incident. The console offers to set a
-    password first; until then this says no.
-    """
-    _staff_only(user)
-
-    if user.facebook_user_id is None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "This account has no Facebook account linked."
-        )
-    if not user.has_password:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "Set a password first — unlinking now would leave no way to sign in.",
-        )
-
-    user.facebook_user_id = None
-    await db.commit()
-    await db.refresh(user)
-    log.info("user %s unlinked their facebook account", user.id)
-    return user
-
-
 # --------------------------------------------------------------- google login
 #
-# README §74. THE THIRD PROOF, AND HOW STAFF SIGN IN NOW. Unlike Facebook, this
-# is not offered to restaurant owners at all — `_google_account_for` refuses
-# any non-staff account, and there is no button for it on the owner's half of
-# the login page. It never sets `role` and never sets `restaurant_id`, for the
+# README §76. THE THIRD PROOF, AND THE ONLY ONE STAFF HAVE LEFT. It is not
+# offered to restaurant owners at all — `_google_account_for` refuses any
+# non-staff account, and there is no button for it on the owner's half of the
+# login page. It never sets `role` and never sets `restaurant_id`, for the
 # identical reason the Facebook block does not: privilege stays where it was,
-# `python -m app.promote` or a superadmin in the admin console.
+# `python -m app.promote` or an ultraadmin in `/ultra`.
 
 
 _GOOGLE_REFUSAL = (
@@ -746,30 +479,44 @@ async def _by_google_sub(db: AsyncSession, google_sub: str) -> User | None:
 async def _google_account_for(db: AsyncSession, identity: GoogleIdentity) -> User:
     """The staff account this Google identity signs into. NEVER CREATES ONE.
 
-    ⚠️ MATCH THE SUBJECT FIRST, PROVISION BY EMAIL ONLY ONCE. `google_sub` is
-    what every sign-in after the first is checked against — stable, and scoped
-    to NOKVO's own OAuth client. `google_email` is a promise an ultraadmin made
-    in advance (`python -m app.promote --google-email`); the FIRST sign-in that
-    matches it, for an account with no subject bound yet, redeems that promise
-    and binds the subject. Every sign-in after that ignores the email entirely.
+    README §76. THREE STEPS, AND THE DOMAIN CHECK SITS IN EXACTLY ONE OF THEM.
 
-    THAT ORDER IS WHAT STOPS A REASSIGNED WORKSPACE ADDRESS FROM BEING A
+    ⚠️ MATCH THE SUBJECT FIRST, WITH NO DOMAIN CHECK AT ALL. `google_sub` is
+    what every sign-in after the first is checked against — stable, and scoped
+    to NOKVO's own OAuth client. An account already bound is already staff; a
+    later edit to `settings.staff_email_domains` — a typo, a domain dropped by
+    mistake — must not lock out somebody who already proved themselves. §71.9
+    and §74.5 both drew this line for a different switch: enforce on a
+    guess and the failure mode is a lockout only production database access
+    repairs.
+
+    ⚠️ PROVISION BY EMAIL ONLY ONCE, AND THE DOMAIN CHECK LIVES HERE. An
+    ultraadmin's entered address (`app/api/ultra.py:create_staff`,
+    `python -m app.promote --google-email`) is a promise; the FIRST sign-in
+    that matches it, for an account with no subject bound yet, redeems that
+    promise — but only if the verified email is STILL on an allowed domain.
+    Checking it at bind rather than at every return trip is deliberate: this
+    is the one moment privilege is actually granted, so it is the one moment
+    that must fail closed.
+
+    THAT ORDER IS ALSO WHAT STOPS A REASSIGNED WORKSPACE ADDRESS FROM BEING A
     TAKEOVER. If the email query also matched a row whose `google_sub` is
     already set to somebody else's subject, a Workspace address recycled to a
     new hire would silently inherit the previous holder's console access.
     Filtering to `google_sub IS NULL` makes an already-bound row simply
-    invisible to this path — rebinding it is `python -m app.promote`,
-    deliberately a database-access act, same trust boundary as minting an
-    ultraadmin.
+    invisible to this path — rebinding it is `python -m app.promote` or
+    `POST /api/ultra/staff/{id}/email`, deliberately acts a database holder or
+    an ultraadmin takes, same trust boundary as minting one.
 
     ⚠️ NON-STAFF ARE REFUSED HERE TOO, with the SAME sentence whether no
-    account matched at all or a matched one is not staff. `_account_for`'s own
-    docstring explains why for Facebook — a refusal that named the difference
-    would let a stranger probe for which NOKVO accounts exist.
+    account matched at all, a matched one is not staff, or the domain refused
+    a fresh bind. `_account_for`'s own docstring explains why for Facebook — a
+    refusal that named the difference would let a stranger probe for which
+    NOKVO accounts exist, or which domains this deployment trusts.
     """
     found = await _by_google_sub(db, identity.subject)
 
-    if found is None:
+    if found is None and is_org_address(identity.email):
         result = await db.execute(
             select(User).where(
                 User.google_email == identity.email,
@@ -803,7 +550,6 @@ async def google_config() -> GoogleConfig:
         client_id=settings.google_client_id,
         scope="openid email profile",
         ready=bool(settings.google_client_id and settings.google_client_secret),
-        staff_google_only=settings.staff_google_only,
     )
 
 
@@ -813,14 +559,15 @@ async def google_login(
 ) -> User | JSONResponse:
     """Sign in with Google. Staff only.
 
-    ⚠️ TWO REQUESTS, NOT ONE, WHEN A CODE IS STILL OWED. The password flow
-    answers "code needed" with a 428 and has the browser resubmit the whole
-    form; that cannot work here, because Google's authorization code is
-    single-use and already spent by the time somebody reaches for their phone.
-    So this route proves identity, then EITHER sets a cookie (no second factor
-    owed) OR hands back a 428 carrying a short-lived pending token and NO
-    cookie — never both, and never a cookie before the second factor is
-    satisfied. `POST /google/mfa` redeems that token for the session.
+    ⚠️ TWO REQUESTS, NOT ONE, WHEN A CODE IS STILL OWED. A form that still had
+    a password to check could answer "code needed" with a plain 428 and have
+    the browser resubmit everything; that cannot work here, because Google's
+    authorization code is single-use and already spent by the time somebody
+    reaches for their phone. So this route proves identity, then EITHER sets a
+    cookie (no second factor owed) OR hands back a 428 carrying a short-lived
+    pending token and NO cookie — never both, and never a cookie before the
+    second factor is satisfied. `POST /google/mfa` redeems that token for the
+    session.
     """
     user = await _google_account_for(db, await _google_identify(body.code))
 
@@ -862,9 +609,9 @@ async def google_mfa(
     ⚠️ THE PENDING TOKEN IS THE ONLY PROOF OF IDENTITY CARRIED FORWARD. It is
     never a session — `read_mfa_pending_token` refuses anything that is not
     THIS purpose-scoped token, including a real session cookie, by construction
-    (`app/core/security.py`). Rate-limited on the SAME per-account budget the
-    password flow's second factor uses; this is verifying the identical
-    secret, so a separate budget would just move the guessing here.
+    (`app/core/security.py`). Rate-limited on the SAME per-account budget
+    `mfa_confirm` uses; this is verifying the identical secret, so a separate
+    budget would just move the guessing here.
     """
     user_id = read_mfa_pending_token(body.pending)
     if user_id is None:

@@ -71,13 +71,14 @@ async def test_onboarding_creates_the_owners_account(staff, graph, db):
     assert owner.role is UserRole.owner
 
 
-async def test_the_owner_has_no_password(staff, graph, db):
-    """There is no password to have. Nobody chose one and no route sets one."""
+async def test_the_owner_has_no_staff_credential(staff, graph, db):
+    """No password anywhere (README §76), and no Google credential either.
+    Facebook — asserted elsewhere — is the whole of what an owner proves."""
     await onboard(staff)
 
     owner = await user_by_facebook(db, graph.fb_user_id)
-    assert owner.password_hash is None
-    assert owner.has_password is False
+    assert owner.google_sub is None
+    assert owner.google_email is None
 
 
 async def test_the_name_comes_from_the_restaurant(staff, graph):
@@ -167,9 +168,7 @@ async def test_an_owner_of_another_restaurant_is_not_moved(
 async def test_an_unattached_account_is_attached_rather_than_duplicated(
     staff, graph, db, make_user
 ):
-    orphan = await make_user(
-        "already-here", password_hash=None, facebook_user_id=graph.fb_user_id
-    )
+    orphan = await make_user("already-here", facebook_user_id=graph.fb_user_id)
 
     body = (await onboard(staff)).json()
 

@@ -11,7 +11,7 @@ import { ApiError, isStaff, me } from "@/lib/api";
  *
  * WHICH console is decided here rather than in either layout, because this is
  * the single funnel every sign-in passes through — `AuthForm` pushes to `/`
- * after both the Facebook and the staff-password paths. Putting the branch in
+ * after both the WhatsApp and the staff-Google paths. Putting the branch in
  * two layouts instead would mean two places for the rule to drift.
  */
 export default function Home() {

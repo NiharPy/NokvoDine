@@ -6,11 +6,9 @@ import { getGoogleConfig, type GoogleConfig } from "@/lib/api";
 import { startGoogleLogin, useGoogleSdk } from "@/lib/google";
 
 /**
- * "Continue with Google" — how NOKVO staff sign in now (README §74).
- *
- * ONE COMPONENT, LIKE `FacebookButton.tsx`, but Google is offered for staff
- * sign-in only — there is no linking flow the way Facebook has one, because
- * for staff this IS the credential rather than an additional proof.
+ * "Continue with Google" — how NOKVO staff sign in, and the only way
+ * (README §74/§76). There is no linking flow: this IS the credential rather
+ * than an additional proof, and nothing else stands behind it.
  *
  * The popup mechanics — why `startGoogleLogin` is called without an `await`
  * in front of it — live in `lib/google.ts`. Read that before editing

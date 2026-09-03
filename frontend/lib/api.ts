@@ -37,15 +37,13 @@ export type User = {
   /** Decides which console to render. It never decides what is allowed —
    *  FastAPI authorises every request regardless. */
   role: Role;
-  /** Which proofs of identity this account has. Both are needed by the
-   *  account screen: one to offer linking, the other to refuse an unlink that
-   *  would leave nobody able to sign in. The Facebook id itself is never
-   *  sent — there is no reason to publish an account key. */
+  /** Which proofs of identity this account has. The Facebook id and the
+   *  Google subject are never sent — there is no reason to publish an
+   *  account key. */
   facebook_linked: boolean;
-  /** README §74. Whether this account has signed in with Google at least
+  /** README §74/§76. Whether this account has signed in with Google at least
    *  once. Staff-only; always false for a restaurant account. */
   google_bound: boolean;
-  has_password: boolean;
   created_at: string;
 };
 
@@ -336,25 +334,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-// `signup()` was deleted with `POST /api/auth/signup` on 2026-08-27. Nothing
+// `signup()` was deleted with `POST /api/auth/signup` on 2026-08-27, and
+// `login()` with `POST /api/auth/login` on 2026-09-03 (README §76). Nothing
 // self-serve creates a console account: a restaurant's is created by the
-// Embedded Signup that connects it, a NOKVO staff account by
-// `python -m app.promote --create`.
-
-/** NOKVO STAFF ONLY. The server answers 403 for a restaurant account even when
- *  the password is right — owners sign in with `facebookLogin`. */
-/** Sign in. `code` is the authenticator's six digits, or a recovery code.
- *
- *  ⚠️ THE CODE IS SENT ONLY ON THE SECOND ATTEMPT, AND THAT IS THE SERVER'S
- *  DESIGN SHOWING THROUGH. The browser cannot know whether an account needs one
- *  until the password has been checked — asking everybody up front would answer
- *  "is this account staff with MFA?" to anyone who typed a name. So the first
- *  request omits it, a 428 comes back, and the form asks. */
-export const login = (name: string, password: string, code?: string) =>
-  request<User>("/api/auth/login", {
-    method: "POST",
-    body: JSON.stringify(code ? { name, password, code } : { name, password }),
-  });
+// Embedded Signup that connects it, a NOKVO staff account by an ultraadmin in
+// `/ultra` or `python -m app.promote --create`. There is no password left
+// anywhere for a login form to send — see `googleLogin` and `googleMfa`
+// below for how staff sign in now, and `requestWhatsAppCode` /
+// `verifyWhatsAppCode` for owners.
 
 // ------------------------------------------------------------ second factor
 
@@ -566,14 +553,8 @@ export const logout = () => request<void>("/api/auth/logout", { method: "POST" }
 
 export const me = () => request<User>("/api/auth/me");
 
-/** Set or change the password. `current` is required by the server whenever
- *  the account already has one — an account created through Facebook has none
- *  to supply, which is what makes unlinking possible at all. */
-export const setPassword = (newPassword: string, current?: string) =>
-  request<User>("/api/auth/password", {
-    method: "PUT",
-    body: JSON.stringify({ new_password: newPassword, current_password: current }),
-  });
+// `setPassword()` was deleted with `PUT /api/auth/password` on 2026-09-03
+// (README §76) — there is no password anywhere in this system any more.
 
 // ----------------------------------------------------------- whatsapp sign-in
 
@@ -622,24 +603,19 @@ export const facebookLogin = (code: string) =>
     body: JSON.stringify({ code }),
   });
 
-/** Attach Facebook to the account already signed in. Which account is decided
- *  by the session cookie — it is never named in the body. */
-export const linkFacebook = (code: string) =>
-  request<User>("/api/auth/facebook/link", {
-    method: "POST",
-    body: JSON.stringify({ code }),
-  });
-
-/** Refused by the server when the account has no password, since that would
- *  leave no way to sign in at all. */
-export const unlinkFacebook = () =>
-  request<User>("/api/auth/facebook/link", { method: "DELETE" });
+// `linkFacebook()` and `unlinkFacebook()` were deleted with
+// `POST`/`DELETE /api/auth/facebook/link` on 2026-09-03 (README §76) —
+// staff manage nothing about their own credentials any more, since there is
+// nothing left to link, unlink, or set a fallback for. Google IS the
+// credential, and `POST /api/ultra/staff/{id}/email` is how an ultraadmin
+// re-points one that has changed — see `reprovisionStaff` below.
 
 // -------------------------------------------------------------- google login
 //
-// README §74. HOW NOKVO STAFF SIGN IN NOW. Never offered to restaurant
-// accounts — `AuthForm` never renders `GoogleButton` on that half of the
-// page, and the server refuses a non-staff identity regardless.
+// README §74/§76. HOW NOKVO STAFF SIGN IN NOW, AND THE ONLY WAY. Never
+// offered to restaurant accounts — `AuthForm` never renders `GoogleButton` on
+// that half of the page, and the server refuses a non-staff identity
+// regardless.
 
 /** What the login page needs to open Google's popup. Public and served
  *  rather than baked into the build, same reasoning as `FacebookConfig`. */
@@ -647,10 +623,6 @@ export type GoogleConfig = {
   client_id: string;
   scope: string;
   ready: boolean;
-  /** Whether password sign-in is refused for staff — the account screen
-   *  reads this to decide whether the password card still means anything
-   *  to show. */
-  staff_google_only: boolean;
 };
 
 export const getGoogleConfig = () =>
@@ -1935,9 +1907,8 @@ export type Staff = {
   mfa_enrolled: boolean;
   mfa_grace_ends_at: string | null;
   recovery_codes_left: number;
-  has_password: boolean;
   facebook_linked: boolean;
-  /** README §74. Whether they have signed in with Google at least once. */
+  /** README §74/§76. Whether they have signed in with Google at least once. */
   google_bound: boolean;
   /** The address they were provisioned with, whether or not they have
    *  signed in yet. `null` for an account predating this. */
@@ -1946,9 +1917,15 @@ export type Staff = {
 
 export type CreatedStaff = {
   staff: Staff;
-  /** README §74. No `temporary_password` any more — Google IS the
-   *  credential, provisioned by the email sent to `createStaff`. */
+  /** README §74/§76. No password anywhere — Google IS the credential,
+   *  provisioned by the email sent to `createStaff`. */
   mfa_grace_ends_at: string;
+};
+
+/** README §76. What the console form validates a typed address against,
+ *  before it ever reaches the server. */
+export type UltraConfig = {
+  staff_email_domains: string[];
 };
 
 export type Tenant = {
@@ -1974,12 +1951,25 @@ export type AuditRow = {
   created_at: string;
 };
 
+export const ultraConfig = () => request<UltraConfig>("/api/ultra/config");
+
 export const ultraStaff = () => request<Staff[]>("/api/ultra/staff");
 
-export const createStaff = (name: string, googleEmail: string) =>
+/** README §76. One field — an email, nothing else. The server derives the
+ *  console name; nobody types one any more. */
+export const createStaff = (googleEmail: string) =>
   request<CreatedStaff>("/api/ultra/staff", {
     method: "POST",
-    body: JSON.stringify({ name, google_email: googleEmail }),
+    body: JSON.stringify({ google_email: googleEmail }),
+  });
+
+/** Re-point an existing account at a new Google address — the repair for a
+ *  renamed or reissued Workspace account. Clears the bound subject; the next
+ *  Google sign-in that matches the new address is what rebinds. */
+export const reprovisionStaff = (id: number, googleEmail: string) =>
+  request<Staff>(`/api/ultra/staff/${id}/email`, {
+    method: "POST",
+    body: JSON.stringify({ google_email: googleEmail }),
   });
 
 export const disableStaff = (id: number) =>

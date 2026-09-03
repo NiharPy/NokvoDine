@@ -13,10 +13,10 @@ with the secret could walk it in moments. What actually protects a code is on
 this row too — a short expiry and a hard attempt limit — and the hash is there
 so a leaked backup is not also a leaked login.
 
-Argon2 would be the reflex and is the wrong tool: `verify_password`'s cost is
-tuned to make guessing a human-chosen password expensive, and paying it on
-every one of six attempts against a six-digit code buys nothing that
-`max_attempts` has not already bought.
+Argon2 would be the reflex and is the wrong tool: its cost is tuned to make
+guessing a human-chosen password expensive, and paying it on every one of six
+attempts against a six-digit code buys nothing that `max_attempts` has not
+already bought.
 """
 
 from datetime import UTC, datetime

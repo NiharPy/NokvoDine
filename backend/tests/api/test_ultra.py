@@ -67,10 +67,18 @@ async def test_an_ultraadmin_is_admitted(ultra):
     assert (await client.get("/api/ultra/staff")).status_code == 200
 
 
+async def test_config_reports_the_allowed_domains(ultra, client):
+    """README §76. What the console form validates a typed address against."""
+    r = await client.get("/api/ultra/config")
+
+    assert r.status_code == 200
+    assert r.json()["staff_email_domains"] == ["nokvo.org"]
+
+
 # --------------------------------------------------------- creating a staffer
 
 
-_NEW_REP = {"name": "new-rep", "google_email": "new-rep@nokvo.ai"}
+_NEW_REP = {"google_email": "new-rep@nokvo.org"}
 
 
 async def test_only_an_ultraadmin_can_create_a_superadmin(
@@ -88,12 +96,15 @@ async def test_only_an_ultraadmin_can_create_a_superadmin(
     r = await client.post("/api/ultra/staff", json=_NEW_REP)
     assert r.status_code == 201, r.text
     assert r.json()["staff"]["role"] == "superadmin"
+    # README §76. No `name` in the request any more — derived from the
+    # local part of the email.
+    assert r.json()["staff"]["name"] == "new-rep"
 
 
 async def test_the_new_account_can_actually_sign_in(
     ultra, client, db, sign_in, google
 ):
-    """README §74: a created account that cannot be used is a row, not an
+    """README §76: a created account that cannot be used is a row, not an
     account. There is no password any more — Google, matched by the email
     this route provisioned, is the only way in."""
     _, boss = ultra
@@ -109,12 +120,13 @@ async def test_the_new_account_can_actually_sign_in(
     assert r.json()["role"] == "superadmin"
 
 
-async def test_the_new_account_has_no_password_at_all(ultra, client, db):
-    """README §74: nothing generated, nothing hashed, nothing to relay."""
+async def test_the_new_account_has_no_password_column_at_all(ultra, client, db):
+    """README §76: nothing generated, nothing hashed, nothing to relay —
+    there is no `password_hash` attribute on `User` for this to even check."""
     await client.post("/api/ultra/staff", json=_NEW_REP)
 
     user = await db.scalar(select(User).where(User.name == "new-rep"))
-    assert user.password_hash is None
+    assert not hasattr(user, "password_hash")
     assert user.google_email == _NEW_REP["google_email"]
     assert user.google_sub is None  # not yet bound — that happens on sign-in
 
@@ -136,27 +148,42 @@ async def test_it_cannot_create_its_own_tier(ultra, client, db):
     assert user.role is UserRole.superadmin
 
 
-async def test_a_duplicate_name_is_refused(ultra, client, make_user):
+async def test_a_colliding_local_part_is_suffixed_not_refused(
+    ultra, client, make_user, db
+):
+    """README §76. Nobody types a name any more, so a collision cannot be a
+    typo to reject — `derive_username` just picks the next free one."""
     await make_user("taken", role=UserRole.superadmin)
 
     r = await client.post(
-        "/api/ultra/staff", json={"name": "taken", "google_email": "taken@nokvo.ai"}
+        "/api/ultra/staff", json={"google_email": "taken@nokvo.org"}
     )
 
-    assert r.status_code == 409
+    assert r.status_code == 201, r.text
+    assert r.json()["staff"]["name"] == "taken-2"
 
 
 async def test_a_duplicate_google_email_is_refused(ultra, client, make_user, db):
     existing = await make_user("existing", role=UserRole.superadmin)
-    existing.google_email = "shared@nokvo.ai"
+    existing.google_email = "shared@nokvo.org"
     await db.commit()
 
     r = await client.post(
         "/api/ultra/staff",
-        json={"name": "new-rep", "google_email": "shared@nokvo.ai"},
+        json={"google_email": "shared@nokvo.org"},
     )
 
     assert r.status_code == 409
+
+
+async def test_an_off_domain_address_is_refused(ultra, client):
+    """README §76. The domain half of the allowlist rule — an address off
+    `settings.staff_email_domains` cannot be provisioned, whatever it is."""
+    r = await client.post(
+        "/api/ultra/staff", json={"google_email": "rep@gmail.com"}
+    )
+
+    assert r.status_code == 422
 
 
 async def test_the_created_response_carries_no_secret(ultra, client, db):
@@ -187,22 +214,20 @@ async def test_disabling_takes_staff_access_away(ultra, client, make_user, db):
 
 
 async def test_a_disabled_account_cannot_sign_in(
-    ultra, client, make_user, db
+    ultra, client, make_user, db, google
 ):
-    from app.core.security import hash_password
-
     victim = await make_user(
         "old-rep",
         role=UserRole.superadmin,
-        password_hash=hash_password("a-long-enough-password"),
+        google_email="old-rep@nokvo.org",
+        google_sub="old-rep-sub",
     )
     await client.post(f"/api/ultra/staff/{victim.id}/disable")
 
     client.cookies.clear()
-    r = await client.post(
-        "/api/auth/login",
-        json={"name": "old-rep", "password": "a-long-enough-password"},
-    )
+    google.email = "old-rep@nokvo.org"
+    google.subject = "old-rep-sub"
+    r = await client.post("/api/auth/google", json={"code": "c"})
     assert r.status_code == 403
 
 
@@ -223,6 +248,70 @@ async def test_an_ultraadmin_cannot_disable_themselves(ultra, client):
     r = await client.post(f"/api/ultra/staff/{boss.id}/disable")
 
     assert r.status_code == 409
+
+
+# ------------------------------------------------------- re-provisioning
+
+
+async def test_reprovisioning_repoints_the_address_and_clears_the_subject(
+    ultra, client, make_user, db
+):
+    """README §76. The repair a password used to make unnecessary — a
+    Workspace address changed, and this is the only way back in."""
+    staffer = await make_user(
+        "moved",
+        role=UserRole.superadmin,
+        google_email="moved@nokvo.org",
+        google_sub="moved-old-sub",
+    )
+
+    r = await client.post(
+        f"/api/ultra/staff/{staffer.id}/email",
+        json={"google_email": "moved-new@nokvo.org"},
+    )
+
+    assert r.status_code == 200, r.text
+    await db.refresh(staffer)
+    assert staffer.google_email == "moved-new@nokvo.org"
+    assert staffer.google_sub is None
+
+
+async def test_reprovisioning_refuses_an_off_domain_address(
+    ultra, client, make_user
+):
+    staffer = await make_user("moved", role=UserRole.superadmin)
+
+    r = await client.post(
+        f"/api/ultra/staff/{staffer.id}/email",
+        json={"google_email": "moved@gmail.com"},
+    )
+
+    assert r.status_code == 422
+
+
+async def test_reprovisioning_refuses_an_address_already_taken(
+    ultra, client, make_user
+):
+    await make_user("holder", role=UserRole.superadmin, google_email="taken@nokvo.org")
+    staffer = await make_user("moved", role=UserRole.superadmin)
+
+    r = await client.post(
+        f"/api/ultra/staff/{staffer.id}/email",
+        json={"google_email": "taken@nokvo.org"},
+    )
+
+    assert r.status_code == 409
+
+
+async def test_reprovisioning_an_owner_is_404(ultra, client, make_user, restaurant):
+    owner = await make_user("kitchen", role=UserRole.owner, restaurant=restaurant)
+
+    r = await client.post(
+        f"/api/ultra/staff/{owner.id}/email",
+        json={"google_email": "kitchen@nokvo.org"},
+    )
+
+    assert r.status_code == 404
 
 
 # ------------------------------------------------------------- the MFA window

@@ -287,13 +287,12 @@ async def test_the_account_comes_from_the_restaurant_not_the_caller(
     user = await db.get(User, body["id"])
     assert user.restaurant_id == owned.id
     assert user.role is UserRole.owner
-    assert user.password_hash is None
 
 
 async def test_an_existing_owner_account_is_reused(client, db, owned):
     from app.models import normalize_name
 
-    existing = User(name=normalize_name("bawarchi"), password_hash=None,
+    existing = User(name=normalize_name("bawarchi"),
                     restaurant_id=owned.id, role=UserRole.owner)
     db.add(existing)
     await db.commit()
@@ -312,7 +311,7 @@ async def test_a_staff_account_is_never_signed_into(client, db, owned):
     """A superadmin attached to nothing must not be reachable this way."""
     from app.models import normalize_name
 
-    staff = User(name=normalize_name("rep"), password_hash="x",
+    staff = User(name=normalize_name("rep"),
                  role=UserRole.superadmin, restaurant_id=None)
     db.add(staff)
     await db.commit()

@@ -25,18 +25,19 @@ import {
  * just as well, because a code on the platform the product already lives on
  * beats a Facebook popup on a phone.
  *
- * NOKVO STAFF SIGN IN WITH GOOGLE (README §74), in a drawer that starts
- * closed. They are the people who fix a broken deployment, and an owner
- * landing here should not find a staff button waiting — pressing it can only
- * end in a 403 that reads like a rejection of them rather than of the method.
+ * NOKVO STAFF SIGN IN WITH GOOGLE, AND ONLY GOOGLE (README §74/§76), in a
+ * drawer that starts closed. They are the people who fix a broken deployment,
+ * and an owner landing here should not find a staff button waiting — pressing
+ * it can only end in a 403 that reads like a rejection of them rather than of
+ * the method.
  *
- * ⚠️ GOOGLE SIGN-IN IS TWO REQUESTS WHEN A CODE IS STILL OWED, unlike the old
- * password form's single-request-plus-428. Google's authorization code is
+ * ⚠️ GOOGLE SIGN-IN IS TWO REQUESTS WHEN A CODE IS STILL OWED, because a plain
+ * 428-and-resubmit cannot work here. Google's authorization code is
  * single-use and already spent by the time somebody reaches for their phone,
  * so `googleLogin` returns a `pending` token instead of asking the browser to
  * resubmit anything — `googlePending` below carries it to the second request.
- * `needsCode`/`mfaCode` are the SAME state the password flow used, because
- * they mean the same thing: identity is proven, a second factor is owed.
+ * `needsCode`/`mfaCode` name the same thing the WhatsApp code above does not:
+ * identity is proven, a second factor is owed.
  *
  * THE PHONE STEP NEVER FAILS, and that is deliberate rather than sloppy. The
  * server answers identically for a known number, an unknown one and a delivery

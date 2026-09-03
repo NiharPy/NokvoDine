@@ -350,7 +350,6 @@ class WhatsAppLogin:
 
             user = User(
                 name=candidate,
-                password_hash=None,
                 restaurant_id=restaurant_id,
                 role=UserRole.owner,
             )

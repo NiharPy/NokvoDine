@@ -7,6 +7,8 @@ import {
   createStaff,
   disableStaff,
   grantGrace,
+  reprovisionStaff,
+  ultraConfig,
   ultraStaff,
   type CreatedStaff,
   type Staff,
@@ -20,19 +22,27 @@ import {
  * weakening, accepted because the alternative locked people out, and it belongs
  * where somebody sees it rather than a click away.
  *
- * README §74. NO TEMPORARY PASSWORD ANY MORE. A new staff account is
- * provisioned by the Google email an ultraadmin types here — nothing is
- * generated, shown once, or read out over a call. The "Google" column exists
- * for the identical reason the MFA one does: a row provisioned but never
- * signed into is a state somebody should see at a glance, not discover.
+ * README §76. ONE FIELD CREATES AN ACCOUNT: AN EMAIL. There used to be a
+ * username to invent alongside it; the server derives one from the address
+ * now, the same way it always derived everything else about who this account
+ * is. Nothing is generated, shown once, or read out over a call — Google IS
+ * the credential.
+ *
+ * ⚠️ "CHANGE ADDRESS" IS THE REPAIR A PASSWORD USED TO MAKE UNNECESSARY. With
+ * no password anywhere, a staff member whose Workspace address changes has
+ * exactly one way back in, and it is this button — `POST
+ * .../staff/{id}/email`, the console twin of
+ * `python -m app.promote --google-email`.
  */
 export default function StaffTable() {
   const [rows, setRows] = useState<Staff[] | null>(null);
+  const [domains, setDomains] = useState<string[]>([]);
   const [created, setCreated] = useState<CreatedStaff | null>(null);
-  const [name, setName] = useState("");
   const [googleEmail, setGoogleEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reprovisioning, setReprovisioning] = useState<number | null>(null);
+  const [newAddress, setNewAddress] = useState("");
 
   async function load() {
     try {
@@ -44,6 +54,9 @@ export default function StaffTable() {
 
   useEffect(() => {
     load();
+    ultraConfig()
+      .then((c) => setDomains(c.staff_email_domains))
+      .catch(() => {});
   }, []);
 
   async function run(fn: () => Promise<unknown>) {
@@ -59,7 +72,20 @@ export default function StaffTable() {
     }
   }
 
-  const emailValid = /\S+@\S+\.\S+/.test(googleEmail.trim());
+  // Client-side hint only — the server is the authority on what counts as an
+  // allowed domain, and refuses anything this check would have let through.
+  function onAllowedDomain(email: string): boolean {
+    if (domains.length === 0) return true; // Config not loaded yet; don't block on it.
+    const at = email.lastIndexOf("@");
+    if (at < 0) return false;
+    const domain = email.slice(at + 1).toLowerCase();
+    return domains.includes(domain);
+  }
+
+  const emailValid =
+    /\S+@\S+\.\S+/.test(googleEmail.trim()) && onAllowedDomain(googleEmail.trim());
+  const newAddressValid =
+    /\S+@\S+\.\S+/.test(newAddress.trim()) && onAllowedDomain(newAddress.trim());
 
   return (
     <div className="space-y-5">
@@ -94,36 +120,37 @@ export default function StaffTable() {
         onSubmit={(e) => {
           e.preventDefault();
           run(async () => {
-            setCreated(await createStaff(name.trim(), googleEmail.trim()));
-            setName("");
+            setCreated(await createStaff(googleEmail.trim()));
             setGoogleEmail("");
           });
         }}
         className="flex flex-wrap gap-2"
       >
         <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="New superadmin's username"
-          disabled={busy}
-          className="min-w-0 flex-1 rounded-lg border border-black/15 bg-transparent px-3 py-2 text-sm outline-none focus:border-neutral-500 dark:border-white/15"
-        />
-        <input
           value={googleEmail}
           onChange={(e) => setGoogleEmail(e.target.value)}
-          placeholder="Their Google (Workspace) email"
+          placeholder={
+            domains.length
+              ? `Their Google (Workspace) email — @${domains.join(", @")}`
+              : "Their Google (Workspace) email"
+          }
           type="email"
           disabled={busy}
           className="min-w-0 flex-1 rounded-lg border border-black/15 bg-transparent px-3 py-2 text-sm outline-none focus:border-neutral-500 dark:border-white/15"
         />
         <button
           type="submit"
-          disabled={busy || name.trim().length < 3 || !emailValid}
+          disabled={busy || !emailValid}
           className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-white dark:text-neutral-900"
         >
           Create superadmin
         </button>
       </form>
+      {googleEmail.trim() && !emailValid && domains.length > 0 && (
+        <p className="text-xs text-red-600 dark:text-red-400">
+          Must be a valid address on {domains.map((d) => `@${d}`).join(" or ")}.
+        </p>
+      )}
 
       {error && <p className="text-sm text-red-600 dark:text-red-400">{error}</p>}
 
@@ -161,6 +188,58 @@ export default function StaffTable() {
                     <span className="text-red-600 dark:text-red-400">
                       ✗ not provisioned
                     </span>
+                  )}
+                  {reprovisioning === s.id ? (
+                    <form
+                      className="mt-2 flex flex-wrap gap-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        run(async () => {
+                          await reprovisionStaff(s.id, newAddress.trim());
+                          setReprovisioning(null);
+                          setNewAddress("");
+                        });
+                      }}
+                    >
+                      <input
+                        value={newAddress}
+                        onChange={(e) => setNewAddress(e.target.value)}
+                        placeholder="New address"
+                        type="email"
+                        autoFocus
+                        disabled={busy}
+                        className="min-w-0 flex-1 rounded-lg border border-black/15 bg-transparent px-2 py-1 text-xs outline-none focus:border-neutral-500 dark:border-white/15"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy || !newAddressValid}
+                        className="rounded border border-black/15 px-2 py-1 text-xs disabled:opacity-50 dark:border-white/15"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setReprovisioning(null);
+                          setNewAddress("");
+                        }}
+                        className="text-xs text-neutral-500 underline underline-offset-2"
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      onClick={() => {
+                        setReprovisioning(s.id);
+                        setNewAddress("");
+                      }}
+                      disabled={busy}
+                      className="mt-1 block text-xs text-neutral-500 underline underline-offset-2"
+                    >
+                      Change address
+                    </button>
                   )}
                 </td>
                 <td className="py-2.5 pr-4">

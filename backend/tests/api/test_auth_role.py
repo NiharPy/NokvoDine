@@ -74,75 +74,27 @@ async def test_nothing_unauthenticated_creates_an_account(client, restaurant, db
 # ------------------------------------------------------------------- the role
 
 
-async def test_an_owner_cannot_sign_in_with_a_password(client, make_user):
-    """Restaurants sign in with Facebook or not at all.
+async def test_there_is_no_login_route(client, make_user):
+    """README §76. THE SECOND DOOR CLOSED ON 2026-09-03, in its strongest
+    available form — same shape as `test_there_is_no_signup_route` above.
 
-    The password here is CORRECT. Refusing a wrong password proves nothing
-    about this rule — the interesting case is the account that could have got
-    in before the rule existed.
+    There is no password anywhere in this system any more: staff sign in with
+    Google and a TOTP code (`tests/api/test_google_login.py`,
+    `tests/api/test_mfa_gate.py`), owners with a WhatsApp one-time code
+    (`tests/api/test_whatsapp_login.py`). A route that still accepted a name
+    and a password would be exactly the surface `_get_by_name` and
+    `verify_password` existed to guard, reintroduced by accident.
     """
-    from app.core.security import hash_password
-
-    await make_user("paradise", password_hash=hash_password("correct horse"))
+    await make_user("paradise")
 
     response = await client.post(
-        "/api/auth/login", json={"name": "paradise", "password": "correct horse"}
+        "/api/auth/login", json={"name": "paradise", "password": "anything"}
     )
 
-    assert response.status_code == 403
-    assert "Facebook" in response.json()["detail"]
-
-
-async def test_staff_still_sign_in_with_a_password(client, db, make_user):
-    """The deliberate exception: whoever fixes a broken deployment gets in.
-
-    ⚠️ A PASSWORD IS NO LONGER SUFFICIENT ON ITS OWN, and this test now says so
-    by granting the window that makes it sufficient. Staff sign-in takes a
-    second factor; an account that has not enrolled yet gets a bounded
-    password-only window instead of being locked out, which is the whole reason
-    the window exists. The three-way behaviour is pinned in
-    `tests/api/test_mfa_gate.py`; this test's job is only to show that the role
-    check still admits staff where it refuses owners.
-    """
-    from datetime import UTC, datetime, timedelta
-
-    from app.core.security import hash_password
-
-    user = await make_user(
-        "nokvo-rep",
-        role=UserRole.superadmin,
-        password_hash=hash_password("correct horse"),
+    assert response.status_code in (404, 405), (
+        "an account-checking endpoint is answering at /api/auth/login — this "
+        "is the surface the password door used to occupy"
     )
-    user.mfa_grace_ends_at = datetime.now(UTC) + timedelta(days=7)
-    await db.commit()
-
-    response = await client.post(
-        "/api/auth/login", json={"name": "nokvo-rep", "password": "correct horse"}
-    )
-
-    assert response.status_code == 200
-    assert response.json()["role"] == "superadmin"
-
-
-async def test_a_wrong_password_is_401_for_staff_and_owner_alike(client, make_user):
-    """The role check runs AFTER verification, so it cannot enumerate staff.
-
-    If refusing an owner happened first, a 403-vs-401 split on a wrong password
-    would turn the login form into a directory of NOKVO employees.
-    """
-    from app.core.security import hash_password
-
-    await make_user("paradise", password_hash=hash_password("correct horse"))
-    await make_user(
-        "nokvo-rep", role=UserRole.superadmin,
-        password_hash=hash_password("correct horse"),
-    )
-
-    for name in ("paradise", "nokvo-rep"):
-        response = await client.post(
-            "/api/auth/login", json={"name": name, "password": "wrong"}
-        )
-        assert response.status_code == 401, name
 
 
 async def test_me_reports_the_callers_own_role(client, make_user, sign_in):
@@ -165,7 +117,7 @@ async def test_an_unsigned_request_gets_401_not_a_role(client):
 async def test_require_superadmin_refuses_an_owner():
     from fastapi import HTTPException
 
-    owner = User(name="owner", password_hash="x", role=UserRole.owner)
+    owner = User(name="owner", role=UserRole.owner)
 
     with pytest.raises(HTTPException) as caught:
         await require_superadmin(owner)
@@ -177,7 +129,7 @@ async def test_require_superadmin_refuses_an_owner():
 
 
 async def test_require_superadmin_admits_a_superadmin():
-    staff = User(name="staff", password_hash="x", role=UserRole.superadmin)
+    staff = User(name="staff", role=UserRole.superadmin)
     assert await require_superadmin(staff) is staff
 
 
@@ -192,7 +144,7 @@ async def test_being_staff_is_not_being_attached_to_a_restaurant():
 
     from app.core.tenancy import current_restaurant_id
 
-    staff = User(name="staff", password_hash="x", role=UserRole.superadmin)
+    staff = User(name="staff", role=UserRole.superadmin)
     staff.restaurant_id = None
 
     with pytest.raises(HTTPException) as caught:

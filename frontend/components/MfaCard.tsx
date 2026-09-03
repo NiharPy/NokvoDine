@@ -16,10 +16,11 @@ import {
  *
  * ⚠️ THIS EXISTS BECAUSE THE GRACE WINDOW WOULD OTHERWISE BE A DEAD END. Staff
  * sign-in requires an authenticator code; an account that has not enrolled gets
- * a bounded password-only window instead of being locked out. That window is
- * only humane if enrolling is something the person can actually DO — and until
- * this component, enrolment was a terminal command needing database
- * credentials. A banner saying "enrol now" pointing at that is not a way out.
+ * a bounded window — Google alone, no second factor — instead of being locked
+ * out. That window is only humane if enrolling is something the person can
+ * actually DO — and until this component, enrolment was a terminal command
+ * needing database credentials. A banner saying "enrol now" pointing at that
+ * is not a way out.
  *
  * ⚠️ THE SECRET AND THE RECOVERY CODES ARE SHOWN EXACTLY ONCE. The secret is
  * encrypted at rest and the codes are hashed, so this screen is the only moment
@@ -93,11 +94,12 @@ export default function MfaCard() {
       )}
 
       {/* ⚠️ THE WARNING IS PROPORTIONAL TO THE RISK, AND THE RISK IS REAL: until
-          this person enrols, their password ALONE reaches the staff console. */}
+          this person enrols, Google ALONE — no second factor — reaches the
+          staff console. */}
       {!status.enrolled && graceOpen && !fresh && (
         <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
           <p className="font-medium text-amber-900 dark:text-amber-200">
-            Your password alone is signing you in.
+            Google alone is signing you in — no second factor yet.
           </p>
           <p className="mt-1 text-amber-800 dark:text-amber-300">
             That stops on{" "}

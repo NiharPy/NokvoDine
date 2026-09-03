@@ -1,56 +1,17 @@
-"""Password hashing and session tokens.
+"""Session tokens.
 
-Passwords are argon2id. Sessions are JWTs carried in an httpOnly cookie.
+README §76. There is no password anywhere in this system any more — staff
+sign in with Google and a TOTP code, owners with a WhatsApp one-time code.
+What lives here is JWTs: the session cookie's token, and the short-lived
+pending token a Google sign-in that still owes MFA carries between its two
+requests.
 """
 
 from datetime import UTC, datetime, timedelta
 
 import jwt
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 from app.core.config import settings
-
-_hasher = PasswordHasher()
-
-# Verified against when no user matches, so a bad username and a bad password
-# take about the same time. Without this, response latency leaks which
-# usernames exist.
-_DUMMY_HASH = _hasher.hash("nokvo-timing-equalizer")
-
-
-def hash_password(password: str) -> str:
-    return _hasher.hash(password)
-
-
-def verify_password(password: str, password_hash: str | None) -> bool:
-    """Whether this password opens this account. A null hash NEVER does.
-
-    THE `and password_hash` IS LOAD-BEARING, and it is the whole reason this
-    function is not two lines. `_DUMMY_HASH` is a real argon2 hash of a string
-    written a few lines above in a public repository, so without that clause a
-    null hash means "the password `nokvo-timing-equalizer` works here".
-
-    That was harmless while every row had a hash — `login()` only ever passed
-    None for a user that did not exist, and its assert turned the impossible
-    case into a 500. It stopped being harmless the moment `users.password_hash`
-    became nullable for Facebook accounts: those rows DO exist, and every one
-    of them would have been openable with a password anyone could read off
-    GitHub.
-
-    The verify still runs against the dummy, because the timing property it was
-    written for is unchanged: a caller must not be able to tell a missing
-    account from a wrong password by how long the answer took.
-    """
-    try:
-        matched = _hasher.verify(password_hash or _DUMMY_HASH, password)
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
-        return False
-    return matched and password_hash is not None
-
-
-def needs_rehash(password_hash: str) -> bool:
-    return _hasher.check_needs_rehash(password_hash)
 
 
 def create_session_token(user_id: int) -> str:
@@ -78,8 +39,8 @@ def read_session_token(token: str) -> int | None:
 #
 # README §74. Google's authorization code is single-use and already spent by
 # the time somebody reaches for their phone, so a Google sign-in that still
-# owes a TOTP code cannot be answered the way the password form is — by
-# resubmitting everything on a 428. This token is what the second request
+# owes a TOTP code cannot be answered with a plain 428 that has the browser
+# resubmit everything. This token is what the second request
 # carries instead: proof that IDENTITY was already established, without
 # granting a session before the SECOND factor is.
 #

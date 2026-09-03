@@ -61,10 +61,9 @@ def fingerprint(token: str) -> str:
 def matches(token: str, stored_hash: str | None) -> bool:
     """Constant-time comparison. A null hash NEVER matches.
 
-    ⚠️ THE `not stored_hash` CLAUSE IS LOAD-BEARING, for the reason
-    `verify_password` spells out at length: `orders.tracking_token_hash` is
-    nullable, and every order placed before this feature existed has None in it.
-    Without the guard the question becomes "does HMAC(token) equal the empty
+    ⚠️ THE `not stored_hash` CLAUSE IS LOAD-BEARING: `orders.tracking_token_hash`
+    is nullable, and every order placed before this feature existed has None in
+    it. Without the guard the question becomes "does HMAC(token) equal the empty
     string", which is False by luck rather than by design — and one refactor
     away from being True for something.
     """

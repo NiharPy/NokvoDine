@@ -63,9 +63,9 @@ export default function AdminNavBar() {
         </nav>
 
         <div className="flex items-center gap-3">
-          {/* The name is the way into `/account`, which is where a password
-              is set and Facebook is linked. A separate nav item would have to
-              live in both shells and belongs to neither. */}
+          {/* The name is the way into `/account`, which is where the second
+              factor is managed. A separate nav item would have to live in
+              both shells and belongs to neither. */}
           <Link
             href="/account"
             className="text-sm text-neutral-500 underline-offset-4 transition hover:text-neutral-800 hover:underline dark:hover:text-neutral-200"

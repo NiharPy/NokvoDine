@@ -35,7 +35,7 @@ async def client(db, restaurant):
     # suite's fixtures deliberately do not create `users` — widening that shared
     # table list to satisfy one attribute read would make every suite that
     # imports it carry a dependency none of them have.
-    user = User(name=normalize_name("Asha"), password_hash="x", role=UserRole.owner)
+    user = User(name=normalize_name("Asha"), role=UserRole.owner)
 
     app = FastAPI()
     app.include_router(router)

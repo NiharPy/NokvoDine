@@ -36,8 +36,9 @@ import {
  * restaurant's detail page, which threw away the one fact the rep needs while
  * the owner is still sitting there: the owner's console account was created by
  * that same call, and its name is in the response and nowhere else. Since
- * owners sign in with Facebook and cannot be sent a password, "here is how you
- * get in" is a sentence somebody has to say out loud before the laptop closes.
+ * owners sign in with a WhatsApp one-time code and cannot be sent a password,
+ * "here is how you get in" is a sentence somebody has to say out loud before
+ * the laptop closes.
  */
 export default function NewRestaurantPage() {
   const router = useRouter();

@@ -131,7 +131,6 @@ async def provision_owner(
         candidate = suggest_name(restaurant.slug, suffixed=attempt > 0)
         user = User(
             name=candidate,
-            password_hash=None,
             facebook_user_id=facebook_user_id,
             restaurant_id=restaurant.id,
         )

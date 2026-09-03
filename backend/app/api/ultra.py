@@ -25,7 +25,6 @@ dependency plus a test that walks the assembled app.
 from __future__ import annotations
 
 import logging
-import re
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -38,7 +37,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import mfa
 from app.core.admin import require_ultraadmin
 from app.core.audit import record
+from app.core.config import settings
 from app.core.db import as_utc, get_session
+from app.identity.google import is_org_address
 from app.models import (
     AdminAuditEvent,
     Order,
@@ -48,11 +49,9 @@ from app.models import (
     TermsAcceptance,
     User,
     UserRole,
-    normalize_name,
 )
 from app.models.document import REQUIRED_KINDS
 from app.models.plan import BY_CODE
-from app.schemas.auth import NAME_PATTERN
 
 log = logging.getLogger("nokvo.ultra")
 
@@ -79,13 +78,12 @@ class StaffOut(BaseModel):
     created_at: datetime
     #: Whether they hold a working second factor.
     mfa_enrolled: bool
-    #: When their password-only window closes, if one is open. ⚠️ SHOWN because
+    #: When their Google-alone window closes, if one is open. ⚠️ SHOWN because
     #: an open window is an account reduced to one credential, and that is
     #: something an ultraadmin should be able to see at a glance rather than
     #: discover.
     mfa_grace_ends_at: datetime | None = None
     recovery_codes_left: int = 0
-    has_password: bool = False
     facebook_linked: bool = False
     #: README §74. Whether they have signed in with Google at least once.
     google_bound: bool = False
@@ -93,11 +91,18 @@ class StaffOut(BaseModel):
 
 
 class CreateStaffIn(BaseModel):
-    name: str = Field(min_length=3, max_length=32)
-    #: README §74. The Workspace address this staff member will sign in with.
-    #: Stored as a promise; the FIRST Google sign-in that matches it binds the
-    #: subject — see `app/api/auth.py:_google_account_for`. Required: staff
-    #: created from this route get no password at all any more.
+    """One field, because there is nothing else to ask for.
+
+    README §76. NO `name` ANY MORE. An ultraadmin used to invent a username
+    alongside the email; now the email IS the input and `derive_username`
+    below picks one, the same way a superadmin's console name has never been
+    something a restaurant owner gets to choose either.
+    """
+
+    #: The Workspace address this staff member will sign in with. Stored as a
+    #: promise; the FIRST Google sign-in that matches it binds the subject —
+    #: see `app/api/auth.py:_google_account_for`. Refused unless it sits on
+    #: `settings.staff_email_domains` — see the route.
     google_email: str = Field(min_length=3, max_length=320)
 
 
@@ -108,8 +113,25 @@ class CreatedStaffOut(BaseModel):
     mfa_grace_ends_at: datetime
 
 
+class ReprovisionIn(BaseModel):
+    """A new address for an existing account. Same shape as `CreateStaffIn`."""
+
+    google_email: str = Field(min_length=3, max_length=320)
+
+
 class GraceIn(BaseModel):
     days: int = Field(default=mfa.DEFAULT_GRACE_DAYS, ge=1, le=30)
+
+
+class UltraConfigOut(BaseModel):
+    """What the console form needs to validate an address before submitting.
+
+    README §76. Served rather than hard-coded in the frontend for the same
+    reason `GoogleConfig` and `FacebookConfig` are: the allowed domains are a
+    backend deploy, not a frontend rebuild.
+    """
+
+    staff_email_domains: list[str]
 
 
 async def _staff_out(db: AsyncSession, user: User) -> StaffOut:
@@ -135,7 +157,6 @@ async def _staff_out(db: AsyncSession, user: User) -> StaffOut:
         mfa_enrolled=enrolled,
         mfa_grace_ends_at=as_utc(user.mfa_grace_ends_at),
         recovery_codes_left=left,
-        has_password=user.has_password,
         facebook_linked=user.facebook_linked,
         google_bound=user.google_bound,
         google_email=user.google_email,
@@ -159,6 +180,60 @@ async def staff(db: SessionDep) -> list[StaffOut]:
     return [await _staff_out(db, u) for u in users]
 
 
+async def derive_username(db: AsyncSession, email: str) -> str:
+    """A console name for `email`, guaranteed free. Nobody types this any more.
+
+    README §76. THE LOCAL PART, CLEANED AND MADE UNIQUE. Lower-cased and
+    stripped to `NAME_PATTERN`'s alphabet, since a Workspace local part can
+    carry a `+` or characters a console name must not; suffixed `-2`, `-3`...
+    on collision. `python -m app.promote --create` imports this too, so there
+    is exactly one rule for what a derived name looks like — the same reason
+    `app/identity/google.py:is_org_address` is one function two callers share
+    rather than two copies that drift.
+    """
+    local, _, _ = email.strip().lower().partition("@")
+    cleaned = "".join(ch for ch in local if ch.isalnum() or ch in "._-").strip("._-")
+    base = (cleaned or "staff")[:32]
+
+    candidate = base
+    suffix = 2
+    while True:
+        taken = await db.scalar(select(User.id).where(User.name == candidate))
+        if taken is None:
+            return candidate
+        tail = f"-{suffix}"
+        candidate = f"{base[: 32 - len(tail)]}{tail}"
+        suffix += 1
+
+
+def _validated_email(address: str) -> str:
+    """The one place `CreateStaffIn`/`ReprovisionIn` both check their address.
+
+    README §76. Refuses a malformed address AND one off
+    `settings.staff_email_domains` — this is the moment privilege is granted,
+    so it is the moment that must fail closed, the same reasoning
+    `_google_account_for` (`app/api/auth.py`) applies at bind time.
+    """
+    address = address.strip().lower()
+    if "@" not in address or address.startswith("@") or address.endswith("@"):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "That doesn't look like an email address.",
+        )
+    if not is_org_address(address):
+        domains = ", ".join(settings.staff_email_domains) or "none configured"
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"That address isn't on an allowed domain ({domains}).",
+        )
+    return address
+
+
+@router.get("/config", response_model=UltraConfigOut)
+async def ultra_config() -> UltraConfigOut:
+    return UltraConfigOut(staff_email_domains=list(settings.staff_email_domains))
+
+
 @router.post(
     "/staff", response_model=CreatedStaffOut, status_code=status.HTTP_201_CREATED
 )
@@ -173,31 +248,17 @@ async def create_staff(
     ultraadmin is `python -m app.promote --ultraadmin`, which needs database
     access and therefore a person who already holds everything.
 
-    ⚠️ README §74. NO TEMPORARY PASSWORD ANY MORE. A new staff account is
-    provisioned by email the same way `python -m app.promote --google-email`
-    provisions one: `google_email` is stored, `google_sub` stays null, and the
+    ⚠️ README §76. NO PASSWORD ANYWHERE, AND NO USERNAME TO TYPE EITHER. An
+    ultraadmin provisions an address; `derive_username` picks the name, the
     FIRST Google sign-in that matches the address binds the subject
-    (`app/api/auth.py:_google_account_for`). `password_hash` stays null too —
-    there is nothing to relay, generate, or leak in transit.
+    (`app/api/auth.py:_google_account_for`), and there is nothing to relay,
+    generate, or leak in transit.
     """
-    name = normalize_name(body.name)
-    if not re.match(NAME_PATTERN, name):
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "A name is 3-32 characters of letters, numbers, dots, hyphens and "
-            "underscores.",
-        )
-
-    address = body.google_email.strip().lower()
-    if "@" not in address or address.startswith("@") or address.endswith("@"):
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "That doesn't look like an email address.",
-        )
+    address = _validated_email(body.google_email)
+    name = await derive_username(db, address)
 
     user = User(
         name=name,
-        password_hash=None,
         role=UserRole.superadmin,
         restaurant_id=None,
         google_email=address,
@@ -247,8 +308,8 @@ async def disable_staff(
     row would set `admin_audit_log.actor_user_id` to NULL on everything they
     ever did — `app/models/audit.py` keeps `actor_name` precisely so the record
     survives, but the link is worth keeping too. An owner-role account with no
-    restaurant cannot sign in at all (`login` refuses non-staff), so demotion IS
-    revocation; it just leaves the history intact.
+    restaurant cannot sign in at all (`_google_account_for` refuses non-staff),
+    so demotion IS revocation; it just leaves the history intact.
     """
     if user_id == actor.id:
         # ⚠️ NOT PATERNALISM — A LOCKOUT. An ultraadmin demoting themselves loses
@@ -283,11 +344,63 @@ async def disable_staff(
     return await _staff_out(db, user)
 
 
+@router.post("/staff/{user_id}/email", response_model=StaffOut)
+async def reprovision_staff(
+    user_id: int, body: ReprovisionIn, db: SessionDep, actor: UltraAdmin
+) -> StaffOut:
+    """Re-point a staff account at a new Google address.
+
+    README §76. THE REPAIR THAT DID NOT EXIST BEFORE THIS FILE HAD TO HAVE
+    ONE. With no password anywhere, a staff member whose Workspace address
+    changed — a rename, an offboarded-and-reissued account — had no console
+    repair at all, only `python -m app.promote --google-email` from a machine
+    holding database credentials. This is that command's console equivalent.
+
+    ⚠️ CLEARS THE BOUND SUBJECT, same as `promote.py`'s `--google-email`. The
+    NEXT Google sign-in that matches the new address is what rebinds
+    (`app/api/auth.py:_google_account_for`) — never this route itself, which
+    only makes the promise.
+    """
+    user = await db.get(User, user_id)
+    if user is None or not user.is_superadmin:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such staff account.")
+
+    address = _validated_email(body.google_email)
+    was = user.google_email
+    user.google_email = address
+    user.google_sub = None
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"{address!r} is already provisioned for a different account.",
+        ) from None
+
+    record(
+        db,
+        actor=actor,
+        action="staff.reprovisioned",
+        target_type="user",
+        target_id=user.id,
+        detail={"name": user.name, "was": was, "google_email": address},
+    )
+    await db.commit()
+    await db.refresh(user)
+
+    log.warning(
+        "staff account %s reprovisioned by ultraadmin:%s (was %s)",
+        user.name, actor.id, was,
+    )
+    return await _staff_out(db, user)
+
+
 @router.post("/staff/{user_id}/grace", response_model=StaffOut)
 async def open_window(
     user_id: int, body: GraceIn, db: SessionDep, actor: UltraAdmin
 ) -> StaffOut:
-    """Let a locked-out colleague sign in with a password while they re-enrol.
+    """Let a locked-out colleague sign in with Google alone while they re-enrol.
 
     ⚠️ THIS REDUCES SOMEBODY'S ACCOUNT TO ONE FACTOR FOR THE LENGTH OF THE
     WINDOW. It is the repair for a lost phone, and it is deliberately a thing a

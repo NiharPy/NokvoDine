@@ -46,7 +46,7 @@ def _fresh_attempt_budget():
     _MFA_ATTEMPTS.reset()
 
 
-async def _staff(make_user, email="rep@nokvo.ai", role=UserRole.superadmin, sub=None):
+async def _staff(make_user, email="rep@nokvo.org", role=UserRole.superadmin, sub=None):
     user = await make_user("rep", role=role)
     user.google_email = email
     user.google_sub = sub
@@ -79,8 +79,9 @@ async def test_config_is_served_not_baked_in(client, google):
     assert body["client_id"] == google.aud
     assert body["ready"] is True
     assert "openid" in body["scope"]
-    # False by default — the whole point of the cutover flag (README §74).
-    assert body["staff_google_only"] is False
+    # README §76. No `staff_google_only` any more — Google is the only door,
+    # not a flag-gated one, so there is nothing left for the config to report.
+    assert "staff_google_only" not in body
 
 
 async def test_config_is_reachable_without_signing_in(client, google):
@@ -100,11 +101,11 @@ async def test_an_unknown_email_is_refused_and_creates_no_row(client, google, db
 
 
 async def test_first_sign_in_binds_the_subject(client, db, make_user, google):
-    user = await _staff(make_user, email="rep@nokvo.ai")
+    user = await _staff(make_user, email="rep@nokvo.org")
     _open_grace(user)
     await db.commit()
     google.subject = "sub-first"
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
 
     response = await sign_in_with_google(client)
 
@@ -118,11 +119,11 @@ async def test_a_later_sign_in_matches_the_subject_even_if_the_email_moved(
 ):
     """The email provisions ONCE. After the subject is bound, sign-in never
     consults `google_email` again — see `_google_account_for`."""
-    user = await _staff(make_user, email="rep@nokvo.ai", sub="sub-stable")
+    user = await _staff(make_user, email="rep@nokvo.org", sub="sub-stable")
     _open_grace(user)
     await db.commit()
     google.subject = "sub-stable"
-    google.email = "a-totally-different-address@nokvo.ai"
+    google.email = "a-totally-different-address@nokvo.org"
 
     response = await sign_in_with_google(client)
 
@@ -136,10 +137,10 @@ async def test_an_email_already_bound_to_a_different_subject_is_refused(
     """⚠️ THE TAKEOVER THIS EXISTS TO PREVENT. A Workspace address reassigned
     to a new hire must not inherit the previous holder's console access —
     rebinding is `python -m app.promote`, deliberately out of band."""
-    await _staff(make_user, email="rep@nokvo.ai", sub="original-owner-sub")
+    await _staff(make_user, email="rep@nokvo.org", sub="original-owner-sub")
     await db.commit()
     google.subject = "a-new-persons-sub"
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
 
     response = await sign_in_with_google(client)
 
@@ -155,9 +156,9 @@ async def test_the_refusal_does_not_say_whether_an_account_exists(
     unknown = await sign_in_with_google(client)
 
     owner = await make_user("kitchen", role=UserRole.owner)
-    owner.google_email = "owner@nokvo.ai"
+    owner.google_email = "owner@nokvo.org"
     await db.commit()
-    google.email = "owner@nokvo.ai"
+    google.email = "owner@nokvo.org"
     not_staff = await sign_in_with_google(client)
 
     assert unknown.status_code == not_staff.status_code == 403
@@ -168,11 +169,11 @@ async def test_an_owner_is_refused_even_with_a_bound_subject(
     client, db, make_user, google
 ):
     owner = await make_user("kitchen", role=UserRole.owner)
-    owner.google_email = "owner@nokvo.ai"
+    owner.google_email = "owner@nokvo.org"
     owner.google_sub = "owner-sub"
     await db.commit()
     google.subject = "owner-sub"
-    google.email = "owner@nokvo.ai"
+    google.email = "owner@nokvo.org"
 
     response = await sign_in_with_google(client)
 
@@ -183,36 +184,36 @@ async def test_an_owner_is_refused_even_with_a_bound_subject(
 
 
 async def test_email_not_verified_is_refused(client, db, make_user, google):
-    await _staff(make_user, email="rep@nokvo.ai")
+    await _staff(make_user, email="rep@nokvo.org")
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
     google.email_verified = False
 
     assert (await sign_in_with_google(client)).status_code == 401
 
 
 async def test_a_token_for_a_different_client_is_refused(client, db, make_user, google):
-    await _staff(make_user, email="rep@nokvo.ai")
+    await _staff(make_user, email="rep@nokvo.org")
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
     google.aud = "somebody-elses-client-id"
 
     assert (await sign_in_with_google(client)).status_code == 401
 
 
 async def test_an_expired_token_is_refused(client, db, make_user, google):
-    await _staff(make_user, email="rep@nokvo.ai")
+    await _staff(make_user, email="rep@nokvo.org")
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
     google.exp_delta = -60
 
     assert (await sign_in_with_google(client)).status_code == 401
 
 
 async def test_a_key_absent_from_the_jwks_is_refused(client, db, make_user, google):
-    await _staff(make_user, email="rep@nokvo.ai")
+    await _staff(make_user, email="rep@nokvo.org")
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
     google.publish_key = False
 
     assert (await sign_in_with_google(client)).status_code == 401
@@ -221,9 +222,9 @@ async def test_a_key_absent_from_the_jwks_is_refused(client, db, make_user, goog
 async def test_google_unreachable_at_the_token_endpoint_is_a_502(
     client, db, make_user, google
 ):
-    await _staff(make_user, email="rep@nokvo.ai")
+    await _staff(make_user, email="rep@nokvo.org")
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
     google.token_status = 500
 
     assert (await sign_in_with_google(client)).status_code == 502
@@ -250,10 +251,10 @@ async def test_a_staff_account_with_no_mfa_requirement_state_signs_in_at_once(
     this pins the opposite: an account mid-grace signs in with one request."""
     from datetime import UTC, datetime, timedelta
 
-    user = await _staff(make_user, email="rep@nokvo.ai")
+    user = await _staff(make_user, email="rep@nokvo.org")
     user.mfa_grace_ends_at = datetime.now(UTC) + timedelta(days=1)
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
 
     response = await sign_in_with_google(client)
 
@@ -264,10 +265,10 @@ async def test_a_staff_account_with_no_mfa_requirement_state_signs_in_at_once(
 async def test_unenrolled_with_no_grace_window_is_blocked(
     client, db, make_user, google
 ):
-    user = await _staff(make_user, email="rep@nokvo.ai")
+    user = await _staff(make_user, email="rep@nokvo.org")
     user.mfa_grace_ends_at = None
     await db.commit()
-    google.email = "rep@nokvo.ai"
+    google.email = "rep@nokvo.org"
 
     response = await sign_in_with_google(client)
 
@@ -278,7 +279,7 @@ async def test_unenrolled_with_no_grace_window_is_blocked(
 # ---------------------------------------------------- the pending-token step
 
 
-async def _enrolled(make_user, db, email="rep@nokvo.ai"):
+async def _enrolled(make_user, db, email="rep@nokvo.org"):
     user = await _staff(make_user, email=email)
     await db.commit()
     secret, _codes = await mfa.enrol(db, user, confirmed=True)

@@ -256,17 +256,21 @@ async def make_user(db: AsyncSession):
         *,
         role: UserRole = UserRole.owner,
         restaurant: Restaurant | None = None,
-        password_hash: str | None = "x",  # never verified in most tests
         facebook_user_id: str | None = None,
+        google_email: str | None = None,
+        google_sub: str | None = None,
     ) -> User:
-        """`password_hash=None` models an account made through Facebook alone,
-        which is the only kind that can be locked out by an unlink."""
+        """README §76. No `password_hash` any more — every account here is
+        made through Facebook, WhatsApp, or Google, the same three proofs
+        `app/models/user.py` describes. `google_email`/`google_sub` default
+        to unset, which models an account nobody has provisioned yet."""
         user = User(
             name=normalize_name(name),
-            password_hash=password_hash,
             role=role,
             restaurant_id=restaurant.id if restaurant else None,
             facebook_user_id=facebook_user_id,
+            google_email=google_email,
+            google_sub=google_sub,
         )
         db.add(user)
         await db.commit()
@@ -429,7 +433,7 @@ def google(monkeypatch):
         def __init__(self) -> None:
             self.requests: list[httpx.Request] = []
             self.subject = "google-sub-1"
-            self.email = "rep@nokvo.ai"
+            self.email = "rep@nokvo.org"
             self.email_verified = True
             self.name = "NOKVO Rep"
             self.aud = "test-google-client-id"

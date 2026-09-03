@@ -45,7 +45,7 @@ def _key(monkeypatch):
 
 
 async def _staff(db, name="nihar", role=UserRole.superadmin) -> User:
-    user = User(name=name, role=role, password_hash="x")
+    user = User(name=name, role=role)
     db.add(user)
     await db.commit()
     await db.refresh(user)

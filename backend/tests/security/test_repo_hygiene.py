@@ -57,7 +57,10 @@ def test_the_tracked_templates_hold_no_values(template):
     SAFE = {"ENVIRONMENT", "LOG_LEVEL", "DEBUG", "SENTRY_ENVIRONMENT",
             "SPACES_REGION", "COOKIE_SECURE", "CORS_ORIGINS",
             "DEV_ALLOWED_RECIPIENTS", "WHATSAPP_VERIFY_TOKEN",
-            "DATABASE_URL", "PUBLIC_BASE_URL", "SECRET_KEY", "DINER_API_KEY"}
+            "DATABASE_URL", "PUBLIC_BASE_URL", "SECRET_KEY", "DINER_API_KEY",
+            # README §76. A domain list, the same shape as CORS_ORIGINS above
+            # and equally not a secret — NOKVO's own domain, not a credential.
+            "STAFF_EMAIL_DOMAINS"}
 
     for line in path.read_text().splitlines():
         if not line or line.startswith("#") or "=" not in line:

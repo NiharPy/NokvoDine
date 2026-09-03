@@ -104,6 +104,27 @@ class GoogleNotConfigured(GoogleIdentityError):
         )
 
 
+def is_org_address(email: str) -> bool:
+    """Whether this address sits on a domain `settings.staff_email_domains`
+    names.
+
+    README §76. ONE HALF OF THE ALLOWLIST RULE, and it lives here rather than
+    in `app/api/auth.py` or `app/api/ultra.py` because both call it and this
+    module already owns "what Google told us about this person". It touches
+    no database, per the module docstring's own split.
+
+    ⚠️ THE LOCAL PART IS IGNORED ENTIRELY. This says nothing about WHO at the
+    domain — only an ultraadmin-provisioned row decides that. Checking the
+    domain here and the row elsewhere is what stops either check alone from
+    being sufficient.
+    """
+    domains = {d.strip().lower() for d in settings.staff_email_domains if d.strip()}
+    if not domains:
+        return False
+    _, _, domain = email.strip().lower().rpartition("@")
+    return bool(domain) and domain in domains
+
+
 @dataclass(frozen=True, slots=True)
 class GoogleIdentity:
     """A person, as Google's own signature describes them.

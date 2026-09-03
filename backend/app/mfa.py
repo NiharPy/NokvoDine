@@ -13,8 +13,9 @@ one case a web flow structurally cannot serve.
 It began as the only path, when enforcement had no grace period and every staff
 account would have been locked out the moment the enforcing code shipped. That
 design made correct operation depend on process being perfect exactly once, so
-it was replaced: `users.mfa_grace_ends_at` gives an unenrolled account a bounded
-password-only window, and `grace` below is how one is opened.
+it was replaced: `users.mfa_grace_ends_at` gives an unenrolled account a
+bounded window in which Google alone — no second factor — signs them in, and
+`grace` below is how one is opened.
 
     python -m app.mfa status            who is enrolled, who is on a window
     python -m app.mfa grace <name>      open a window for somebody locked out
@@ -108,10 +109,10 @@ async def status(db) -> int:
         )
 
     if on_grace:
-        # A password alone reaches the console for these accounts right now.
+        # Google alone reaches the console for these accounts right now.
         print()
         print(
-            f"⚠️  {len(on_grace)} account(s) sign in with a PASSWORD ALONE until "
+            f"⚠️  {len(on_grace)} account(s) sign in with GOOGLE ALONE until "
             f"their window closes:\n    {', '.join(on_grace)}"
         )
     if blocked:
@@ -164,13 +165,13 @@ async def enrol(db, name: str) -> int:
         print(f"    {code}")
     print()
     print("  ⚠️  This is the only time any of it is shown. Put the recovery")
-    print("     codes somewhere that is not this machine and not the password")
-    print("     manager holding the password they are meant to back up.")
+    print("     codes somewhere that is not this machine — a password manager")
+    print("     is fine, but not one this same laptop can unlock unattended.")
     return 0
 
 
 async def grace(db, name: str, days: int = mfa.DEFAULT_GRACE_DAYS) -> int:
-    """Open a password-only window for somebody who cannot enrol yet.
+    """Open a Google-alone window for somebody who cannot enrol yet.
 
     ⚠️ THIS REDUCES AN ACCOUNT TO ONE FACTOR FOR THE LENGTH OF THE WINDOW. It is
     the repair for a lost phone or a missed enrolment, and it is deliberately a
@@ -199,7 +200,7 @@ async def grace(db, name: str, days: int = mfa.DEFAULT_GRACE_DAYS) -> int:
 
     ends = await mfa.grant_grace(db, user, days=days)
     print(
-        f"{user.name} may sign in with a PASSWORD ALONE until "
+        f"{user.name} may sign in with GOOGLE ALONE until "
         f"{ends:%Y-%m-%d %H:%M} UTC ({days} days).\n"
         f"They should enrol from the console before then; the window closes "
         f"itself the moment they do."

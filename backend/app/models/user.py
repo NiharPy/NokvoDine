@@ -11,11 +11,13 @@ rather than assume it.
 restaurant", never "may you"; before this column there was no way to express
 the second question at all, so every authenticated account was equal.
 
-`password_hash` and `facebook_user_id` are two proofs of ONE claim — that the
-person at the keyboard is this row. Either may be absent and at least one
-should be present; neither implies anything about `role` or `restaurant_id`.
-See `app/identity/facebook.py`, and `app/api/auth.py` for the rule that an
-account is only ever matched by the id, never by a name that resembles one.
+README §76. THERE IS NO PASSWORD ON THIS ROW, NOR ANYWHERE ELSE. What proves a
+person is this row is `google_sub` for staff and `facebook_user_id` — plus a
+WhatsApp one-time code, which touches no column here — for an owner. Either
+proof may be absent and at least one should be present; neither implies
+anything about `role` or `restaurant_id`. See `app/identity/facebook.py` and
+`app/identity/google.py`, and `app/api/auth.py` for the rule that an account
+is only ever matched by an id it proved, never by a name that resembles one.
 """
 
 import enum
@@ -61,20 +63,11 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(32), unique=True, index=True)
 
-    # NULLABLE SINCE FACEBOOK LOGIN. An account created by signing in with
-    # Facebook has no password at all, and storing an unusable placeholder
-    # instead would be worse than null in the one way that counts: null cannot
-    # be guessed. `verify_password` refuses a null hash outright rather than
-    # letting its timing-equaliser stand in for one — see the note there, which
-    # is the exact hole this column would otherwise have opened.
-    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
-
     # The APP-SCOPED id Meta reports for this person, for NOKVO's app only.
     #
     # UNIQUE because it is the lookup key on every Facebook sign-in: two rows
     # carrying one id would mean whichever was found first got the session.
-    # Nullable because password accounts predate this and never acquire one
-    # unless somebody links it deliberately.
+    # Nullable because staff accounts never acquire one at all.
     facebook_user_id: Mapped[str | None] = mapped_column(
         String(64), unique=True, index=True, nullable=True
     )
@@ -123,10 +116,10 @@ class User(Base):
 
         ⚠️ TRUE FOR ULTRAADMIN TOO, AND THAT IS NOT A LOOSENING. `ultraadmin`
         sits ABOVE `superadmin`, so an ultraadmin that failed this check would
-        be refused by `require_superadmin`, by `login`, and by the console's own
-        gate — a tier that grants strictly more would have granted nothing at
-        all, and the first symptom would have been a locked-out account rather
-        than an error.
+        be refused by `require_superadmin`, by `google_login`, and by the
+        console's own gate — a tier that grants strictly more would have
+        granted nothing at all, and the first symptom would have been a
+        locked-out account rather than an error.
 
         Read it as "is staff", which is the question every caller is actually
         asking. `is_ultraadmin` below is the narrower one, for the two things
@@ -151,17 +144,7 @@ class User(Base):
     def google_bound(self) -> bool:
         return self.google_sub is not None
 
-    @property
-    def has_password(self) -> bool:
-        """Whether this account can be signed into without Facebook.
-
-        Read before unlinking, because an account with neither proof left is
-        one nobody can ever sign into again — including the operator who would
-        have to fix it.
-        """
-        return bool(self.password_hash)
-
-    #: Until when this account may sign in with a password alone.
+    #: Until when this account may sign in with Google alone, no second factor.
     #:
     #: ⚠️ NULL MEANS NO GRACE, WHICH IS THE STRICT READING. An unenrolled staff
     #: account with a null here cannot sign in at all once enforcement is live —
