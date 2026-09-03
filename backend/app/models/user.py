@@ -78,6 +78,31 @@ class User(Base):
     facebook_user_id: Mapped[str | None] = mapped_column(
         String(64), unique=True, index=True, nullable=True
     )
+
+    # ---------------------------------------------------------------- google
+    #
+    # README §74. NOKVO staff sign in with Google; owners never do.
+    #
+    # `google_sub` is Google's `sub` claim: stable, never reused, and scoped to
+    # OUR OAuth client — the same three properties that make
+    # `facebook_user_id` safe to match on. UNIQUE because it is the lookup key
+    # on every staff sign-in after the first.
+    google_sub: Mapped[str | None] = mapped_column(
+        String(255), unique=True, index=True, nullable=True
+    )
+
+    # ⚠️ THE EMAIL PROVISIONS ONCE AND IS NEVER THE LOGIN KEY AFTER THAT. An
+    # ultraadmin sets it with `python -m app.promote --google-email`; the first
+    # Google sign-in that matches it binds `google_sub`, and every sign-in
+    # after that matches the sub instead. Matching on the email forever would
+    # mean a Workspace address reassigned to a new hire silently inherits the
+    # old holder's console access.
+    #
+    # 320 characters is the addr-spec maximum (64 local + @ + 255 domain).
+    google_email: Mapped[str | None] = mapped_column(
+        String(320), unique=True, index=True, nullable=True
+    )
+
     restaurant_id: Mapped[int | None] = mapped_column(
         ForeignKey("restaurants.id", ondelete="SET NULL"), index=True
     )
@@ -121,6 +146,10 @@ class User(Base):
     @property
     def facebook_linked(self) -> bool:
         return self.facebook_user_id is not None
+
+    @property
+    def google_bound(self) -> bool:
+        return self.google_sub is not None
 
     @property
     def has_password(self) -> bool:

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useAuth } from "@/components/AuthContext";
 import MfaCard from "@/components/MfaCard";
@@ -9,6 +9,7 @@ import FacebookButton from "@/components/FacebookButton";
 import { NokvoLockup } from "@/components/Logo";
 import {
   ApiError,
+  getGoogleConfig,
   isStaff,
   linkFacebook,
   setPassword,
@@ -51,6 +52,19 @@ export default function AccountPanel() {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // README §74. Only meaningful for staff; fetched regardless because it's
+  // public and cheap, same as `GoogleButton` already does on the login page.
+  const [staffGoogleOnly, setStaffGoogleOnly] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getGoogleConfig()
+      .then((c) => active && setStaffGoogleOnly(c.staff_google_only))
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function run(action: () => Promise<User>, success: string) {
     setBusy(true);
@@ -112,7 +126,32 @@ export default function AccountPanel() {
           </p>
         </section>
       ) : (
+      <>
+      {/* README §74. Read only — no link/unlink pair the way Facebook has
+          one. Binding happens automatically on first Google sign-in
+          (`app/api/auth.py:_google_account_for`); rebinding is
+          `python -m app.promote --google-email`, deliberately out of band. */}
       <section className="rounded-xl border border-black/10 bg-white p-5 dark:border-white/10 dark:bg-neutral-900">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">
+          Google
+        </h2>
+        {user.google_bound ? (
+          <p className="mt-3 text-sm text-neutral-600 dark:text-neutral-400">
+            You sign in with Google.
+          </p>
+        ) : (
+          <p className="mt-3 text-sm text-neutral-600 dark:text-neutral-400">
+            Not signed in with Google yet. Ask an UltraAdmin to provision your
+            address if you haven&rsquo;t received one.
+          </p>
+        )}
+        <p className="mt-3 text-sm text-neutral-600 dark:text-neutral-400">
+          Need to move your console to a different Google account? Ask an
+          UltraAdmin — they can rebind it for you.
+        </p>
+      </section>
+
+      <section className="mt-5 rounded-xl border border-black/10 bg-white p-5 dark:border-white/10 dark:bg-neutral-900">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">
           Facebook
         </h2>
@@ -157,9 +196,14 @@ export default function AccountPanel() {
           </>
         )}
       </section>
+      </>
       )}
 
-      {staff && (
+      {/* README §74. Once staff sign in with Google only, a password card
+          would offer to change a credential the server never checks again —
+          more confusing than useful, so it stops rendering the moment the
+          switch flips. */}
+      {staff && !staffGoogleOnly && (
         <PasswordSection
           user={user}
           busy={busy}

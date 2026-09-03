@@ -4,8 +4,24 @@
     python -m app.promote harish --superadmin
     python -m app.promote harish --create --ultraadmin
     python -m app.promote harish --set-password
+    python -m app.promote harish --google-email harish@nokvo.ai
     python -m app.promote raju --restaurant paradise-secunderabad
     python -m app.promote raju --demote
+    python -m app.promote --audit
+
+README §74. `--google-email` is how a staff member is provisioned for Google
+sign-in: it stores the address and clears any bound subject, so the NEXT
+Google sign-in that matches it binds fresh. It is also the recovery path for
+an account whose Google identity changed — a new Workspace address, an
+offboarded-and-reissued one — since sign-in itself never rebinds a subject
+once one exists (`app/api/auth.py:_google_account_for`).
+
+`--audit` is the cutover gate for `settings.staff_google_only`, not a mutation
+— it takes no username and lists every staff row with its binding state. The
+flag must not flip to True until every row shows `bound`; §71.9 draws the
+identical line for MFA's own grace window, for the identical reason: a switch
+enforced on a guess is a lockout whose only repair is production database
+access.
 
 THE BOOTSTRAP PROBLEM. There is no admin to promote the first admin, so the
 first superadmin has to be minted by somebody with database access. That is not
@@ -68,6 +84,7 @@ async def promote(
     demote: bool = False,
     set_password: bool = False,
     restaurant_slug: str | None = None,
+    google_email: str | None = None,
 ) -> str:
     """Apply the change and return a one-line description of what happened."""
     if (superadmin or ultraadmin) and demote:
@@ -78,10 +95,13 @@ async def promote(
         )
     if create and set_password:
         raise PromoteError("--create already sets a password; drop --set-password")
-    if not (create or superadmin or ultraadmin or demote or set_password or restaurant_slug):
+    if not (
+        create or superadmin or ultraadmin or demote or set_password
+        or restaurant_slug or google_email
+    ):
         raise PromoteError(
             "nothing to do: pass --create, --set-password, --superadmin, "
-            "--ultraadmin, --demote or --restaurant"
+            "--ultraadmin, --demote, --restaurant or --google-email"
         )
 
     async with SessionLocal() as db:
@@ -198,8 +218,55 @@ async def promote(
             user.restaurant_id = restaurant.id
             changes.append(f"restaurant -> {restaurant.slug} (id {restaurant.id})")
 
+        if google_email is not None:
+            # ⚠️ CLEARS ANY BOUND SUBJECT. Re-provisioning is also the recovery
+            # path — a staff member's Google identity changed, or they were
+            # bound to the wrong address by mistake — and the next Google
+            # sign-in that matches this address is what rebinds, never this
+            # command itself (`app/api/auth.py:_google_account_for`).
+            address = google_email.strip().lower()
+            if "@" not in address or address.startswith("@") or address.endswith("@"):
+                raise PromoteError("that doesn't look like an email address")
+            user.google_email = address
+            user.google_sub = None
+            changes.append(
+                f"google email -> {address} (binds on next Google sign-in)"
+            )
+
         await db.commit()
         return f"{name}: " + ", ".join(changes)
+
+
+async def audit() -> str:
+    """Every staff row, and whether it has bound a Google account.
+
+    README §74: THE CUTOVER GATE. `settings.staff_google_only` must not flip
+    to True until every line here reads `bound` — the same discipline §71.9
+    draws for MFA's grace window, for the identical reason: a switch enforced
+    on a guess is a lockout whose only repair is production database access.
+    """
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(User)
+                .where(User.role.in_((UserRole.superadmin, UserRole.ultraadmin)))
+                .order_by(User.name)
+            )
+        ).scalars().all()
+
+    if not rows:
+        return "no staff accounts"
+
+    lines = []
+    for user in rows:
+        if user.google_sub is not None:
+            state = "bound"
+        elif user.google_email is not None:
+            state = f"provisioned ({user.google_email}), not yet signed in"
+        else:
+            state = "NOT PROVISIONED"
+        lines.append(f"{user.name:<24} {user.role.value:<11} {state}")
+    return "\n".join(lines)
 
 
 def _read_password() -> str:
@@ -231,7 +298,7 @@ def _parse(argv: list[str]) -> dict:
         raise PromoteError(
             "usage: python -m app.promote <username> [--create] "
             "[--set-password] [--superadmin | --ultraadmin | --demote] "
-            "[--restaurant <slug>]"
+            "[--restaurant <slug>] [--google-email <address>]"
         )
     options = {
         "username": argv[0],
@@ -242,6 +309,7 @@ def _parse(argv: list[str]) -> dict:
         "demote": "--demote" in argv,
         "set_password": "--set-password" in argv,
         "restaurant_slug": None,
+        "google_email": None,
     }
     if options["create"] or options["set_password"]:
         options["password"] = _read_password()
@@ -250,12 +318,23 @@ def _parse(argv: list[str]) -> dict:
         if index + 1 >= len(argv):
             raise PromoteError("--restaurant needs a slug")
         options["restaurant_slug"] = argv[index + 1]
+    if "--google-email" in argv:
+        index = argv.index("--google-email")
+        if index + 1 >= len(argv):
+            raise PromoteError("--google-email needs an address")
+        options["google_email"] = argv[index + 1]
     return options
 
 
 if __name__ == "__main__":
     try:
-        result = asyncio.run(promote(**_parse(sys.argv[1:])))
+        # `--audit` is a report, not a mutation, and takes no username — kept
+        # out of `_parse`/`promote()` rather than folded in, so a typo'd
+        # username can never be silently swallowed by the audit branch.
+        if "--audit" in sys.argv[1:]:
+            result = asyncio.run(audit())
+        else:
+            result = asyncio.run(promote(**_parse(sys.argv[1:])))
     except PromoteError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         raise SystemExit(1) from None

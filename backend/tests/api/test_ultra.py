@@ -15,7 +15,6 @@ import pytest
 from sqlalchemy import select
 
 from app.core import mfa
-from app.core.security import verify_password
 from app.models import Subscription, SubscriptionStatus, User, UserRole
 
 pytestmark = pytest.mark.asyncio
@@ -71,6 +70,9 @@ async def test_an_ultraadmin_is_admitted(ultra):
 # --------------------------------------------------------- creating a staffer
 
 
+_NEW_REP = {"name": "new-rep", "google_email": "new-rep@nokvo.ai"}
+
+
 async def test_only_an_ultraadmin_can_create_a_superadmin(
     ultra, superadmin, client, make_user, sign_in, db
 ):
@@ -78,28 +80,28 @@ async def test_only_an_ultraadmin_can_create_a_superadmin(
     _, rep = superadmin
     sign_in(client, rep)
     assert (
-        await client.post("/api/ultra/staff", json={"name": "new-rep"})
+        await client.post("/api/ultra/staff", json=_NEW_REP)
     ).status_code == 403
 
     _, boss = ultra
     sign_in(client, boss)
-    r = await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    r = await client.post("/api/ultra/staff", json=_NEW_REP)
     assert r.status_code == 201, r.text
     assert r.json()["staff"]["role"] == "superadmin"
 
 
-async def test_the_new_account_can_actually_sign_in(ultra, client, db, sign_in):
-    """A created account that cannot be used is a row, not an account."""
+async def test_the_new_account_can_actually_sign_in(
+    ultra, client, db, sign_in, google
+):
+    """README §74: a created account that cannot be used is a row, not an
+    account. There is no password any more — Google, matched by the email
+    this route provisioned, is the only way in."""
     _, boss = ultra
-    body = (
-        await client.post("/api/ultra/staff", json={"name": "new-rep"})
-    ).json()
+    await client.post("/api/ultra/staff", json=_NEW_REP)
 
     client.cookies.clear()
-    r = await client.post(
-        "/api/auth/login",
-        json={"name": "new-rep", "password": body["temporary_password"]},
-    )
+    google.email = _NEW_REP["google_email"]
+    r = await client.post("/api/auth/google", json={"code": "c"})
     # ⚠️ IT WORKS BECAUSE CREATION OPENED A WINDOW. Without one they would need
     # a second factor to sign in, and a session to enrol one — a circle nobody
     # inside the product can break.
@@ -107,21 +109,18 @@ async def test_the_new_account_can_actually_sign_in(ultra, client, db, sign_in):
     assert r.json()["role"] == "superadmin"
 
 
-async def test_the_password_is_generated_and_hashed(ultra, client, db):
-    body = (
-        await client.post("/api/ultra/staff", json={"name": "new-rep"})
-    ).json()
+async def test_the_new_account_has_no_password_at_all(ultra, client, db):
+    """README §74: nothing generated, nothing hashed, nothing to relay."""
+    await client.post("/api/ultra/staff", json=_NEW_REP)
 
     user = await db.scalar(select(User).where(User.name == "new-rep"))
-    assert len(body["temporary_password"]) >= 16
-    assert user.password_hash != body["temporary_password"]
-    assert verify_password(body["temporary_password"], user.password_hash)
+    assert user.password_hash is None
+    assert user.google_email == _NEW_REP["google_email"]
+    assert user.google_sub is None  # not yet bound — that happens on sign-in
 
 
 async def test_the_new_account_gets_a_window_that_expires(ultra, client, db):
-    body = (
-        await client.post("/api/ultra/staff", json={"name": "new-rep"})
-    ).json()
+    await client.post("/api/ultra/staff", json=_NEW_REP)
 
     user = await db.scalar(select(User).where(User.name == "new-rep"))
     assert user.mfa_grace_ends_at is not None
@@ -131,7 +130,7 @@ async def test_the_new_account_gets_a_window_that_expires(ultra, client, db):
 async def test_it_cannot_create_its_own_tier(ultra, client, db):
     """⚠️ A TIER THAT CAN REPLICATE ITSELF THROUGH AN HTTP CALL is one
     compromised session away from being permanent."""
-    await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    await client.post("/api/ultra/staff", json=_NEW_REP)
 
     user = await db.scalar(select(User).where(User.name == "new-rep"))
     assert user.role is UserRole.superadmin
@@ -140,22 +139,37 @@ async def test_it_cannot_create_its_own_tier(ultra, client, db):
 async def test_a_duplicate_name_is_refused(ultra, client, make_user):
     await make_user("taken", role=UserRole.superadmin)
 
-    r = await client.post("/api/ultra/staff", json={"name": "taken"})
+    r = await client.post(
+        "/api/ultra/staff", json={"name": "taken", "google_email": "taken@nokvo.ai"}
+    )
 
     assert r.status_code == 409
 
 
-async def test_the_password_never_reaches_the_audit_log(ultra, client, db):
+async def test_a_duplicate_google_email_is_refused(ultra, client, make_user, db):
+    existing = await make_user("existing", role=UserRole.superadmin)
+    existing.google_email = "shared@nokvo.ai"
+    await db.commit()
+
+    r = await client.post(
+        "/api/ultra/staff",
+        json={"name": "new-rep", "google_email": "shared@nokvo.ai"},
+    )
+
+    assert r.status_code == 409
+
+
+async def test_the_created_response_carries_no_secret(ultra, client, db):
     from app.models import AdminAuditEvent
 
-    body = (
-        await client.post("/api/ultra/staff", json={"name": "new-rep"})
-    ).json()
+    body = (await client.post("/api/ultra/staff", json=_NEW_REP)).json()
+
+    assert "temporary_password" not in body
 
     row = await db.scalar(
         select(AdminAuditEvent).where(AdminAuditEvent.action == "staff.created")
     )
-    assert body["temporary_password"] not in str(row.detail)
+    assert row.detail["google_email"] == _NEW_REP["google_email"]
 
 
 # ---------------------------------------------------------------- disabling
@@ -327,7 +341,7 @@ async def test_the_audit_view_shows_other_staffs_actions(
     ultra, client, make_user, db
 ):
     """⚠️ THE THIRD THING THAT MAKES THE TIER REAL."""
-    await client.post("/api/ultra/staff", json={"name": "new-rep"})
+    await client.post("/api/ultra/staff", json=_NEW_REP)
 
     rows = (await client.get("/api/ultra/audit")).json()
 

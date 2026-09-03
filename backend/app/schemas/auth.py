@@ -138,6 +138,47 @@ class FacebookConfig(BaseModel):
     ready: bool
 
 
+class GoogleCodeRequest(BaseModel):
+    """What Google's popup hands the browser. Same shape and same reasoning as
+    `FacebookCodeRequest`: one field, and it is not a token. Nothing about who
+    the code belongs to is accepted from the caller — that is derived entirely
+    from the code itself, server-side, in `app/identity/google.py`.
+    """
+
+    code: str = Field(min_length=1, max_length=2048)
+
+
+class GoogleConfig(BaseModel):
+    """What the login page needs to open Google's popup.
+
+    PUBLIC AND UNAUTHENTICATED, same reasoning as `FacebookConfig`. The client
+    id is public by design; the client secret it pairs with never leaves the
+    server.
+    """
+
+    client_id: str
+    scope: str
+    ready: bool
+    #: README §74. Whether password sign-in is refused for staff. The account
+    #: screen reads this to decide whether the password card still means
+    #: anything to show — not a secret, and cheaper to serve here than to add
+    #: a second config endpoint for one boolean.
+    staff_google_only: bool
+
+
+class GoogleMfaRequest(BaseModel):
+    """The second step of staff sign-in, once identity is already proven.
+
+    `pending` is the token `POST /api/auth/google` returned with its 428 — see
+    `app/core/security.py:create_mfa_pending_token`. It is not a session and
+    buys nothing on its own; it is what lets this request skip re-proving
+    identity with Google a second time in the same minute.
+    """
+
+    pending: str = Field(min_length=1, max_length=2048)
+    code: str = Field(min_length=1, max_length=32)
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -149,6 +190,7 @@ class UserOut(BaseModel):
     # would leave nobody able to sign in. The Facebook id itself stays server
     # side; there is no reason to publish an account key.
     facebook_linked: bool
+    google_bound: bool
     has_password: bool
     # Returned so the console knows which surfaces to render. It is not what
     # authorises anything — every request is checked server-side regardless —

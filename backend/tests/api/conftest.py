@@ -15,7 +15,10 @@ to walk the same path a browser does — cookie, JWT decode, database load.
 
 from __future__ import annotations
 
+import time
+
 import httpx
+import jwt
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -393,6 +396,116 @@ def graph(monkeypatch):
     monkeypatch.setattr(settings, "whatsapp_app_secret", "app-secret")
     monkeypatch.setattr(settings, "whatsapp_signup_config_id", "config-1")
     return graph
+
+
+@pytest.fixture
+def google(monkeypatch):
+    """Route every httpx call for Google's OAuth endpoints through a handler
+    this test controls. Same shape as `graph` above, duplicated rather than
+    imported for the identical reason its own docstring gives.
+
+    ⚠️ THE `id_token` IS A REAL, SIGNED RS256 JWT, not a hand-written payload
+    dict. `google.id_token()` mints one against a throwaway RSA key generated
+    once per test, and the mocked JWKS branch serves that key's public half —
+    so `app/identity/google.py`'s signature check, `kid` lookup and claim
+    validation all run for real. A dict standing in for the token would test
+    the assumptions the verification code was written from rather than the
+    code itself — README §53's lesson, and the reason every Pidge fixture in
+    this repo is a captured response rather than an invention.
+
+    Every field on `Google` is a knob a test can turn before calling
+    `id_token()`: `subject` and `email` for who signs in, `email_verified`
+    to exercise the one claim `identify()` checks beyond the signature,
+    `aud`/`iss` for a token minted for somebody else, `exp_delta` for one
+    already expired, and `token_status`/`jwks_status` for a Google that will
+    not answer.
+    """
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    kid = "test-key-1"
+
+    class Google:
+        def __init__(self) -> None:
+            self.requests: list[httpx.Request] = []
+            self.subject = "google-sub-1"
+            self.email = "rep@nokvo.ai"
+            self.email_verified = True
+            self.name = "NOKVO Rep"
+            self.aud = "test-google-client-id"
+            self.iss = "https://accounts.google.com"
+            self.exp_delta = 3600
+            #: Non-200 answers from Google's own two endpoints. 200 means
+            #: "answer normally"; anything else is returned verbatim.
+            self.token_status = 200
+            self.jwks_status = 200
+            #: Set False to answer the JWKS with an empty key set — the
+            #: "no key matches this kid" branch, without a 4xx from Google.
+            self.publish_key = True
+
+        def id_token(self) -> str:
+            now = int(time.time())
+            payload = {
+                "iss": self.iss,
+                "aud": self.aud,
+                "sub": self.subject,
+                "email": self.email,
+                "email_verified": self.email_verified,
+                "name": self.name,
+                "iat": now,
+                "exp": now + self.exp_delta,
+            }
+            return jwt.encode(
+                payload, private_key, algorithm="RS256", headers={"kid": kid}
+            )
+
+        def _jwks(self) -> dict:
+            if not self.publish_key:
+                return {"keys": []}
+            jwk = jwt.algorithms.RSAAlgorithm.to_jwk(
+                private_key.public_key(), as_dict=True
+            )
+            jwk["kid"] = kid
+            jwk["use"] = "sig"
+            jwk["alg"] = "RS256"
+            return {"keys": [jwk]}
+
+        def handle(self, request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            url = str(request.url)
+            if "oauth2.googleapis.com/token" in url:
+                if self.token_status != 200:
+                    return httpx.Response(
+                        self.token_status, json={"error": "invalid_grant"}
+                    )
+                return httpx.Response(200, json={"id_token": self.id_token()})
+            if "googleapis.com/oauth2/v3/certs" in url:
+                if self.jwks_status != 200:
+                    return httpx.Response(self.jwks_status, text="unavailable")
+                return httpx.Response(200, json=self._jwks())
+            return httpx.Response(404, text=f"unhandled url in google fixture: {url}")
+
+    google = Google()
+    real_client = httpx.AsyncClient
+
+    def _factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(google.handle)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _factory)
+    monkeypatch.setattr(settings, "google_client_id", google.aud)
+    monkeypatch.setattr(settings, "google_client_secret", "test-google-secret")
+
+    # ⚠️ THE JWKS CACHE IS MODULE-LEVEL, SHARED ACROSS TESTS ON PURPOSE
+    # (`app/identity/google.py` explains why: a per-instance cache would
+    # refetch on every real sign-in). That means a key generated in a PRIOR
+    # test would otherwise leak into this one — reset it every time.
+    from app.identity.google import _JWKSCache
+    import app.identity.google as google_module
+
+    monkeypatch.setattr(google_module, "_jwks_cache", _JWKSCache())
+
+    return google
 
 
 @pytest.fixture

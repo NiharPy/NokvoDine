@@ -26,8 +26,6 @@ from __future__ import annotations
 
 import logging
 import re
-import secrets
-import string
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -41,7 +39,6 @@ from app.core import mfa
 from app.core.admin import require_ultraadmin
 from app.core.audit import record
 from app.core.db import as_utc, get_session
-from app.core.security import hash_password
 from app.models import (
     AdminAuditEvent,
     Order,
@@ -90,32 +87,29 @@ class StaffOut(BaseModel):
     recovery_codes_left: int = 0
     has_password: bool = False
     facebook_linked: bool = False
+    #: README §74. Whether they have signed in with Google at least once.
+    google_bound: bool = False
+    google_email: str | None = None
 
 
 class CreateStaffIn(BaseModel):
     name: str = Field(min_length=3, max_length=32)
+    #: README §74. The Workspace address this staff member will sign in with.
+    #: Stored as a promise; the FIRST Google sign-in that matches it binds the
+    #: subject — see `app/api/auth.py:_google_account_for`. Required: staff
+    #: created from this route get no password at all any more.
+    google_email: str = Field(min_length=3, max_length=320)
 
 
 class CreatedStaffOut(BaseModel):
     staff: StaffOut
-    #: ⚠️ SHOWN ONCE AND STORED ONLY AS A HASH. Generated rather than chosen: an
-    #: ultraadmin typing a password for somebody else picks a weaker one than a
-    #: generator does, and picks it under time pressure with a colleague
-    #: watching.
-    temporary_password: str
-    #: They cannot enrol a second factor without signing in, and they cannot
-    #: sign in without one — so a window is opened at creation. It closes the
-    #: moment they enrol.
+    #: Nothing further to hand over. Google IS the credential now — there is
+    #: no temporary password to relay the way there used to be.
     mfa_grace_ends_at: datetime
 
 
 class GraceIn(BaseModel):
     days: int = Field(default=mfa.DEFAULT_GRACE_DAYS, ge=1, le=30)
-
-
-def _temporary_password() -> str:
-    alphabet = string.ascii_letters + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(20))
 
 
 async def _staff_out(db: AsyncSession, user: User) -> StaffOut:
@@ -143,6 +137,8 @@ async def _staff_out(db: AsyncSession, user: User) -> StaffOut:
         recovery_codes_left=left,
         has_password=user.has_password,
         facebook_linked=user.facebook_linked,
+        google_bound=user.google_bound,
+        google_email=user.google_email,
     )
 
 
@@ -169,13 +165,20 @@ async def staff(db: SessionDep) -> list[StaffOut]:
 async def create_staff(
     body: CreateStaffIn, db: SessionDep, actor: UltraAdmin
 ) -> CreatedStaffOut:
-    """Mint a superadmin.
+    """Mint a superadmin, provisioned for Google sign-in. No password.
 
     ⚠️ SUPERADMIN, NEVER ULTRAADMIN. This route cannot create its own tier. A
     tier that can replicate itself through an HTTP call is one compromised
     session away from being permanent — and the one place that CAN mint an
     ultraadmin is `python -m app.promote --ultraadmin`, which needs database
     access and therefore a person who already holds everything.
+
+    ⚠️ README §74. NO TEMPORARY PASSWORD ANY MORE. A new staff account is
+    provisioned by email the same way `python -m app.promote --google-email`
+    provisions one: `google_email` is stored, `google_sub` stays null, and the
+    FIRST Google sign-in that matches the address binds the subject
+    (`app/api/auth.py:_google_account_for`). `password_hash` stays null too —
+    there is nothing to relay, generate, or leak in transit.
     """
     name = normalize_name(body.name)
     if not re.match(NAME_PATTERN, name):
@@ -185,12 +188,19 @@ async def create_staff(
             "underscores.",
         )
 
-    password = _temporary_password()
+    address = body.google_email.strip().lower()
+    if "@" not in address or address.startswith("@") or address.endswith("@"):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "That doesn't look like an email address.",
+        )
+
     user = User(
         name=name,
-        password_hash=hash_password(password),
+        password_hash=None,
         role=UserRole.superadmin,
         restaurant_id=None,
+        google_email=address,
     )
     # ⚠️ A WINDOW, OR THEY CANNOT GET IN AT ALL. Enforcement requires a second
     # factor; enrolling one requires a session; getting a session requires the
@@ -204,7 +214,9 @@ async def create_staff(
     except IntegrityError:
         await db.rollback()
         raise HTTPException(
-            status.HTTP_409_CONFLICT, f"An account named {name!r} already exists."
+            status.HTTP_409_CONFLICT,
+            f"An account named {name!r} already exists, or {address!r} is "
+            "already provisioned for a different one.",
         ) from None
 
     record(
@@ -213,10 +225,7 @@ async def create_staff(
         action="staff.created",
         target_type="user",
         target_id=user.id,
-        # ⚠️ NEVER THE PASSWORD, not even hashed. An audit log is read widely
-        # during an incident, and a credential in it is a credential in every
-        # copy of it.
-        detail={"name": user.name, "role": user.role.value},
+        detail={"name": user.name, "role": user.role.value, "google_email": address},
     )
     await db.commit()
     await db.refresh(user)
@@ -224,7 +233,6 @@ async def create_staff(
     log.warning("staff account %s created by ultraadmin:%s", user.name, actor.id)
     return CreatedStaffOut(
         staff=await _staff_out(db, user),
-        temporary_password=password,
         mfa_grace_ends_at=ends,
     )
 

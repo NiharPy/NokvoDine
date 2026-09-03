@@ -263,12 +263,24 @@ async def test_facebook_never_grants_a_role(client, graph, make_user, db, sign_i
     await db.refresh(staff)
     assert staff.role is UserRole.superadmin
 
-    # And signing in through the button afterwards lands on that same account,
-    # rather than the fresh unattached one the trap would have created.
+
+async def test_a_linked_staff_account_still_cannot_sign_in_through_facebook(
+    client, graph, make_user, sign_in
+):
+    """README §74: this route minted a session for ANY linked account with no
+    MFA gate at all — `_require_second_factor` had exactly one other call
+    site. Linking (above) still works; signing IN through the button does not,
+    for staff, regardless of how well-linked the account is."""
+    staff = await make_user("rep", role=UserRole.superadmin)
+    graph.happy()
+    sign_in(client, staff)
+    await client.post("/api/auth/facebook/link", json={"code": "c"})
+
     client.cookies.clear()
-    body = (await sign_in_with_facebook(client)).json()
-    assert body["id"] == staff.id
-    assert body["role"] == "superadmin"
+    response = await sign_in_with_facebook(client)
+
+    assert response.status_code == 403
+    assert "Google" in response.json()["detail"]
 
 
 # --------------------------------------------------------------------- linking

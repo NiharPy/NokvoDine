@@ -42,6 +42,9 @@ export type User = {
    *  would leave nobody able to sign in. The Facebook id itself is never
    *  sent — there is no reason to publish an account key. */
   facebook_linked: boolean;
+  /** README §74. Whether this account has signed in with Google at least
+   *  once. Staff-only; always false for a restaurant account. */
+  google_bound: boolean;
   has_password: boolean;
   created_at: string;
 };
@@ -631,6 +634,83 @@ export const linkFacebook = (code: string) =>
  *  leave no way to sign in at all. */
 export const unlinkFacebook = () =>
   request<User>("/api/auth/facebook/link", { method: "DELETE" });
+
+// -------------------------------------------------------------- google login
+//
+// README §74. HOW NOKVO STAFF SIGN IN NOW. Never offered to restaurant
+// accounts — `AuthForm` never renders `GoogleButton` on that half of the
+// page, and the server refuses a non-staff identity regardless.
+
+/** What the login page needs to open Google's popup. Public and served
+ *  rather than baked into the build, same reasoning as `FacebookConfig`. */
+export type GoogleConfig = {
+  client_id: string;
+  scope: string;
+  ready: boolean;
+  /** Whether password sign-in is refused for staff — the account screen
+   *  reads this to decide whether the password card still means anything
+   *  to show. */
+  staff_google_only: boolean;
+};
+
+export const getGoogleConfig = () =>
+  request<GoogleConfig>("/api/auth/google/config");
+
+/** Either a finished sign-in, or the second factor still owed. Exactly one
+ *  branch is populated — a discriminated union rather than two optional
+ *  fields, so a caller cannot forget to check which one arrived. */
+export type GoogleSignInResult =
+  | { done: true; user: User }
+  | { done: false; pending: string };
+
+/**
+ * Sign in with Google. `code` is single-use and worth nothing without the
+ * client secret; the server exchanges it and verifies the identity.
+ *
+ * ⚠️ NOT `request<User>`, ON PURPOSE. The password flow's "code needed" is a
+ * 428 with a plain-string reason, because the browser just resubmits the
+ * whole form. That cannot work here: Google's authorization code is
+ * single-use and already spent by the time somebody reaches for their phone.
+ * So a 428 here carries a `{ pending }` body instead — proof that identity
+ * was already established — and `request()`'s generic error path only ever
+ * reads a `detail` string, which this response does not have. This function
+ * reads the 428 body itself rather than teaching the shared helper a special
+ * case for one caller.
+ */
+export async function googleLogin(code: string): Promise<GoogleSignInResult> {
+  const response = await fetch(`${API_URL}/api/auth/google`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+
+  const body = await response.json().catch(() => null);
+
+  if (response.status === 428) {
+    const pending = (body as { pending?: string } | null)?.pending;
+    if (!pending) {
+      throw new ApiError(messageFrom(body, response.status), response.status);
+    }
+    return { done: false, pending };
+  }
+
+  if (!response.ok) {
+    throw new ApiError(messageFrom(body, response.status), response.status);
+  }
+
+  return { done: true, user: body as User };
+}
+
+/** The second step, once `googleLogin` has returned `{ done: false }`.
+ *  `pending` proves identity was already established; it is not a session
+ *  and buys nothing on its own — see `app/core/security.py:
+ *  create_mfa_pending_token` on the backend. */
+export const googleMfa = (pending: string, code: string) =>
+  request<User>("/api/auth/google/mfa", {
+    method: "POST",
+    body: JSON.stringify({ pending, code }),
+  });
 
 // ---------------------------------------------------------------- menu
 
@@ -1789,12 +1869,17 @@ export type Staff = {
   recovery_codes_left: number;
   has_password: boolean;
   facebook_linked: boolean;
+  /** README §74. Whether they have signed in with Google at least once. */
+  google_bound: boolean;
+  /** The address they were provisioned with, whether or not they have
+   *  signed in yet. `null` for an account predating this. */
+  google_email: string | null;
 };
 
 export type CreatedStaff = {
   staff: Staff;
-  /** Shown once, stored only as a hash. */
-  temporary_password: string;
+  /** README §74. No `temporary_password` any more — Google IS the
+   *  credential, provisioned by the email sent to `createStaff`. */
   mfa_grace_ends_at: string;
 };
 
@@ -1823,10 +1908,10 @@ export type AuditRow = {
 
 export const ultraStaff = () => request<Staff[]>("/api/ultra/staff");
 
-export const createStaff = (name: string) =>
+export const createStaff = (name: string, googleEmail: string) =>
   request<CreatedStaff>("/api/ultra/staff", {
     method: "POST",
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, google_email: googleEmail }),
   });
 
 export const disableStaff = (id: number) =>

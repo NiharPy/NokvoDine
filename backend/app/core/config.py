@@ -367,6 +367,27 @@ class Settings(BaseSettings):
     whatsapp_login_template: str = ""
     whatsapp_login_template_language: str = "en"
 
+    # ------------------------------------------------------------- google
+    #
+    # README §74. NOKVO staff sign in with Google; owners never do — this
+    # section is unrelated to `whatsapp_*`/`google_places_api_key` above.
+    #
+    # A standalone Google Cloud OAuth client, unlike Facebook: it needs no App
+    # Review, and `http://localhost:3000` IS a valid authorized JavaScript
+    # origin, so — unlike the Meta exchange (§39) — this is testable locally.
+    google_client_id: str = ""
+    google_client_secret: str = ""
+
+    # ⚠️ FALSE UNTIL `python -m app.promote --audit` SHOWS EVERY STAFF ROW
+    # BOUND. This is the whole cutover, and it is a flag rather than a
+    # migration on purpose — §71.9's lesson about hard MFA enforcement applies
+    # identically to a credential switch: a migration that refused passwords
+    # outright would lock out every staff member who had not yet signed in
+    # with Google once, and the only repair would be production database
+    # access. False: `POST /api/auth/login` still accepts a staff password.
+    # True: it refuses one, and Google is the only way in.
+    staff_google_only: bool = False
+
     # ------------------------------------------------ the data-exchange Flow
     #
     # ⚠️ THE PRIVATE HALF OF THE FLOW KEYPAIR, AND IT NEVER LEAVES THIS PROCESS.

@@ -29,6 +29,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,9 +40,11 @@ from app.core import mfa
 from app.core.db import get_session
 from app.core.ratelimit import SlidingWindow, allow as rate_allow
 from app.core.security import (
+    create_mfa_pending_token,
     create_session_token,
     hash_password,
     needs_rehash,
+    read_mfa_pending_token,
     read_session_token,
     verify_password,
 )
@@ -51,6 +54,12 @@ from app.identity.facebook import (
     FacebookIdentityError,
     FacebookIdentityProvider,
     FacebookNotConfigured,
+)
+from app.identity.google import (
+    GoogleIdentity,
+    GoogleIdentityError,
+    GoogleIdentityProvider,
+    GoogleNotConfigured,
 )
 from app.identity.sender import deliver
 from app.models import RecoveryCode, User, normalize_name
@@ -66,6 +75,9 @@ from app.schemas.auth import (
     MfaConfirmRequest,
     FacebookCodeRequest,
     FacebookConfig,
+    GoogleCodeRequest,
+    GoogleConfig,
+    GoogleMfaRequest,
     LoginRequest,
     PasswordRequest,
     UserOut,
@@ -167,6 +179,22 @@ async def login(body: LoginRequest, response: Response, db: SessionDep) -> User:
             status.HTTP_403_FORBIDDEN,
             "Restaurant accounts sign in with Facebook. Use the "
             "\u201cContinue with Facebook\u201d button.",
+        )
+
+    # ⚠️ README §74. CHECKED HERE — AFTER THE PASSWORD, LIKE THE STAFF CHECK
+    # ABOVE, FOR THE SAME REASON: refusing on the name alone would answer "is
+    # this account staff, and has it moved to Google?" to anyone who typed a
+    # name. Whoever reaches this line already knew a working password; telling
+    # them the door has moved costs nothing further.
+    #
+    # Not the migration's job — `staff_google_only` starts False and is flipped
+    # by an operator only once `python -m app.promote --audit` shows every
+    # staff row bound. See `app/core/config.py`.
+    if settings.staff_google_only:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "NOKVO staff sign in with Google now. Use the \u201cContinue with "
+            "Google\u201d button.",
         )
 
     # ⚠️ THE SECOND FACTOR, AND IT IS CHECKED HERE — AFTER THE PASSWORD, BEFORE
@@ -555,8 +583,25 @@ async def facebook_config() -> FacebookConfig:
 async def facebook_login(
     body: FacebookCodeRequest, response: Response, db: SessionDep
 ) -> User:
-    """Sign in with Facebook, creating the account on first arrival."""
+    """Sign in with Facebook, creating the account on first arrival.
+
+    ⚠️ REFUSED FOR STAFF. README §74 found this route minted a session for ANY
+    linked account with no MFA gate at all — `_require_second_factor` has
+    exactly one other call site, inside password `login`, and this route never
+    called it. Latent rather than exploited (Facebook Login for Business
+    cannot request `public_profile` on NOKVO's app in production, and nothing
+    in the frontend calls this route), but reachable, and exactly the trap a
+    second OAuth provider would have inherited by being written as a copy of
+    it. Owners were never staff to begin with, so this changes nothing for the
+    one audience that can actually use the route.
+    """
     user = await _account_for(db, await _identify(body.code))
+    if user.is_superadmin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "NOKVO staff sign in with Google. Use the \u201cContinue with "
+            "Google\u201d button.",
+        )
     _set_session_cookie(response, user.id)
     return user
 
@@ -642,6 +687,212 @@ async def unlink_facebook(user: CurrentUser, db: SessionDep) -> User:
     await db.commit()
     await db.refresh(user)
     log.info("user %s unlinked their facebook account", user.id)
+    return user
+
+
+# --------------------------------------------------------------- google login
+#
+# README §74. THE THIRD PROOF, AND HOW STAFF SIGN IN NOW. Unlike Facebook, this
+# is not offered to restaurant owners at all — `_google_account_for` refuses
+# any non-staff account, and there is no button for it on the owner's half of
+# the login page. It never sets `role` and never sets `restaurant_id`, for the
+# identical reason the Facebook block does not: privilege stays where it was,
+# `python -m app.promote` or a superadmin in the admin console.
+
+
+_GOOGLE_REFUSAL = (
+    "This Google account isn\u2019t linked to a NOKVO staff account. Ask an "
+    "UltraAdmin to provision it with `python -m app.promote --google-email`."
+)
+
+
+def _google_fail(exc: GoogleIdentityError) -> HTTPException:
+    """Google's refusals, translated for a page anyone can reach.
+
+    Same split `_fail` draws for Facebook, and the same reasoning: the detail
+    goes to the log, and the visitor gets a sentence that tells them what to
+    do without telling an attacker which leg refused.
+    """
+    log.warning("google sign-in refused: %s", exc)
+
+    if isinstance(exc, GoogleNotConfigured):
+        return HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Google sign-in isn't available right now.",
+        )
+    if exc.permanent:
+        return HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "That Google sign-in didn't work. Please try again.",
+        )
+    return HTTPException(
+        status.HTTP_502_BAD_GATEWAY,
+        "Google didn't respond. Please try again in a moment.",
+    )
+
+
+async def _google_identify(code: str) -> GoogleIdentity:
+    try:
+        return await GoogleIdentityProvider().identify(code)
+    except GoogleIdentityError as exc:
+        raise _google_fail(exc) from None
+
+
+async def _by_google_sub(db: AsyncSession, google_sub: str) -> User | None:
+    result = await db.execute(select(User).where(User.google_sub == google_sub))
+    return result.scalar_one_or_none()
+
+
+async def _google_account_for(db: AsyncSession, identity: GoogleIdentity) -> User:
+    """The staff account this Google identity signs into. NEVER CREATES ONE.
+
+    ⚠️ MATCH THE SUBJECT FIRST, PROVISION BY EMAIL ONLY ONCE. `google_sub` is
+    what every sign-in after the first is checked against — stable, and scoped
+    to NOKVO's own OAuth client. `google_email` is a promise an ultraadmin made
+    in advance (`python -m app.promote --google-email`); the FIRST sign-in that
+    matches it, for an account with no subject bound yet, redeems that promise
+    and binds the subject. Every sign-in after that ignores the email entirely.
+
+    THAT ORDER IS WHAT STOPS A REASSIGNED WORKSPACE ADDRESS FROM BEING A
+    TAKEOVER. If the email query also matched a row whose `google_sub` is
+    already set to somebody else's subject, a Workspace address recycled to a
+    new hire would silently inherit the previous holder's console access.
+    Filtering to `google_sub IS NULL` makes an already-bound row simply
+    invisible to this path — rebinding it is `python -m app.promote`,
+    deliberately a database-access act, same trust boundary as minting an
+    ultraadmin.
+
+    ⚠️ NON-STAFF ARE REFUSED HERE TOO, with the SAME sentence whether no
+    account matched at all or a matched one is not staff. `_account_for`'s own
+    docstring explains why for Facebook — a refusal that named the difference
+    would let a stranger probe for which NOKVO accounts exist.
+    """
+    found = await _by_google_sub(db, identity.subject)
+
+    if found is None:
+        result = await db.execute(
+            select(User).where(
+                User.google_email == identity.email,
+                User.google_sub.is_(None),
+            )
+        )
+        candidate = result.scalar_one_or_none()
+        if candidate is not None and candidate.is_superadmin:
+            candidate.google_sub = identity.subject
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                log.info("google sign-in refused: subject race on bind")
+                raise HTTPException(status.HTTP_403_FORBIDDEN, _GOOGLE_REFUSAL) from None
+            await db.refresh(candidate)
+            log.info("user %s bound a google account", candidate.id)
+            found = candidate
+
+    if found is None or not found.is_superadmin:
+        log.info("google sign-in refused: unknown or non-staff identity")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _GOOGLE_REFUSAL)
+    return found
+
+
+@router.get("/google/config", response_model=GoogleConfig)
+async def google_config() -> GoogleConfig:
+    """Served rather than baked into the frontend build, same reasoning as
+    `facebook_config` and `/api/admin/signup-config`."""
+    return GoogleConfig(
+        client_id=settings.google_client_id,
+        scope="openid email profile",
+        ready=bool(settings.google_client_id and settings.google_client_secret),
+        staff_google_only=settings.staff_google_only,
+    )
+
+
+@router.post("/google", response_model=UserOut)
+async def google_login(
+    body: GoogleCodeRequest, response: Response, db: SessionDep
+) -> User | JSONResponse:
+    """Sign in with Google. Staff only.
+
+    ⚠️ TWO REQUESTS, NOT ONE, WHEN A CODE IS STILL OWED. The password flow
+    answers "code needed" with a 428 and has the browser resubmit the whole
+    form; that cannot work here, because Google's authorization code is
+    single-use and already spent by the time somebody reaches for their phone.
+    So this route proves identity, then EITHER sets a cookie (no second factor
+    owed) OR hands back a 428 carrying a short-lived pending token and NO
+    cookie — never both, and never a cookie before the second factor is
+    satisfied. `POST /google/mfa` redeems that token for the session.
+    """
+    user = await _google_account_for(db, await _google_identify(body.code))
+
+    decision = await mfa.gate(db, user)
+
+    if decision is mfa.Gate.blocked:
+        log.warning(
+            "mfa: refused %s — staff, unenrolled, no grace window", user.name
+        )
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "This account needs two-factor authentication and has not set it "
+            "up. Ask an UltraAdmin to open an enrolment window for you.",
+        )
+
+    if decision is mfa.Gate.grace:
+        log.warning(
+            "mfa: %s signed in on a grace window expiring %s",
+            user.name,
+            user.mfa_grace_ends_at.isoformat() if user.mfa_grace_ends_at else "?",
+        )
+
+    if decision is not mfa.Gate.code_required:
+        _set_session_cookie(response, user.id)
+        return user
+
+    return JSONResponse(
+        status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+        content={"pending": create_mfa_pending_token(user.id)},
+    )
+
+
+@router.post("/google/mfa", response_model=UserOut)
+async def google_mfa(
+    body: GoogleMfaRequest, response: Response, db: SessionDep
+) -> User:
+    """The second step: redeem a pending token and a code for a session.
+
+    ⚠️ THE PENDING TOKEN IS THE ONLY PROOF OF IDENTITY CARRIED FORWARD. It is
+    never a session — `read_mfa_pending_token` refuses anything that is not
+    THIS purpose-scoped token, including a real session cookie, by construction
+    (`app/core/security.py`). Rate-limited on the SAME per-account budget the
+    password flow's second factor uses; this is verifying the identical
+    secret, so a separate budget would just move the guessing here.
+    """
+    user_id = read_mfa_pending_token(body.pending)
+    if user_id is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "That sign-in has expired. Start again with Google.",
+        )
+
+    user = await db.get(User, user_id)
+    if user is None or not user.is_superadmin:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "That sign-in has expired. Start again with Google.",
+        )
+
+    if not await rate_allow(_MFA_ATTEMPTS, f"mfa:{user.id}", "codes"):
+        log.warning("mfa: attempt limit reached for %s", user.name)
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many codes tried. Wait a minute and try again.",
+        )
+
+    if not await mfa.verify(db, user, body.code):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "That code is not right. Try the next one."
+        )
+
+    _set_session_cookie(response, user.id)
     return user
 
 

@@ -9580,3 +9580,197 @@ vendor account with a funded wallet: connecting real credentials, draining a
 real wallet and watching a delivery hold, topping up and watching it release,
 and quoting a real saved address with `state` now filled in, are all
 unverified — the same shape of gap §58 left open, for the same reason.
+
+---
+
+## 74. NOKVO staff sign in with Google, and MFA survives the switch (2026-09-03)
+
+§8 built name-and-password sign-in for staff. §39/§40 added Facebook Login,
+scoped to owners only because Meta's own App Dashboard refuses this app an
+identity-only Facebook login in production (line 733). §71.9 put a TOTP second
+factor in front of both, with a grace window so enforcement could not lock out
+every colleague on one bad deploy. This section replaces the staff password
+with Google OAuth, keeps that second factor exactly where it was, and closes a
+hole the exploration for this change found sitting in production code since
+the day Facebook Login shipped.
+
+### ⚠️ 74.1 Facebook sign-in bypassed MFA, and had since it existed
+
+`_require_second_factor` has exactly one call site in the whole backend —
+inside password `login`. `POST /api/auth/facebook` was three lines: identify,
+resolve the account, set the cookie. Any staff account with a linked Facebook
+id could sign in with no second factor at all, and nothing about that route
+looked wrong on its own — the gate simply was never wired to it.
+
+What kept this from being a live incident was accidental: the same App
+Dashboard limitation that scoped Facebook to owners (§39) also meant
+`facebookLogin` was dead code in the frontend, never called. Latent, not
+exploited — but reachable, and exactly the trap a second OAuth provider would
+have inherited by being written as a copy of the first. `facebook_login` now
+refuses any `is_superadmin` account outright, pointing at Google. Owners were
+never staff to begin with, so nothing changes for the one audience that could
+actually use the route.
+
+### 74.2 A standalone OAuth client, unlike Facebook
+
+`identity/facebook.py` reuses `whatsapp_app_id`/`whatsapp_app_secret` because
+Meta ids are app-scoped, and a second Meta app would hand one human a
+different id. Google carries no such coupling — `app/identity/google.py` gets
+its own `google_client_id`/`google_client_secret`, needs no App Review, and
+(unlike the Meta app, per §39) `http://localhost:3000` is a valid authorized
+JavaScript origin, so this flow is testable locally.
+
+The exchange is two legs where Facebook needed three — Google's `id_token`
+carries the display name too, so the cross-check leg collapses away:
+
+    POST https://oauth2.googleapis.com/token   code -> id_token
+    verify id_token locally against Google's JWKS
+
+⚠️ **`redirect_uri` must be the literal string `"postmessage"`.** This is
+Google's fixed value for a code issued to a popup rather than a redirect, and
+it is the exact analogue of Facebook's empty `redirect_uri` for the identical
+reason: the code was never issued against a redirect at all. Getting it wrong
+only fails against the real endpoint — nothing in a payload shape would catch it.
+
+⚠️ **The JWKS is fetched with `httpx`, not `jwt.PyJWKClient`.** `PyJWKClient`
+makes its own blocking `urllib` call, which would stall the event loop this
+whole app runs on — and every outbound call this suite fakes is faked by
+monkeypatching `httpx.AsyncClient`, so a JWKS fetched any other way is a JWKS
+nothing here can mock.
+
+### 74.3 Two requests, not one, because an authorization code cannot carry a TOTP
+
+The password flow answers "code needed" with a 428 and has the browser
+resubmit the whole form — name, password, and now a code. That cannot work
+for Google: the authorization code is single-use and already spent by the
+time somebody reaches for their phone, so there is nothing left to resubmit.
+
+`POST /api/auth/google` proves identity, then consults the same `mfa.gate()`
+password login already uses. `not_required` and `grace` set the cookie
+immediately; `blocked` raises the same 403; `code_required` sets **no
+cookie** and returns 428 with a short-lived pending token instead —
+`POST /api/auth/google/mfa` redeems that token and a code for the session.
+
+⚠️ **The pending token omits `sub` on purpose.** `create_mfa_pending_token`
+(`app/core/security.py`) carries `uid`, never `sub`, and `read_session_token`
+reads `payload["sub"]` inside a `try` that catches `KeyError` — so the pending
+token, presented as the session cookie, is refused **by construction**, not
+by a check somebody could forget to add or later delete. It also carries its
+own `aud`, the same rule `app/kyc/staging.py` and `app/platform_bot/links.py`
+already set, which is what stops the reverse: a real session token has no
+`aud` at all, so it cannot be replayed as a pending token either. Both
+directions are pinned as tests.
+
+### ⚠️ 74.4 Match the subject; provision by email exactly once
+
+`google_sub` is what every sign-in after the first checks. `google_email` is
+a promise an ultraadmin makes in advance
+(`python -m app.promote --google-email`), and the FIRST Google sign-in that
+matches it — for an account with no subject bound yet — redeems that promise.
+Every sign-in after that ignores the email entirely.
+
+That order is what stops a reassigned Workspace address from being a
+takeover. If the email lookup also matched a row whose subject is already
+bound to somebody else, a recycled address would silently inherit the
+previous holder's console access. Filtering to `google_sub IS NULL` makes an
+already-bound row simply invisible to this path; rebinding one is
+`python -m app.promote`, deliberately a database-access act, the identical
+trust boundary that mints an ultraadmin.
+
+Non-staff are refused with the same sentence whether no account matched at
+all, or a matched one was not staff — `_account_for`'s own reasoning for
+Facebook (§40), applied here so a stranger cannot use the difference to probe
+for which NOKVO accounts exist.
+
+### 74.5 The cutover is a flag, not a migration
+
+§71.9's lesson: hard MFA enforcement made correct operation depend on process
+being perfect exactly once, and one unenrolled colleague meant a lockout with
+no repair short of editing `users` in production. Cutting staff to Google-only
+has the identical shape — if nobody has a bound `google_sub` on deploy day,
+every staff member is locked out, and the repair needs production database
+access precisely the way MFA's did.
+
+So `settings.staff_google_only` starts `False`. The migration adds two
+nullable, unique columns and enforces nothing — the same discipline
+`a71c4e8d5b93_mfa.py`'s docstring states for MFA, word for word applicable
+here. `python -m app.promote --audit` lists every staff row and whether it
+has bound a subject; the flag does not flip to `True` until that list shows
+`bound` for every one of them. `login()` then refuses a staff password with a
+sentence pointing at Google, checked in the same position — after the
+password, like the staff-only check beside it — for the identical reason:
+refusing earlier would answer "is this account staff, and has it moved?" to
+anyone who typed a name.
+
+Retiring `POST /api/auth/login`, `PUT /api/auth/password`, and
+`users.password_hash` itself is a follow-up change, not this one — the same
+way §69/§70 keep an operational step as an operator's own act rather than
+something a deploy performs unattended.
+
+### 74.6 What no longer gets a temporary password
+
+`POST /api/ultra/staff` used to generate one, hash it, and hand it back once
+— "shown once, stored only as a hash." New staff created from this route now
+supply a `google_email` instead; `password_hash` stays null from the moment
+the row exists, and there is nothing to relay, read out on a call, or leak in
+a screen share. The MFA grace window still opens at creation, for the
+identical reason it always did — a new account cannot enrol a second factor
+without a session, and cannot get a session without one, and creation is the
+one moment breaking that circle is obviously safe.
+
+### Migration
+
+One hand-written revision (`10eec4108bf9`, head `3d5e6c8d258d`):
+`users.google_sub` and `users.google_email`, both nullable, both unique,
+null in every existing row. Copied from `39abd1e38b90_facebook_login.py`'s
+shape, minus its `password_hash` alter — that column stays exactly as
+nullable as §39 already left it.
+
+Round-tripped against a disposable `pgvector/pgvector:pg16` container, the
+same way §73 verified its own migration — the Azure test database remains
+unreachable from this machine (§65). The full 46-revision chain applies to
+head, `downgrade -1` removes exactly the two new columns and their indexes,
+and `upgrade head` restores them.
+
+### Verification
+
+```
+cd backend && python -m pytest -q -m "not live"
+```
+
+**2747 passed, 21 skipped, 0 failed** (2768 collected; counted from the
+progress-line dots with `-p no:warnings`, the method §73 corrected to after
+its own dot-count was contaminated by sentence periods in a warnings
+section). New: `tests/api/test_google_login.py` (24 tests — provisioning,
+subject-vs-email matching, the reassigned-address refusal, `id_token`
+verification failure modes, and the pending-token step in both directions);
+`tests/api/conftest.py`'s new `google` fixture mints a **real RS256-signed
+JWT** against a throwaway key and serves its public half from the mocked
+JWKS branch, never a hand-written payload — §53's lesson, the same reason
+every Pidge fixture is a captured response rather than an invention.
+`tests/api/test_facebook_login.py` and `tests/api/test_ultra.py` updated for
+the staff refusal and the no-password `create_staff` contract respectively.
+
+```
+cd frontend && npx tsc --noEmit && npm run build
+npx eslint components/AuthForm.tsx components/GoogleButton.tsx components/AccountPanel.tsx components/ultra/StaffTable.tsx lib/api.ts lib/google.ts
+```
+
+Type-checks clean; build completes and lists `/delivery` and every other
+existing route unchanged; lint clean on every file this change touches
+**except** `components/ultra/StaffTable.tsx`, whose
+`react-hooks/set-state-in-effect` failure on its pre-existing `load()` call
+predates this change (confirmed by linting the file before these edits were
+applied) and is untouched by it.
+
+⚠️ **Not done.** No Google Cloud OAuth client exists yet, so nothing above has
+run against the real token endpoint — the `postmessage` redirect quirk, the
+live JWKS, and the popup itself are all exercised only against the `google`
+fixture's mocks. The authorized JavaScript origin and the client credentials
+have to be created in the Google Cloud console, and `google_client_id`/
+`google_client_secret` set, before any of this reaches a real sign-in. And the
+cutover itself — provisioning every current staff member with
+`--google-email`, running `--audit`, and flipping `staff_google_only` — is the
+operator sequence §74.5 describes, none of which this change can perform on
+its own. §58's "Not done" is the precedent for saying so plainly rather than
+reporting the feature cut over.

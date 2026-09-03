@@ -1,12 +1,14 @@
 "use client";
 
 import { NokvoLockup } from "@/components/Logo";
+import GoogleButton from "@/components/GoogleButton";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import {
   ApiError,
-  login,
+  googleLogin,
+  googleMfa,
   requestWhatsAppCode,
   verifyWhatsAppCode,
   whatsappLoginConfig,
@@ -23,10 +25,18 @@ import {
  * just as well, because a code on the platform the product already lives on
  * beats a Facebook popup on a phone.
  *
- * NOKVO STAFF KEEP A PASSWORD, in a drawer that starts closed. They are the
- * people who fix a broken deployment, and an owner landing here should not
- * find a password field waiting — filling it in can only end in a 403 that
- * reads like a rejection of them rather than of the method.
+ * NOKVO STAFF SIGN IN WITH GOOGLE (README §74), in a drawer that starts
+ * closed. They are the people who fix a broken deployment, and an owner
+ * landing here should not find a staff button waiting — pressing it can only
+ * end in a 403 that reads like a rejection of them rather than of the method.
+ *
+ * ⚠️ GOOGLE SIGN-IN IS TWO REQUESTS WHEN A CODE IS STILL OWED, unlike the old
+ * password form's single-request-plus-428. Google's authorization code is
+ * single-use and already spent by the time somebody reaches for their phone,
+ * so `googleLogin` returns a `pending` token instead of asking the browser to
+ * resubmit anything — `googlePending` below carries it to the second request.
+ * `needsCode`/`mfaCode` are the SAME state the password flow used, because
+ * they mean the same thing: identity is proven, a second factor is owed.
  *
  * THE PHONE STEP NEVER FAILS, and that is deliberate rather than sloppy. The
  * server answers identically for a known number, an unknown one and a delivery
@@ -44,8 +54,6 @@ export default function AuthForm() {
   const [code, setCode] = useState("");
   const [minutes, setMinutes] = useState(10);
 
-  const [name, setName] = useState("");
-  const [password, setPassword] = useState("");
   // ⚠️ A SEPARATE FIELD FROM THE WHATSAPP `code` ABOVE, deliberately. They are
   // both six digits arriving at a login form and they authenticate entirely
   // different things — one is a diner proving a phone number, the other is
@@ -53,6 +61,10 @@ export default function AuthForm() {
   // WhatsApp code submitted as an authenticator code.
   const [mfaCode, setMfaCode] = useState("");
   const [needsCode, setNeedsCode] = useState(false);
+  // What `POST /api/auth/google` handed back with its 428. Proves identity
+  // was already established; it is not a session and buys nothing on its
+  // own — see `googleMfa`'s doc comment in `lib/api.ts`.
+  const [googlePending, setGooglePending] = useState<string | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -114,36 +126,51 @@ export default function AuthForm() {
     }
   }
 
-  async function staffSignIn(event: React.FormEvent) {
-    event.preventDefault();
-    if (!name.trim() || !password) {
-      setError("Enter your name and password.");
-      return;
+  async function handleGoogleCode(googleCode: string) {
+    setPending(true);
+    setError(null);
+    try {
+      const result = await googleLogin(googleCode);
+      if (result.done) {
+        land();
+        return;
+      }
+      // Identity proven, a second factor is still owed. No cookie has been
+      // set — `googlePending` is what carries proof of that identity to the
+      // next request, since the Google code itself is already spent.
+      setGooglePending(result.pending);
+      setNeedsCode(true);
+      setPending(false);
+    } catch (err) {
+      failed(err);
     }
-    if (needsCode && !mfaCode.trim()) {
+  }
+
+  async function submitGoogleMfa(event: React.FormEvent) {
+    event.preventDefault();
+    if (!googlePending) return;
+    if (!mfaCode.trim()) {
       setError("Enter the code from your authenticator app.");
       return;
     }
     setPending(true);
     setError(null);
     try {
-      await login(name.trim(), password, needsCode ? mfaCode.trim() : undefined);
+      await googleMfa(googlePending, mfaCode.trim());
       land();
     } catch (err) {
-      // 428 means the password was RIGHT and one more thing is needed. It is
-      // deliberately not a 401, so it must not be shown as one: the password
-      // field stays filled and the form grows a code field instead.
-      if (err instanceof ApiError && err.status === 428) {
-        setNeedsCode(true);
-        setError(null);
-        setPending(false);
-        return;
-      }
-      // A wrong code is a 401 like a wrong password, but the person is already
-      // past the password — clearing the code alone is what they expect.
-      if (needsCode) setMfaCode("");
+      // A wrong code is not a reason to make them start over with Google —
+      // the pending token is still good until it expires.
+      setMfaCode("");
       failed(err);
     }
+  }
+
+  function restartStaffSignIn() {
+    setNeedsCode(false);
+    setGooglePending(null);
+    setMfaCode("");
+    setError(null);
   }
 
   const field =
@@ -266,50 +293,22 @@ export default function AuthForm() {
               NOKVO staff sign-in
             </button>
           ) : (
-            <form
-              onSubmit={staffSignIn}
-              noValidate
-              className="rounded-xl border border-black/10 bg-white p-6 shadow-sm dark:border-white/10 dark:bg-neutral-900"
-            >
+            <div className="rounded-xl border border-black/10 bg-white p-6 shadow-sm dark:border-white/10 dark:bg-neutral-900">
               <p className="mb-4 text-xs uppercase tracking-wide text-neutral-500">
                 NOKVO staff
               </p>
 
-              <label htmlFor="name" className="block text-sm font-medium">
-                Name
-              </label>
-              <input
-                id="name"
-                name="name"
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                autoComplete="username"
-                autoCapitalize="none"
-                spellCheck={false}
-                disabled={pending}
-                className={field}
-              />
-
-              <label htmlFor="password" className="mt-5 block text-sm font-medium">
-                Password
-              </label>
-              <input
-                id="password"
-                name="password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-                disabled={pending}
-                className={field}
-              />
-
-              {needsCode && (
-                <>
+              {!needsCode ? (
+                <GoogleButton
+                  label="Continue with Google"
+                  onCode={handleGoogleCode}
+                  disabled={pending}
+                />
+              ) : (
+                <form onSubmit={submitGoogleMfa} noValidate>
                   <label
                     htmlFor="mfa-code"
-                    className="mt-5 block text-sm font-medium"
+                    className="block text-sm font-medium"
                   >
                     Authenticator code
                   </label>
@@ -332,17 +331,25 @@ export default function AuthForm() {
                     Six digits from your authenticator app, or one of your
                     recovery codes.
                   </p>
-                </>
-              )}
 
-              <button
-                type="submit"
-                disabled={pending}
-                className="mt-6 w-full rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-              >
-                {pending ? "Signing in…" : needsCode ? "Verify" : "Sign in"}
-              </button>
-            </form>
+                  <button
+                    type="submit"
+                    disabled={pending}
+                    className="mt-6 w-full rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+                  >
+                    {pending ? "Verifying…" : "Verify"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={restartStaffSignIn}
+                    className="mt-3 w-full text-center text-xs text-neutral-500 underline underline-offset-4"
+                  >
+                    Sign in again
+                  </button>
+                </form>
+              )}
+            </div>
           )}
         </div>
       </div>
