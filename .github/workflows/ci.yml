@@ -47,6 +47,13 @@ jobs:
           # and CI must never hold production's identity.
           ENVIRONMENT: development
           SECRET_KEY: ci-only-not-a-real-key-000000000000
+          # ⚠️ A REAL FERNET KEY, NOT A PLACEHOLDER STRING — `app/core/
+          # crypto.py:_cipher` refuses anything that does not parse as one, and
+          # `tests/delivery/test_registry.py` exercises `encrypt_json` for real.
+          # Generated once for CI only; nothing this key ever encrypts outlives
+          # the job, so rotating it needs no coordination with production's own
+          # key (nokvo-dine-kv-82cdcc / whatsapp-credentials-key).
+          WHATSAPP_CREDENTIALS_KEY: VUJeAjtL6VHLKyNQmd8vS2Hv5weeiuhTF5BEyC67Ajs=
         run: python -m pytest -q -p no:warnings
 
   frontend:

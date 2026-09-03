@@ -104,8 +104,29 @@ class Places:
     """Google Places, or a well-behaved silence when it is not available."""
 
     def __init__(self, api_key: str | None = None, *, timeout: float | None = None):
-        self._key = api_key if api_key is not None else settings.google_places_api_key
+        # ⚠️ AN EXPLICIT KEY IS FROZEN; THE DEFAULT IS NOT. `_key_override` is
+        # only set when a caller passes one deliberately (`tests/cart/
+        # test_places_client.py` does, to force configured/unconfigured on
+        # purpose). Otherwise `_key` below reads `settings.google_places_api_key`
+        # FRESH on every access — this class is built as a module-level
+        # singleton (`app/api/places.py:_places`), so caching the setting at
+        # construction would mean a value read before the key was ever set
+        # (unset in every environment until it is configured) stays cached for
+        # the life of the process, and `monkeypatch.setattr(settings, ...)` in
+        # a test would silently do nothing. Demonstrated exactly that way:
+        # `tests/api/test_places_proxy.py` passed locally, where a real key is
+        # already in `.env` before the app imports, and failed in CI, where it
+        # is not.
+        self._key_override = api_key
         self._timeout = timeout if timeout is not None else TIMEOUT_SECONDS
+
+    @property
+    def _key(self) -> str:
+        return (
+            self._key_override
+            if self._key_override is not None
+            else settings.google_places_api_key
+        )
 
     @property
     def configured(self) -> bool:
