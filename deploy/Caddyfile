@@ -82,10 +82,10 @@
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		# ⚠️ THE TOKEN PAGES EMBED CREDENTIALS IN THE URL, so a permissive
-		# framing or referrer policy leaks them. `no-referrer` is applied per
-		# path below; these two are platform-wide.
+		# framing or referrer policy leaks them. `no-referrer` and
+		# `Cross-Origin-Opener-Policy` are applied per path below; this one is
+		# platform-wide.
 		X-Frame-Options DENY
-		Cross-Origin-Opener-Policy same-origin
 		X-Content-Type-Options nosniff
 		# ⚠️ `no-referrer` ON THE TOKEN PAGES. Their URLs contain bearer
 		# credentials — a rider link, a tracking link, an order-history link —
@@ -107,4 +107,27 @@
 	header @tokenpages Referrer-Policy no-referrer
 	@notoken not path /r/* /t/* /h/*
 	header @notoken Referrer-Policy strict-origin-when-cross-origin
+
+	# ⚠️ `same-origin` HERE BROKE STAFF SIGN-IN, AND BROKE IT SILENTLY.
+	#
+	# Google Identity Services hands the authorization code back from its popup
+	# by posting it to `window.opener`. `Cross-Origin-Opener-Policy:
+	# same-origin` severs exactly that reference, so the popup completed
+	# consent, closed, and delivered nothing: GIS reported `popup_closed`, the
+	# page never called `/api/auth/google`, and the API log stayed empty
+	# through every attempt. Local dev sets no COOP at all, which is why this
+	# reproduced only in production.
+	#
+	# `same-origin-allow-popups` keeps the protection that matters — a
+	# cross-origin document that opens ONE OF OUR PAGES still gets no handle to
+	# it — and gives up only isolation from popups WE open, which is precisely
+	# what an OAuth popup is.
+	#
+	# The token pages keep the strict value: they open no popups, they carry
+	# bearer credentials in the URL, and they are what the platform-wide block
+	# above was protecting in the first place. Split with exclusive matchers
+	# for the same reason `Referrer-Policy` is — a second directive setting the
+	# same header does not reliably override the global block.
+	header @tokenpages Cross-Origin-Opener-Policy same-origin
+	header @notoken Cross-Origin-Opener-Policy same-origin-allow-popups
 }
