@@ -116,9 +116,10 @@ def dropoff_from_address(address, diner_wa_id: str, name: str | None = None) -> 
         name=name,
         phone=diner_wa_id,
         city=getattr(address, "city", None),
-        # `DinerAddress` has no `state` column — Google's resolver never filled
-        # one. Null here means Pidge reports `unquotable` and the order takes
-        # another courier, which is the honest outcome until the column exists.
+        # `DinerAddress.state` (Google's `administrative_area_level_1`) is null
+        # whenever nothing has geocoded this address. Null here means Pidge
+        # reports `unquotable` and the order takes another courier — the honest
+        # outcome for an address nobody resolved.
         state=getattr(address, "state", None),
         postal=getattr(address, "pincode", None),
     )

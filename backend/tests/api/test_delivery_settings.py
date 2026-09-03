@@ -1,0 +1,420 @@
+"""`/api/delivery/*` — a restaurant's own delivery setup, over HTTP.
+
+Same shape `tests/api/conftest.py`'s docstrings insist on everywhere else: a
+real session cookie via `sign_in`, never `dependency_overrides` on the thing
+under test, and Pidge's own HTTP faked with `httpx.MockTransport` so request
+construction is genuinely exercised rather than a mock's recorded kwargs.
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+
+from app.core.config import settings
+from app.core.db import get_session
+from app.models import Restaurant, UserRole
+from app.wallet import service as wallet_service
+
+
+@pytest_asyncio.fixture
+async def app(db):
+    """Only what this file needs: sign-in, and the router under test."""
+    from fastapi import FastAPI
+
+    from app.api.auth import router as auth_router
+    from app.api.courier import router as courier_router
+
+    application = FastAPI()
+    application.include_router(auth_router)
+    application.include_router(courier_router)
+    application.dependency_overrides[get_session] = lambda: db
+    return application
+
+
+@pytest_asyncio.fixture
+async def client(app):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://t") as c:
+        yield c
+
+
+@pytest.fixture
+def pidge_http(monkeypatch):
+    """Route every httpx call through a handler this test controls, the same
+    shape as `tests/api/conftest.py:graph` and `tests/delivery/conftest.py:http`
+    — duplicated rather than imported, because pytest does not share fixtures
+    across sibling conftests."""
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.requests: list[httpx.Request] = []
+            self.handler = lambda request: httpx.Response(
+                200, json={"data": {"token": "Bearer test-token"}}
+            )
+
+        def respond(self, handler) -> None:
+            self.handler = handler
+
+        def fails_with(self, status_code: int, message: str) -> None:
+            self.handler = lambda request: httpx.Response(
+                status_code, json={"error": {"message": message}}
+            )
+
+    recorder = Recorder()
+    real_client = httpx.AsyncClient
+
+    def _factory(*args, **kwargs):
+        def _handle(request: httpx.Request) -> httpx.Response:
+            recorder.requests.append(request)
+            return recorder.handler(request)
+
+        kwargs["transport"] = httpx.MockTransport(_handle)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _factory)
+    return recorder
+
+
+CONNECT_BODY = {
+    "username": "nokvo_test",
+    "password": "s3cr3t-p4ssword",
+    "latitude": 17.4126,
+    "longitude": 78.4392,
+    "radius_km": 8,
+    "city": "Hyderabad",
+    "state": "Telangana",
+    "pincode": "500034",
+}
+
+
+async def _owner(client, make_user, restaurant, sign_in):
+    user = await make_user("Owner", role=UserRole.owner, restaurant=restaurant)
+    sign_in(client, user)
+    return user
+
+
+# ------------------------------------------------------------------- GET
+
+
+async def test_a_restaurant_with_nothing_connected_reads_as_such(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.get("/api/delivery")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["self_delivery"] is False
+    assert body["partner"] is None
+    assert body["wallet_hold"] is None
+
+
+# --------------------------------------------------------------- connecting
+
+
+async def test_connecting_with_bad_credentials_stores_nothing(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    await _owner(client, make_user, restaurant, sign_in)
+    pidge_http.fails_with(401, "invalid credentials")
+
+    response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    assert response.status_code == 400
+    assert "s3cr3t-p4ssword" not in response.text
+
+    from sqlalchemy import select
+
+    from app.models.delivery import CourierAccount
+
+    rows = (await db.execute(select(CourierAccount))).scalars().all()
+    assert rows == [], "a rejected probe must leave no row behind"
+
+
+async def test_connecting_with_good_credentials_never_echoes_the_password(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    assert response.status_code == 200
+    assert "s3cr3t-p4ssword" not in response.text
+    body = response.json()
+    partner = body["partner"]
+    assert partner["connected"] is True
+    assert partner["username_masked"] == "nok***"
+    # Connecting is not agreeing to use it — same distinction
+    # `courier_accounts.enabled`'s docstring draws.
+    assert partner["enabled"] is False
+    assert partner["verified_at"] is not None
+    assert partner["coverage"]["city"] == "Hyderabad"
+
+
+async def test_a_second_connect_replaces_the_first_and_clears_stale_state(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    from sqlalchemy import select
+
+    from app.models.delivery import CourierAccount, CourierProvider
+
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    account = (
+        await db.execute(
+            select(CourierAccount).where(
+                CourierAccount.restaurant_id == restaurant.id,
+                CourierAccount.provider == CourierProvider.pidge,
+            )
+        )
+    ).scalar_one()
+    account.funds_exhausted_at = account.created_at
+    account.consecutive_failures = 2
+    await db.commit()
+
+    response = await client.put(
+        "/api/delivery/partner", json={**CONNECT_BODY, "username": "nokvo_new"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()["partner"]
+    assert body["username_masked"] == "nok***"
+    assert body["funds_exhausted_at"] is None
+
+    rows = (
+        await db.execute(
+            select(CourierAccount).where(CourierAccount.restaurant_id == restaurant.id)
+        )
+    ).scalars().all()
+    assert len(rows) == 1, "connecting again must not create a second account"
+
+
+# -------------------------------------------------------------- enable/probe
+
+
+async def test_enabling_before_connecting_is_refused(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.patch("/api/delivery/partner", json={"enabled": True})
+
+    assert response.status_code == 409
+
+
+async def test_enable_then_disable(client, db, restaurant, make_user, sign_in, pidge_http):
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    on = await client.patch("/api/delivery/partner", json={"enabled": True})
+    assert on.json()["partner"]["enabled"] is True
+
+    off = await client.patch("/api/delivery/partner", json={"enabled": False})
+    assert off.json()["partner"]["enabled"] is False
+
+
+async def test_disconnecting_removes_the_account(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    response = await client.delete("/api/delivery/partner")
+
+    assert response.status_code == 200
+    assert response.json()["partner"] is None
+
+    again = await client.get("/api/delivery")
+    assert again.json()["partner"] is None
+
+
+async def test_the_probe_is_the_i_topped_up_button(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    from sqlalchemy import select
+
+    from app.models.delivery import CourierAccount
+
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+    account = (
+        await db.execute(
+            select(CourierAccount).where(CourierAccount.restaurant_id == restaurant.id)
+        )
+    ).scalar_one()
+    account.funds_exhausted_at = account.created_at
+    account.funds_warned_at = account.created_at
+    await db.commit()
+
+    response = await client.post("/api/delivery/partner/probe")
+
+    assert response.status_code == 200
+    body = response.json()["partner"]
+    assert body["funds_exhausted_at"] is None
+
+
+async def test_a_failed_probe_leaves_the_hold_alone(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    from sqlalchemy import select
+
+    from app.models.delivery import CourierAccount
+
+    from datetime import UTC, datetime, timedelta
+
+    from app.core import crypto
+    from app.delivery.pidge import TOKEN_TTL
+
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+    account = (
+        await db.execute(
+            select(CourierAccount).where(CourierAccount.restaurant_id == restaurant.id)
+        )
+    ).scalar_one()
+    account.funds_exhausted_at = account.created_at
+    # Force a REAL re-login: `connect_partner` stores the token it just
+    # fetched, and without this the probe would answer from that still-fresh
+    # cache and never touch the network this test controls.
+    stored = crypto.decrypt_json(account.credentials_encrypted)
+    stored["token_fetched_at"] = (
+        datetime.now(UTC) - TOKEN_TTL - timedelta(minutes=1)
+    ).isoformat()
+    account.credentials_encrypted = crypto.encrypt_json(stored)
+    await db.commit()
+
+    pidge_http.fails_with(401, "invalid credentials")
+    response = await client.post("/api/delivery/partner/probe")
+
+    assert response.status_code == 400
+    await db.refresh(account)
+    assert account.funds_exhausted_at is not None, (
+        "a probe that could not even authenticate must not claim funds are back"
+    )
+
+
+# ------------------------------------------------------------------- mode
+
+
+async def test_switching_to_self_delivery_without_a_fee_is_refused(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.patch(
+        "/api/delivery/mode", json={"self_delivery": True}
+    )
+
+    assert response.status_code == 400
+    assert "delivery fee" in response.text.lower()
+
+
+async def test_switching_to_self_delivery_with_a_fee_works(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.patch(
+        "/api/delivery/mode",
+        json={"self_delivery": True, "self_delivery_fee_paise": 2000},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["self_delivery"] is True
+    assert body["self_delivery_fee_paise"] == 2000
+
+
+async def test_switching_to_self_delivery_with_wallet_money_is_refused(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+    purse = await wallet_service.open_wallet(db, restaurant.id)
+    await wallet_service.credit(db, purse, 12_000, payment_id="pay_1")
+    await db.commit()
+
+    response = await client.patch(
+        "/api/delivery/mode",
+        json={"self_delivery": True, "self_delivery_fee_paise": 0},
+    )
+
+    assert response.status_code == 400
+    assert "120" in response.text  # rupees(12_000) == "₹120", named in the message
+
+    # `set_mode` mutates `restaurant` in place before the refusing check runs,
+    # and never commits — the mutation must not have survived. The route and
+    # this assertion share one session (`dependency_overrides[get_session] =
+    # lambda: db`), so a plain re-`select` would just hand back the same
+    # identity-mapped, still-dirty Python object; `rollback()` is what a real
+    # request boundary does for us in production (`get_session`'s `async with
+    # SessionLocal()` calls it on the way out), so it is done by hand here.
+    await db.rollback()
+    await db.refresh(restaurant)
+    assert restaurant.self_delivery is False, "a refused switch must not have been applied"
+
+
+async def test_the_wallet_hold_is_surfaced_on_get_before_any_patch_is_attempted(
+    client, db, restaurant, make_user, sign_in
+):
+    """The point of this session's decision: an owner sees the reason on the
+    page, rather than discovering it as a failed click."""
+    await _owner(client, make_user, restaurant, sign_in)
+    purse = await wallet_service.open_wallet(db, restaurant.id)
+    await wallet_service.credit(db, purse, 50_000, payment_id="pay_2")
+    await db.commit()
+
+    response = await client.get("/api/delivery")
+
+    hold = response.json()["wallet_hold"]
+    assert hold is not None
+    assert hold["balance_paise"] == 50_000
+
+
+async def test_switching_off_self_delivery_is_never_blocked_by_the_wallet(
+    client, db, restaurant, make_user, sign_in
+):
+    """The rule is about turning self-delivery ON while money is owed, not the
+    reverse — a restaurant must always be able to go back to a courier."""
+    restaurant.self_delivery = True
+    restaurant.self_delivery_fee_paise = 0
+    await db.commit()
+    await _owner(client, make_user, restaurant, sign_in)
+    purse = await wallet_service.open_wallet(db, restaurant.id)
+    await wallet_service.credit(db, purse, 50_000, payment_id="pay_3")
+    await db.commit()
+
+    response = await client.patch(
+        "/api/delivery/mode", json={"self_delivery": False}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["self_delivery"] is False
+
+
+# ------------------------------------------------------------------ tenancy
+
+
+async def test_another_restaurants_delivery_settings_are_unreachable(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    stranger = Restaurant(slug="stranger", name="Stranger's Kitchen")
+    db.add(stranger)
+    await db.commit()
+    await db.refresh(stranger)
+    other_owner = await make_user("Other Owner", role=UserRole.owner, restaurant=stranger)
+    sign_in(client, other_owner)
+
+    response = await client.get("/api/delivery")
+
+    assert response.status_code == 200
+    assert response.json()["partner"] is None, (
+        "signing in as another restaurant must never see the first one's Pidge account"
+    )

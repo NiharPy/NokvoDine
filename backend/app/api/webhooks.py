@@ -53,6 +53,7 @@ from app.catalog.intake import (
 )
 from app.channels import payloads, registry, routing
 from app.identity.whatsapp import WhatsAppLogin
+from app.messaging import gate
 from app.onboarding.service import OnboardingService
 from app.chat import navigation, render
 from app import platform_bot
@@ -62,7 +63,7 @@ from app.cart.options import groups_for
 from app.cart.pipeline import Effect
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.models.messaging import MessageStatus
+from app.models.messaging import BotSentMessage, MessageStatus
 from app.models.restaurant import Restaurant
 from app.models.menu import MenuItem
 from app.models.whatsapp import ChannelProvider, WhatsAppAccount
@@ -527,6 +528,62 @@ async def handle_statuses(payload: dict) -> None:
                 )
 
 
+async def handle_echoes(payload: dict) -> None:
+    """Meta telling us the BUSINESS sent a message. Runs after the 200.
+
+    Two origins share this shape: `smb_message_echoes` is Coexistence — the
+    owner typing in the WhatsApp Business app on a number NOKVO also sends
+    from — and `message_echoes` is a Cloud API business sending through
+    another surface. Either way, it is the one signal that the owner (or
+    something acting as the owner) is answering a diner directly, and that is
+    exactly when the bot needs to step back — see `app/messaging/gate.py`.
+
+    ⚠️ AN ECHO OF OUR OWN SEND MUST NEVER PAUSE THE BOT ON ITSELF. Every id
+    the platform sends is ledgered by `gate.RecordingChannel` and by
+    `Notifier.drain_once`; an echo whose id is in that ledger is skipped here,
+    not paused on. Without this check, the bot would silence itself for ten
+    minutes after every single reply it sends.
+
+    Reads nothing and opens no session when the envelope carries no echo —
+    the normal case for almost every delivery, since this task runs on EVERY
+    Meta webhook. Same laziness `handle_statuses` and `handle_account_updates`
+    already have for their own fields.
+
+    Never raises. Meta has its acknowledgement already, so there is no retry —
+    an exception here would just lose the information a second way, the same
+    rule those two state above.
+    """
+    echoes = list(routing.iter_echoes(payload))
+    if not echoes:
+        return
+
+    async with SessionLocal() as db:
+        for phone_number_id, echo in echoes:
+            echo_id = echo.get("id") or ""
+            diner_wa_id = echo.get("to") or ""
+
+            if echo_id and (
+                await db.execute(
+                    select(BotSentMessage).where(
+                        BotSentMessage.provider_message_id == echo_id
+                    )
+                )
+            ).scalar_one_or_none():
+                # Our own send, echoed back. Not the owner.
+                continue
+
+            restaurant_id = await routing.resolve_tenant(db, phone_number_id)
+            if restaurant_id is None or not diner_wa_id:
+                continue
+
+            await gate.pause(db, restaurant_id, diner_wa_id)
+            await db.commit()
+            log.info(
+                "owner reply seen for restaurant %s — bot paused for %s",
+                restaurant_id, gate.PAUSE,
+            )
+
+
 async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
     """Process one webhook envelope. Runs AFTER the 200 has gone out.
 
@@ -582,7 +639,50 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 await _record_unroutable(db, provider_message_id, phone_number_id)
                 continue
 
-            channel = await registry.provider_for(db, restaurant_id)
+            # ---- the bot has been asked to stay out of this
+            #
+            # Two independent reasons, checked together because both mean the
+            # same thing to everything below: nothing here composes a reply.
+            # The console switch (`WhatsAppAccount.bot_enabled`) is
+            # restaurant-wide; a conversation pause (`DinerSession
+            # .bot_paused_until`) is automatic, set by `handle_echoes` below
+            # when the owner is seen typing to THIS diner. See
+            # `app/messaging/gate.py`.
+            #
+            # ABOVE `registry.provider_for` AND EVERY BRANCH BELOW IT,
+            # DELIBERATELY: nothing between here and the end of the loop may
+            # run first, or a paused conversation could still get a catalog
+            # order applied, a Flow answered, or a reply composed by the LLM
+            # — the entire point is that NONE of that happens.
+            if not await gate.bot_enabled(db, restaurant_id) or await gate.paused(
+                db, restaurant_id, diner_wa_id
+            ):
+                # Still CLAIMED, not just dropped. `Notifier._within_window`
+                # reads `processed_messages` as WhatsApp's 24h customer-service
+                # window; skipping the claim would both make this diner look
+                # unreachable to it and leave the provider redelivering
+                # forever. Same shape as `_record_unroutable` above.
+                #
+                # No `mark_read`: silence means silence, and on a Coexistence
+                # number the owner's own app ticks the message when they read
+                # it — a second tick from us would be the platform
+                # narrating over them.
+                if provider_message_id and await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.ignored
+                    )
+                    await db.commit()
+                continue
+
+            channel = gate.RecordingChannel(
+                await registry.provider_for(db, restaurant_id),
+                # The module-global name, not a direct import, so a caller
+                # that has swapped `webhooks.SessionLocal` for a test database
+                # (every `handle_inbound` test does) reaches the same one here.
+                session_factory=SessionLocal,
+            )
 
             # Read receipt first and best-effort — it never raises, and it is
             # what stops a diner staring at an unticked message while the
@@ -1077,9 +1177,12 @@ async def meta_inbound(
     background.add_task(handle_inbound, payload, ChannelProvider.meta_cloud)
     # Separate tasks: each envelope carries one KIND of thing, and a failure in
     # one must not cost the others. Each walks the payload and finds nothing
-    # when it is not theirs, which is the normal case for two of the three.
+    # when it is not theirs, which is the normal case for three of the four.
     background.add_task(handle_statuses, payload)
     background.add_task(handle_account_updates, payload)
+    # Meta-only: `message_echoes` / `smb_message_echoes` are not a Gupshup
+    # concept, so `gupshup_inbound` below does not add this task.
+    background.add_task(handle_echoes, payload)
     return PlainTextResponse("EVENT_RECEIVED")
 
 

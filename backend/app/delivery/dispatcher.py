@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.observability import beat, capture_loop_error, register_loop
 from app.delivery import registry
-from app.delivery.base import Courier, CourierError
+from app.delivery.base import Courier, CourierError, CourierFundsExhausted
 from app.delivery.pricing import dropoff_from_order, pickup_from
 from app.delivery.dispatch import Selection, select_courier
 from app.delivery.status import apply_status
@@ -312,6 +312,24 @@ class DeliveryDispatcher:
             )
             return False
 
+        # ⚠️ SAME PLACEMENT, SAME REASON, A DIFFERENT WALLET. This is not
+        # `delivery_wallets` — it is the balance on the restaurant's own Pidge
+        # account, and NOKVO cannot read it, only be refused by it. A refusal
+        # already seen recently (`CourierAccount.funds_on_hold`, README §73) is
+        # not re-asked every ten seconds; it IS asked again once
+        # `FUNDS_COOLING` elapses, or immediately after the console's "I've
+        # topped up" probe clears the hold — so this still releases on its own.
+        if await registry.all_funds_exhausted(db, delivery.restaurant_id):
+            delivery.last_error = (
+                "Your delivery partner's wallet is empty. Top it up on their "
+                "dashboard, or switch to your own rider."
+            )
+            log.warning(
+                "delivery %s held: every enabled courier is funds-exhausted",
+                delivery.id,
+            )
+            return False
+
         delivery.attempts = (delivery.attempts or 0) + 1
 
         # Built by `pricing.py`, which checkout also uses. One definition, so a
@@ -358,6 +376,24 @@ class DeliveryDispatcher:
                 # person at the door.
                 items=await _manifest_for(db, order),
             )
+        except CourierFundsExhausted as exc:
+            # ⚠️ NOT A FAILURE OF THE COURIER — `registry.record_failure` is
+            # never called here, for the same reason §54 gives for not opening
+            # a circuit over a permanent decline: nothing about the courier is
+            # unreliable, its account is just out of money.
+            #
+            # ⚠️ THE ATTEMPT IS GIVEN BACK. `_book` already counted this one
+            # before it knew the wallet was dry; undoing that is what keeps a
+            # top-up from racing a five-attempt give-up clock it never should
+            # have been running against.
+            account.funds_exhausted_at = _now()
+            delivery.attempts = max(0, (delivery.attempts or 0) - 1)
+            delivery.last_error = str(exc)[:500]
+            log.warning(
+                "delivery %s held: %s's account is funds-exhausted",
+                delivery.id, courier.name,
+            )
+            return False
         except CourierError as exc:
             registry.record_failure(account)
             registry.persist_credentials(account, courier)
@@ -373,6 +409,10 @@ class DeliveryDispatcher:
         registry.record_success(account)
         # ⚠️ WITHOUT THIS THE THIRTY-DAY TOKEN IS FETCHED ON EVERY REQUEST.
         registry.persist_credentials(account, courier)
+        # A successful booking is proof the wallet has money, whether or not
+        # anything here had previously marked it dry.
+        account.funds_exhausted_at = None
+        account.funds_warned_at = None
 
         delivery.provider = CourierProvider(courier.name)
         delivery.status = DeliveryStatus.booked

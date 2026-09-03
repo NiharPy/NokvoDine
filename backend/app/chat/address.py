@@ -80,6 +80,7 @@ _CARRIED = (
     "landmark",
     "area",
     "city",
+    "state",
     "pincode",
     "formatted_address",
     "google_place_id",
@@ -282,6 +283,7 @@ def _apply(address: DinerAddress, resolved: Resolved) -> None:
     address.longitude = resolved.longitude
     address.area = resolved.area
     address.city = resolved.city
+    address.state = resolved.state
     address.pincode = resolved.pincode
 
 

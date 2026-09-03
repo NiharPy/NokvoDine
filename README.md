@@ -9179,3 +9179,404 @@ private, which would leave Meta unable to render them.
   list` shows the id that currently exists; the secret is shown once, at
   creation, and `doctl spaces keys get` returns an empty Secret Key column
   forever after.
+
+---
+
+## 72. The owner takes the conversation back (2026-09-03)
+
+Coexistence (§13) already assumes the owner types on the same number the bot
+answers on — `WhatsAppAccount.on_business_app`'s own docstring puts it
+plainly: "the owner keeps replying by hand in the app, and NOKVO messages at
+scale on the same number." Nothing acted on that. When an owner answered a
+diner personally, the bot kept answering too, and the diner got two voices in
+one thread.
+
+Two controls now exist. Automatic: when the owner replies to a diner from
+their own WhatsApp, the bot goes silent in **that one conversation** for ten
+minutes, then resumes — sliding, so a conversation the owner is actively
+running never reopens under them mid-sentence. Manual: a switch on the
+console's WhatsApp page turns the bot off for the **whole restaurant** until
+it is turned back on.
+
+Both are new. There was no pause, handoff, takeover, snooze or human-agent
+concept anywhere in this codebase before this. `Restaurant.accepts_orders`
+(§28) is a different switch — it stops order *admission* while the bot keeps
+talking and explains the refusal. This stops the talking.
+
+### 72.1 Detection is Meta's echoes, and it is Coexistence-only
+
+The only signal that the owner typed something is Meta's echo webhook —
+`smb_message_echoes` for Coexistence, `message_echoes` otherwise. Which fields
+get delivered is a Meta App Dashboard setting, not a code path:
+`MetaOnboarding.ensure_subscription` (§36) subscribes the *app* to a WABA's
+webhooks with no `subscribed_fields` parameter at all.
+
+A new walker, `routing.iter_echoes`, keys off `change["field"]` the way
+`handle_account_updates` already does — unlike `routing.iter_messages`, which
+reads only `value["messages"]` and, by construction, already ignored every
+echo envelope before this landed. That has to stay true: an echo reaching the
+diner pipeline would mean the bot trying to answer its own owner.
+
+⚠️ **On a Cloud-API-only number there is no handset inbox for an owner to type
+in, so there is no echo to detect.** The automatic pause literally cannot fire
+there. That is a property of Meta's platform, not a gap in this feature — the
+console switch is the only control on such a number.
+
+### 72.2 ⚠️ The self-echo trap
+
+Meta may echo a message the business sent through the API, not only one typed
+by hand. Unfiltered, the bot would pause itself after every single reply it
+sends — reply, ten minutes of silence, reply, ten minutes of silence — which
+presents as the bot being broken, not as it stepping back.
+
+The guard is a ledger, `bot_sent_messages`: every id the platform sends is
+recorded, by `gate.RecordingChannel` (wrapped once, where
+`registry.provider_for` resolves the tenant's channel in `handle_inbound`) and
+by `Notifier.drain_once` (in the same transaction it already commits). An echo
+whose id is in that ledger is our own send, echoed back — not the owner —
+and is skipped rather than paused on.
+
+Pruned on the *write* path (`gate._record_sent`), not on the read path where
+echoes arrive: a restaurant whose Coexistence fields are not yet ticked on in
+the Dashboard sends messages constantly while producing zero echoes, and
+pruning only when an echo shows up would leave the table growing forever for
+exactly that restaurant — the fate `processed_messages` already has (nothing
+prunes it) and the one this table does not repeat. An hour's retention is
+generous; the guard only needs to outlive the seconds between a send and its
+echo.
+
+### 72.3 Where the state lives, and why neither check is cached
+
+`DinerSession.bot_paused_until` — nullable, on the table already keyed
+`(restaurant_id, diner_wa_id)`, which *is* the conversation. Self-expiring:
+nothing sweeps it, an expired timestamp simply reads as "not paused," the same
+shape `pending_quote`'s deadline already uses.
+
+`WhatsAppAccount.bot_enabled` — `NOT NULL DEFAULT TRUE`, beside `cart_flow_id`
+/ `customize_flow_id` / `tracking_flow_id`, the existing per-account behaviour
+config. Not on `Restaurant`: the bot also answers the web chat widget
+(`app/chat/api.py`), which this switch does not touch, and `Restaurant`
+already has `accepts_orders`, which means something adjacent.
+
+⚠️ **Neither check is cached**, unlike tenant resolution and channel lookup,
+which are both 60-second process-local caches. Those are fine for "which
+restaurant owns this number" — that changes on a timescale of onboarding. A
+switch whose entire purpose is "stop talking now" cannot carry a stale minute,
+especially split across the two uvicorn workers this deploys with, where a
+process-local cache would not even agree with itself.
+
+### 72.4 The gate sits above every branch, and still claims the message
+
+`app/messaging/gate.py` is checked in `handle_inbound`, between the restaurant
+loading and `registry.provider_for` — above all ten branches (catalog order,
+Flow submission, every tap, FORGET ME, the cart shortcut, the LLM pipeline).
+One `continue` there suppresses all of them, and it is above `IntentRouter
+.route` and `ReplyComposer.compose`, so a paused conversation spends **zero
+LLM tokens**.
+
+⚠️ **The message is still claimed.** `Notifier._within_window` reads
+`processed_messages.received_at` as WhatsApp's 24-hour customer-service
+window; skipping the claim would make a paused diner look unreachable to it
+and leave the provider redelivering forever. Same shape `_record_unroutable`
+already uses: claim, mark `ignored`, commit.
+
+No `mark_read` while paused or switched off. Silence means silence — on a
+Coexistence number the owner's own app ticks the message when they read it,
+and a second tick from the platform would be narrating over them.
+
+### 72.5 What still goes out while paused, and what doesn't
+
+| | conversation paused (10 min) | console switch off |
+|---|---|---|
+| Bot replies to that diner | held — nothing sent | held, for every diner |
+| Order notifications for that diner | **held**, not dropped — retried on a later `Notifier` tick once the pause lifts | **sent** — an order already placed is still owed its status |
+| Read receipts from the platform | none | none |
+
+The two rows differ on purpose. A ten-minute pause is short enough that
+holding an "out for delivery" update rather than sending it mid-owner-reply
+costs nothing — it goes out within minutes regardless. A console switch can
+stay off for days; holding order updates that long would strand a diner
+mid-delivery on a control that was never meant to touch orders already placed.
+
+`Notifier.drain_once` therefore checks the pause and holds the row (stays
+`pending`, not `skipped_window`/`skipped_opted_out` — those are terminal); it
+deliberately does **not** check `bot_enabled`.
+
+### 72.6 The console switch
+
+`PATCH /api/whatsapp/bot`, on the existing owner router, tenant-scoped through
+`RestaurantId` (§15) like every other owner endpoint — never a `restaurant_id`
+in the path, which `tests/api/test_route_authz.py` enforces for the whole app.
+
+Added to the WhatsApp console page, whose own docstring made the CONNECTION
+deliberately **read only**: "a second set of controls here would be a second
+door into the same state machine, and one of them could retire a live
+connection in the middle of a dinner service." This switch is not that door:
+it changes no `ConnectionStatus`, calls no Graph API, and cannot connect,
+migrate or retire a number. It flips one boolean the owner is entitled to flip
+without a NOKVO rep in the loop, exactly as freely as they already read
+`GET /connection`.
+
+### 72.7 Migration and tests
+
+One hand-written revision (`1de941d15892`, head `b83e15c7a204`):
+`whatsapp_accounts.bot_enabled` (`server_default=true`), `diner_sessions
+.bot_paused_until` (nullable), and the new `bot_sent_messages` table. Every
+existing account keeps a working bot; every existing conversation reads as not
+paused.
+
+`backend/tests/channels/test_bot_pause.py` — nine tests, covering: an owner
+reply silences only that conversation; another diner's conversation is
+unaffected; the pause expires; an echo of the platform's own send does not
+pause anything (§72.2's trap); a paused message is still claimed (the 24h
+window regression); a catalog order — the branch claimed first, ahead of the
+router — is frozen too; a held notification stays `pending` rather than being
+dropped; the console switch silences every conversation; and order
+notifications still go out while that switch is off.
+
+### Verification
+
+```
+cd backend && python -m pytest -q -m "not live"
+```
+
+**2676 passed, 21 skipped, 0 failed** — the full suite, including the nine new
+tests and the existing suite unaffected.
+
+```
+cd frontend && npx tsc --noEmit && npm run lint && npm run build
+```
+
+Type-checks clean; lint clean on every file this change touches (the
+pre-existing failures in `MfaCard.tsx`, `DeliveryPartners.tsx`,
+`WalletCard.tsx`, `TrendLines.tsx` and `StaffTable.tsx` predate this work and
+are untouched by it); `npm run build` completes and lists `/whatsapp` among the
+static routes.
+
+⚠️ **Not yet verified: live, against a Coexistence WABA.** This needs, in
+order: ticking `smb_message_echoes` and `message_echoes` on in the Meta App
+Dashboard; confirming an owner's reply from the WhatsApp Business app actually
+arrives as an echo and quiets the conversation; confirming — the open question
+§72.2 could not settle without a live account — whether the bot's *own* API
+sends also come back as echoes, and that the ledger correctly absorbs them
+either way; confirming an unrelated diner keeps getting answered during the
+pause; and flipping the console switch against a live number. None of this is
+reachable from the test suite alone, and it is the condition on which §72.1's
+Dashboard-only claim and §72.2's guard both rest.
+
+## 73. Pidge becomes a restaurant's own account, and the console gets a delivery switch (2026-09-03)
+
+§50 attached Uber Direct with a mistake that would never have shown up; §54
+added Pidge as an aggregator inside the aggregator; §56 gave a restaurant the
+self-delivery switch, flippable only by a superadmin; §58 put courier delivery
+on a NOKVO-custodied prepaid wallet. All four assumed the same operator: a
+NOKVO rep with database access, running `python -m app.couriers` or `PATCH
+/api/admin/restaurants/{id}`. Nobody at a restaurant could choose their own
+delivery, or connect their own courier, without asking NOKVO to do it for them.
+
+This section moves that choice to the restaurant, makes Pidge the one courier
+behind it, and answers the question the choice raises immediately: Pidge
+deducts from a wallet at the moment an order is placed, and that wallet has to
+be kept full somehow.
+
+### 73.1 The money does not pass through NOKVO
+
+Pidge's own terms are explicit: *"The Delivery Service charge shall accrue to
+Pidge from the time of placement of order, and deducted immediately from the
+Digital Wallet."* An account with an empty wallet does not book. Pidge
+publishes no recharge API — topping up is a dashboard action, amount, payment
+type, Recharge — so nothing here can automate it.
+
+Two ways existed to fund that wallet. One NOKVO-owned Pidge account, topped up
+by restaurants through the existing Razorpay flow and kept full as an ops
+task — which means the restaurant's money reaches NOKVO's own account first.
+Or each restaurant opens its **own** Pidge business account, and funds it
+directly. The second is what shipped: NOKVO stores the credentials to book
+with, and never touches the money.
+
+### ⚠️ 73.2 Two wallets now share a name, and they are not the same wallet
+
+`delivery_wallets` (§58) is NOKVO-custodied and Razorpay-funded; it exists to
+hold a delivery when NOKVO's own float can't cover a courier's price, and no
+restaurant has ever actually been put on it. The wallet this section is about
+lives on the restaurant's **own** Pidge account. NOKVO can never credit it,
+debit it, or — in the common case — even read its balance. The two are
+unrelated ledgers that happen to be called "the delivery wallet" in
+conversation, and every place in the code that could confuse them says so:
+`CourierAccount`'s new columns, `app/api/courier.py`'s docstring, and the
+console page itself, which renders both — the §58 wallet as a hold that blocks
+switching *to* self-delivery, the Pidge wallet as a balance that blocks
+*dispatch*.
+
+### 73.3 Uber Direct, off by configuration
+
+`settings.delivery_providers_enabled` (`app/core/config.py`) defaults to
+`["pidge", "shadowfax", "fake"]`. `app/delivery/registry.py:build_courier`
+checks it before any provider branch runs — a provider missing from the list
+never becomes a courier, no matter what `courier_accounts.enabled` says or how
+good its credentials are. This is deliberately not a deletion: `uber.py`, its
+tests, and §50/§52's live-integration lessons all survive untouched. Putting
+Uber Direct back is one line in one setting. The webhook branch in
+`app/api/delivery.py` stays too, so a delivery already booked before the
+switch flipped can still finish.
+
+### 73.4 Credentials arrive over HTTP for the first time
+
+Every courier before this was attached through `python -m app.couriers`,
+whose docstring is emphatic that a secret must never be a command-line
+argument — "that is exactly how a credential outlives the person who typed
+it." The console's equivalent discipline, in the new `app/api/courier.py`
+(`/api/delivery/*`, tenant-scoped through `RestaurantId` like every other
+owner route):
+
+- The password is **write-only**. `PUT /partner` accepts it; nothing this
+  module returns ever contains it, and `PartnerOut` is built field by field
+  rather than from the ORM row — the same discipline `ConnectionOut`'s
+  docstring states for WhatsApp.
+- **The probe runs before the row is written.** A typo is a 400 with nothing
+  stored, never a connected-looking row that quietly never books.
+
+### ⚠️ 73.5 `quote()` is the wrong check for a bad password
+
+The CLI's own `probe` command, and the first version of the console's connect
+flow, both proved credentials by calling `courier.quote(...)` and seeing
+whether it raised. It doesn't, for a bad password: `Pidge._token()` classifies
+a failed login as `permanent=True` (`400 <= status < 500 and status != 429`
+does not exclude 401), and `quote()` treats any permanent `CourierError` as an
+ordinary decline — "no network covers this journey" — and returns `None`.
+A wrong password and an unquotable route are indistinguishable at that layer.
+
+`Pidge.verify_credentials()` exists because of this: it calls `_token()`
+directly and lets a failed login raise, rather than swallowing it. The console
+calls this, not `quote()`, and so does the "I've topped up" probe. The CLI's
+own `probe` command still has the old blind spot and is unfixed by this
+change — worth knowing before trusting a "declined" result from it as proof of
+nothing.
+
+### 73.6 Discovering the wallet is dry
+
+No documented Pidge endpoint reports a balance, so `courier_accounts.
+balance_paise` stays `NULL` — meaning "we cannot see it," never zero, the same
+distinction §58 draws about a missing wallet row — and the console says the
+balance lives on Pidge's own dashboard. What *is* reliable is Pidge's own
+refusal: `_request` in `app/delivery/pidge.py` classifies a `POST /order` 4xx
+against `_FUNDS_MARKERS` — a **provisional** word list (`"wallet"`,
+`"insufficient"`, `"balance"`, `"recharge"`, `"low fund"`), pending a real
+refusal captured from the live API and pinned as a fixture the way every other
+Pidge response already was (§54's discipline). A match raises
+`CourierFundsExhausted(CourierError)`.
+
+`app/delivery/dispatcher.py`'s `_place` catches it separately from an
+ordinary `CourierError`, before the generic handler: it stamps `account.
+funds_exhausted_at`, and **gives the attempt back** — `_book` had already
+incremented `delivery.attempts` before it knew the wallet was dry, and
+undoing that is what keeps a top-up from racing a five-attempt give-up clock
+it never should have been running against. Nothing about the courier is
+unreliable, so `registry.record_failure` is never called either — the same
+reasoning §54 gives for not opening a circuit over a permanent decline.
+
+A second guard sits in `_book`, above the attempt counter, beside the
+existing §58 wallet check: `registry.all_funds_exhausted` skips a restaurant
+whose every enabled account is on hold, so a wallet already proven empty is
+not re-asked every ten seconds. `CourierAccount.funds_on_hold` bounds this by
+`FUNDS_COOLING` (ten minutes, not the circuit breaker's `COOLING` — a dry
+wallet is not a courier being down) — so the hold **releases on its own** once
+that elapses, exactly the way §58 designed the wallet check to. The console's
+"I've topped up" button (`POST /partner/probe`) exists only to skip the wait:
+it re-authenticates and clears the hold immediately on a pass, though — per
+73.5 — a passing login proves the credentials still work, not that the wallet
+is funded. Only a real booking attempt can prove that, which is why the hold
+still has to release into an actual retry rather than staying cleared forever
+on a probe alone.
+
+### 73.7 The console page
+
+`frontend/app/(console)/delivery/page.tsx`, added to `NavBar` between Menu and
+Customer Support. Three sections: who delivers (the same accessible switch
+pattern as the WhatsApp bot toggle and the staff console's self-delivery
+card), the Pidge connection (connect form, verified/last-error line, enable
+toggle, disconnect), and the Pidge wallet (balance when known, the
+funds-exhausted warning, a link out to Pidge, "I've topped up").
+
+Switching **to** Pidge is ungated. Switching **to** self-delivery keeps §58's
+rule — refused while `delivery_wallets.balance_paise > 0` — but the console no
+longer lets an owner discover that as a failed click: `GET /api/delivery`
+returns a `wallet_hold` object naming the balance and the reason, and the
+switch renders disabled with it, before any PATCH is attempted. Switching
+**away** from self-delivery is never blocked by that wallet, in either
+direction — the rule is about money committed to couriers while a restaurant
+was using them, not a reason to trap them on a rider they no longer want.
+
+### 73.8 `diner_addresses.state`, the missing column that would have made this decorative
+
+`app/delivery/pricing.py` has said since §54 that `DinerAddress` has no
+`state` column, so a saved-address checkout always sends Pidge a dropoff with
+`state=None`, reads as `unquotable`, and falls back to the flat fee. With Uber
+Direct in rotation this was invisible — "the order takes another courier" is
+what actually happened. With Uber Direct off by 73.3, it would have become
+"the order takes no courier at all," and a restaurant that just connected
+Pidge and flipped the switch would have seen nothing change.
+
+Four edits and a column: `DinerAddress.state` (nullable, `String(80)`);
+`Places._STATE_TYPES = ("administrative_area_level_1",)`, read the same way
+`_CITY_TYPES` already is; `app/chat/address.py`'s `_CARRIED` tuple and
+`apply_resolved`, carrying it the way `city` and `pincode` are; and — found
+only by tracing where `dropoff_from_order` actually reads a `state` key from —
+`DinerAddress.snapshot()`, which had never written one into `order.
+delivery_address` at all. Without that last edit the column would have filled
+in for new addresses and the order snapshot would still have shown up empty.
+
+### Migration
+
+One hand-written revision (`3d5e6c8d258d`, head `1de941d15892`):
+`courier_accounts.{verified_at, last_error, funds_exhausted_at,
+funds_warned_at, balance_paise, balance_checked_at}`, all nullable, and
+`diner_addresses.state`, nullable. No enum migration — `CourierProvider` is
+`Enum(native_enum=False)`, plain VARCHAR, the same reason §54 needed none.
+
+Round-tripped against a disposable `pgvector/pgvector:pg16` container (the
+Azure test database was unreachable from this machine, as §65 already
+recorded): the full 45-revision chain applies cleanly to head, `downgrade -1`
+removes exactly the seven new columns and nothing else, and `upgrade head`
+restores them.
+
+### Verification
+
+```
+cd backend && python -m pytest -q -m "not live"
+```
+
+**2721 passed, 21 skipped, 0 failed** (2742 collected, matching `--collect-only`
+exactly; this run's own final summary line did not print — a pre-existing
+quirk of this environment's pytest output capture, unrelated to the change —
+so the count is the progress-line dots with `-p no:warnings`, not a grep for
+"passed", which double-counts sentence periods in the warnings section). New:
+`tests/delivery/test_registry.py` (the
+provider kill-switch), `tests/delivery/test_pidge.py` (the funds-exhaustion
+classification and `verify_credentials`, both pinned as provisional pending a
+captured live refusal), `tests/delivery/test_dispatcher.py` (a funds-exhausted
+account holds, burns no attempt, and books once `FUNDS_COOLING` elapses — no
+button required), `tests/api/test_delivery_settings.py` (all six routes:
+tenancy, the password never echoed, the §58 wallet-hold rule, and a rejected
+probe that must not clear a real hold).
+
+```
+cd frontend && npx tsc --noEmit && npm run build
+npx eslint "app/(console)/delivery/page.tsx" lib/api.ts components/NavBar.tsx
+```
+
+Type-checks clean; build completes and lists `/delivery` among the static
+routes; lint clean on every file this change touches. The pre-existing
+failures in `WalletCard.tsx` and its neighbours (§72's Verification already
+named them) predate this work and are untouched by it.
+
+⚠️ **Not done.** `_FUNDS_MARKERS` is a guess, not a measurement — no real
+"wallet empty" refusal has been captured from Pidge's live API, unlike every
+other response `test_pidge.py` asserts against. `pidge_topup_url` is likewise
+unverified — a starting guess at the dashboard's login path, not a confirmed
+one. Whether a Pidge balance endpoint exists at all (73.6's Tier 2) was never
+checked against the live API. And nothing here has run against a real Pidge
+vendor account with a funded wallet: connecting real credentials, draining a
+real wallet and watching a delivery hold, topping up and watching it release,
+and quoting a real saved address with `state` now filled in, are all
+unverified — the same shape of gap §58 left open, for the same reason.

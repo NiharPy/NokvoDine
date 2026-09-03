@@ -9,6 +9,7 @@ import { useAuth } from "@/components/AuthContext";
 const LINKS = [
   { href: "/orders", label: "Orders" },
   { href: "/menu", label: "Menu" },
+  { href: "/delivery", label: "Delivery" },
   { href: "/support", label: "Customer Support" },
   { href: "/analytics", label: "Analytics" },
   { href: "/whatsapp", label: "WhatsApp" },

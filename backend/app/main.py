@@ -21,6 +21,7 @@ from app.api import (
     flows,
     analytics,
     auth,
+    courier,
     delivery,
     discovery,
     diner,
@@ -292,6 +293,7 @@ app.include_router(webhooks.router)
 # unable to decrypt anything else.
 app.include_router(flows.router)
 app.include_router(delivery.router)
+app.include_router(courier.router)
 # Public and unauthenticated: a rider holds a link, not a session. Registered
 # beside the courier webhook because both are reached by a token in the path.
 app.include_router(self_delivery.router)

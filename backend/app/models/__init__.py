@@ -28,7 +28,12 @@ from app.models.menu_import import (
     MenuImport,
     MenuImportItem,
 )
-from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
+from app.models.messaging import (
+    BotSentMessage,
+    DinerSession,
+    MessageStatus,
+    ProcessedMessage,
+)
 from app.models.notification import (
     Notification,
     NotificationKind,
@@ -108,6 +113,7 @@ __all__ = [
     "ACTIVE",
     "AdminAuditEvent",
     "BY_CODE",
+    "BotSentMessage",
     "CancelledBy",
     "Cart",
     "CartItem",

@@ -62,6 +62,7 @@ TIMEOUT_SECONDS = 5.0
 #: matches wins, so `sublocality_level_1` beats the broader `sublocality`.
 _AREA_TYPES = ("sublocality_level_1", "sublocality", "neighborhood", "route")
 _CITY_TYPES = ("locality", "postal_town", "administrative_area_level_2")
+_STATE_TYPES = ("administrative_area_level_1",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +84,9 @@ class Resolved:
     longitude: float
     area: str | None = None
     city: str | None = None
+    #: Google's `administrative_area_level_1`. Pidge's create-order refuses
+    #: without it; see `app/delivery/pricing.py`.
+    state: str | None = None
     pincode: str | None = None
 
 
@@ -192,6 +196,7 @@ class Places:
             longitude=float(longitude),
             area=_component(components, _AREA_TYPES),
             city=_component(components, _CITY_TYPES),
+            state=_component(components, _STATE_TYPES),
             pincode=_component(components, ("postal_code",)),
         )
 

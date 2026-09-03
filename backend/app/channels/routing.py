@@ -130,3 +130,35 @@ def iter_statuses(payload: dict):
             phone_number_id = value.get("metadata", {}).get("phone_number_id")
             for status in value.get("statuses", []):
                 yield phone_number_id, status
+
+
+#: The two fields Meta may deliver an echo under. `message_echoes` is a Cloud
+#: API business sending through the app it is registered to; `smb_message_echoes`
+#: is Coexistence — the owner typing in the WhatsApp Business app on a number
+#: NOKVO also sends from. Both mean "the business said this", never the diner.
+ECHO_FIELDS = frozenset({"message_echoes", "smb_message_echoes"})
+
+
+def iter_echoes(payload: dict):
+    """Walk messages the BUSINESS sent, out of the same envelope shape.
+
+    ⚠️ KEYS OFF `change["field"]`, UNLIKE `iter_messages` ABOVE. An echo lives
+    at `value["message_echoes"]` / `value["smb_message_echoes"]`, never at
+    `value["messages"]`, so `iter_messages` already ignores every echo
+    envelope by construction — it never reads `field` at all. That has to stay
+    true: an echo reaching the diner pipeline would mean the bot trying to
+    answer its own owner. `handle_account_updates` in `app/api/webhooks.py` is
+    the existing precedent for reading `field` this way.
+
+    Yields `(phone_number_id, echo)`. `echo` carries at least `id`, `from`,
+    `to` — see `app/api/webhooks.py:handle_echoes` for what is read.
+    """
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            field = change.get("field")
+            if field not in ECHO_FIELDS:
+                continue
+            value = change.get("value", {})
+            phone_number_id = value.get("metadata", {}).get("phone_number_id")
+            for echo in value.get(field, []):
+                yield phone_number_id, echo

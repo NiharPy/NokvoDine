@@ -33,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import crypto
+from app.core.config import settings
 from app.delivery.base import Courier
 from app.delivery.fake import FakeCourier
 from app.delivery.pidge import Pidge
@@ -64,7 +65,16 @@ def build_courier(account: CourierAccount) -> Courier | None:
     PURE — no I/O, no database. Same split as `app/channels/registry.py:51`,
     which keeps the decision "what would this account become" testable without a
     session.
+
+    ⚠️ CHECKED HERE, BEFORE ANY PROVIDER BRANCH. README §73: a provider absent
+    from `settings.delivery_providers_enabled` never becomes a courier, no
+    matter what `account.enabled` says or how good its credentials are — this
+    is how Uber Direct comes out of rotation without deleting its adapter, its
+    tests, or any account row someone already attached.
     """
+    if account.provider.value not in settings.delivery_providers_enabled:
+        return None
+
     if account.provider is CourierProvider.fake:
         return FakeCourier()
 
@@ -105,6 +115,34 @@ def build_courier(account: CourierAccount) -> Courier | None:
         return Shadowfax(credentials, account.coverage or {})
 
     return None
+
+
+async def all_funds_exhausted(
+    db: AsyncSession, restaurant_id: int, *, now: datetime | None = None
+) -> bool:
+    """Whether every enabled account this restaurant has is on a funds hold.
+
+    README §73. Deliberately separate from `couriers_for`'s filtering: a
+    courier missing from that list is one `select_courier` reports as "no
+    courier would take it", which the dispatcher treats as ground to give up
+    on the delivery after enough attempts. A dry wallet must not do that — the
+    same reasoning `wallet_service.can_dispatch` is checked for, above the
+    attempt counter, in `dispatcher.py:_book`. `False` when there are no
+    enabled accounts at all, which lets `_book` fall through to its normal
+    "no courier would take it" path unchanged.
+    """
+    rows = (
+        await db.execute(
+            select(CourierAccount).where(
+                CourierAccount.restaurant_id == restaurant_id,
+                CourierAccount.enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    if not rows:
+        return False
+    when = now or _now()
+    return all(account.funds_on_hold(now=when) for account in rows)
 
 
 async def couriers_for(

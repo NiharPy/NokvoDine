@@ -44,6 +44,11 @@ class ConnectionOut(BaseModel):
 
     went_live_at: str | None = None
 
+    # ⚠️ THE OWNER'S OWN KILL SWITCH — see `WhatsAppAccount.bot_enabled`. True
+    # (talking) when there is no account row: onboarding has not reached
+    # WhatsApp yet, so nothing has been turned off.
+    bot_enabled: bool = True
+
 
 def connection_out(account: WhatsAppAccount | None) -> ConnectionOut:
     if account is None:
@@ -76,4 +81,5 @@ def connection_out(account: WhatsAppAccount | None) -> ConnectionOut:
         portable=account.is_portable,
         last_error=account.last_error,
         went_live_at=account.went_live_at.isoformat() if account.went_live_at else None,
+        bot_enabled=account.bot_enabled,
     )

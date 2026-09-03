@@ -11,8 +11,9 @@ the same "add 2 biryanis" would be applied twice. Deduplication has to be a
 database uniqueness constraint, because check-then-act in application code has a
 window between the check and the act that two replicas will land in.
 
-`DinerSession` holds **conversation memory only** — what was last shown, last
-added, last operated on. It is deliberately not cart state. The cart tables are
+`DinerSession` holds **conversation memory** — what was last shown, last
+added, last operated on — plus one piece of conversation CONTROL state,
+`bot_paused_until`. It is deliberately not cart state. The cart tables are
 authoritative for what is in the cart; this is authoritative only for what the
 diner was most recently talking about, which is what makes "make it one"
 resolvable. Keeping them in separate tables means a stale session row can never
@@ -93,7 +94,10 @@ class ProcessedMessage(Base):
 
 
 class DinerSession(Base):
-    """Conversation memory. NOT cart state — see the module docstring."""
+    """Conversation memory, plus who currently owns the conversation.
+
+    NOT cart state — see the module docstring.
+    """
 
     __tablename__ = "diner_sessions"
     __table_args__ = (
@@ -150,9 +154,59 @@ class DinerSession(Base):
     # column-not-table reasoning as `pending_flow` above: one exchange.
     pending_quote: Mapped[dict | None] = mapped_column(JSONColumn)
 
+    # ⚠️ WHILE SET AND IN THE FUTURE, THE BOT DOES NOT ANSWER THIS DINER.
+    #
+    # Set when the owner is seen replying by hand on a Coexistence number (an
+    # Meta `message_echoes`/`smb_message_echoes` webhook — see
+    # `app/messaging/gate.py`), never by the diner. Sliding: each fresh owner
+    # message pushes it another `app/messaging/gate.py:PAUSE` out, so a
+    # conversation the owner is actively running never reopens under them
+    # mid-sentence.
+    #
+    # A column, not a table, and a nullable timestamp rather than a boolean —
+    # same reasoning as `pending_quote` above: the lifetime is one short
+    # window, an expired value reads as "not paused" with no sweeper needed,
+    # and there is nothing else a pause needs to remember.
+    bot_paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, onupdate=_now
     )
+
+
+class BotSentMessage(Base):
+    """The ledger of message ids WE sent, on WhatsApp's own numbering.
+
+    Exists for exactly one question: "is this echo one of ours?" Meta may echo
+    a message the business sent through the API as well as one typed by hand
+    in the WhatsApp Business app (see `app/messaging/gate.py`'s module
+    docstring for why that distinction cannot be assumed either way). Without
+    this table, an echo of our own reply would pause the bot on the reply it
+    just sent — one message, ten minutes of silence, one message — which reads
+    to a diner as the bot being broken, not as it stepping back.
+
+    A separate table rather than a column on `ProcessedMessage`, which is
+    inbound-only and keyed to a diner's delivery, not ours. Written from its
+    own short `SessionLocal()` at send time, so it commits immediately with no
+    dependency on whichever transaction is mid-flight in `handle_inbound`.
+
+    UNBOUNDED GROWTH IS NOT AN OPTION HERE THE WAY IT IS FOR
+    `processed_messages` (which nothing prunes today). Pruned on the WRITE
+    path, in `app/messaging/gate.py:_record_sent` — a bot reply is a far
+    steadier drumbeat than an owner's echo, and a restaurant that never
+    produces an echo (Coexistence not yet ticked on in the Meta dashboard)
+    must not mean this table grows forever. See `sent_at` below.
+    """
+
+    __tablename__ = "bot_sent_messages"
+    __table_args__ = (
+        UniqueConstraint("provider_message_id", name="uq_bot_sent_provider_msg_id"),
+        Index("ix_bot_sent_messages_sent_at", "sent_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider_message_id: Mapped[str] = mapped_column(String(200))
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

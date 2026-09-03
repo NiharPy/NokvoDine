@@ -28,7 +28,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.channels.base import Channel, SendError  # noqa: E402
 from app.core.db import Base  # noqa: E402
-from app.models.messaging import DinerSession, ProcessedMessage  # noqa: E402,F401
+from app.models.messaging import (  # noqa: E402
+    BotSentMessage,  # noqa: F401
+    DinerSession,
+    ProcessedMessage,  # noqa: F401
+)
+from app.models.menu import MenuCategory, MenuItem  # noqa: E402,F401
 from app.models.notification import Notification  # noqa: E402,F401
 from app.models.address import DinerAddress  # noqa: E402,F401
 from app.models.order import Order, OrderItem  # noqa: E402,F401
@@ -48,6 +53,18 @@ _TABLES = [
         "whatsapp_accounts",
         "whatsapp_account_events",
         "processed_messages",
+        # `diner_sessions.last_added_menu_item_id` / `last_referenced_menu
+        # _item_id` are FKs to these. SQLite with `PRAGMA foreign_keys=ON`
+        # refuses ANY insert into a table with an FK to a table that does not
+        # exist yet, even when the FK column itself is NULL — so a bare
+        # `DinerSession` insert fails here without them, not just one that
+        # actually points at a menu item.
+        "menu_categories",
+        "menu_items",
+        # The bot-pause ledger — recognising an echo of our own send so it is
+        # never mistaken for the owner replying by hand. See
+        # `app/messaging/gate.py`.
+        "bot_sent_messages",
         # `CartFlow.offer` reads the diner's cart to decide whether a flow
         # fits, so the fallback-reason tests need these.
         "carts",

@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from app.delivery.base import Address, Coverage, CourierError
+from app.delivery.base import Address, Coverage, CourierError, CourierFundsExhausted
 from app.delivery.pidge import API_BASE, Pidge
 
 CREDENTIALS = {"username": "nokvo_test", "password": "secret"}
@@ -296,6 +296,59 @@ async def test_a_500_is_raised_so_the_breaker_can_see_it(http):
     assert caught.value.permanent is False
 
 
+# ⚠️ PROVISIONAL. No refusal has ever been captured from the live API — see
+# `_FUNDS_MARKERS` in `app/delivery/pidge.py`, and the name of this test.
+# Written from a guess, which is exactly what §53 warns tests a guess rather
+# than the contract; replace this body with a captured fixture the moment a
+# real "wallet empty" refusal is seen, the way every other response in this
+# file already was.
+async def test_a_booking_refused_for_the_wallet_is_not_an_ordinary_error(http):
+    """`quote()` never sees this — Pidge deducts at `/order`, not `/quote` —
+    so only booking can discover the wallet is dry."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json=LOGIN)
+        if request.url.path.endswith("/quote"):
+            return httpx.Response(200, json=QUOTE)
+        return httpx.Response(
+            402,
+            json={"error": {"code": "insufficient_balance",
+                             "message": "Wallet balance too low. Please recharge."}},
+        )
+
+    http.respond(handler)
+    pidge = Pidge(CREDENTIALS)
+    quote = await pidge.quote(
+        KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
+    )
+
+    with pytest.raises(CourierFundsExhausted):
+        await pidge.book(quote, reference="ND123456", items=["Biryani"])
+
+
+async def test_an_ordinary_booking_refusal_is_not_mistaken_for_a_dry_wallet(http):
+    """A 4xx on `/order` that says nothing about money stays a plain
+    `CourierError` — the classification is a positive match, not a default."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json=LOGIN)
+        if request.url.path.endswith("/quote"):
+            return httpx.Response(200, json=QUOTE)
+        return httpx.Response(400, json={"error": {"code": "bad_address"}})
+
+    http.respond(handler)
+    pidge = Pidge(CREDENTIALS)
+    quote = await pidge.quote(
+        KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
+    )
+
+    with pytest.raises(CourierError) as caught:
+        await pidge.book(quote, reference="ND123456", items=["Biryani"])
+    assert not isinstance(caught.value, CourierFundsExhausted)
+
+
 # ----------------------------------------------------------------- coverage
 
 
@@ -387,3 +440,48 @@ async def test_unconfigured_credentials_never_reach_the_network(http):
     with pytest.raises(CourierError):
         await pidge.track("PIDGE123")
     assert http.requests == []
+
+
+# ------------------------------------------------------------ console-only
+
+
+async def test_verify_credentials_passes_on_a_good_login(http):
+    _routes(http)
+    await Pidge(CREDENTIALS).verify_credentials()
+    assert _logins(http) == 1
+
+
+async def test_verify_credentials_raises_rather_than_swallowing_a_bad_password(http):
+    """The whole reason this method exists instead of reusing `quote()`: a
+    failed login is ALSO a permanent 4xx, and `quote()` would report it as an
+    ordinary unquotable route rather than a rejected connection attempt."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401, json={"error": {"code": 401, "message": "invalid credentials"}}
+        )
+
+    http.respond(handler)
+
+    with pytest.raises(CourierError):
+        await Pidge(CREDENTIALS).verify_credentials()
+
+
+async def test_quote_would_have_hidden_that_same_bad_password(http):
+    """Not a test of `verify_credentials` — the opposite: pinning the
+    swallowing behaviour `verify_credentials` was written to avoid, so a future
+    change to `quote()`'s error handling does not silently make this comment a
+    lie."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401, json={"error": {"code": 401, "message": "invalid credentials"}}
+        )
+
+    http.respond(handler)
+
+    assert (
+        await Pidge(CREDENTIALS).quote(
+            KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
+        )
+    ) is None

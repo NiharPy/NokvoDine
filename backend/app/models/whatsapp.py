@@ -41,6 +41,7 @@ import enum
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -244,6 +245,24 @@ class WhatsAppAccount(Base):
     #: Null is "no flow", same as its siblings — the tracker is simply not sent
     #: rather than sent broken, which is what an unprovisioned account gets.
     tracking_flow_id: Mapped[str | None] = mapped_column(String(64))
+
+    #: ⚠️ THE ORDERING BOT ANSWERS ON THIS NUMBER. False means it does not.
+    #:
+    #: The restaurant's own kill switch, flipped from the console's WhatsApp
+    #: page. Every inbound diner message is still received, still deduplicated
+    #: and still recorded; what stops is the reply. Nobody at NOKVO has to be
+    #: involved for an owner to take their WhatsApp back.
+    #:
+    #: NOT `Restaurant.accepts_orders`, and confusing the two would be
+    #: expensive. That one keeps the bot talking and has it decline the order
+    #: ("we have paused new orders for a bit"). This one stops the talking.
+    #: A kitchen that is slammed wants the first; an owner who wants to run
+    #: the conversation by hand wants this.
+    #:
+    #: It is per ACCOUNT rather than per restaurant because it is a fact about
+    #: the WhatsApp channel. The same assistant answers the web chat widget
+    #: (`app/chat/api.py`) and this switch deliberately does not touch it.
+    bot_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
     # ---------------------------------------------------------------- health
     # Polled from the provider, surfaced in the console. Advisory only: nothing

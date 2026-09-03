@@ -59,6 +59,7 @@ from app.delivery.base import (
     Booking,
     Courier,
     CourierError,
+    CourierFundsExhausted,
     CourierUnavailable,
     Coverage,
     Quote,
@@ -76,6 +77,16 @@ TIMEOUT_SECONDS = 15.0
 #: token is not carried all day and long enough that logging in is not part of
 #: every order.
 TOKEN_TTL = timedelta(hours=1)
+
+#: ⚠️ PROVISIONAL. No refusal has been captured from the live API yet — see
+#: `tests/delivery/test_pidge.py`'s funds-exhaustion test, whose name says so.
+#: Matched case-insensitively against a `POST /order` 4xx body. Until a real
+#: refusal string is captured and pinned as a fixture the way every other
+#: Pidge response in that file was (§54's discipline), a refusal that does not
+#: happen to contain one of these words is misclassified as an ordinary
+#: `CourierError` rather than `CourierFundsExhausted` — which only costs a
+#: dispatch attempt sooner than it should, never a wrong booking.
+_FUNDS_MARKERS = ("wallet", "insufficient", "balance", "recharge", "low fund")
 
 #: Pidge's own statuses, mapped onto ours. Kept deliberately small: anything
 #: unrecognised stays at its current state rather than guessing, because
@@ -262,12 +273,43 @@ class Pidge(Courier):
             self.credentials_changed = True
             return await self._request(method, path, json=json, retry=False)
 
+        # ⚠️ CHECKED ONLY FOR A BOOKING ATTEMPT. Pidge deducts from the
+        # account's wallet at `POST /order`, not at `/quote` or `/login`, so
+        # this is the one call whose 4xx can mean "top up, not misconfigured".
+        if (
+            method == "POST"
+            and path == "/order"
+            and 400 <= response.status_code < 500
+            and any(marker in response.text.lower() for marker in _FUNDS_MARKERS)
+        ):
+            raise CourierFundsExhausted(
+                f"pidge refused to book for lack of funds: {response.text[:300]}"
+            )
+
         raise CourierError(
             f"pidge {method} {path} failed HTTP {response.status_code}: "
             f"{response.text[:300]}",
             permanent=400 <= response.status_code < 500
             and response.status_code not in (401, 429),
         )
+
+    # -------------------------------------------------------- console-only
+    async def verify_credentials(self) -> None:
+        """Prove the stored username/password authenticate. Raises, never
+        swallows — that is the whole reason this exists rather than reusing
+        `quote()`.
+
+        ⚠️ `quote()` IS THE WRONG CHECK FOR THIS. It treats a permanent
+        `CourierError` as a decline and returns `None` — correct for "no
+        network covers this journey", wrong for "the password is wrong": a
+        failed login is ALSO a permanent 4xx (`_token`'s `permanent=400 <=
+        status < 500 and status != 429` does not exclude 401), so `quote()`
+        would report a bad password as an ordinary unquotable route. README
+        §73: `app/api/courier.py`'s connect flow calls this instead, so a typo
+        comes back as a rejected request rather than a row that quietly never
+        works.
+        """
+        await self._token()
 
     # ------------------------------------------------------------------ verbs
     async def quote(

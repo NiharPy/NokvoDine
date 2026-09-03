@@ -1,0 +1,444 @@
+"""The owner takes the conversation back — the automatic pause and the console
+switch, in `app/messaging/gate.py` and `app/api/webhooks.py:handle_inbound`.
+
+Both stop a reply from being composed at all, above every branch in
+`handle_inbound` — no LLM call, no cart mutation, no send. What must still
+happen underneath the silence is claiming the delivery (so Meta does not
+redeliver forever and the 24h customer-service window `Notifier` reads from
+`processed_messages` does not go stale), and ledgering every id the platform
+itself sends (so an echo of our own reply can never be mistaken for the owner
+and pause the bot on itself).
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from app.api import webhooks
+from app.messaging import gate
+from app.messaging.notifier import Notifier
+from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
+from app.models.notification import (
+    Notification,
+    NotificationKind,
+    NotificationStatus,
+)
+from app.models.whatsapp import ChannelProvider
+
+DINER_A = "919000000001"
+DINER_B = "919000000009"
+
+
+def message_envelope(
+    phone_number_id: str,
+    *,
+    diner: str = DINER_A,
+    text: str = "are you open?",
+    wamid: str = "wamid.D1",
+) -> dict:
+    return {
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": phone_number_id},
+                            "contacts": [{"profile": {"name": "Diner"}, "wa_id": diner}],
+                            "messages": [
+                                {
+                                    "id": wamid,
+                                    "from": diner,
+                                    "type": "text",
+                                    "text": {"body": text},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def catalog_order_envelope(
+    phone_number_id: str, *, diner: str = DINER_A, wamid: str = "wamid.ORDER1"
+) -> dict:
+    """A catalog order — the FIRST branch `handle_inbound` checks, ahead of
+    everything else, which makes it the sharpest proof that a pause preempts
+    every branch and not just the free-text one."""
+    return {
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": phone_number_id},
+                            "contacts": [{"profile": {"name": "Diner"}, "wa_id": diner}],
+                            "messages": [
+                                {
+                                    "id": wamid,
+                                    "from": diner,
+                                    "type": "order",
+                                    "order": {
+                                        "catalog_id": "cat-1",
+                                        "product_items": [],
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def echo_envelope(
+    phone_number_id: str,
+    *,
+    to: str,
+    echo_id: str = "wamid.OWNER1",
+    field: str = "smb_message_echoes",
+) -> dict:
+    return {
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": field,
+                        "value": {
+                            "metadata": {"phone_number_id": phone_number_id},
+                            field: [
+                                {
+                                    "id": echo_id,
+                                    "from": phone_number_id,
+                                    "to": to,
+                                    "type": "text",
+                                    "text": {"body": "on my way, five minutes"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+
+
+async def _returns(value):
+    return value
+
+
+def _no_reply_pipeline(calls: list[str]):
+    async def _pipeline(body, session, engine):
+        calls.append(body.message)
+
+        class _Out:
+            duplicate = False
+            reply = "should never be sent"
+
+        return _Out()
+
+    return _pipeline
+
+
+async def _record_inbound(db, *, wa_id: str, hours_ago: float) -> None:
+    """What opens Meta's 24h customer-service window for `wa_id`."""
+    db.add(
+        ProcessedMessage(
+            provider_message_id=f"wamid.IN{hours_ago}{wa_id}",
+            diner_wa_id=wa_id,
+            status=MessageStatus.processed,
+            received_at=datetime.now(UTC) - timedelta(hours=hours_ago),
+        )
+    )
+    await db.commit()
+
+
+async def _queue_notification(db, restaurant, *, wa_id: str, code: str) -> Notification:
+    row = Notification(
+        event_key=Notification.key_for(code, NotificationKind.order_out_for_delivery),
+        diner_wa_id=wa_id,
+        restaurant_id=restaurant.id,
+        order_code=code,
+        kind=NotificationKind.order_out_for_delivery,
+        body="Your order is out for delivery.",
+    )
+    db.add(row)
+    await db.commit()
+    return row
+
+
+# ------------------------------------------------------------- the auto-pause
+
+
+async def test_an_owner_reply_silences_the_bot_in_that_conversation(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(webhooks, "handle_message", _no_reply_pipeline(calls))
+
+    await webhooks.handle_echoes(echo_envelope("pnid-live", to=DINER_A))
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_A, wamid="wamid.D1"),
+        ChannelProvider.gupshup,
+    )
+
+    assert calls == [], "the pipeline ran — an LLM call was spent on a paused conversation"
+    assert fake_channel.sent == []
+
+
+async def test_another_diners_conversation_keeps_its_bot(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+
+    async def _pipeline(body, session, engine):
+        class _Out:
+            duplicate = False
+            reply = "Two biryanis, coming up."
+
+        return _Out()
+
+    monkeypatch.setattr(webhooks, "handle_message", _pipeline)
+
+    # The owner answers diner A by hand.
+    await webhooks.handle_echoes(echo_envelope("pnid-live", to=DINER_A))
+
+    # Diner B, an unrelated conversation, messages independently.
+    await webhooks.handle_inbound(
+        message_envelope(
+            "pnid-live", diner=DINER_B, text="menu please", wamid="wamid.D2"
+        ),
+        ChannelProvider.gupshup,
+    )
+
+    assert fake_channel.texts() == ["Two biryanis, coming up."]
+    assert fake_channel.recipients() == [DINER_B]
+
+
+async def test_the_bot_speaks_again_after_ten_minutes(db, restaurant):
+    await gate.pause(db, restaurant.id, DINER_A)
+    await db.commit()
+    assert await gate.paused(db, restaurant.id, DINER_A) is True
+
+    # Simulate the window having elapsed, rather than sleeping in a test.
+    session = (
+        await db.execute(
+            select(DinerSession).where(
+                DinerSession.restaurant_id == restaurant.id,
+                DinerSession.diner_wa_id == DINER_A,
+            )
+        )
+    ).scalar_one()
+    session.bot_paused_until = datetime.now(UTC) - timedelta(seconds=1)
+    await db.commit()
+
+    assert await gate.paused(db, restaurant.id, DINER_A) is False
+
+
+async def test_an_echo_of_our_own_message_does_not_pause_anything(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    """The trap: without the sent-message ledger, the bot would silence
+    itself for ten minutes after every single reply it sends."""
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+
+    async def _pipeline(body, session, engine):
+        class _Out:
+            duplicate = False
+            reply = "On its way!"
+
+        return _Out()
+
+    monkeypatch.setattr(webhooks, "handle_message", _pipeline)
+
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_A, wamid="wamid.D1"),
+        ChannelProvider.gupshup,
+    )
+    assert fake_channel.sent, "sanity: the bot actually replied"
+    sent_id = fake_channel.sent[-1] and "wamid.fake1"  # FakeChannel's first id
+
+    # Meta echoes that exact id back — a Cloud API business sending through
+    # another surface, or a quirk of the provider. Either way, it is US.
+    await webhooks.handle_echoes(
+        echo_envelope("pnid-live", to=DINER_A, echo_id=sent_id)
+    )
+
+    assert await gate.paused(db, restaurant.id, DINER_A) is False
+
+
+async def test_a_paused_message_is_still_claimed(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    """Not just ignored — `Notifier._within_window` reads this table as
+    WhatsApp's 24h customer-service window, and would go stale otherwise."""
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+
+    await webhooks.handle_echoes(echo_envelope("pnid-live", to=DINER_A))
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_A, wamid="wamid.D9"),
+        ChannelProvider.gupshup,
+    )
+
+    row = (
+        await db.execute(
+            select(ProcessedMessage).where(
+                ProcessedMessage.provider_message_id == "wamid.D9"
+            )
+        )
+    ).scalar_one()
+    assert row.status is MessageStatus.ignored
+    assert row.diner_wa_id == DINER_A
+    assert row.received_at is not None
+
+
+async def test_a_tap_is_ignored_while_paused(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    """A catalog order — claimed before anything else in `handle_inbound`,
+    including the router — must not slip in ahead of the pause check either."""
+    await make_account(restaurant, phone_number_id="pnid-live")
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+
+    called: list[dict] = []
+
+    async def _catalog_order(db, channel, restaurant, diner_wa_id, message):
+        called.append(message)
+
+    monkeypatch.setattr(webhooks, "_catalog_order", _catalog_order)
+
+    await webhooks.handle_echoes(echo_envelope("pnid-live", to=DINER_A))
+    await webhooks.handle_inbound(
+        catalog_order_envelope("pnid-live", diner=DINER_A),
+        ChannelProvider.gupshup,
+    )
+
+    assert called == []
+    assert fake_channel.sent == []
+
+
+async def test_a_held_notification_is_not_dropped(db, sessions, restaurant):
+    """Held, not skipped — unlike `skipped_window`/`skipped_opted_out`, a
+    paused notification stays `pending` and goes out once the pause lifts."""
+    await _record_inbound(db, wa_id=DINER_A, hours_ago=1)
+    row = await _queue_notification(db, restaurant, wa_id=DINER_A, code="ND900001")
+
+    await gate.pause(db, restaurant.id, DINER_A)
+    await db.commit()
+
+    handled = await Notifier(sessions, fake_channel_factory()).drain_once()
+
+    assert handled == 0
+    db.expire_all()
+    await db.refresh(row)
+    assert row.status is NotificationStatus.pending
+    assert row.attempts == 0
+
+
+def fake_channel_factory():
+    from app.channels.base import Channel
+
+    class _Recorder(Channel):
+        name = "fake"
+
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+
+        @property
+        def configured(self) -> bool:
+            return True
+
+        async def send(self, payload: dict) -> str:
+            self.sent.append(payload)
+            return f"wamid.fake{len(self.sent)}"
+
+        async def mark_read(self, message_id: str) -> None:
+            return None
+
+    return _Recorder()
+
+
+# ---------------------------------------------------------- the console switch
+
+
+async def test_the_console_switch_silences_every_conversation(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    account = await make_account(restaurant, phone_number_id="pnid-live")
+    account.bot_enabled = False
+    await db.commit()
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(webhooks, "handle_message", _no_reply_pipeline(calls))
+
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_A, wamid="wamid.SW1"),
+        ChannelProvider.gupshup,
+    )
+
+    assert calls == []
+    assert fake_channel.sent == []
+
+
+async def test_order_notifications_still_go_out_while_the_switch_is_off(
+    db, sessions, restaurant, make_account
+):
+    """The switch stops the BOT talking. An order already placed is still
+    owed its delivery updates."""
+    from app.models.whatsapp import WhatsAppAccount
+
+    await make_account(restaurant, phone_number_id="pnid-live", credentials=False)
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(WhatsAppAccount.restaurant_id == restaurant.id)
+        )
+    ).scalar_one()
+    account.bot_enabled = False
+    await db.commit()
+
+    await _record_inbound(db, wa_id=DINER_A, hours_ago=1)
+    notification = await _queue_notification(
+        db, restaurant, wa_id=DINER_A, code="ND900002"
+    )
+
+    sender = fake_channel_factory()
+    handled = await Notifier(sessions, sender).drain_once()
+
+    assert handled == 1
+    db.expire_all()
+    await db.refresh(notification)
+    assert notification.status is NotificationStatus.sent
+    assert sender.sent

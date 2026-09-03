@@ -119,6 +119,11 @@ class DinerAddress(Base):
     # The parts a map does know, once one has been consulted.
     area: Mapped[str | None] = mapped_column(String(120))
     city: Mapped[str | None] = mapped_column(String(80))
+    #: Google's `administrative_area_level_1`. Added because Pidge's
+    #: create-order refuses without it and `city`/`pincode` alone were never
+    #: enough — see `app/delivery/pricing.py:dropoff_from_address`, which used
+    #: to read a column that did not exist.
+    state: Mapped[str | None] = mapped_column(String(80))
     pincode: Mapped[str | None] = mapped_column(String(12))
 
     #: THE REASON THE STRUCTURED HALF OF THIS TABLE EXISTS AT ALL. A distance
@@ -178,6 +183,7 @@ class DinerAddress(Base):
                 ("landmark", self.landmark),
                 ("area", self.area),
                 ("city", self.city),
+                ("state", self.state),
                 ("pincode", self.pincode),
                 ("formatted_address", self.formatted_address),
                 ("google_place_id", self.google_place_id),

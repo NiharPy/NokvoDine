@@ -767,11 +767,21 @@ export type WhatsAppConnection = {
   last_error: string | null;
 
   went_live_at: string | null;
+
+  // The owner's own kill switch. True (talking) when there is no account row
+  // yet — see the backend's `ConnectionOut.bot_enabled`.
+  bot_enabled: boolean;
 };
 
 
 export const getWhatsAppConnection = () =>
   request<WhatsAppConnection>("/api/whatsapp/connection");
+
+export const setWhatsAppBot = (enabled: boolean) =>
+  request<WhatsAppConnection>("/api/whatsapp/bot", {
+    method: "PATCH",
+    body: JSON.stringify({ bot_enabled: enabled }),
+  });
 
 
 
@@ -1412,6 +1422,106 @@ export const adjustWallet = (
     method: "POST",
     body: JSON.stringify(body),
   });
+
+// ------------------------------------------------------- delivery settings
+//
+// Who delivers (own rider vs. Pidge) and, if it is Pidge, the account that
+// books it. Owner-writable — `PATCH /api/delivery/mode` mirrors the same two
+// rules `updateRestaurant`'s self-delivery fields are checked against on the
+// server, so a switch that would be refused there is shown disabled here
+// rather than failing after the click.
+//
+// ⚠️ NOT `delivery_wallets` ABOVE. `PartnerOut.balance_paise` is a balance on
+// the restaurant's OWN Pidge account — NOKVO never holds this money, and
+// usually cannot even read the balance (see the field's own comment). The
+// `Wallet` type above is the unrelated, NOKVO-custodied prepaid ledger.
+
+export type DeliveryPartnerAccount = {
+  provider: "pidge";
+  connected: boolean;
+  /** e.g. "nok***" — enough to recognise, never enough to reuse. */
+  username_masked: string | null;
+  enabled: boolean;
+  verified_at: string | null;
+  last_error: string | null;
+  coverage: {
+    radius_km?: number;
+    latitude?: number;
+    longitude?: number;
+    city?: string;
+    state?: string;
+    pincode?: string;
+  };
+  circuit_open_until: string | null;
+  funds_exhausted_at: string | null;
+  /** ⚠️ `null` MEANS "WE CANNOT SEE IT", NEVER ZERO. No Pidge balance endpoint
+   *  is known to exist; render "your balance lives on Pidge" for `null`,
+   *  never a ₹0. */
+  balance_paise: number | null;
+  balance_checked_at: string | null;
+  topup_url: string | null;
+};
+
+export type DeliveryWalletHold = {
+  balance_paise: number;
+  message: string;
+};
+
+export type DeliverySettings = {
+  self_delivery: boolean;
+  self_delivery_fee_paise: number | null;
+  partner: DeliveryPartnerAccount | null;
+  /** Present only while switching to in-house would be refused — `null` is
+   *  "nothing is stopping you", not "unknown". */
+  wallet_hold: DeliveryWalletHold | null;
+};
+
+export const getDeliverySettings = () =>
+  request<DeliverySettings>("/api/delivery");
+
+export const setDeliveryMode = (body: {
+  self_delivery: boolean;
+  self_delivery_fee_paise?: number;
+}) =>
+  request<DeliverySettings>("/api/delivery/mode", {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+/** Connect, or replace, this restaurant's own Pidge account.
+ *
+ *  ⚠️ `password` NEVER COMES BACK. Nothing this call — or any other in this
+ *  section — returns contains it; the server proves it against Pidge's own
+ *  API before storing anything. */
+export const connectDeliveryPartner = (body: {
+  username: string;
+  password: string;
+  radius_km?: number;
+  latitude?: number;
+  longitude?: number;
+  city?: string;
+  state?: string;
+  pincode?: string;
+}) =>
+  request<DeliverySettings>("/api/delivery/partner", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+
+export const setDeliveryPartnerEnabled = (enabled: boolean) =>
+  request<DeliverySettings>("/api/delivery/partner", {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+
+export const disconnectDeliveryPartner = () =>
+  request<DeliverySettings>("/api/delivery/partner", { method: "DELETE" });
+
+/** The "I've topped up" button: re-proves the stored credentials and, on a
+ *  pass, ends a funds hold immediately rather than making the restaurant
+ *  wait out the dispatcher's own retry cooldown. */
+export const probeDeliveryPartner = () =>
+  request<DeliverySettings>("/api/delivery/partner/probe", { method: "POST" });
 
 /** One rider a self-delivery restaurant sends orders to.
  *

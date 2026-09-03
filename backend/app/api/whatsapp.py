@@ -20,12 +20,15 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import CurrentUser
+from app.core.audit import record
 from app.core.db import get_session
 from app.schemas.whatsapp import ConnectionOut, connection_out
 from app.core.tenancy import RestaurantId
 from app.models.restaurant import Restaurant
 from app.models.catalog import CatalogProduct, ProductState
 from app.models.menu import MenuItem
+from app.models.whatsapp import WhatsAppAccount
 from app.onboarding.provider import OnboardingError
 from app.onboarding.service import OnboardingService
 
@@ -40,6 +43,60 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 async def get_connection(db: SessionDep, restaurant_id: RestaurantId) -> ConnectionOut:
     """Current state. The console polls this while signup is in flight."""
     return connection_out(await OnboardingService(db).get(restaurant_id))
+
+
+class BotSwitchIn(BaseModel):
+    bot_enabled: bool
+
+
+@router.patch("/bot", response_model=ConnectionOut)
+async def set_bot_enabled(
+    body: BotSwitchIn,
+    db: SessionDep,
+    restaurant_id: RestaurantId,
+    user: CurrentUser,
+) -> ConnectionOut:
+    """The owner's own kill switch for the WhatsApp bot.
+
+    NOT a fourth door into onboarding — see the comment below on why the three
+    that used to be here were removed. This changes no `ConnectionStatus`,
+    calls no Graph API, and cannot connect, migrate or retire a number; it
+    flips one boolean an owner is entitled to flip without a NOKVO rep in the
+    loop, exactly as freely as they can read `GET /connection` above.
+
+    409 when there is no account row yet — nothing to switch before WhatsApp
+    is connected at all.
+    """
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.restaurant_id == restaurant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if account is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "WhatsApp is not connected yet."
+        )
+
+    if account.bot_enabled != body.bot_enabled:
+        record(
+            db,
+            actor=user,
+            action="whatsapp_account.bot_enabled_changed",
+            target_type="whatsapp_account",
+            target_id=account.id,
+            detail={
+                "bot_enabled": {
+                    "from": str(account.bot_enabled),
+                    "to": str(body.bot_enabled),
+                }
+            },
+        )
+        account.bot_enabled = body.bot_enabled
+        await db.commit()
+        await db.refresh(account)
+    return connection_out(account)
 
 
 # THE MERCHANT CANNOT CONNECT, REFRESH OR DISCONNECT. Those three routes lived

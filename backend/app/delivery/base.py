@@ -56,6 +56,20 @@ class CourierUnavailable(CourierError):
         super().__init__(message, permanent=True)
 
 
+class CourierFundsExhausted(CourierError):
+    """The courier refused to book because the account's own wallet is dry.
+
+    README §73. Pidge deducts from a wallet on the restaurant's own account at
+    order placement, not from anything NOKVO holds, and there is no documented
+    endpoint to read that balance — so this is discovered the only reliable
+    way there is: a booking refused for lack of funds. `app/delivery/pidge.py`
+    raises it from a classified `POST /order` failure.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, permanent=True)
+
+
 class Coverage(enum.Enum):
     """Whether a courier can be asked about this delivery at all.
 

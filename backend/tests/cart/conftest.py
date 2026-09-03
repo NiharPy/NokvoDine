@@ -26,7 +26,11 @@ from app.models.cart import Cart, CartItem  # noqa: F401  (register mappers)
 from app.models.diner import Diner  # noqa: F401
 from app.models.menu_option import MenuOption, MenuOptionGroup  # noqa: F401
 from app.models.menu import MenuCategory, MenuItem
-from app.models.messaging import DinerSession, ProcessedMessage  # noqa: F401
+from app.models.messaging import (  # noqa: F401
+    BotSentMessage,
+    DinerSession,
+    ProcessedMessage,
+)
 from app.models.address import DinerAddress  # noqa: F401
 from app.models.delivery import (  # noqa: F401
     CourierAccount,
@@ -50,6 +54,7 @@ _TABLES = [
         "carts",
         "cart_items",
         "processed_messages",
+        "bot_sent_messages",
         "diner_sessions",
         "diner_addresses",
         "orders",

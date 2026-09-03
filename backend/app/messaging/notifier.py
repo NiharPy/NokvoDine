@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.observability import beat, capture_loop_error, register_loop
 from app.channels import payloads, registry
 from app.channels.base import Channel, SendError
+from app.messaging.gate import paused as bot_paused, record_sent as record_bot_sent
 from app.models.messaging import ProcessedMessage
 from app.models.notification import (
     Notification,
@@ -194,6 +195,22 @@ class Notifier:
                     )
                     continue
 
+                # The owner is running this conversation by hand right now.
+                # HELD, NOT DROPPED: unlike `skipped_window` above, this row
+                # stays `pending` and is retried on a later tick once the
+                # pause lifts, because "your order is out for delivery" is not
+                # a message that should silently never arrive. Deliberately
+                # NOT gated on the console's `bot_enabled` switch — an order
+                # already placed is still owed its status even while that
+                # switch is off. See `app/messaging/gate.py`.
+                if row.restaurant_id is not None and await bot_paused(
+                    db, row.restaurant_id, row.diner_wa_id
+                ):
+                    log.info(
+                        "notification %s held: conversation paused", row.event_key
+                    )
+                    continue
+
                 # PER TENANT. A restaurant on Gupshup and a restaurant on
                 # Meta can be draining out of the same batch, which is what
                 # makes a restaurant-by-restaurant cutover possible.
@@ -223,6 +240,11 @@ class Notifier:
                     row.last_error = str(exc)[:500]
                     log.exception("unexpected error sending %s", row.event_key)
                     continue
+
+                # Ledgered so an echo of THIS send is never mistaken for
+                # the owner replying by hand — see `app/messaging/gate.py`.
+                # Same session, same commit below: no second connection.
+                await record_bot_sent(db, row.provider_message_id)
 
                 row.status = NotificationStatus.sent
                 row.sent_at = datetime.now(UTC)

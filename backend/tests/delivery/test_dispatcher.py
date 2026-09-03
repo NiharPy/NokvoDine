@@ -15,10 +15,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from app.delivery import registry
-from app.delivery.base import CourierError
+from app.delivery.base import CourierError, CourierFundsExhausted
 from app.delivery.dispatcher import MAX_ATTEMPTS, STALE_AFTER, DeliveryDispatcher
 from app.delivery.fake import FakeCourier
-from app.models.delivery import CourierProvider, CourierStat, DeliveryStatus
+from app.models.delivery import FUNDS_COOLING, CourierProvider, CourierStat, DeliveryStatus
 from app.models.order import Order, OrderStatus
 from sqlalchemy import select
 
@@ -510,3 +510,83 @@ async def test_a_booking_that_costs_more_than_quoted_overdraws_by_the_variance(
     assert purse.balance_paise == -2_500
     assert purse.covers(1) is False, "the overdraft must not be allowed to grow"
     assert await wallet_service.ledger_total(db, purse.id) == purse.balance_paise
+
+
+# --------------------------------------------------- a courier's own wallet
+#
+# README §73. Not `delivery_wallets` (tested above) — a wallet on the
+# COURIER'S OWN account, which NOKVO can only be refused by, never read.
+
+
+class _Dry(FakeCourier):
+    """A courier whose account has run out of money, until told otherwise."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dry = True
+        self.asked = 0
+
+    async def book(self, quote, *, reference, items=None):
+        self.asked += 1
+        if self.dry:
+            raise CourierFundsExhausted("wallet balance too low")
+        return await super().book(quote, reference=reference, items=items)
+
+
+async def test_a_funds_exhausted_courier_holds_and_burns_no_attempt(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """⚠️ NOT A COURIER FAILURE, same reasoning as `test_a_held_delivery_burns_
+    no_attempt` above: nothing about Pidge is unreliable, its account is just
+    out of money, so `_book` gives the attempt back rather than spending it."""
+    acct = await account(restaurant, provider=CourierProvider.pidge)
+    row = await delivery(await order(restaurant))
+    courier = _Dry()
+    _only(monkeypatch, courier)
+
+    await DeliveryDispatcher(sessions).drain_once()
+    await db.refresh(row)
+    await db.refresh(acct)
+
+    assert row.status is DeliveryStatus.pending
+    assert row.attempts == 0
+    assert acct.funds_exhausted_at is not None
+    assert "wallet" in row.last_error.lower()
+
+    # A second tick, still inside FUNDS_COOLING: held before the courier is
+    # ever asked again — the pre-check in `_book`, not a retried refusal.
+    await DeliveryDispatcher(sessions).drain_once()
+    await db.refresh(row)
+    assert courier.asked == 1
+    assert row.attempts == 0
+
+
+async def test_the_hold_releases_on_its_own_once_funds_cooling_elapses(
+    db, sessions, restaurant, account, order, delivery, monkeypatch
+):
+    """The whole reason a held delivery is not abandoned — same as the wallet's
+    own `test_topping_up_releases_a_held_delivery`, but nobody has to press
+    anything: the next tick past `FUNDS_COOLING` simply tries again."""
+    acct = await account(restaurant, provider=CourierProvider.pidge)
+    row = await delivery(await order(restaurant))
+    courier = _Dry()
+    _only(monkeypatch, courier)
+
+    await DeliveryDispatcher(sessions).drain_once()
+    await db.refresh(row)
+    assert row.status is DeliveryStatus.pending
+
+    # The restaurant topped up on Pidge's own dashboard — nothing here can see
+    # that directly, only that enough time has passed to ask again.
+    await db.refresh(acct)
+    acct.funds_exhausted_at = datetime.now(UTC) - FUNDS_COOLING - timedelta(seconds=1)
+    courier.dry = False
+    await db.commit()
+
+    result = await DeliveryDispatcher(sessions).drain_once()
+    await db.refresh(row)
+    await db.refresh(acct)
+
+    assert result["booked"] == 1
+    assert row.status is DeliveryStatus.booked
+    assert acct.funds_exhausted_at is None, "a successful booking proves the wallet is funded"

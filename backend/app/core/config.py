@@ -292,6 +292,21 @@ class Settings(BaseSettings):
     delivery_failure_cost_paise: int = 20_000
     delivery_lateness_paise_per_minute: int = 300
 
+    #: Which couriers may enter a fan-out at all, regardless of what
+    #: `courier_accounts.enabled` says. README §73: Uber Direct comes out of
+    #: rotation this way rather than by deletion — its adapter, its tests and
+    #: any account row someone attached all survive, so putting it back is this
+    #: one line and nothing else. Checked in `app/delivery/registry.py:build_courier`.
+    delivery_providers_enabled: list[str] = ["pidge", "shadowfax", "fake"]
+
+    #: ⚠️ UNVERIFIED — a starting guess, not a measured URL the way every path
+    #: in `app/delivery/pidge.py` was. Pidge publishes no recharge API (README
+    #: §73), so this only ever points a restaurant at their own dashboard to
+    #: top up by hand; confirm the real path before this ships and update it
+    #: the same way §54 pinned each endpoint — by looking at the live site,
+    #: not by guessing again.
+    pidge_topup_url: str = "https://pidge.in/login"
+
     # Where this API is reachable from the public internet, e.g.
     # "https://api.nokvo.dine" or an ngrok URL in development. The inbound
     # callback URL we register with a provider is built from it.

@@ -22,7 +22,7 @@ before it can choose is a router nobody will leave switched on.
 from __future__ import annotations
 
 import enum
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
     BigInteger,
@@ -45,6 +45,15 @@ from app.core.db import Base, JSONColumn
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+#: How long a funds-exhausted account is skipped before the dispatcher tries it
+#: again on its own. NOT the circuit breaker's `COOLING` (`app/delivery/
+#: registry.py`) — a dry wallet is not a courier being down, so
+#: `registry.record_failure` is never called for it — but retrying every tick
+#: against a wallet already proven empty is pure waste. The console's "I've
+#: topped up" probe exists so a restaurant does not have to wait this out.
+FUNDS_COOLING = timedelta(minutes=10)
 
 
 class CourierProvider(str, enum.Enum):
@@ -164,6 +173,45 @@ class CourierAccount(Base):
         DateTime(timezone=True)
     )
 
+    # ---------------------------------------------------- console connection
+    #
+    # A restaurant connects this account itself, over HTTP (README §73), rather
+    # than through `python -m app.couriers`'s environment-variable discipline.
+    # `verified_at` is the console's equivalent of `couriers.py probe`: nothing
+    # is stored until the credentials have proven themselves against the real
+    # API. `last_error` is the reason shown back — a bad password, a refused
+    # quote — never the credentials themselves.
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(500))
+
+    # ------------------------------------------------------------- the wallet
+    #
+    # This is a wallet on the PROVIDER'S OWN account — Pidge's, funded by the
+    # restaurant directly — not `delivery_wallets` (README §58), which is
+    # NOKVO-custodied and Razorpay-funded. The two are unrelated ledgers that
+    # happen to share a name; do not let one satisfy a check meant for the
+    # other.
+    #
+    # ⚠️ `funds_exhausted_at` IS SET FROM A BOOKING REFUSAL, NOT A BALANCE READ.
+    # No documented Pidge endpoint reports a balance; what is reliable is the
+    # provider refusing `POST /order` for lack of funds. Cleared on the next
+    # successful booking, or on an explicit "I've topped up" probe.
+    funds_exhausted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    #: Once per dip, mirroring `delivery_wallets.low_balance_warned_at` — set
+    #: when a WhatsApp warning goes out, cleared with `funds_exhausted_at`.
+    funds_warned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    #: ⚠️ NULL MEANS "WE CANNOT SEE IT", NEVER ZERO. Only populated if a real
+    #: balance endpoint is ever found on the provider's API; until then this
+    #: column exists but nothing writes it, and the console says the balance
+    #: lives on the provider's own dashboard.
+    balance_paise: Mapped[int | None] = mapped_column(BigInteger)
+    balance_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now
     )
@@ -187,6 +235,24 @@ class CourierAccount(Base):
         if until.tzinfo is None:
             until = until.replace(tzinfo=UTC)
         return until > (now or _now())
+
+    def funds_on_hold(self, *, now: datetime | None = None) -> bool:
+        """Whether a booking was refused for lack of funds too recently to
+        retry yet.
+
+        Same tzinfo coercion as `circuit_open`, and the same reason: SQLite
+        hands back naive datetimes, Postgres hands back aware ones.
+
+        ⚠️ NOT THE SAME QUESTION AS `circuit_open`. A dry wallet is not a
+        courier that is down — no failure was recorded against it — so this is
+        read separately, and never feeds `consecutive_failures`.
+        """
+        if not self.funds_exhausted_at:
+            return False
+        since = self.funds_exhausted_at
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=UTC)
+        return since + FUNDS_COOLING > (now or _now())
 
 
 class Delivery(Base):

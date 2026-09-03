@@ -1,0 +1,358 @@
+"""`/api/delivery/*` — a restaurant's own delivery setup: who carries the
+food, and (if it is Pidge) the account that books it.
+
+README §73. Tenant-scoped through `app/core/tenancy.py`, never through a body
+or query parameter — the same rule `app/api/whatsapp.py`'s docstring states
+and `tests/api/test_route_authz.py` enforces on the assembled app.
+
+⚠️ THE PASSWORD IS WRITE-ONLY. `PUT /partner` accepts it; nothing this module
+returns ever contains it — see `app/schemas/courier.py`'s docstring.
+
+⚠️ THE PROBE RUNS BEFORE THE ROW IS WRITTEN. Same discipline `app/couriers.py`
+states for the CLI's `attach`/`probe` split, collapsed into one request: a
+typo in the password is a 400 with nothing stored, not a connected-looking row
+that silently never books. It calls `Pidge.verify_credentials()`, not
+`quote()` — `quote()` swallows a bad login into an ordinary decline, which
+would make this probe worthless for the one thing it exists to catch.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.auth import CurrentUser
+from app.core import crypto
+from app.core.audit import record
+from app.core.config import settings
+from app.core.db import get_session
+from app.core.money import rupees
+from app.core.tenancy import RestaurantId
+from app.delivery import registry
+from app.delivery.base import CourierError
+from app.delivery.pidge import Pidge
+from app.models.delivery import CourierAccount, CourierProvider
+from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE, Restaurant
+from app.schemas.courier import (
+    DeliveryWalletHold,
+    DeliverySettingsOut,
+    ModeIn,
+    PartnerConnectIn,
+    PartnerEnableIn,
+    partner_out,
+)
+from app.wallet.service import wallet_for
+
+log = logging.getLogger("nokvo.api.courier")
+
+router = APIRouter(prefix="/api/delivery", tags=["delivery"])
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+async def _restaurant(db: AsyncSession, restaurant_id: int) -> Restaurant:
+    restaurant = await db.get(Restaurant, restaurant_id)
+    if restaurant is None:  # pragma: no cover - FK holds; RestaurantId is trusted
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "restaurant not found")
+    return restaurant
+
+
+async def _pidge_account(db: AsyncSession, restaurant_id: int) -> CourierAccount | None:
+    return (
+        await db.execute(
+            select(CourierAccount).where(
+                CourierAccount.restaurant_id == restaurant_id,
+                CourierAccount.provider == CourierProvider.pidge,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def _settings_out(
+    db: AsyncSession, restaurant: Restaurant, account: CourierAccount | None
+) -> DeliverySettingsOut:
+    username = None
+    if account is not None and account.credentials_encrypted:
+        try:
+            username = crypto.decrypt_json(account.credentials_encrypted).get(
+                "username"
+            )
+        except crypto.CredentialsUnavailable:
+            # A rotated key, not a reason to fail the whole page — the same
+            # call `app/delivery/registry.py:build_courier` makes and logs
+            # rather than raises.
+            log.warning(
+                "courier pidge credentials unreadable for restaurant %s",
+                restaurant.id,
+            )
+
+    hold = None
+    if not restaurant.self_delivery:
+        purse = await wallet_for(db, restaurant.id)
+        if purse is not None and purse.balance_paise > 0:
+            hold = DeliveryWalletHold(
+                balance_paise=purse.balance_paise,
+                message=(
+                    "Spend your delivery wallet down before switching to your "
+                    f"own rider: {rupees(purse.balance_paise)} left. It is "
+                    "prepaid for NOKVO's delivery partners and cannot be "
+                    "carried over."
+                ),
+            )
+
+    return DeliverySettingsOut(
+        self_delivery=restaurant.self_delivery,
+        self_delivery_fee_paise=restaurant.self_delivery_fee_paise,
+        partner=partner_out(
+            account, username=username, topup_url=settings.pidge_topup_url
+        ),
+        wallet_hold=hold,
+    )
+
+
+@router.get("", response_model=DeliverySettingsOut)
+async def get_settings(db: SessionDep, restaurant_id: RestaurantId) -> DeliverySettingsOut:
+    restaurant = await _restaurant(db, restaurant_id)
+    account = await _pidge_account(db, restaurant_id)
+    return await _settings_out(db, restaurant, account)
+
+
+@router.patch("/mode", response_model=DeliverySettingsOut)
+async def set_mode(
+    body: ModeIn, db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    """Who delivers. The same two rules `app/api/admin.py:update_restaurant`
+    enforces for staff, checked here on the RESULTING state for the identical
+    reason: "turn self-delivery on" and "set the fee" can arrive in either
+    order, and a rule written against the request body would pass one that
+    enables the switch while the column is still NULL."""
+    restaurant = await _restaurant(db, restaurant_id)
+    before_self_delivery = restaurant.self_delivery
+    before_fee = restaurant.self_delivery_fee_paise
+
+    restaurant.self_delivery = body.self_delivery
+    if body.self_delivery_fee_paise is not None:
+        restaurant.self_delivery_fee_paise = body.self_delivery_fee_paise
+
+    if restaurant.self_delivery and restaurant.self_delivery_fee_paise is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Set a delivery fee before switching to your own rider. Send "
+            "self_delivery_fee_paise as well — 0 for free delivery, up to "
+            f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
+        )
+
+    # ⚠️ SAME RULE AS §58, SAME REASON: money already prepaid to a delivery
+    # partner is committed to couriers until it is spent down.
+    if body.self_delivery and not before_self_delivery:
+        purse = await wallet_for(db, restaurant.id)
+        if purse is not None and purse.balance_paise > 0:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Spend your delivery wallet down before switching to your own "
+                f"rider: {rupees(purse.balance_paise)} left. It is prepaid for "
+                "NOKVO's delivery partners and cannot be carried over.",
+            )
+
+    if (restaurant.self_delivery, restaurant.self_delivery_fee_paise) != (
+        before_self_delivery, before_fee,
+    ):
+        record(
+            db,
+            actor=user,
+            action="restaurant.delivery_mode_changed",
+            target_type="restaurant",
+            target_id=restaurant.id,
+            detail={
+                "self_delivery": {
+                    "from": str(before_self_delivery), "to": str(restaurant.self_delivery)
+                },
+            },
+        )
+        await db.commit()
+        await db.refresh(restaurant)
+
+    account = await _pidge_account(db, restaurant_id)
+    return await _settings_out(db, restaurant, account)
+
+
+@router.put("/partner", response_model=DeliverySettingsOut)
+async def connect_partner(
+    body: PartnerConnectIn, db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    """Connect, or replace, this restaurant's own Pidge account.
+
+    ⚠️ PROVEN BEFORE IT IS STORED. `verify_credentials()` is asked first, on a
+    throwaway `Pidge` instance nothing has written yet; only a pass reaches
+    `db.add`/`db.commit`. `enabled` stays exactly what it was — connecting is
+    not agreeing to use it, the same distinction `courier_accounts.enabled`'s
+    docstring draws and `app/couriers.py attach` already respects.
+    """
+    if not crypto.configured():
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Delivery partner credentials cannot be stored on this deployment "
+            "right now. Try again shortly, or contact support.",
+        )
+
+    restaurant = await _restaurant(db, restaurant_id)
+
+    credentials = {"username": body.username, "password": body.password}
+    coverage: dict = {}
+    if body.radius_km is not None:
+        coverage["radius_km"] = body.radius_km
+    if body.latitude is not None:
+        coverage["latitude"] = body.latitude
+    if body.longitude is not None:
+        coverage["longitude"] = body.longitude
+    for field in ("city", "state", "pincode"):
+        value = getattr(body, field)
+        if value:
+            coverage[field] = value
+
+    probe = Pidge(credentials, coverage)
+    try:
+        await probe.verify_credentials()
+    except CourierError as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Pidge would not accept those credentials: {exc}",
+        ) from None
+
+    account = await _pidge_account(db, restaurant_id)
+    is_new = account is None
+    if account is None:
+        account = CourierAccount(
+            restaurant_id=restaurant_id, provider=CourierProvider.pidge, enabled=False
+        )
+        db.add(account)
+
+    # `probe.credentials`, not the bare dict above: `verify_credentials()` just
+    # logged in for real, and it left the fresh token on its own copy. Storing
+    # that means the first real dispatch does not pay for a second login.
+    account.credentials_encrypted = crypto.encrypt_json(probe.credentials)
+    account.coverage = coverage
+    account.verified_at = _now()
+    account.last_error = None
+    # A fresh connection or a re-saved one earns a clean slate: the circuit
+    # breaker and any funds hold were about the OLD credentials or a refusal
+    # that may no longer apply.
+    account.consecutive_failures = 0
+    account.circuit_open_until = None
+    account.funds_exhausted_at = None
+    account.funds_warned_at = None
+
+    record(
+        db,
+        actor=user,
+        action="courier_account.connected" if is_new else "courier_account.reconnected",
+        target_type="courier_account",
+        # `None` for a new row: nothing has assigned it an id until the
+        # `commit` below flushes it. A reconnect already has one.
+        target_id=account.id,
+        detail={"provider": CourierProvider.pidge.value},
+    )
+    await db.commit()
+    await db.refresh(account)
+
+    return await _settings_out(db, restaurant, account)
+
+
+@router.patch("/partner", response_model=DeliverySettingsOut)
+async def set_partner_enabled(
+    body: PartnerEnableIn, db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    restaurant = await _restaurant(db, restaurant_id)
+    account = await _pidge_account(db, restaurant_id)
+    if account is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Connect a Pidge account first."
+        )
+
+    if account.enabled != body.enabled:
+        record(
+            db,
+            actor=user,
+            action="courier_account.enabled_changed",
+            target_type="courier_account",
+            target_id=account.id,
+            detail={"enabled": {"from": str(account.enabled), "to": str(body.enabled)}},
+        )
+        account.enabled = body.enabled
+        await db.commit()
+        await db.refresh(account)
+
+    return await _settings_out(db, restaurant, account)
+
+
+@router.delete("/partner", response_model=DeliverySettingsOut)
+async def disconnect_partner(
+    db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    restaurant = await _restaurant(db, restaurant_id)
+    account = await _pidge_account(db, restaurant_id)
+    if account is not None:
+        record(
+            db,
+            actor=user,
+            action="courier_account.disconnected",
+            target_type="courier_account",
+            target_id=account.id,
+            detail={"provider": CourierProvider.pidge.value},
+        )
+        await db.delete(account)
+        await db.commit()
+
+    return await _settings_out(db, restaurant, None)
+
+
+@router.post("/partner/probe", response_model=DeliverySettingsOut)
+async def probe_partner(
+    db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    """Re-verify the stored credentials. Also the console's "I've topped up"
+    button: a pass clears a funds hold immediately rather than making a
+    restaurant wait out `FUNDS_COOLING` (`app/delivery/dispatcher.py`)."""
+    restaurant = await _restaurant(db, restaurant_id)
+    account = await _pidge_account(db, restaurant_id)
+    if account is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Connect a Pidge account first."
+        )
+
+    courier = registry.build_courier(account)
+    if courier is None or not isinstance(courier, Pidge):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Stored credentials are unreadable. Reconnect your Pidge account.",
+        )
+
+    try:
+        await courier.verify_credentials()
+    except CourierError as exc:
+        account.last_error = str(exc)[:500]
+        await db.commit()
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, f"Pidge refused the probe: {exc}"
+        ) from None
+
+    account.verified_at = _now()
+    account.last_error = None
+    # The whole point of a manual probe: prove funds are back rather than
+    # waiting for `FUNDS_COOLING` to elapse on its own.
+    account.funds_exhausted_at = None
+    account.funds_warned_at = None
+    registry.persist_credentials(account, courier)
+    await db.commit()
+    await db.refresh(account)
+
+    return await _settings_out(db, restaurant, account)
