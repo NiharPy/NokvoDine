@@ -30,6 +30,11 @@ declare global {
             scope: string;
             ux_mode: "popup";
             callback: (response: { code?: string; error?: string }) => void;
+            // ⚠️ NOT OPTIONAL IN PRACTICE. See `startGoogleLogin` below.
+            error_callback?: (error: {
+              type?: string;
+              message?: string;
+            }) => void;
           }) => { requestCode: () => void };
         };
       };
@@ -104,11 +109,26 @@ export function startGoogleLogin(
     return;
   }
 
+  // ⚠️ `error_callback` IS LOAD-BEARING, AND ITS ABSENCE IS SILENT.
+  //
+  // GIS does NOT deliver "the popup closed" to `callback` as a response with
+  // no `code` — it routes every non-delivery to `error_callback` instead
+  // (`{type: "popup_closed"}`, and the same for a blocked popup or a failed
+  // handshake). With no `error_callback` passed, `callback` simply never
+  // fires: `onResult` never runs, so neither `onCode` NOR the `dismissed`
+  // notice below it runs, and the button sits there having done nothing at
+  // all. A sign-in that fails visibly is a bug report; one that fails in
+  // total silence is a person concluding the product is broken.
+  //
+  // `response.code ?? null` above stays as the belt to this braces — GIS can
+  // also hand `callback` an error response — but it was never reachable for
+  // the closed-popup case that `GoogleButton`'s notice was written for.
   const client = window.google.accounts.oauth2.initCodeClient({
     client_id: config.client_id,
     scope: config.scope,
     ux_mode: "popup",
     callback: (response) => onResult(response.code ?? null),
+    error_callback: () => onResult(null),
   });
 
   client.requestCode();

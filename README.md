@@ -10089,3 +10089,103 @@ auto-fix: whoever deploys this still has to run `python -m app.promote
 --audit` first and provision any row it flags, exactly the operator sequence
 §74.5 always described — this change makes skipping that step loud (the
 migration refuses to run) rather than making the step unnecessary.
+
+---
+
+## 77. The §76 deploy that the guard stopped, and what it was protecting (2026-09-04)
+
+§76 shipped and then sat unshipped for a day. The deploy on 2026-09-03 at
+18:16 UTC (run `33789491420`) failed at the migration step, every deploy after
+it reported `skipped`, and production went on serving the 09-02 build while
+`main` moved ahead. Nothing alerted, because nothing was down: `/ready` was
+green the whole time, on the old code.
+
+`9a5651f6a8ac`'s guard is what refused:
+
+    refusing to drop users.password_hash: 1 staff account(s) have no
+    Google credential at all (nihar.ultra).
+
+⚠️ **THE GUARD WAS RIGHT, AND THE "FIX" THAT LOOKS OBVIOUS IS THE WRONG ONE.**
+`nihar.ultra` (id 1, created 09-02) is the password-era ultraadmin: no
+`google_email`, no `google_sub`, and — the detail that makes it worth pausing
+over — the **only** row in production with a confirmed MFA credential. Sixteen
+minutes after the failed deploy, `officialnokvo` (id 2) was created and
+provisioned with `officialnokvo@nokvo.org` and a grace window to 09-17. Two
+ultraadmins, and the guard counts both.
+
+Provisioning `nihar.ultra` with `officialnokvo@nokvo.org` — the reflex, since
+that address was already at hand — would have put the same `google_email` on
+two rows with a NULL `google_sub`, which is precisely the shape
+`_google_account_for`'s `scalar_one_or_none()` raises on. Sign-in for that
+address would have broken at the moment it became the only way in. §76's
+duplicate-email flush guards `promote.py` against this; nothing guards an
+operator reaching for the address they last typed.
+
+**What was done instead:** `python -m app.promote nihar.ultra --demote`
+(role → owner). The guard counts `superadmin`/`ultraadmin` only, so demoting
+cleared it without granting anything, and the row keeps its history. Then the
+failed run was re-run, the migration applied, and production reached
+`9a5651f6a8ac (head)`. Verified after: `POST /api/auth/login` → 404 (the route
+§76 deleted is really gone), `users.password_hash` dropped, `google_sub` /
+`google_email` present, both rows intact.
+
+⚠️ **THE COST OF THAT CHOICE, STATED PLAINLY.** Production's sole ultraadmin is
+now `officialnokvo`, which has **no MFA credential** and is riding a grace
+window that **expires 2026-09-17**. It has also never signed in, so the
+`google_sub` bind is still unproven against a real Google account. Sign in and
+enrol before that date; after it, `mfa.gate` returns `blocked` and there is no
+second staff row left to open a new window. `nihar.ultra` cannot help — the
+column its credential lived in is gone.
+
+### Resolved, and one still open
+
+§75's "Not done" is closed: `GOOGLE_PLACES_API_KEY` is set in
+`/opt/nokvo/.env`. §76's is closed too — a real Google Cloud OAuth client
+(`515663976216-…`) is live in production and `/api/auth/google/config` reports
+`ready: true`.
+
+`STAFF_EMAIL_DOMAINS` is **not** set in production. It falls back to the
+`["nokvo.org"]` default, which is why `officialnokvo@nokvo.org` binds — correct
+today by coincidence of the default, not by configuration. Set it explicitly
+before the first address on any other domain is provisioned.
+
+### The staff button that did nothing at all, silently
+
+With production on §76 and the row provisioned, sign-in still failed — and
+failed **invisibly**: click "Continue with Google", the popup opens, the popup
+closes, and the page is exactly as it was. No error, no spinner, no message,
+and **no request to the backend at all** (the API log stayed empty across the
+whole attempt, which is what ruled the server out).
+
+Instrumenting `initCodeClient` in the live page found it in one shot:
+
+    initCodeClient called
+    error_callback: {"type":"popup_closed","message":"Popup window closed"}
+
+⚠️ **GIS DOES NOT REPORT A CLOSED POPUP THROUGH `callback`.** It routes every
+non-delivery — popup closed, popup blocked, handshake failed — to
+`error_callback`, and `lib/google.ts` never passed one. So `callback` never
+fired, `onResult` never ran, and therefore NEITHER `onCode` NOR
+`GoogleButton`'s own "That window closed before finishing" notice ran. That
+notice was unreachable code from the day it was written.
+
+The bug hid behind a reasonable assumption, and the file even says where it
+came from: *"SAME LESSON AS `lib/fb.ts`, ONE MORE TIME."* For Facebook the
+assumption holds — `FB.login` really does deliver a cancellation through its
+one callback as a response with no `authResponse`, so `?? null` is correct
+there and `lib/fb.ts` needs no change. GIS is shaped differently, and copying
+the rule across SDKs copied a guarantee that only one of them makes. The
+docstring's own warning — *"two copies of a rule are two chances to fix a bug
+in only one"* — turned out to be about the rule being wrong in the copy.
+
+Fixed by passing `error_callback: () => onResult(null)`, which is what the
+`onResult` contract already promised. Verified locally by opening the popup
+and closing it: the notice now appears where nothing appeared before.
+
+⚠️ **WHAT THIS DOES AND DOES NOT FIX.** It makes every failure visible; it does
+not by itself make the handshake succeed. The `popup_closed` above was observed
+through browser automation, which can sever the `window.opener` relationship
+GIS posts the code back through — so that specific failure may be an artifact
+of the harness rather than the thing a human hits. What is certain is that
+before this change, a real failure and an automation artifact looked identical
+from the page: both were nothing at all.
