@@ -10189,3 +10189,94 @@ GIS posts the code back through — so that specific failure may be an artifact
 of the harness rather than the thing a human hits. What is certain is that
 before this change, a real failure and an automation artifact looked identical
 from the page: both were nothing at all.
+
+### The real cause: COOP, and a bind mount that never updated
+
+The `error_callback` fix above made the failure visible; it did not make the
+handshake work, and sign-in still failed. Two more things were in the way, and
+the second is the one worth remembering.
+
+**Cause: `Cross-Origin-Opener-Policy: same-origin`, applied platform-wide in
+`deploy/Caddyfile`.** Google Identity Services returns the authorization code
+by posting it to `window.opener`, and that header severs exactly that
+reference. So the popup opened, consent completed, the popup closed — and
+nothing was delivered. GIS reported `popup_closed`, the page never called
+`/api/auth/google`, and the API log stayed empty through every attempt.
+⚠️ Local dev sets no COOP at all, which is why this reproduced **only in
+production** and why every local test looked fine.
+
+Fixed by splitting it the way `Referrer-Policy` is already split, with
+exclusive matchers, because this file already learned that a second `header`
+directive does not reliably override the global block. The token pages keep
+`same-origin` — they open no popups and carry bearer credentials in the URL.
+Everything else gets `same-origin-allow-popups`, which still denies a window
+handle to any cross-origin document that opens one of our pages, and gives up
+only isolation from popups we open ourselves.
+
+⚠️ **AND THE FIX APPEARED NOT TO WORK, BECAUSE IT NEVER ARRIVED.** After the
+deploy succeeded, `/login` still answered `same-origin`. The file on disk was
+correct; the file *inside the container* was the old one:
+
+    disk      131:  header @notoken Cross-Origin-Opener-Policy same-origin-allow-popups
+    container  88:  Cross-Origin-Opener-Policy same-origin
+
+`docker-compose.prod.yml` bind-mounts `./deploy/Caddyfile` as a SINGLE FILE,
+and a single-file bind mount resolves to an **inode**, not a path. rsync
+replaces files atomically — write a temporary, rename over the original — so
+every deploy leaves the container holding the old, unlinked inode. `up -d`
+sees no changed service, and `caddy reload` re-reads the same stale file.
+**No Caddyfile change has ever reached production since the mount was
+created.** The symptom is the nastiest kind: a config provably correct on disk
+and provably not in effect, which reads as "the fix didn't work" rather than
+"the fix didn't arrive."
+
+`docker compose up -d --force-recreate caddy` rebinds the mount, and
+`.github/workflows/deploy.yml` now does that on every deploy. Mounting the
+directory instead would fix it structurally; the explicit recreate is the
+smaller change and costs about a second.
+
+**Verified end to end**: `/login` answers `same-origin-allow-popups` while
+`/h/*` and `/r/*` are unchanged, and a real sign-in as
+`officialnokvo@nokvo.org` lands in `/admin/restaurants` — `user 2 bound a
+google account`, `--audit` reports `bound`, `/api/auth/me` returns
+`google_bound: true`. Staff sign-in works.
+
+⚠️ Still true, and now the only thing standing: that account has **no MFA
+credential** and its grace window **expires 2026-09-17** (the sign-in logged
+the warning). Enrol before then — it is the sole ultraadmin.
+
+### And one more, found by believing the report over the green check
+
+With sign-in working, the report was still *"the page is still at /login even
+after login"* — which sounded like the redirect failing. It was not. Two facts
+settled it in a minute: `/api/auth/me` answered **200** with a valid
+`ultraadmin` session, and the API log had **no sign-in attempt** at that time
+at all. Nobody was failing to log in. Somebody was already logged in, sitting
+on the sign-in form.
+
+⚠️ **NOTHING SENT AN AUTHENTICATED VISITOR AWAY FROM `/login`.** The `/` funnel
+(`app/page.tsx`) is the only session check in the routing, and it runs only for
+somebody who lands on `/`. `/login` is a **static prerender** — no server
+render in which to check a session — so it renders `AuthForm` for everyone,
+forever. A bookmark, the back button, or a tab left open from before therefore
+parks a signed-in person on a login screen, and signing in again succeeds and
+returns them to exactly the same place. Reported, reasonably, as "login is
+broken"; actually "login already happened".
+
+Fixed in `AuthForm` with the same `me()` check `/` does, redirecting to **`/`
+and not to a console** — `app/page.tsx` owns the staff/owner fork on purpose
+(*"putting the branch in two layouts instead would mean two places for the rule
+to drift"*), and this would have been the third place. It answers only "you are
+signed in, leave"; `/` still answers "so go here".
+
+The signed-out path is the one worth testing here, since a redirect guard on a
+login page is how an infinite `/login` → `/` → `/login` loop gets built: the
+form renders, stays put, and logs nothing.
+
+**The lesson, for the third time in one day.** Every wrong turn in this entry
+came from trusting a green signal over the person reporting the failure — a
+deploy that reported success while `skipped` piled up behind it, a Caddy config
+correct on disk and stale in the container, and a login "working" for a user
+who could not get past the login page. Each time, the fastest route to the
+truth was the same: ask what the system can prove — an API log, a header on the
+wire, `/api/auth/me` — rather than what it claims.

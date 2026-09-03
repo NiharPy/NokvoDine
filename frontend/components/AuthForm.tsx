@@ -9,6 +9,7 @@ import {
   ApiError,
   googleLogin,
   googleMfa,
+  me,
   requestWhatsAppCode,
   verifyWhatsAppCode,
   whatsappLoginConfig,
@@ -84,6 +85,32 @@ export default function AuthForm() {
       active = false;
     };
   }, []);
+
+  // ⚠️ A VISITOR WHO IS ALREADY SIGNED IN MUST NOT BE LEFT ON THIS FORM, and
+  // before this nothing sent them away. `/login` is a STATIC PRERENDER — there
+  // is no server render in which to check a session — and the `/` funnel only
+  // runs for somebody who actually lands on `/`. So a bookmark, the back
+  // button, or a tab left open parks a signed-in person on a sign-in screen
+  // indefinitely, and signing in again "succeeds" and returns them right back
+  // here. That reads as the login being broken rather than already done, which
+  // is exactly how it was reported.
+  //
+  // ⚠️ REDIRECTS TO `/`, NOT TO A CONSOLE. `app/page.tsx` is deliberately the
+  // one place that decides WHICH console a role belongs in — "putting the
+  // branch in two layouts instead would mean two places for the rule to
+  // drift", and this would have been the third. It only answers "you are
+  // signed in, leave"; `/` still answers "so go here".
+  useEffect(() => {
+    let active = true;
+    me()
+      .then(() => active && router.replace("/"))
+      // Not signed in, which is the ordinary case for this page: no redirect,
+      // no error surfaced, just the form that is already rendered.
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [router]);
 
   function land() {
     router.push("/");

@@ -66,6 +66,21 @@ jobs:
 
           docker compose -f docker-compose.prod.yml up -d --remove-orphans
 
+          # ⚠️ CADDY IS RECREATED EXPLICITLY, AND `up -d` ABOVE IS NOT ENOUGH.
+          # `deploy/Caddyfile` is bind-mounted as a SINGLE FILE, and a
+          # single-file bind mount resolves to an INODE, not a path. rsync
+          # replaces files atomically — write a temporary, rename over the
+          # original — so every deploy leaves the running container holding the
+          # old, now-unlinked inode. `up -d` sees no changed service and does
+          # not recreate it, and `caddy reload` re-reads the same stale file, so
+          # a Caddyfile edit reached the running server NEVER. The symptom is
+          # vicious: the config is provably correct on disk and provably not in
+          # effect, which reads as "the fix did not work" rather than "the fix
+          # did not arrive". Recreating the container rebinds the mount.
+          # (Mounting the DIRECTORY instead would fix this structurally; this is
+          # the smaller change, and a caddy restart costs about a second.)
+          docker compose -f docker-compose.prod.yml up -d --force-recreate caddy
+
           # ⚠️ `/ready`, NEVER `/health`. `/health` answers 200 the instant
           # uvicorn binds and would call this a success with the database
           # unreachable and every background loop dead.
