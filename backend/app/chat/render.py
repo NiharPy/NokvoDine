@@ -369,7 +369,12 @@ ADDR_USE = "use"
 ADDR_NEW = "new"
 #: `addr:pick:<n>` — the nth of Google's suggestions.
 ADDR_PICK = "pick"
-#: `addr:pick:raw` — none of them; use exactly what I typed.
+#: `addr:pick:raw` — no longer offered on any list sent after this deploy, but
+#: kept as a recognised value so a tap on an already-sent list (one message
+#: old, from before the deploy) still gets a sensible answer instead of an
+#: unmatched id: `AddressNavigation._picked` treats it as "not a resolution",
+#: same as an unrecognised index, and re-prompts rather than placing an order
+#: with no coordinates.
 ADDR_RAW = "raw"
 
 #: `addr:fee_ok` / `addr:fee_no` — the answer to "delivery is more than we
@@ -476,11 +481,10 @@ def address_not_understood() -> dict:
 def confirm_address(typed: str, suggestions: list) -> dict:
     """Which of these did you mean? A list, because there can be several.
 
-    THE LAST ROW IS THE POINT. "Use what I typed" has to be there, always, and
-    it is not a courtesy — Google does not know every lane in Hyderabad, and a
-    diner whose address it has never heard of must still be able to order. The
-    same row is what a diner picks when Google's tidy version is worse than
-    their own directions for finding the gate.
+    NO "USE WHAT I TYPED" ROW. Every NOKVO order now carries a geocoded
+    address, so this list offers only what Google can put on a map. A diner
+    who wants none of these retypes with more detail instead — see
+    `address_not_verified` — rather than keeping ungeocoded text on the order.
 
     Ordered as Google ranked them, because the results are biased towards the
     restaurant and the top one is usually right — but never auto-selected. A
@@ -492,15 +496,8 @@ def confirm_address(typed: str, suggestions: list) -> dict:
             "title": suggestion.title,
             "description": suggestion.subtitle,
         }
-        for index, suggestion in enumerate(suggestions[: payloads.MAX_LIST_ROWS - 1])
+        for index, suggestion in enumerate(suggestions[: payloads.MAX_LIST_ROWS])
     ]
-    rows.append(
-        {
-            "id": f"{ADDR}:{ADDR_PICK}:{ADDR_RAW}",
-            "title": "Use what I typed",
-            "description": typed,
-        }
-    )
     return payloads.list_(
         "",
         "Confirm your address",
@@ -508,6 +505,21 @@ def confirm_address(typed: str, suggestions: list) -> dict:
         f"{typed}_",
         "Choose address",
         [{"title": "Did you mean", "rows": rows}],
+    )
+
+
+def address_not_verified() -> dict:
+    """Google could not put this on a map — no key configured, an outage, or a
+    lane it has never heard of. The diner is asked to retype rather than
+    having their exact words silently accepted with no coordinates: every
+    WhatsApp order now carries a geocoded address, which is the point of this
+    screen, so there is no verbatim fallback left to fall back to.
+    """
+    return payloads.text(
+        "",
+        "I couldn't find that address on the map. Try adding the street name "
+        "or a nearby landmark, and I'll look again.\n\n"
+        "For example: _Flat 402, Sai Residency, Road No 5, Banjara Hills_",
     )
 
 

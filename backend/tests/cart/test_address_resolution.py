@@ -1,11 +1,13 @@
 """Google, the confirmation list, and the refusal that happens before the order.
 
-THE RULE THIS FILE EXISTS TO PROTECT: **Google is a dependency of a nicety, not
-of ordering.** Every failure it can have — no key configured, a timeout, a 429, a
-lane it has never heard of, a details call that comes back without coordinates —
-must end with the diner's address stored exactly as they typed it and the order
-placed. A mapping API having a bad afternoon may not stop somebody buying
-dinner. Half the tests below are that one sentence, in each of its disguises.
+⚠️ THE RULE THIS FILE USED TO PROTECT WAS REVERSED. It read "Google is a
+dependency of a nicety, not of ordering" — every failure it can have ended with
+the diner's typed address stored verbatim and the order placed. NOKVO now
+requires a Google-verified pick to place any order: no key configured, a
+timeout, a 429, a lane it has never heard of, and a details call with no
+coordinates all end the same new way — the diner is sent back to retype, and no
+order is created. See README's dated entry for this reversal for the reasoning
+and the risk it accepts.
 
 The other half is the radius check, which is the payoff for having coordinates at
 all: `RejectionReason.cannot_deliver` has existed since long before an address
@@ -103,56 +105,86 @@ def _body(payload: dict) -> str:
     return payload.get("text", {}).get("body", "")
 
 
-# --------------------------------------------------- Google is never required
+# ------------------------------------------- Google is now required, always
 
 
-async def test_with_no_api_key_the_address_is_used_exactly_as_typed(
-    db, restaurant, menu
-):
-    """The state this ships in. It must be indistinguishable from working."""
+async def test_with_no_api_key_the_diner_is_asked_to_retype(db, restaurant, menu):
+    """The state this shipped in for weeks. It must not silently place orders."""
     await _ready_to_ask(db, restaurant, menu)
 
-    await navigation.AddressNavigation(db, _FakePlaces(configured=False)).typed(
+    replies = await navigation.AddressNavigation(db, _FakePlaces(configured=False)).typed(
         restaurant, DINER, TYPED
     )
 
-    order = (await db.execute(select(Order))).scalars().one()
-    assert order.delivery_address_text == TYPED
-    assert order.delivery_lat is None
+    assert (await db.execute(select(Order))).scalars().all() == []
+    assert "couldn't find that address" in _body(replies[0])
 
 
-async def test_when_google_recognises_nothing_the_order_still_goes_through(
+async def test_when_google_recognises_nothing_the_diner_is_asked_to_retype(
     db, restaurant, menu
 ):
-    """A lane Google has never heard of is not a reason to refuse dinner."""
+    """A lane Google has never heard of no longer places an unverified order."""
     await _ready_to_ask(db, restaurant, menu)
 
-    await navigation.AddressNavigation(db, _FakePlaces([])).typed(
+    replies = await navigation.AddressNavigation(db, _FakePlaces([])).typed(
         restaurant, DINER, TYPED
     )
 
-    order = (await db.execute(select(Order))).scalars().one()
-    assert order.delivery_address_text == TYPED
+    assert (await db.execute(select(Order))).scalars().all() == []
+    assert "couldn't find that address" in _body(replies[0])
 
 
-async def test_a_details_call_that_fails_falls_back_to_what_was_typed(
+async def test_a_details_call_that_fails_asks_the_diner_to_retype(
     db, restaurant, menu
 ):
     """Suggestions arrived, the diner picked one, and Google then failed.
 
-    The worst-timed failure available, and it still ends in a placed order.
+    The worst-timed failure available — it must not end in a placed order with
+    no coordinates. The diner is sent back to retype, same as an empty
+    suggestion list.
     """
     places = _FakePlaces([_suggestion()], resolved=None)
     await _ready_to_ask(db, restaurant, menu)
     await navigation.AddressNavigation(db, places).typed(restaurant, DINER, TYPED)
 
-    await navigation.AddressNavigation(db, places).handle(
+    replies = await navigation.AddressNavigation(db, places).handle(
         restaurant, DINER, f"{render.ADDR}:{render.ADDR_PICK}:0"
     )
 
+    assert (await db.execute(select(Order))).scalars().all() == []
+    assert "couldn't find that address" in _body(replies[0])
+
+
+async def test_a_diner_who_fails_verification_can_retype_and_succeed(
+    db, restaurant, menu
+):
+    """The retry is a loop, not a dead end.
+
+    A failed lookup leaves `ADDRESS_STAGE` set, exactly as a too-short answer
+    does (README §43) — so the diner's very next message is read as another
+    address attempt, and a good one still gets them their order.
+    """
+    await _ready_to_ask(db, restaurant, menu)
+
+    first = await navigation.AddressNavigation(db, _FakePlaces([])).typed(
+        restaurant, DINER, "Somewhere Google has never heard of, Nowhere Nagar"
+    )
+    assert (await db.execute(select(Order))).scalars().all() == []
+    assert "couldn't find that address" in _body(first[0])
+
+    places = _FakePlaces([_suggestion()], resolved=_resolved())
+    second = await navigation.AddressNavigation(db, places).typed(
+        restaurant, DINER, TYPED
+    )
+    assert (await db.execute(select(Order))).scalars().all() == []  # still confirming
+    ids = _ids(second[0])
+    assert f"{render.ADDR}:{render.ADDR_PICK}:0" in ids
+
+    await navigation.AddressNavigation(db, places).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_PICK}:0"
+    )
     order = (await db.execute(select(Order))).scalars().one()
-    assert order.delivery_address_text == TYPED
-    assert order.delivery_lat is None
+    assert (order.delivery_lat, order.delivery_lng) == NEARBY
 
 
 # ------------------------------------------------------------ confirming
@@ -163,9 +195,7 @@ async def test_candidates_are_offered_rather_than_auto_picked(
 ):
     """A tap is cheap. Food at the wrong address is not.
 
-    Even one confident-looking match is confirmed — and the escape row is
-    always there, because Google's tidy version is sometimes worse than the
-    diner's own directions to the gate.
+    Even one confident-looking match is confirmed rather than assumed.
     """
     places = _FakePlaces([_suggestion(), _suggestion("ChIJ_other", "Sai Towers")])
     await _ready_to_ask(db, restaurant, menu)
@@ -178,7 +208,8 @@ async def test_candidates_are_offered_rather_than_auto_picked(
     ids = _ids(replies[0])
     assert f"{render.ADDR}:{render.ADDR_PICK}:0" in ids
     assert f"{render.ADDR}:{render.ADDR_PICK}:1" in ids
-    assert f"{render.ADDR}:{render.ADDR_PICK}:{render.ADDR_RAW}" in ids
+    # No escape row any more — every order must carry a verified pick.
+    assert f"{render.ADDR}:{render.ADDR_PICK}:{render.ADDR_RAW}" not in ids
 
 
 async def test_the_search_is_biased_towards_the_kitchen(db, restaurant, menu):
@@ -241,19 +272,24 @@ async def test_picking_a_suggestion_stores_the_coordinates_and_the_parts(
     assert saved.google_place_id == "ChIJ_test"
 
 
-async def test_use_what_i_typed_skips_google_entirely(db, restaurant, menu):
+async def test_the_old_raw_option_id_is_no_longer_a_valid_resolution(
+    db, restaurant, menu
+):
+    """`addr:pick:raw` is not offered any more (see the test above), but a tap
+    on a list message sent before this deploy can still arrive carrying it —
+    and it must not place an unverified order. No Details call either: an
+    unresolved choice never spends the billing session on Google."""
     places = _FakePlaces([_suggestion()], resolved=_resolved())
     await _ready_to_ask(db, restaurant, menu)
     await navigation.AddressNavigation(db, places).typed(restaurant, DINER, TYPED)
 
-    await navigation.AddressNavigation(db, places).handle(
+    replies = await navigation.AddressNavigation(db, places).handle(
         restaurant, DINER, f"{render.ADDR}:{render.ADDR_PICK}:{render.ADDR_RAW}"
     )
 
-    order = (await db.execute(select(Order))).scalars().one()
-    assert order.delivery_address_text == TYPED
-    assert order.delivery_lat is None
+    assert (await db.execute(select(Order))).scalars().all() == []
     assert places.details_calls == []
+    assert "couldn't find that address" in _body(replies[0])
 
 
 async def test_double_tapping_the_confirmation_list_orders_once(

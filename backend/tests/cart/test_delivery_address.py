@@ -24,6 +24,7 @@ from sqlalchemy import select
 from app.cart.service import CartService
 from app.chat import navigation, render
 from app.chat.address import AddressBook, looks_like_an_address, normalise
+from app.chat.places import Places, Resolved, Suggestion
 from app.models.address import DinerAddress
 from app.models.order import Order
 
@@ -32,6 +33,41 @@ STRANGER = "919000000001"
 
 HOME = "Flat 402, Sai Residency, Road No 5, Banjara Hills"
 OFFICE = "3rd floor, Cyber Towers, Hitec City"
+
+
+class _ResolvingPlaces(Places):
+    """A Google that always recognises the address — this file is about the
+    address book and the order snapshot, not about Google's own failure
+    modes (see `tests/cart/test_address_resolution.py` for those), so every
+    test here that places an order needs a pick to succeed on the first try.
+    """
+
+    def __init__(self) -> None:  # no api key needed, `configured` is hardcoded
+        pass
+
+    @property
+    def configured(self) -> bool:
+        return True
+
+    async def suggest(self, query, *, latitude, longitude, session_token):
+        return [Suggestion(place_id="ChIJ_test", title=query, subtitle="")]
+
+    async def details(self, place_id, *, session_token):
+        return Resolved(
+            place_id=place_id,
+            formatted_address="Sai Residency, Rd Number 5, Banjara Hills",
+            latitude=17.4239,
+            longitude=78.4738,
+        )
+
+
+async def _typed_and_confirmed(nav: navigation.AddressNavigation, restaurant, diner_wa_id, text):
+    """`.typed()` followed by tapping the one suggestion it offers — the two
+    turns a real conversation takes now that a verified pick is required."""
+    await nav.typed(restaurant, diner_wa_id, text)
+    return await nav.handle(
+        restaurant, diner_wa_id, f"{render.ADDR}:{render.ADDR_PICK}:0"
+    )
 
 
 async def _fill_cart(db, restaurant, menu, *, item="chicken_biryani", qty=1):
@@ -227,17 +263,24 @@ async def test_a_cart_below_the_minimum_is_never_asked_for_an_address(
 async def test_a_typed_address_places_the_order_and_is_remembered(
     db, restaurant, menu
 ):
-    """The whole requirement, end to end, in one test."""
+    """The whole requirement, end to end, in one test.
+
+    Two turns now, not one: a Google-verified pick is required to place any
+    order (see the dated README entry reversing README §45), so typing the
+    address confirms a candidate before it becomes an order.
+    """
     await _fill_cart(db, restaurant, menu)
     await navigation.CartNavigation(db).handle(restaurant, DINER, render.CHECKOUT)
 
-    replies = await navigation.AddressNavigation(db).typed(restaurant, DINER, HOME)
+    nav = navigation.AddressNavigation(db, _ResolvingPlaces())
+    replies = await _typed_and_confirmed(nav, restaurant, DINER, HOME)
 
     order = (await db.execute(select(Order))).scalars().one()
     assert order.delivery_address_text == HOME
     assert order.diner_address_id is not None
-    # Nothing geocoded it, and that is a normal state rather than a failure.
-    assert order.delivery_lat is None
+    # Geocoded — a placed order can no longer lack coordinates, because
+    # `Places.details` itself treats "no location" as no answer.
+    assert order.delivery_lat == 17.4239
     assert order.code in _body(replies[0])
     # Remembered for next time, and the stage is released.
     assert len(await AddressBook(db).saved(restaurant.id, DINER)) == 1
@@ -320,7 +363,8 @@ async def test_deleting_an_address_does_not_rewrite_a_past_order(
     """
     await _fill_cart(db, restaurant, menu)
     await navigation.CartNavigation(db).handle(restaurant, DINER, render.CHECKOUT)
-    await navigation.AddressNavigation(db).typed(restaurant, DINER, HOME)
+    nav = navigation.AddressNavigation(db, _ResolvingPlaces())
+    await _typed_and_confirmed(nav, restaurant, DINER, HOME)
 
     order = (await db.execute(select(Order))).scalars().one()
     saved = (await AddressBook(db).saved(restaurant.id, DINER))[0]

@@ -14,6 +14,7 @@ const LINKS = [
   { href: "/analytics", label: "Analytics" },
   { href: "/whatsapp", label: "WhatsApp" },
   { href: "/marketing", label: "Marketing" },
+  { href: "/settings", label: "Settings" },
 ] as const;
 
 export default function NavBar() {

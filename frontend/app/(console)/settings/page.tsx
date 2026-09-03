@@ -1,0 +1,164 @@
+"use client";
+
+import { useEffect, useState } from "react";
+
+import { PageHeader } from "@/components/PageHeader";
+import PlacesAutocomplete from "@/components/PlacesAutocomplete";
+import {
+  ApiError,
+  getDeliverySettings,
+  setDeliveryLocation,
+  type DeliverySettings,
+} from "@/lib/api";
+
+/**
+ * Where this kitchen delivers from, and how far.
+ *
+ * Both halves of the WhatsApp ordering "too far to deliver" check
+ * (`app/chat/address.py`'s `too_far`), moved out of the staff-only admin
+ * form — see `LocationIn`'s docstring in `app/schemas/courier.py` for why
+ * they move together. Reuses `getDeliverySettings`/`GET /api/delivery`
+ * rather than a new read endpoint: this IS delivery settings, just the half
+ * that used to require a NOKVO staff member.
+ *
+ * Same conventions as the rest of this console: plain `useState`/`useEffect`,
+ * no optimistic updates.
+ */
+
+const errorMessage = (err: unknown, fallback: string) =>
+  err instanceof ApiError ? err.message : fallback;
+
+export default function SettingsPage() {
+  const [settings, setSettings] = useState<DeliverySettings | null>(null);
+  const [radiusKm, setRadiusKm] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getDeliverySettings()
+      .then((next) => {
+        if (!active) return;
+        setSettings(next);
+        setRadiusKm(
+          next.delivery_radius_km === null ? "" : String(next.delivery_radius_km),
+        );
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 409) return;
+        setError(errorMessage(err, "Could not load your settings."));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function saveRadius() {
+    const km = Number(radiusKm);
+    if (radiusKm.trim() && (!Number.isFinite(km) || km <= 0 || km > 100)) {
+      setError("Delivery radius is in kilometres, between 0 and 100.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const next = await setDeliveryLocation(
+        radiusKm.trim() ? { delivery_radius_km: km } : {},
+      );
+      setSettings(next);
+      setSaved(true);
+    } catch (err) {
+      setError(errorMessage(err, "Could not save the delivery radius."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <PageHeader
+        title="Settings"
+        subtitle="Where you deliver from, and how far."
+      />
+
+      {error && (
+        <p
+          role="alert"
+          className="mb-5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300"
+        >
+          {error}
+        </p>
+      )}
+
+      {!settings && !error && <p className="text-sm text-neutral-500">Loading…</p>}
+
+      {settings && (
+        <div className="max-w-md">
+          <label className="text-sm">
+            <span className="text-neutral-600 dark:text-neutral-400">
+              Your location
+            </span>
+            <PlacesAutocomplete
+              onSelect={async (details) => {
+                setBusy(true);
+                setError(null);
+                setSaved(false);
+                try {
+                  const next = await setDeliveryLocation({
+                    latitude: details.latitude,
+                    longitude: details.longitude,
+                  });
+                  setSettings(next);
+                  setSaved(true);
+                } catch (err) {
+                  setError(errorMessage(err, "Could not save your location."));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              {settings.latitude !== null && settings.longitude !== null
+                ? `Currently ${settings.latitude.toFixed(4)}, ${settings.longitude.toFixed(4)}.`
+                : "Not set yet — deliveries can't be radius-checked until this is."}
+            </span>
+          </label>
+
+          <label className="mt-4 block text-sm">
+            <span className="text-neutral-600 dark:text-neutral-400">
+              Delivery radius (km)
+            </span>
+            <input
+              value={radiusKm}
+              onChange={(event) => setRadiusKm(event.target.value)}
+              inputMode="decimal"
+              placeholder="8"
+              className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm tabular-nums dark:border-white/15 dark:bg-neutral-900"
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              Orders further than this are refused before you see them. Leave
+              empty to deliver anywhere.
+            </span>
+          </label>
+
+          <button
+            onClick={saveRadius}
+            disabled={busy}
+            className="mt-4 rounded-lg bg-neutral-900 px-4 py-2 text-sm text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+          >
+            {busy ? "Saving…" : "Save"}
+          </button>
+          {saved && !busy && (
+            <span className="ml-3 text-sm text-emerald-600 dark:text-emerald-400">
+              Saved.
+            </span>
+          )}
+        </div>
+      )}
+    </>
+  );
+}

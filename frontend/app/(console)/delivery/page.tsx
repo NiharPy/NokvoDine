@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
+import PlacesAutocomplete from "@/components/PlacesAutocomplete";
 import { paiseToRupeeInput, parseRupeesToPaise } from "@/lib/money";
 import {
   ApiError,
@@ -401,6 +402,8 @@ function ConnectForm({
   const [state, setState] = useState("");
   const [pincode, setPincode] = useState("");
   const [radiusKm, setRadiusKm] = useState("8");
+  const [latitude, setLatitude] = useState<number | undefined>(undefined);
+  const [longitude, setLongitude] = useState<number | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -419,6 +422,8 @@ function ConnectForm({
         state: state.trim() || undefined,
         pincode: pincode.trim() || undefined,
         radius_km: Number.isFinite(radius) && radius > 0 ? radius : undefined,
+        latitude,
+        longitude,
       });
       onConnected(next);
       setPassword("");
@@ -457,6 +462,20 @@ function ConnectForm({
             value={password}
             onChange={(event) => setPassword(event.target.value)}
             className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
+          />
+        </label>
+        <label className="text-sm sm:col-span-2">
+          <span className="text-neutral-600 dark:text-neutral-400">
+            Where you deliver from
+          </span>
+          <PlacesAutocomplete
+            onSelect={(details) => {
+              setLatitude(details.latitude);
+              setLongitude(details.longitude);
+              if (details.city) setCity(details.city);
+              if (details.state) setState(details.state);
+              if (details.pincode) setPincode(details.pincode);
+            }}
           />
         </label>
         <label className="text-sm">

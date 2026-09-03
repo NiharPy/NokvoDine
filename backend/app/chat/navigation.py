@@ -39,6 +39,7 @@ from app.chat.address import (
 )
 from app.delivery.pricing import quote_at_checkout
 from app.core.money import rupees
+from app.core.observability import ADDRESS_VERIFICATION_RETRIES
 from app.models.menu import MenuCategory, MenuItem
 from app.models.restaurant import Restaurant
 
@@ -1112,14 +1113,19 @@ class AddressNavigation:
         landmark: str | None = None,
         save: bool = True,
     ) -> list[dict]:
-        """Ask a map what this means, then either confirm it or just use it.
+        """Ask a map what this means, then confirm it. No other outcome.
 
-        TWO OUTCOMES, AND THE SECOND IS THE IMPORTANT ONE. When Google returns
-        candidates the diner picks between them, which is how the order gets
-        coordinates and therefore a delivery-radius check. When it returns
-        NOTHING — no key configured, Google down, a lane it has never heard of —
-        the address is used exactly as typed and the order goes through. Google
-        is a dependency of a nicety, never of ordering.
+        ⚠️ A GOOGLE-VERIFIED PICK IS NOW REQUIRED. This used to fall back to
+        the address exactly as typed when Google returned nothing — "Google is
+        a dependency of a nicety, never of ordering" (README §45). That
+        invariant was deliberately reversed: every NOKVO order must now carry
+        a geocoded address, so an empty `suggest()` result — no key
+        configured, Google down, a lane it has never heard of, all
+        indistinguishable by design (see `Places.suggest`'s docstring) — sends
+        the diner back to retype rather than placing an unverified order. See
+        README's dated entry for this change for the full reasoning and the
+        risk being accepted: a Google outage or a misconfigured key now stops
+        ordering, which `ADDRESS_VERIFICATION_RETRIES` exists to surface.
 
         Shared by the chat path and the flow submission, so the address a diner
         types into the Flow gets the same treatment as one they send as a
@@ -1131,15 +1137,13 @@ class AddressNavigation:
         )
 
         if not suggestions:
-            address = await self._book.remember(
-                restaurant.id,
-                diner_wa_id,
-                typed,
-                house_number=house or None,
-                landmark=landmark or None,
-                persist=save,
-            )
-            return await self._cart.place(restaurant, diner_wa_id, address)
+            reason = "unconfigured" if not self._resolver.configured else "no_match"
+            ADDRESS_VERIFICATION_RETRIES.labels(reason=reason).inc()
+            session = await _session(self._db, restaurant.id, diner_wa_id)
+            session.stage = ADDRESS_STAGE
+            session.pending_flow = None
+            await self._db.commit()
+            return [render.address_not_verified()]
 
         # Nothing is ordered yet and the cart is untouched. The token is carried
         # so the Details call that follows the tap closes the SAME billing
@@ -1162,11 +1166,18 @@ class AddressNavigation:
     async def _picked(
         self, restaurant: Restaurant, diner_wa_id: str, choice: str
     ) -> list[dict]:
-        """One of Google's suggestions, or "use what I typed".
+        """One of Google's suggestions. Anything else is a retry, not an order.
 
         The pending candidates are CLEARED BEFORE the order is placed, so a
         double-tap on the list cannot produce two orders — the same reason
         `CartFlow.submitted` clears its flow token first.
+
+        ⚠️ NO "USE WHAT I TYPED" BRANCH ANY MORE. `choice == render.ADDR_RAW`
+        (kept only for a list message sent before this deploy, see
+        `render.ADDR_RAW`'s comment), an unrecognised index, and a Details call
+        that comes back empty are now the SAME outcome: no coordinates were
+        obtained, so nothing is ordered — the diner is sent back to retype,
+        same as `from_text`'s empty-suggestions case.
         """
         session = await _session(self._db, restaurant.id, diner_wa_id)
         pending = (session.pending_flow or {}).get("address") or {}
@@ -1203,17 +1214,13 @@ class AddressNavigation:
                 )
 
         if address is None:
-            # Either they chose their own wording, or the Details call failed.
-            # Both end the same way: the address they typed, no coordinates, no
-            # radius check, order placed.
-            address = await self._book.remember(
-                restaurant.id,
-                diner_wa_id,
-                typed,
-                house_number=house,
-                landmark=landmark,
-                persist=save,
-            )
+            # Raw was tapped, the index was invalid, or Google's Details call
+            # failed — none of these produce coordinates, so none of them may
+            # place an order. `stage` is already ADDRESS_STAGE from `from_text`
+            # and is left untouched, so the diner's next message is read as a
+            # fresh address attempt.
+            ADDRESS_VERIFICATION_RETRIES.labels(reason="no_match").inc()
+            return [render.address_not_verified()]
 
         return await self._cart.place(restaurant, diner_wa_id, address)
 

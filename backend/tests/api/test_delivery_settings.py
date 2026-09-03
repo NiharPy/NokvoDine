@@ -418,3 +418,85 @@ async def test_another_restaurants_delivery_settings_are_unreachable(
     assert response.json()["partner"] is None, (
         "signing in as another restaurant must never see the first one's Pidge account"
     )
+
+
+# ---------------------------------------------------------------- location
+
+
+async def test_setting_location_updates_the_radius_check_inputs(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.patch(
+        "/api/delivery/location",
+        json={"latitude": 17.4239, "longitude": 78.4738, "delivery_radius_km": 8},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["latitude"] == 17.4239
+    assert body["longitude"] == 78.4738
+    assert body["delivery_radius_km"] == 8
+
+    await db.refresh(restaurant)
+    assert (restaurant.latitude, restaurant.longitude) == (17.4239, 78.4738)
+    assert restaurant.delivery_radius_km == 8
+
+
+async def test_omitted_location_fields_are_left_unchanged(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.patch(
+        "/api/delivery/location",
+        json={"latitude": 17.4239, "longitude": 78.4738, "delivery_radius_km": 8},
+    )
+
+    response = await client.patch(
+        "/api/delivery/location", json={"delivery_radius_km": 10}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["latitude"], body["longitude"]) == (17.4239, 78.4738)
+    assert body["delivery_radius_km"] == 10
+
+
+async def test_a_latitude_with_no_longitude_is_refused(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.patch(
+        "/api/delivery/location", json={"latitude": 17.4239}
+    )
+
+    assert response.status_code == 400
+
+
+async def test_another_restaurants_location_cannot_be_moved(
+    client, db, restaurant, make_user, sign_in
+):
+    """The tenancy test — same shape as the Pidge one above."""
+    await _owner(client, make_user, restaurant, sign_in)
+    await client.patch(
+        "/api/delivery/location",
+        json={"latitude": 17.4239, "longitude": 78.4738},
+    )
+
+    stranger = Restaurant(slug="stranger2", name="Stranger's Second Kitchen")
+    db.add(stranger)
+    await db.commit()
+    await db.refresh(stranger)
+    other_owner = await make_user(
+        "Other Owner 2", role=UserRole.owner, restaurant=stranger
+    )
+    sign_in(client, other_owner)
+
+    response = await client.get("/api/delivery")
+
+    assert response.status_code == 200
+    assert response.json()["latitude"] is None, (
+        "signing in as another restaurant must never see the first one's location"
+    )

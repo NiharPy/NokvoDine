@@ -301,14 +301,23 @@ class AddressResolver:
         self._places = places or Places()
         self._book = AddressBook(db)
 
+    @property
+    def configured(self) -> bool:
+        """Whether there is a Google key to call with. Exposed so a caller can
+        tell "nobody has turned this on" apart from "Google found nothing" for
+        its own logging/metrics — `suggest` deliberately can't, since both
+        return the identical empty list."""
+        return self._places.configured
+
     async def suggest(
         self, restaurant, typed: str, *, session_token: str
     ) -> list[Suggestion]:
         """Candidates for what the diner meant, biased towards the kitchen.
 
-        An empty list is the normal, supported answer — no key configured,
-        Google down, or a lane it has never heard of — and the caller takes the
-        verbatim path.
+        An empty list means Google could not help — no key configured, Google
+        down, or a lane it has never heard of. The caller no longer has a
+        verbatim path to fall back to; every order must carry a geocoded
+        address, so an empty list here sends the diner back to retype.
         """
         return await self._places.suggest(
             typed,

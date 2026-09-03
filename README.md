@@ -9774,3 +9774,114 @@ cutover itself — provisioning every current staff member with
 operator sequence §74.5 describes, none of which this change can perform on
 its own. §58's "Not done" is the precedent for saying so plainly rather than
 reporting the feature cut over.
+
+---
+
+## 75. A Google-verified address, always — and the console gets its own (2026-09-03)
+
+Two asks: stop diners typing free-text delivery addresses into the WhatsApp
+Cart Flow, and give restaurants the same Google Places lookup for their own
+dropoff location in the console.
+
+### The diner half was already built and simply switched off
+
+§45 built the whole pipeline — `app/chat/places.py`, `app/chat/address.py`'s
+`AddressResolver` — and it was already wired into the Flow's address
+submission (`navigation.py`'s `CartFlow.submitted`: *"THE SAME RESOLVER THE
+CHAT PATH USES, so an address typed into the Flow gets Google's candidates and
+the radius check exactly as one sent as a message does"*). It sat inert for a
+week because `GOOGLE_PLACES_API_KEY` was never set anywhere, including
+production's `/opt/nokvo/.env`. It is set now in `backend/.env` for local dev;
+**production still needs a human to add the same line on the droplet and
+restart the container** — no code path reaches that file.
+
+### ⚠️ §45's central rule is reversed, deliberately, on request
+
+§45 built this pipeline around one sentence, tested from every angle:
+*"Google is a dependency of a nicety, never of ordering."* Every failure —
+no key, a timeout, a lane it had never heard of, a Details call with no
+coordinates — ended with the diner's typed text stored verbatim and the order
+placed. "Use what I typed" was always the last row of the confirmation list,
+on purpose.
+
+That row is gone. A Google-verified pick is now **required** to place a
+WhatsApp order — asked for explicitly, with the tradeoff stated plainly first:
+a Google outage, a revoked key, or a misconfigured Cloud Console project can
+now stop a diner from checking out, which is exactly the failure §45 was
+built to make impossible. The choice was made anyway, in favour of never
+storing an address with no coordinates behind it.
+
+What stayed the same: `Places` still never raises — `configured` being false,
+a timeout and "no candidates found" all still collapse to an empty list, the
+same contract §45 tested. What changed is what the caller does with an empty
+list. `AddressNavigation.from_text` and `._picked`
+(`backend/app/chat/navigation.py`) no longer fall through to
+`AddressBook.remember` with the raw text; they send
+`render.address_not_verified()` and leave `ADDRESS_STAGE` set, so the diner's
+next message is read as another address attempt — the same retry mechanic §43
+built for a too-short answer, reused rather than duplicated. `addr:pick:raw`
+is still a recognised tap id, only so a list message sent before this deploy
+does not dead-end; nothing sends that row any more.
+
+A new counter, `nokvo_address_verification_retries_total{reason}`
+(`app/core/observability.py`), exists for the one way this can fail silently:
+a key that stops working in production looks identical to "diners keep
+mistyping" unless someone is watching for it.
+
+`tests/cart/test_address_resolution.py` and `tests/cart/test_order_flow.py`
+were rewritten rather than patched around — half of the former file existed
+specifically to prove the old rule, so its docstring says so. New coverage:
+a Flow submission where Google returns candidates (the untested branch
+before this), and a full retry loop proving a failed lookup is not a dead
+end.
+
+### The console had no self-service location at all
+
+Not a smaller version of the diner feature — a different gap. Only NOKVO
+staff could set a restaurant's `latitude`/`longitude`, through
+`(admin)/admin/restaurants/[id]`'s `RestaurantForm.tsx`, and even that form
+was missing the input even though the backend already accepted the field.
+The Pidge courier partner form had the identical gap independently. Neither
+needed a migration — every column already existed.
+
+**`GET /api/places/autocomplete` and `GET /api/places/details`**
+(`backend/app/api/places.py`) are a thin proxy over the same `Places` client
+the diner path uses — no new Google-calling code, just a stable response
+shape. Gated behind `CurrentUser` only, not `RestaurantId`: a place
+suggestion belongs to nobody, and the staff admin form needs to call this for
+restaurants a staff account has no tenant link to. The frontend never talks
+to Google directly, matching the precedent `trackingMapUrl()` already set for
+the Maps key: *"a server-side credential... publishing it would expose it to
+every viewer."*
+
+**`PATCH /api/delivery/location`** (`backend/app/api/courier.py`) moves
+`latitude`/`longitude`/`delivery_radius_km` out of staff-only
+`PATCH /api/admin/restaurants/{id}`, the same move §73 made for
+`self_delivery`. Bundled as one endpoint rather than split, because they
+answer one question together — how far can this kitchen deliver — and a page
+setting one without the other would leave the radius check reading a
+mismatched pair.
+
+Three frontend surfaces share one component, `PlacesAutocomplete.tsx`: the
+staff admin form, a new restaurant self-service page at `(console)/settings`
+(nothing lived at that route before), and the Pidge `ConnectForm` on
+`(console)/delivery`, which also gets its coordinates prefilled with the
+resolved city/state/pincode Pidge's own create-order already required.
+
+| What | Where |
+|---|---|
+| The diner-side reversal | `app/chat/navigation.py`, `app/chat/render.py`, `app/chat/address.py` |
+| The retry metric | `app/core/observability.py` — `ADDRESS_VERIFICATION_RETRIES` |
+| The places proxy | `app/api/places.py`, `app/schemas/places.py` |
+| The console's own location | `app/schemas/courier.py` — `LocationIn`, `app/api/courier.py` — `set_location` |
+| The shared widget | `frontend/components/PlacesAutocomplete.tsx` |
+| Restaurant self-service | `frontend/app/(console)/settings/page.tsx` |
+| Tests | `tests/cart/test_address_resolution.py`, `tests/cart/test_order_flow.py`, `tests/cart/test_delivery_address.py`, `tests/api/test_places_proxy.py`, `tests/api/test_delivery_settings.py` |
+
+**Not done.** Production's `GOOGLE_PLACES_API_KEY` — a manual edit to
+`/opt/nokvo/.env` on the droplet, then a container restart. Until that
+happens, production diners hit the retry loop on every address, forever —
+watch `nokvo_address_verification_retries_total{reason="unconfigured"}`, or
+just place one order after the key is set.
+
+Suite: 2,669 passing, 21 skipped.

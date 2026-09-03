@@ -178,6 +178,21 @@ FLOWS_MISSING = _gauge(
     ("flow",),
 )
 
+#: ⚠️ A GOOGLE-VERIFIED PICK IS NOW REQUIRED TO PLACE AN ORDER — there is no
+#: verbatim fallback left (see `app/chat/address.py`, `app/chat/navigation.py`
+#: `AddressNavigation.from_text`/`._picked`). `reason="unconfigured"` sustained
+#: in production means every diner is being sent back to retype forever, which
+#: looks identical to "people keep mistyping" unless this is watched — that is
+#: what this counter is for. `reason="no_match"` covers both "Google found
+#: nothing" and "Google errored", which `Places.suggest` deliberately does not
+#: distinguish (see its docstring).
+ADDRESS_VERIFICATION_RETRIES = _counter(
+    "nokvo_address_verification_retries_total",
+    "Times a diner was sent back to retype because no Google-verified "
+    "address could be confirmed.",
+    ("reason",),
+)
+
 # ------------------------------------------------------------------ orders
 
 ORDERS = _counter(

@@ -27,14 +27,61 @@ from sqlalchemy import select
 
 from app.cart.service import CartService
 from app.chat import flow as flowmod
-from app.chat import navigation
+from app.chat import navigation, render
 from app.chat.address import AddressBook
+from app.chat.places import AUTOCOMPLETE_URL, Places
+from app.core.config import settings
 from app.models.order import Order
 
 DINER = "919876543210"
 STRANGER = "919000000001"
 HOME = "Flat 402, Sai Residency, Road No 5, Banjara Hills"
 OFFICE = "3rd floor, Cyber Towers, Hitec City"
+
+_SUGGESTION_BODY = {
+    "suggestions": [
+        {
+            "placePrediction": {
+                "placeId": "ChIJ_test",
+                "text": {"text": HOME},
+                "structuredFormat": {
+                    "mainText": {"text": "Sai Residency"},
+                    "secondaryText": {"text": "Road No 5, Banjara Hills"},
+                },
+            }
+        }
+    ]
+}
+
+_DETAILS_BODY = {
+    "id": "ChIJ_test",
+    "formattedAddress": "Sai Residency, Rd Number 5, Banjara Hills, Hyderabad",
+    "location": {"latitude": 17.4239, "longitude": 78.4738},
+    "addressComponents": [
+        {"longText": "500034", "shortText": "500034", "types": ["postal_code"]},
+    ],
+}
+
+
+def _fake_google(monkeypatch, *, found: bool = True) -> None:
+    """Every `Places()` built during the test answers from canned JSON.
+
+    `CartFlow.submitted` builds its own `Places()` internally — there is no
+    way for a test to inject a fake instance the way
+    `tests/cart/test_address_resolution.py` does through `AddressNavigation`'s
+    constructor — so this patches at the class level, same technique
+    `tests/cart/test_places_client.py` uses per-instance.
+    """
+    monkeypatch.setattr(settings, "google_places_api_key", "test-key")
+
+    async def fake_call(self, method, url, *, json=None, params=None, fields=None):
+        if not found:
+            return {"suggestions": []}
+        if url == AUTOCOMPLETE_URL:
+            return _SUGGESTION_BODY
+        return _DETAILS_BODY
+
+    monkeypatch.setattr(Places, "_call", fake_call)
 
 _REF = re.compile(r"\$\{(data|form)\.([A-Za-z0-9_]+)\}")
 
@@ -343,17 +390,55 @@ async def _flow_cart(db, restaurant, menu):
     return session.pending_flow["flow_token"]
 
 
-async def test_a_typed_address_in_the_flow_places_the_order(db, restaurant, menu):
+async def test_a_typed_address_in_the_flow_with_no_google_key_asks_to_retype(
+    db, restaurant, menu
+):
+    """⚠️ A Google-verified pick is now required — see the dated README entry
+    reversing README §45's old rule. No key configured (the state a test
+    environment is in by default) is no longer a reason to place the order
+    with the verbatim text; the form has already closed, so the retry happens
+    in chat."""
     token = await _flow_cart(db, restaurant, menu)
 
-    await navigation.CartFlow(db).submitted(
+    replies = await navigation.CartFlow(db).submitted(
         restaurant,
         DINER,
         {"flow_token": token, "q1": "1", "new_address": HOME, "save": True},
     )
 
+    assert (await db.execute(select(Order))).scalars().all() == []
+    assert "couldn't find that address" in replies[0]["text"]["body"]
+
+
+async def test_a_typed_address_in_the_flow_with_google_candidates_asks_to_confirm(
+    db, restaurant, menu, monkeypatch
+):
+    """THE SAME RESOLVER THE CHAT PATH USES — an address typed into the Flow
+    gets Google's candidates exactly as one sent as a message does
+    (`navigation.py`'s `CartFlow.submitted`). No order until the diner
+    confirms which one is theirs."""
+    _fake_google(monkeypatch)
+    token = await _flow_cart(db, restaurant, menu)
+
+    replies = await navigation.CartFlow(db).submitted(
+        restaurant,
+        DINER,
+        {"flow_token": token, "q1": "1", "new_address": HOME, "save": True},
+    )
+
+    assert (await db.execute(select(Order))).scalars().all() == []
+    action = replies[0]["interactive"]["action"]
+    ids = [row["id"] for section in action["sections"] for row in section["rows"]]
+    assert f"{render.ADDR}:{render.ADDR_PICK}:0" in ids
+    assert f"{render.ADDR}:{render.ADDR_PICK}:{render.ADDR_RAW}" not in ids
+
+    await navigation.AddressNavigation(db).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_PICK}:0"
+    )
+
     order = (await db.execute(select(Order))).scalars().one()
     assert order.delivery_address_text == HOME
+    assert order.delivery_lat == 17.4239
     assert len(await AddressBook(db).saved(restaurant.id, DINER)) == 1
 
 
@@ -372,15 +457,19 @@ async def test_a_chosen_saved_address_in_the_flow_places_the_order(
 
 
 async def test_declining_to_save_still_delivers_but_remembers_nothing(
-    db, restaurant, menu
+    db, restaurant, menu, monkeypatch
 ):
     """A one-off delivery to somebody else's house."""
+    _fake_google(monkeypatch)
     token = await _flow_cart(db, restaurant, menu)
 
     await navigation.CartFlow(db).submitted(
         restaurant,
         DINER,
         {"flow_token": token, "q1": "1", "new_address": OFFICE, "save": False},
+    )
+    await navigation.AddressNavigation(db).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_PICK}:0"
     )
 
     order = (await db.execute(select(Order))).scalars().one()
@@ -422,12 +511,18 @@ async def test_a_flow_cannot_deliver_to_another_diners_saved_address(
     assert (await db.execute(select(Order))).scalars().all() == []
 
 
-async def test_a_replayed_submission_orders_once(db, restaurant, menu):
+async def test_a_replayed_submission_orders_once(db, restaurant, menu, monkeypatch):
     """The flow token is single-use, and that is what makes it so."""
+    _fake_google(monkeypatch)
     token = await _flow_cart(db, restaurant, menu)
     body = {"flow_token": token, "q1": "1", "new_address": HOME}
 
     await navigation.CartFlow(db).submitted(restaurant, DINER, body)
+    await navigation.AddressNavigation(db).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_PICK}:0"
+    )
+    # Replayed: the token was cleared on the first call, win or lose, so this
+    # is rejected before the address is even looked at again.
     await navigation.CartFlow(db).submitted(restaurant, DINER, dict(body))
 
     assert len((await db.execute(select(Order))).scalars().all()) == 1

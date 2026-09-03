@@ -30,6 +30,7 @@ from app.api import (
     orders,
     billing,
     documents,
+    places,
     self_delivery,
     terms,
     ultra,
@@ -294,6 +295,7 @@ app.include_router(webhooks.router)
 app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
+app.include_router(places.router)
 # Public and unauthenticated: a rider holds a link, not a session. Registered
 # beside the courier webhook because both are reached by a token in the path.
 app.include_router(self_delivery.router)

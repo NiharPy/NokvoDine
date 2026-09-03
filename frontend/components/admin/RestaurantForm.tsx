@@ -3,6 +3,7 @@
 import { useState } from "react";
 
 import ChipInput from "@/components/ChipInput";
+import PlacesAutocomplete from "@/components/PlacesAutocomplete";
 
 import {
   ApiError,
@@ -58,6 +59,11 @@ type Form = {
   tax_rate: string;
   prep_time_minutes: string;
   delivery_radius_km: string;
+  // Set together, through the autocomplete picker only — see the "Location"
+  // field below. Empty means "not set", same as every other numeric field
+  // here.
+  latitude: string;
+  longitude: string;
   cover_image_url: string;
   gstin: string;
   legal_name: string;
@@ -86,6 +92,8 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
       tax_rate: "",
       prep_time_minutes: "",
       delivery_radius_km: "",
+      latitude: "",
+      longitude: "",
       cover_image_url: "",
       gstin: "",
       legal_name: "",
@@ -116,6 +124,9 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
       restaurant.delivery_radius_km === null
         ? ""
         : String(restaurant.delivery_radius_km),
+    latitude: restaurant.latitude === null ? "" : String(restaurant.latitude),
+    longitude:
+      restaurant.longitude === null ? "" : String(restaurant.longitude),
     timezone: restaurant.timezone,
     whatsapp_phone: restaurant.whatsapp_phone ?? "",
     owner_phone: restaurant.owner_phone ?? "",
@@ -252,6 +263,12 @@ export default function RestaurantForm({
     } else {
       input.delivery_radius_km = null;
     }
+
+    // Set only through the autocomplete picker (both together, or the form
+    // would never produce a lone coordinate to send). Nothing to validate —
+    // Google is the source of truth here, not typed digits.
+    input.latitude = form.latitude ? Number(form.latitude) : null;
+    input.longitude = form.longitude ? Number(form.longitude) : null;
 
     setBusy(true);
     try {
@@ -459,6 +476,20 @@ export default function RestaurantForm({
             <span className="mt-1.5 block text-xs text-neutral-500">
               Orders further than this are refused before the kitchen sees
               them. Leave empty to deliver anywhere.
+            </span>
+          </label>
+          <label className={`${label} sm:col-span-2`}>
+            Location
+            <PlacesAutocomplete
+              onSelect={(details) => {
+                set("latitude", String(details.latitude));
+                set("longitude", String(details.longitude));
+              }}
+            />
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              {form.latitude && form.longitude
+                ? `Currently ${Number(form.latitude).toFixed(4)}, ${Number(form.longitude).toFixed(4)} — the radius above is measured from here.`
+                : "Not set — the delivery radius above has nothing to measure from yet."}
             </span>
           </label>
           <label className={`${label} sm:col-span-2`}>

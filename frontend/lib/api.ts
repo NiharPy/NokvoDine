@@ -1503,6 +1503,54 @@ export const adjustWallet = (
     body: JSON.stringify(body),
   });
 
+// ------------------------------------------------------------------ places
+//
+// Google Places, proxied through our own backend (`app/api/places.py`) —
+// never called from the browser directly, the same rule `trackingMapUrl`
+// above states for the Maps key: it is a server-side credential, and a
+// `NEXT_PUBLIC_*` copy would publish it to every viewer. Used from
+// `RestaurantForm.tsx`, the restaurant self-service settings page, and the
+// Pidge `ConnectForm` — three different "where is this?" fields, one lookup.
+
+export type PlaceSuggestion = {
+  place_id: string;
+  title: string;
+  subtitle: string;
+};
+
+export type PlaceDetails = {
+  latitude: number;
+  longitude: number;
+  formatted_address: string;
+  area: string | null;
+  city: string | null;
+  state: string | null;
+  pincode: string | null;
+};
+
+export const autocompletePlaces = (
+  input: string,
+  sessionToken: string,
+  bias?: { lat: number; lng: number },
+) => {
+  const params = new URLSearchParams({ input, session_token: sessionToken });
+  if (bias) {
+    params.set("lat", String(bias.lat));
+    params.set("lng", String(bias.lng));
+  }
+  return request<{ suggestions: PlaceSuggestion[] }>(
+    `/api/places/autocomplete?${params}`,
+  );
+};
+
+export const placeDetails = (placeId: string, sessionToken: string) =>
+  request<PlaceDetails>(
+    `/api/places/details?${new URLSearchParams({
+      place_id: placeId,
+      session_token: sessionToken,
+    })}`,
+  );
+
 // ------------------------------------------------------- delivery settings
 //
 // Who delivers (own rider vs. Pidge) and, if it is Pidge, the account that
@@ -1554,6 +1602,13 @@ export type DeliverySettings = {
   /** Present only while switching to in-house would be refused — `null` is
    *  "nothing is stopping you", not "unknown". */
   wallet_hold: DeliveryWalletHold | null;
+  /** The restaurant's own dropoff point, set through `setDeliveryLocation`.
+   *  Both null together, or both set — never one alone (the API refuses
+   *  that combination). Feeds the WhatsApp ordering "too far to deliver"
+   *  check, alongside `delivery_radius_km`. */
+  latitude: number | null;
+  longitude: number | null;
+  delivery_radius_km: number | null;
 };
 
 export const getDeliverySettings = () =>
@@ -1564,6 +1619,19 @@ export const setDeliveryMode = (body: {
   self_delivery_fee_paise?: number;
 }) =>
   request<DeliverySettings>("/api/delivery/mode", {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+/** Where deliveries are measured from. Every field is omit-to-leave-unchanged,
+ *  unlike `setDeliveryMode`, which is the switch itself and always sends the
+ *  full state — this is a general settings PATCH. */
+export const setDeliveryLocation = (body: {
+  latitude?: number;
+  longitude?: number;
+  delivery_radius_km?: number;
+}) =>
+  request<DeliverySettings>("/api/delivery/location", {
     method: "PATCH",
     body: JSON.stringify(body),
   });

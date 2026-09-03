@@ -1,9 +1,10 @@
 """What the console sees of its delivery setup, and what it may send.
 
-README §73. Two independent things share this surface: WHO delivers
+README §73. Three independent things share this surface: WHO delivers
 (`self_delivery`, moved here from staff-only `PATCH /api/admin/restaurants/
-{id}` so an owner can flip it themselves) and Pidge, the one courier a
-restaurant can connect itself.
+{id}` so an owner can flip it themselves), WHERE FROM (`latitude`/`longitude`/
+`delivery_radius_km`, moved here the same way — see `LocationIn`), and Pidge,
+the one courier a restaurant can connect itself.
 
 ⚠️ `PartnerConnectIn.password` NEVER COMES BACK. `PartnerOut` is built field by
 field from the account row rather than from the ORM instance, the same
@@ -20,6 +21,24 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.delivery import CourierAccount, CourierProvider
 from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
+
+
+class LocationIn(BaseModel):
+    """A restaurant's own dropoff point and how far it will travel from it.
+
+    The two halves of `app/chat/address.py`'s "too far to deliver" check
+    (`too_far`/`delivery_distance_km`), moved here from staff-only
+    `PATCH /api/admin/restaurants/{id}` for the same reason `ModeIn` was:
+    an owner should be able to set where they are without a NOKVO staff
+    member doing it for them. Bundled together rather than split across two
+    endpoints because they answer one question — "how far can we deliver" —
+    and a console page setting one without the other would leave the radius
+    check reading a mismatched pair.
+    """
+
+    latitude: float | None = None
+    longitude: float | None = None
+    delivery_radius_km: float | None = Field(default=None, gt=0, le=100)
 
 
 class ModeIn(BaseModel):
@@ -106,6 +125,12 @@ class DeliverySettingsOut(BaseModel):
     #: Present only while switching to in-house would be refused. `None` is
     #: "nothing is stopping you", not "unknown".
     wallet_hold: DeliveryWalletHold | None = None
+    #: The restaurant's own location, set through `PATCH /location`. Read
+    #: here so the console settings page can show what is already stored
+    #: rather than starting blank on every visit.
+    latitude: float | None = None
+    longitude: float | None = None
+    delivery_radius_km: float | None = None
 
 
 def username_masked(username: str | None) -> str | None:

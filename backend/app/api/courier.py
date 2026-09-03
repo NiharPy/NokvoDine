@@ -41,6 +41,7 @@ from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE, Restaurant
 from app.schemas.courier import (
     DeliveryWalletHold,
     DeliverySettingsOut,
+    LocationIn,
     ModeIn,
     PartnerConnectIn,
     PartnerEnableIn,
@@ -116,6 +117,9 @@ async def _settings_out(
             account, username=username, topup_url=settings.pidge_topup_url
         ),
         wallet_hold=hold,
+        latitude=restaurant.latitude,
+        longitude=restaurant.longitude,
+        delivery_radius_km=restaurant.delivery_radius_km,
     )
 
 
@@ -177,6 +181,56 @@ async def set_mode(
                     "from": str(before_self_delivery), "to": str(restaurant.self_delivery)
                 },
             },
+        )
+        await db.commit()
+        await db.refresh(restaurant)
+
+    account = await _pidge_account(db, restaurant_id)
+    return await _settings_out(db, restaurant, account)
+
+
+@router.patch("/location", response_model=DeliverySettingsOut)
+async def set_location(
+    body: LocationIn, db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    """Where deliveries are measured from. See `LocationIn`'s docstring for
+    why the two columns move together.
+
+    Every field is `None` by default and left untouched when omitted, the
+    same "omit to leave unchanged" convention `ModeIn.self_delivery_fee_paise`
+    uses — this endpoint is a general settings PATCH, unlike `/mode`, which is
+    the switch itself and always sent in full.
+    """
+    if (body.latitude is None) != (body.longitude is None):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Send both latitude and longitude, or neither — one alone cannot "
+            "be measured from.",
+        )
+
+    restaurant = await _restaurant(db, restaurant_id)
+    before = (
+        restaurant.latitude, restaurant.longitude, restaurant.delivery_radius_km,
+    )
+
+    if body.latitude is not None:
+        restaurant.latitude = body.latitude
+        restaurant.longitude = body.longitude
+    if body.delivery_radius_km is not None:
+        restaurant.delivery_radius_km = body.delivery_radius_km
+
+    after = (
+        restaurant.latitude, restaurant.longitude, restaurant.delivery_radius_km,
+    )
+    if after != before:
+        record(
+            db,
+            actor=user,
+            action="restaurant.location_changed",
+            target_type="restaurant",
+            target_id=restaurant.id,
+            detail={"latitude": str(after[0]), "longitude": str(after[1]),
+                    "delivery_radius_km": str(after[2])},
         )
         await db.commit()
         await db.refresh(restaurant)
