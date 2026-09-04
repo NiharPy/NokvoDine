@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from app.api import webhooks
+from app.channels import routing
 from app.messaging import gate
 from app.messaging.notifier import Notifier
 from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
@@ -105,7 +106,19 @@ def echo_envelope(
     to: str,
     echo_id: str = "wamid.OWNER1",
     field: str = "smb_message_echoes",
+    key: str | None = None,
 ) -> dict:
+    """An echo envelope in the shape Meta actually sends.
+
+    ⚠️ THE ARRAY IS AT `value["message_echoes"]` EVEN WHEN THE FIELD IS
+    `smb_message_echoes`, and this fixture used to get that wrong — it wrote the
+    array under `field`, so the payload agreed with the parser instead of with
+    Meta and the whole suite passed against a shape that never arrives. Meta's
+    `smb_message_echoes` reference shows the mismatch in its syntax block and
+    again in its worked example.
+
+    `key` overrides it only so the fallback branch can be exercised.
+    """
     return {
         "entry": [
             {
@@ -115,7 +128,7 @@ def echo_envelope(
                         "field": field,
                         "value": {
                             "metadata": {"phone_number_id": phone_number_id},
-                            field: [
+                            (key or "message_echoes"): [
                                 {
                                     "id": echo_id,
                                     "from": phone_number_id,
@@ -442,3 +455,55 @@ async def test_order_notifications_still_go_out_while_the_switch_is_off(
     await db.refresh(notification)
     assert notification.status is NotificationStatus.sent
     assert sender.sent
+
+
+# ------------------------------------------------------- the envelope's shape
+#
+# ⚠️ THESE PIN META'S SHAPE, NOT OURS, and they exist because the suite once
+# agreed with the parser instead of with Meta. `echo_envelope` wrote the echo
+# array under the change's `field`, `iter_echoes` read `value[field]`, every
+# test passed, and the Coexistence path — the whole point of the feature —
+# silently yielded nothing in production. See README §81.
+
+
+def test_the_array_is_message_echoes_even_when_the_field_is_smb():
+    """Meta's `smb_message_echoes` reference: `field` is `smb_message_echoes`,
+    the array is at `value["message_echoes"]`. Shown in its syntax block and
+    again in its worked example."""
+    envelope = echo_envelope("pnid-live", to=DINER_A)
+    change = envelope["entry"][0]["changes"][0]
+
+    assert change["field"] == "smb_message_echoes"
+    assert "message_echoes" in change["value"]
+    assert "smb_message_echoes" not in change["value"]
+
+    assert [echo["id"] for _, echo in routing.iter_echoes(envelope)] == [
+        "wamid.OWNER1"
+    ]
+
+
+def test_the_cloud_api_field_reads_the_same_key():
+    """`message_echoes` names the field AND the array there, so one key serves
+    both paths."""
+    envelope = echo_envelope("pnid-live", to=DINER_A, field="message_echoes")
+    assert [echo["id"] for _, echo in routing.iter_echoes(envelope)] == [
+        "wamid.OWNER1"
+    ]
+
+
+def test_an_array_keyed_by_its_own_field_is_still_read():
+    """The belt-and-braces branch. Dropping an echo means the bot talks over an
+    owner mid-conversation, so tolerating both shapes is the cheap side."""
+    envelope = echo_envelope(
+        "pnid-live", to=DINER_A, key="smb_message_echoes"
+    )
+    assert [echo["id"] for _, echo in routing.iter_echoes(envelope)] == [
+        "wamid.OWNER1"
+    ]
+
+
+def test_a_non_echo_field_yields_nothing():
+    """`messages` shares the envelope shape and must never reach this walker —
+    an echo in the diner pipeline is the bot answering its own owner."""
+    envelope = echo_envelope("pnid-live", to=DINER_A, field="messages")
+    assert list(routing.iter_echoes(envelope)) == []

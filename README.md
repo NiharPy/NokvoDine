@@ -16,7 +16,7 @@ decision, not afterwards.
 |---|---|
 | Working directory | `~/Desktop/NokvoDine` |
 | Version control | **Not a git repo yet** — see [§12](#12-open-decisions) |
-| Meta App Review | `PENDING` since **2026-08-16** |
+| Meta App Review | **`APPROVED`** — submitted 2026-08-16, completed **2026-08-26** ([§81](#81-the-bot-snooze-was-never-going-to-fire-2026-09-04)) |
 | Stack | FastAPI (backend) + Next.js / AI SDK (frontend) — see [§3](#3-stack) |
 | Building first | Restaurant / merchant console — see [§7](#7-first-build-restaurant-console) |
 | Runtime present | Python 3.13.5, Node v20.20.2, npm 10.8.2 |
@@ -10628,3 +10628,105 @@ redirect. The redirect exists precisely so they do not have to change.
 with its serif, aurora and location gate; `/home` forks to `/login` with no
 session; `/login` renders unstyled by the dine layout. `tsc --noEmit` clean,
 `next build` clean, backend `2784 passed, 21 skipped` (untouched).
+
+---
+
+## 81. The bot snooze was never going to fire (2026-09-04)
+
+The task was one line: subscribe the app to `message_echoes` and
+`smb_message_echoes`, because §72's ten-minute snooze cannot work until Meta
+sends them. Checking the app first turned up **three** reasons it would not
+have worked, and the field subscription was the least of them.
+
+### 1. `smb_message_echoes` was already subscribed
+
+App `1380264684311808`, topic `whatsapp_business_account`:
+
+    messages · account_update · history · smb_app_state_sync · smb_message_echoes
+
+Half the instruction was already done, and it is the half that matters. §72 is
+about *the owner answering a diner by hand in the WhatsApp Business app* — that
+is Coexistence, and Coexistence is `smb_message_echoes`. `message_echoes` is a
+Cloud API business sending through the app it is registered to, which for NOKVO
+is mostly **our own sends**, already deduplicated against `BotSentMessage` in
+`handle_echoes`. It is worth having; it is not what unblocks the snooze.
+
+### 2. The callback URL points at a dead ngrok tunnel
+
+    subscribed:  https://shindig-vigorous-aside.ngrok-free.dev/…
+    production:  https://dine.nokvo.org/api/webhooks/whatsapp/meta
+
+The ngrok host answers `ERR_NGROK_3200` — tunnel not found, no agent running.
+Production answers `403` to a wrong-token GET and an unsigned POST, which is the
+app correctly rejecting them: it is alive and would work.
+
+⚠️ **So no Meta webhook is reaching production at all** — not echoes, not
+inbound diner messages. An app has ONE callback URL and every event for every
+subscribed WABA goes to it. This is not §2's trap 1, which is a registered
+callback with an unsubscribed WABA; it is the inverse — the WABA subscription is
+fine and the destination is a laptop that is not switched on. Almost certainly
+set for an Embedded Signup test (which needs HTTPS on an allow-listed domain)
+and never set back.
+
+**Not fixed here.** Repointing it needs `WHATSAPP_VERIFY_TOKEN`, because Meta
+re-runs the verification handshake against the new URL.
+
+### 3. The parser read the wrong key, and the tests agreed with it
+
+⚠️ **The echo array is at `value["message_echoes"]` even when `field` is
+`"smb_message_echoes"`.** Meta's own reference shows the mismatch twice, in its
+syntax block and again in its worked example:
+
+```json
+"value": { "metadata": { … }, "message_echoes": [ … ] },
+"field": "smb_message_echoes"
+```
+
+`iter_echoes` read `value[field]`. On the Coexistence path that is
+`value["smb_message_echoes"]`, which does not exist, so it yielded nothing —
+no error, no log, just a bot that keeps talking over its own owner. Proved
+against the real shape before and after:
+
+    OLD  value.get(field) -> None
+    NEW  iter_echoes      -> ['wamid.OWNER1']
+
+⚠️ **AND THE SUITE PASSED THE WHOLE TIME, WHICH IS THE REAL LESSON HERE.**
+`echo_envelope` in `tests/channels/test_bot_pause.py` built the array under the
+change's `field` — so the fixture agreed with the parser instead of with Meta,
+and nine tests asserted confidently about a payload that never arrives. A test
+written from the same misreading as the code tests nothing. The fixture now
+produces Meta's shape and four tests pin it, including one asserting
+`"smb_message_echoes" not in change["value"]`.
+
+`iter_echoes` now reads `ECHO_KEY` with a fallback to `value[field]`. The
+fallback is belt-and-braces on purpose: dropping an echo means the bot talks
+over an owner mid-conversation, and tolerating both shapes costs one `or`.
+
+### `message_echoes` was refused
+
+`update_fields` returned *"You could not subscribe to some of the fields
+requested due to a permissions error."* Not an approval problem —
+`devtools_app_review privileges` reports both `whatsapp_business_messaging` and
+`whatsapp_business_management` as `access_level: advanced`,
+`grant_status: DEVOPS_APPROVED`, `is_live: true`. Still to be run down in the
+dashboard; §2's trap 2 says not to trust that MCP surface without checking.
+
+### App Review is approved, and §1 said otherwise
+
+`submission_status: ACTIONED`, `is_approved: true`, `is_pending: false`,
+submitted **2026-08-16**, **review completed 2026-08-26**. §1 had carried
+`PENDING` for nine days after the fact; it now reads `APPROVED`. ⚠️ Worth
+confirming in the dashboard for §2's trap-2 reason, but two independent actions
+agree and the privileges above are consistent with it. If it holds, §6's
+"only after App Review is approved, cut the Meta webhook over from `webhook.py`"
+is now unblocked — and item 2 above is the first step of doing it.
+
+### Order of operations
+
+Fixing the field without the callback changes nothing observable. Fix the
+callback first, then add the field, then confirm a real echo lands.
+
+### Verified
+
+`2788 passed, 21 skipped` (from 2784 — 4 new). The parser fix is proved against
+Meta's documented shape rather than against our own fixture.

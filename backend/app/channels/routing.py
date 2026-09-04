@@ -138,17 +138,39 @@ def iter_statuses(payload: dict):
 #: NOKVO also sends from. Both mean "the business said this", never the diner.
 ECHO_FIELDS = frozenset({"message_echoes", "smb_message_echoes"})
 
+#: ⚠️ WHERE THE ECHOES ACTUALLY ARE, AND IT IS NOT NAMED AFTER THE FIELD.
+#: Meta's own reference for `smb_message_echoes` shows — in the syntax block and
+#: again in the worked example — an envelope whose `field` is
+#: `"smb_message_echoes"` and whose array is at `value["message_echoes"]`:
+#:
+#:     "value": { "metadata": {...}, "message_echoes": [ ... ] },
+#:     "field": "smb_message_echoes"
+#:
+#: Reading `value[field]` therefore finds NOTHING on the Coexistence path, which
+#: is the path this feature exists for — the owner answering a diner by hand in
+#: the WhatsApp Business app. It fails silently: no error, no log, just a bot
+#: that keeps talking over its own owner. See README §81.
+ECHO_KEY = "message_echoes"
+
 
 def iter_echoes(payload: dict):
     """Walk messages the BUSINESS sent, out of the same envelope shape.
 
     ⚠️ KEYS OFF `change["field"]`, UNLIKE `iter_messages` ABOVE. An echo lives
-    at `value["message_echoes"]` / `value["smb_message_echoes"]`, never at
-    `value["messages"]`, so `iter_messages` already ignores every echo
-    envelope by construction — it never reads `field` at all. That has to stay
-    true: an echo reaching the diner pipeline would mean the bot trying to
-    answer its own owner. `handle_account_updates` in `app/api/webhooks.py` is
-    the existing precedent for reading `field` this way.
+    at `value["message_echoes"]`, never at `value["messages"]`, so
+    `iter_messages` already ignores every echo envelope by construction — it
+    never reads `field` at all. That has to stay true: an echo reaching the
+    diner pipeline would mean the bot trying to answer its own owner.
+    `handle_account_updates` in `app/api/webhooks.py` is the existing precedent
+    for reading `field` this way.
+
+    ⚠️ BUT THE FIELD ONLY DECIDES *WHETHER* THIS IS AN ECHO ENVELOPE — IT DOES
+    NOT NAME THE ARRAY. This used to read `value[field]`, which is wrong for
+    `smb_message_echoes` and was wrong in exactly the direction nobody would
+    notice; see `ECHO_KEY` above. The fallback below is belt-and-braces: if Meta
+    ever does key an array by its own field name, tolerating both shapes costs
+    one `or`, and the alternative — dropping an echo — is the bot talking over
+    an owner mid-conversation.
 
     Yields `(phone_number_id, echo)`. `echo` carries at least `id`, `from`,
     `to` — see `app/api/webhooks.py:handle_echoes` for what is read.
@@ -160,5 +182,5 @@ def iter_echoes(payload: dict):
                 continue
             value = change.get("value", {})
             phone_number_id = value.get("metadata", {}).get("phone_number_id")
-            for echo in value.get(field, []):
+            for echo in value.get(ECHO_KEY) or value.get(field) or []:
                 yield phone_number_id, echo
