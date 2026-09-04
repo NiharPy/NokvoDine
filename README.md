@@ -10351,3 +10351,23 @@ fix is in `main`". The thing to ask was what production could prove it was
 running, and a served bundle answers that in one `curl` — the same move as
 reading the header on the wire and the config inside the container. Grey is
 not green: a `skipped` deploy is a deploy that did not happen.
+
+**Shipped and verified on the wire** (2026-09-04). CI green, Deploy green, and
+the same bundle check that found the gap now answers the other way — the live
+`AuthForm` chunk contains the guard, minified but unmistakable:
+
+    (0,n.useEffect)(()=>{let t=!0;return(0,a.me)()
+      .then(()=>t&&e.replace("/")).catch(()=>void 0),()=>{t=!1}},[e])
+
+Checked alongside it, because this deploy was the first to run the Caddy
+`--force-recreate` step automatically rather than by hand:
+
+    /login   cross-origin-opener-policy: same-origin-allow-popups
+    /h/*     cross-origin-opener-policy: same-origin
+    GET /api/auth/me (no cookie)   401
+    GET /api/auth/google/config    ready: true
+    GET /ready                     200
+
+The 401 is the one to keep an eye on: it is what makes the signed-out path
+render the form and stay there, which is the failure mode a redirect guard on
+a login page invites. Signed out, `/login` stays; signed in, it leaves.
