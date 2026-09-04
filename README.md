@@ -10556,3 +10556,75 @@ create-only.
 `2784 passed, 21 skipped` (from 2752 — 32 new, in `tests/kyc/test_pan.py` and
 `tests/api/test_restaurant_identity.py`). Frontend `tsc --noEmit` clean,
 `next build` clean, `eslint` clean on every new file.
+
+---
+
+## 80. The marketplace becomes the landing page (2026-09-04)
+
+`dine.nokvo.org/` was an auth funnel: a "Loading…" screen that called `me()` and
+bounced you to a console or to `/login`. The marketplace — the thing the domain
+is named after — was one path further in, at `/dine`. The front door now serves
+it.
+
+| path | before | after |
+|---|---|---|
+| `/` | auth fork → console or `/login` | **the marketplace** |
+| `/dine` | the marketplace | 307 → `/` |
+| `/home` | — | the auth fork, moved |
+
+### A route group, not the root layout
+
+The marketplace has a layout of its own: the aurora, the grain, the Instrument
+Serif display face, `viewportFit: "cover"` for notched phones. ⚠️ **None of that
+could move up into `app/layout.tsx`**, which wraps every route in the product —
+the console, the admin screens, the rider page and the tracker would all have
+been painted with it. So `/` is served from `app/(dine)/`, a route group whose
+parentheses contribute nothing to the URL and whose layout therefore wraps `/`
+and only `/`. Verified: `/login` renders with plain console chrome, no aurora.
+
+### Why the fork moved instead of sharing `/`
+
+The obvious alternative — keep the fork at `/`, show the marketplace to
+signed-out visitors and redirect everyone else — was rejected. Answering "which
+console?" means asking the server who you are, and ⚠️ **the marketplace is
+deliberately the one surface that never does**: `app/core/ratelimit.py` states
+it outright, that a diner "arriving at `/dine` has not signed in and must not
+have to". Putting a session probe on the busiest public path in the product, to
+save a redirect for somebody who is already bookmarked into their console, is
+the wrong trade.
+
+⚠️ **So a bookmark of `/` now opens the marketplace, for owners and staff too.**
+That is the intended consequence rather than an oversight. Both NavBars link to
+`/orders` and `/admin/restaurants`, which is where the bookmarks people actually
+use already point, and `AuthForm` now lands on `/home` after both the WhatsApp
+and the staff-Google paths. `/home` remains the single place that decides which
+console a role belongs in — the rule §76 was careful not to let drift into a
+third location.
+
+### `/dine` cannot simply stop existing
+
+Links to it are already out in the world and nothing can recall them:
+
+    app/platform_bot/links.py    the discovery bot sends one over WhatsApp
+    app/orders/notify.py         one goes in a cancellation message
+    app/catalog/product.py       `…/dine?r=<slug>&i=<slug>` on every product
+                                 pushed to Meta's catalog
+
+⚠️ **307, not 308.** A permanent redirect is what SEO would prefer and it is the
+wrong trade: browsers cache one hard and effectively forever, so shipping it
+would make `/dine` unusable for every visitor who had hit it once, *even after a
+revert*. The hop costs nothing and stays reversible. Next carries the query
+string over automatically, which is what keeps the catalog's `?r=&i=` intact —
+verified: `/dine?r=spice_route&i=chicken_biryani` → `/?r=spice_route&i=chicken_biryani`.
+
+⚠️ **The backend generators still emit `/dine`, on purpose.** Rewriting
+`product_link` would change `content_hash` for every product in the catalog and
+re-push the lot into Meta's budget of 100 batch calls an hour — to save one
+redirect. The redirect exists precisely so they do not have to change.
+
+### Verified
+
+`/dine` → 307 → `/` with the query string intact; `/` renders the marketplace
+with its serif, aurora and location gate; `/home` forks to `/login` with no
+session; `/login` renders unstyled by the dine layout. `tsc --noEmit` clean,
+`next build` clean, backend `2784 passed, 21 skipped` (untouched).

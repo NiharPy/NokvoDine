@@ -4,6 +4,17 @@ import { Instrument_Serif } from "next/font/google";
 /**
  * The room the marketplace sits in.
  *
+ * ⚠️ A ROUTE GROUP, `(dine)`, AND THAT IS WHAT MAKES `/` THE MARKETPLACE. The
+ * parentheses contribute nothing to the URL, so this layout wraps `/` and only
+ * `/`. It has to be a group rather than the root layout: `app/layout.tsx`
+ * wraps every route in the product, and moving the aurora, the grain and the
+ * display serif up there would paint them across the console, the admin
+ * screens and the rider page as well.
+ *
+ * The marketplace used to live at `/dine`. That path now redirects here
+ * (`next.config.ts`), because links to it are already in diners' WhatsApp
+ * threads and in a Meta catalog.
+ *
  * ⚠️ THIS USED TO BE A FIXED-HEIGHT FRAME, AND THE CHANGE IS LOAD-BEARING. It
  * held the page to `h-dvh` with `overflow-hidden` so that the chat's `flex-1`
  * thread had something definite to resolve against and the composer never fell
@@ -69,7 +80,7 @@ export const viewport: Viewport = {
   ],
 };
 
-export default function DineLayout({ children }: LayoutProps<"/dine">) {
+export default function DineLayout({ children }: LayoutProps<"/">) {
   return (
     /* `min-h-dvh` now, not `h-dvh`: a floor rather than a ceiling, because the
        content is what decides the height. The aurora and grain are already

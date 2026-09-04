@@ -95,15 +95,20 @@ export default function AuthForm() {
   // here. That reads as the login being broken rather than already done, which
   // is exactly how it was reported.
   //
-  // ⚠️ REDIRECTS TO `/`, NOT TO A CONSOLE. `app/page.tsx` is deliberately the
-  // one place that decides WHICH console a role belongs in — "putting the
-  // branch in two layouts instead would mean two places for the rule to
-  // drift", and this would have been the third. It only answers "you are
-  // signed in, leave"; `/` still answers "so go here".
+  // ⚠️ REDIRECTS TO `/home`, NOT TO A CONSOLE. `app/home/page.tsx` is
+  // deliberately the one place that decides WHICH console a role belongs in —
+  // "putting the branch in two layouts instead would mean two places for the
+  // rule to drift", and this would have been the third. It only answers "you
+  // are signed in, leave"; `/home` still answers "so go here".
+  //
+  // ⚠️ AND NOT TO `/`, WHICH IS NOW THE PUBLIC MARKETPLACE. Sending a person
+  // who just proved who they are to a signed-out landing page would read as
+  // the sign-in having failed — which is the exact symptom this effect was
+  // written to stop.
   useEffect(() => {
     let active = true;
     me()
-      .then(() => active && router.replace("/"))
+      .then(() => active && router.replace("/home"))
       // Not signed in, which is the ordinary case for this page: no redirect,
       // no error surfaced, just the form that is already rendered.
       .catch(() => undefined);
@@ -113,7 +118,7 @@ export default function AuthForm() {
   }, [router]);
 
   function land() {
-    router.push("/");
+    router.push("/home");
     router.refresh();
   }
 

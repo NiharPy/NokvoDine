@@ -30,6 +30,35 @@ const nextConfig: NextConfig = {
   },
 
   /**
+   * `/dine` moved to `/`. The marketplace IS the landing page of
+   * dine.nokvo.org now, so it lives at the root — see `app/(dine)/layout.tsx`.
+   *
+   * ⚠️ THE OLD PATH CANNOT SIMPLY STOP EXISTING. `/dine` links are already out
+   * in the world and nothing can recall them: `app/platform_bot/links.py`
+   * sends one over WhatsApp from the discovery bot, `app/orders/notify.py`
+   * puts one in a cancellation message, and `app/catalog/product.py` writes
+   * `…/dine?r=<slug>&i=<slug>` into every product pushed to Meta's catalog.
+   * A diner tapping a message from last week must land somewhere real.
+   *
+   * ⚠️ TEMPORARY (307), NOT PERMANENT. A 308 is what SEO would prefer and it is
+   * the wrong trade here: browsers cache a permanent redirect hard and
+   * effectively forever, so shipping one makes `/dine` unusable for every
+   * visitor who has hit it once, even after a revert. The hop costs nothing
+   * and stays reversible.
+   *
+   * Query strings are carried over by Next automatically, which is what keeps
+   * the catalog's `?r=&i=` intact.
+   *
+   * The backend generators are deliberately NOT changed to emit `/`. Rewriting
+   * `product_link` would change `content_hash` for every product in the
+   * catalog and re-push the lot into a 100-calls-per-hour budget, to save one
+   * redirect.
+   */
+  async redirects() {
+    return [{ source: "/dine", destination: "/", permanent: false }];
+  },
+
+  /**
    * DEV ONLY, AND OPT-IN: proxy `/api/*` to the backend so both live on one origin.
    *
    * WHY THIS EXISTS. Embedded Signup returns its code only to a page whose
