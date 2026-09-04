@@ -110,6 +110,13 @@ class Ceiling:
         self._hits.append(now)
         return True
 
+    def reset(self) -> None:
+        """Forget the window. The same test seam, for the same reason —
+        see `SlidingWindow.reset`. A ceiling is process-global and shared by
+        every test in a session, so without this the first suite to spend it
+        makes every later one fail with 429."""
+        self._hits.clear()
+
     @property
     def used(self) -> int:
         return len(self._hits)

@@ -4,16 +4,24 @@ import { Instrument_Serif } from "next/font/google";
 /**
  * The room the marketplace sits in.
  *
- * ⚠️ A ROUTE GROUP, `(dine)`, AND THAT IS WHAT MAKES `/` THE MARKETPLACE. The
- * parentheses contribute nothing to the URL, so this layout wraps `/` and only
- * `/`. It has to be a group rather than the root layout: `app/layout.tsx`
- * wraps every route in the product, and moving the aurora, the grain and the
- * display serif up there would paint them across the console, the admin
- * screens and the rider page as well.
+ * ⚠️ A REAL SEGMENT, `app/dine/`, NOT THE ROUTE GROUP IT WAS. README §85: the
+ * marketplace is back at `/dine` and `/` is the page that recruits kitchens,
+ * so the parentheses trick — which existed only to let this layout wrap `/`
+ * and nothing else — is not needed. A nested layout on a real segment already
+ * wraps that segment alone.
  *
- * The marketplace used to live at `/dine`. That path now redirects here
- * (`next.config.ts`), because links to it are already in diners' WhatsApp
- * threads and in a Meta catalog.
+ * It still cannot be the root layout: `app/layout.tsx` wraps every route in
+ * the product, and moving the aurora, the grain and the display serif up there
+ * would paint them across the console, the admin screens and the rider page as
+ * well.
+ *
+ * ⚠️ THE REDIRECT IS GONE, AND THAT IS THE POINT OF THE MOVE. Every `/dine`
+ * link the backend has ever emitted — `app/platform_bot/links.py` over
+ * WhatsApp, `app/orders/notify.py` in a cancellation, and
+ * `app/catalog/product.py`'s `…/dine?r=&i=` on every product in the Meta
+ * catalog — now lands on this page directly instead of taking a hop through
+ * `/`. Those generators were deliberately never rewritten (§80), which is
+ * exactly why moving back costs nothing.
  *
  * ⚠️ THIS USED TO BE A FIXED-HEIGHT FRAME, AND THE CHANGE IS LOAD-BEARING. It
  * held the page to `h-dvh` with `overflow-hidden` so that the chat's `flex-1`
@@ -80,7 +88,7 @@ export const viewport: Viewport = {
   ],
 };
 
-export default function DineLayout({ children }: LayoutProps<"/">) {
+export default function DineLayout({ children }: LayoutProps<"/dine">) {
   return (
     /* `min-h-dvh` now, not `h-dvh`: a floor rather than a ceiling, because the
        content is what decides the height. The aurora and grain are already

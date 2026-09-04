@@ -28,6 +28,7 @@ from app.api import (
     history,
     menu,
     orders,
+    partners,
     billing,
     documents,
     places,
@@ -296,6 +297,13 @@ app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
 app.include_router(places.router)
+# Two mounts, one module. `partners.public_router` is `POST /api/join`, the
+# form on the `/partners` marketing page, and is open to the internet;
+# `partners.router` is the staff list at `/api/admin/leads`, behind
+# `require_superadmin`. Named separately here so the public half is visible at
+# the mount point rather than buried — see `app/api/partners.py`.
+app.include_router(partners.public_router)
+app.include_router(partners.router)
 # Public and unauthenticated: a rider holds a link, not a session. Registered
 # beside the courier webhook because both are reached by a token in the path.
 app.include_router(self_delivery.router)

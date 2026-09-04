@@ -2034,3 +2034,41 @@ export const ultraTenants = () => request<Tenant[]>("/api/ultra/restaurants");
 
 export const ultraAudit = (limit = 100) =>
   request<AuditRow[]>(`/api/ultra/audit?limit=${limit}`);
+
+// ------------------------------------------------------- joining the network
+
+/** What the form on `/partners` sends. Mirrors `app/schemas/partner.py:ApplyIn`.
+ *
+ *  ⚠️ `daily_orders` IS NOT A UNION TYPE HERE ON PURPOSE. The bands live on the
+ *  server and are fetched with `joinOptions()`, so writing them out again as a
+ *  TypeScript literal would be the second copy of a vocabulary — and the copy
+ *  that goes stale is always the one the compiler is happiest about. */
+export type JoinApplication = {
+  restaurant_name: string;
+  owner_name: string;
+  phone: string;
+  area: string;
+  cuisine?: string;
+  daily_orders?: string;
+  notes?: string;
+};
+
+/** The bands the form's select renders, straight from the schema that
+ *  validates them. */
+export const joinOptions = () =>
+  publicRequest<{ daily_orders: string[] }>("/api/join/options");
+
+/** Apply to join the network.
+ *
+ *  ⚠️ `publicRequest`, SO `credentials: "omit"`. The person filling this in has
+ *  no session and is applying for the account that would give them one; sending
+ *  a cookie would imply the endpoint reads one, and it does not.
+ *
+ *  Answers `{ received: true }` whether the lead was new or a resubmission of
+ *  one already in the table — see `app/api/partners.py`, which explains why
+ *  those two must be indistinguishable from out here. */
+export const applyToJoin = (application: JoinApplication) =>
+  publicRequest<{ received: boolean }>("/api/join", {
+    method: "POST",
+    body: JSON.stringify(application),
+  });

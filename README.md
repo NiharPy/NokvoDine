@@ -10561,6 +10561,11 @@ create-only.
 
 ## 80. The marketplace becomes the landing page (2026-09-04)
 
+> ⚠️ **REVERSED BY [§85](#85-the-front-door-becomes-the-kitchens-page-2026-09-04).**
+> `/` is the page that recruits restaurants and the marketplace is back at
+> `/dine`. The reasoning below still stands on its own terms — it is why the
+> redirect was a 307, which is the only reason §85 was shippable.
+
 `dine.nokvo.org/` was an auth funnel: a "Loading…" screen that called `me()` and
 bounced you to a console or to `/login`. The marketplace — the thing the domain
 is named after — was one path further in, at `/dine`. The front door now serves
@@ -10894,3 +10899,272 @@ After linking the project to the reopened `01E680-05C1EC-9D4546`:
 
 Both halves — autocomplete and the details call that resolves the coordinates
 `PlaceStep` actually stores.
+
+---
+
+## 84. A landing page for restaurants, and the form behind it (2026-09-04)
+
+`dine.nokvo.org` had one public surface and it sold dinner. Every restaurant
+onboarded so far arrived because a rep found them — `POST /api/admin/onboard`
+([§7](#7-first-build-restaurant-console)) is reached from `/admin/restaurants/new`
+and needs a staff session, so there has never been a way for a kitchen that
+heard about us to say so. `/partners` is that page, and `POST /api/join` is the
+only route in the product a stranger can WRITE to.
+
+### The lead is not a restaurant
+
+`partner_leads` is its own table with no foreign key to `restaurants` in either
+direction. A `Restaurant` row has a slug, a plan, KYC documents, a WhatsApp
+number and a console someone signs into; none of that exists when an owner
+fills in a form, and creating a stub to hold seven fields would put rows into
+the tenant table that no onboarding ever completes — **visible to
+`/api/discovery`, counted by every admin list, indistinguishable from a real
+kitchen that stalled halfway**. A lead that onboards is recorded by moving
+`status` to `onboarded`, not by linking rows: one owner submits for two
+outlets, a rep onboards a kitchen that never filled the form in, and a declined
+lead has to survive with its reason intact.
+
+⚠️ **The phone is canonicalised, everything else is stored as typed.**
+`app/identity/phone.py` for the reason [§41](#41-no-owner-had-ever-signed-in)
+gives. Unlike its other callers this one REFUSES an unusable number rather than
+storing what it got: a login form must answer identically for nonsense so it
+leaks nothing, and this form has the opposite duty — a lead nobody can call is
+worthless, and the person who could still fix it is standing at the form.
+
+### `/api/join`, not `/api/partners`
+
+⚠️ **`partner` already means something else here, four times over, and none of
+them are a restaurant:** `delivery_partners` are a kitchen's own riders,
+`/api/delivery/partner` is a courier account, `/api/admin/restaurants/{id}/partners`
+is Pidge. A fifth meaning on the same word would be read wrong by whoever
+arrives next. The public form posts to `/api/join`; the staff list is
+`/api/admin/leads`, beside the rest of the cross-tenant surface.
+
+### The only unauthenticated write in the product
+
+Everything else public either reads (`/api/discovery`), or carries a token that
+IS the credential (`/api/track`, `/api/history`, `/api/terms`). This takes a
+body from a stranger, so `tests/api/test_route_authz.py` — which fails any new
+route that is not argued for in its `PUBLIC_PREFIXES` list — carries the
+argument: the owner has no account because **the account is what they are
+applying for**, so there is nothing to authenticate with.
+
+The brakes are structural rather than credential-shaped:
+
+* `app/schemas/partner.py` bounds every field and sets `extra="forbid"`.
+* `SlidingWindow(3, 60s)` per address, and a `Ceiling(60, 1h)` across everyone
+  — checked second, and only for requests the per-client window already
+  allowed, so one abuser cannot spend the shared budget faster than their own
+  limit lets them.
+* ⚠️ **A resubmission inside 24h updates the existing lead and answers
+  identically.** Partly because a double-tapped button is one kitchen and a rep
+  calling the same person twice is the visible cost of pretending otherwise —
+  but mostly because `received: true` either way is what stops the endpoint
+  being a lookup table: it cannot be used to ask whether a number is already in
+  our database. The update never touches `status` or `rep_notes`, so an owner
+  resubmitting cannot drop a lead back into an inbox a rep has already emptied.
+
+`Ceiling` gained a `reset()` to match `SlidingWindow`'s, for the reason that
+one already documents: both are process-global, tests are not, and the first
+suite to spend the budget makes every later one fail with 429.
+
+### The migration merged two heads again
+
+⚠️ `alembic/versions` had **two unmerged heads** going in — `9a5651f6a8ac`
+(drop_password_hash) and `b8d51f2ac407` (pending_quote, branched off
+`a3e17f4c82b9` before that merge landed) — so `alembic upgrade head` in
+`scripts/deploy.sh` was one deploy away from "Multiple head revisions are
+present", exactly as in [§76.5](#765-the-migration-found-two-heads-and-merged-them).
+Nothing had run after both, so nothing had noticed.
+`d4c1b7e05f83_partner_leads.py` sets
+`down_revision = ("9a5651f6a8ac", "b8d51f2ac407")`.
+
+`status` is a CHECKed VARCHAR (`native_enum=False`), not a Postgres enum type:
+a native enum makes every future status a `CREATE TYPE`/`ALTER TYPE` dance for
+the same guarantee. `daily_orders` is a plain string for the opposite reason
+from `status` — it is a label a human reads and a marketing guess that will be
+re-cut after the first fifty leads, where `LeadStatus` is a state machine the
+code branches on.
+
+### The page
+
+A third register, and deliberately not the second one. `/` runs warm because it
+is selling dinner; this page asks an owner to move their ordering onto software
+they have never seen, and warmth is the wrong argument for that. It is
+**monochrome — white, grey and black, no accent hue at all**. Emphasis is
+carried by VALUE: one solid black band between two near-white sections, the key
+word of the headline at full ink against the rest at 66%, the guest's chat
+bubbles black against glass. A page with an accent colour has an easy way to
+point at things; a page without one has to be composed.
+
+⚠️ **THE BAND CARRIES PROVENANCE AND NOTHING ELSE.** It first held four facts,
+two of them ours rather than theirs — "Platform · Meta Tech Provider" and
+"WhatsApp Business API · Approved · Aug 2026". Both are real
+([§1](#1-status)) and both were removed: a restaurant owner reading this is
+deciding whether to trust a stranger with their evening service, and a platform
+certification they have never heard of is not what answers that. Where being a
+Tech Provider actually matters to them — **the number stays theirs** — it is
+said in the "what you get" grid, in those terms. What is left is `Built in
+Hyderabad` and `By NOKVO AI LLP`, left-aligned against a lot of black rather
+than stretched across four columns: a band that spreads two items edge to edge
+reads as a row that lost something.
+
+**The brand artwork, and two ways through to the marketplace.** The header
+carries `NokvoLockup` at 17px — the same component and height the console
+NavBar and the admin bar use — rather than the wordmark set in the display
+face. ⚠️ It is deliberately **not** wrapped in an `<h1>` the way
+`app/(dine)/page.tsx` wraps the same artwork: there the lockup IS the page's
+heading, here the heading is the hero line, and a second `<h1>` leaves a screen
+reader with two competing titles for one document. The artwork is
+silver-on-transparent, drawn for a dark ground, and `.nokvo-art` inverts it on
+a light one — which is exactly what this page needs, since its ground flips
+with the reader's theme. Verified on both.
+
+The diner-facing marketplace at `/` is reachable from the header ("The
+marketplace", hidden below `sm` so the bar does not crowd) and from the footer
+("See the marketplace"). `next/link` in both places: it is a route in this app,
+not an outbound URL. A restaurant owner wants to see the thing their kitchen
+would appear in, and it is the most persuasive object we have.
+
+Its own layout at `app/partners/`, for the reason `app/(dine)/layout.tsx`
+gives — a real path segment, so a plain nested layout is enough and the
+route-group trick is not needed. Zen Old Mincho over Zen Kaku Gothic New,
+`next/font` self-hosted, latin subset only (these are Japanese families and the
+full character set is megabytes). Four client islands: the header's scroll
+flag, the ambient parallax, the conversation that plays itself, and the form.
+Everything else is a server component, because static copy has no business
+crossing that boundary.
+
+### Three bugs the browser found that nothing else would have
+
+⚠️ **1. Lightning CSS silently deleted every `backdrop-filter` on the page.**
+Written as the standard property followed by a hand-rolled
+`-webkit-backdrop-filter`, Tailwind v4's compiler collapses the pair and keeps
+**only the prefixed one** — which Chrome does not read. The delivered
+stylesheet had a blur no browser on the targets list could see, so every glass
+panel rendered as a flat tinted box: no error anywhere, and
+`CSS.supports('backdrop-filter', …)` answering `true` the whole time. **Write
+`backdrop-filter` alone and let the compiler generate the prefixes.**
+
+⚠️ **2. The hero's own call to action rendered at `opacity: 0`.** The scroll
+reveals run with `rootMargin: "0px 0px -12%"` so a section announces itself
+just before it is fully in view — right for a section being scrolled to, wrong
+for the first screen. At a 798px viewport the buttons sat at 718px, below the
+shrunk root's 702px edge, and stayed invisible for any reader who did not
+scroll. `Reveal.tsx` now reveals whatever is inside the real viewport at mount
+as a load sequence and gives the observer only what is genuinely below the fold.
+
+⚠️ **3. The header did not hide what scrolled under it.** At `--kitchen-glass`'s
+5% white a section heading passed straight through the bar and collided with
+the wordmark. The bar is now a tint of the PAGE (`--kitchen-bar`, 72% of
+`--kitchen-paper`) rather than a white wash: a panel only has to look like
+glass, a fixed header has to stay readable with the whole page moving beneath it.
+
+Related: the reveal's hidden state is server-rendered with a `<noscript>`
+override rather than a class set on mount. A flag written by script means the
+page paints visible, is blanked when the flag lands, and fades back in — a
+flash on every load, worst on the fastest connections.
+
+### Verified
+
+`2823 passed, 21 skipped` (was 2784 — 19 new tests in
+`tests/api/test_join.py` plus the authz sweep's new routes). `alembic heads` →
+one, `d4c1b7e05f83`; the migration's DDL compared column-by-column against the
+model, no drift. `tsc --noEmit` clean, `next build` clean with `/partners`
+prerendered static, `npm run lint` unchanged from its pre-existing baseline
+(17 problems, none in the new files). Both themes read in Chrome; the volume
+select correctly disappears rather than breaking the form when
+`GET /api/join/options` cannot be reached.
+
+---
+
+## 85. The front door becomes the kitchens page (2026-09-04)
+
+[§84](#84-a-landing-page-for-restaurants-and-the-form-behind-it-2026-09-04)
+built `/partners` beside a marketplace that had just moved to `/`
+([§80](#80-the-marketplace-becomes-the-landing-page-2026-09-04)). That is now
+inverted: **`/` recruits restaurants and `/dine` is the marketplace again.**
+
+| path | §80 | now |
+|---|---|---|
+| `/` | the marketplace | **the kitchens page** |
+| `/dine` | 307 → `/` | **the marketplace** |
+| `/partners` | the kitchens page | 307 → `/` |
+| `/home` | the auth fork | unchanged |
+
+### The move costs nothing because §80 shipped a 307
+
+⚠️ **Every `/dine` link the backend emits now resolves directly again, and the
+generators never changed in either direction.** `app/platform_bot/links.py`
+sends one over WhatsApp, `app/orders/notify.py` puts one in a cancellation, and
+`app/catalog/product.py` writes `…/dine?r=<slug>&i=<slug>` into every product in
+the Meta catalog. §80 left all three emitting `/dine` rather than rewriting
+`product_link` — which would have changed `content_hash` for every product and
+re-pushed the lot into a 100-calls-per-hour budget — and that decision is what
+makes this reversal a directory rename instead of a migration.
+
+⚠️ **The 307-not-308 call in §80 is the other half.** A permanent redirect is
+what SEO would have preferred; browsers cache one hard and effectively forever.
+Had `/dine → /` shipped as a 308, every browser that hit `/dine` once would
+still be sending itself to `/` today, and moving the marketplace back would
+have been unshippable without a cache-busting path. The hop was reversible
+precisely because it was declared temporary, and it has now simply been
+deleted.
+
+`/partners` gets the same treatment for the same reason — it served the page
+for one day, a bookmark or a link in a message costs one line to honour, and
+307 keeps it reversible.
+
+### The route group moves with the front door
+
+`app/(dine)/` → `app/dine/`, and `app/partners/` → `app/(kitchens)/`. The
+parentheses are not decoration: a route group contributes nothing to the URL,
+which is the only way a layout can wrap `/` and nothing else. So the trick
+follows whichever surface is at the root, and the surface that has a real path
+segment gets a plain nested layout. Neither can be `app/layout.tsx`, which
+wraps every route in the product — the aurora and serif of one, the light field
+and mincho of the other, would be painted across the console, the admin
+screens, the rider page and the tracker.
+
+`components/partners/` → `components/kitchens/` with it. §84 argued that
+`partner` already means four other things here and none of them is a
+restaurant; with the route no longer `/partners` either, the directory was the
+last place the wrong word survived.
+
+### The band stops listing facts and becomes the way through
+
+The discovery link was a quiet one in the header and another in the footer.
+It is now the black band, full width, mid-page: **"See the kitchens already on
+it."** set in the display face over a line explaining that the marketplace is
+where a guest who has never heard of them finds them — and that it is what
+their own listing will look like from the other side. The whole band is the
+link rather than a button inside it; a target that size should not ask anyone
+to aim.
+
+⚠️ **What it displaced was a duplicate.** The band held `Built in Hyderabad`
+and `By NOKVO AI LLP`, and the footer three screens below already reads
+"NOKVO Dine · a product of NOKVO AI LLP, Hyderabad, Telangana". The page's only
+full-bleed black was being spent restating the colophon. The marketplace is the
+one claim on that page a restaurant owner can go and check for themselves,
+which is what earns it. `--kitchen-invert-hover` was added for the hover state:
+a step up in lightness rather than a tint, because there is no hue on this page
+to tint with.
+
+### Verified
+
+`/` renders the kitchens page (title "NOKVO Dine for Kitchens"); `/dine`
+renders the marketplace with its aurora and location gate; `/partners` → 307 →
+`/`; the band navigates to `/dine`; and
+`/dine?r=spice_route&i=chicken_biryani` — the exact shape
+`app/catalog/product.py` writes — renders directly with its query string intact
+and **no redirect hop**, which is the case §80 had to verify through one.
+`tsc --noEmit` clean, `next build` clean (`/` and `/dine` both prerendered
+static, `/partners` gone from the route table because it is a redirect now),
+`npm run lint` unchanged at its pre-existing baseline, backend untouched.
+
+⚠️ **`.next/` had to be deleted before the build would typecheck.** The
+generated route-type validators in `.next/dev/types/` and `.next/types/` still
+named `app/(dine)/page.js` and `app/partners/layout.js`, and `next build`
+typechecks them — so a directory rename fails the build with four `TS2307`s
+about modules that are supposed to be gone. It is stale cache, not a code
+error; `rm -rf .next` is the fix.

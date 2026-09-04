@@ -141,6 +141,10 @@ _TABLES = [
         "outbox_events",
         "processed_messages",
         "preference_signals",
+        # The join-the-network form's table. No foreign key to anything — a
+        # lead exists before a restaurant does — so it is here purely because
+        # the routes that read and write it are mounted below.
+        "partner_leads",
     )
 ]
 
@@ -229,6 +233,12 @@ async def app(db: AsyncSession):
     # ultraadmin would pass identically if the guard were an alias.
     from app.api.ultra import router as ultra_router
     from app.api.documents import router as documents_router
+    # Both halves of the join surface. The public one is the only
+    # unauthenticated WRITE in the product, and the staff one is the only way
+    # to read a lead back — mounting them together is what lets a test assert
+    # that a stranger who can create a lead still cannot list one.
+    from app.api.partners import public_router as join_router
+    from app.api.partners import router as leads_router
 
     application = FastAPI()
     application.include_router(auth_router)
@@ -238,6 +248,8 @@ async def app(db: AsyncSession):
     application.include_router(terms_router)
     application.include_router(ultra_router)
     application.include_router(documents_router)
+    application.include_router(join_router)
+    application.include_router(leads_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

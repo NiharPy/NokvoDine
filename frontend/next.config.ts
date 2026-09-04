@@ -30,32 +30,26 @@ const nextConfig: NextConfig = {
   },
 
   /**
-   * `/dine` moved to `/`. The marketplace IS the landing page of
-   * dine.nokvo.org now, so it lives at the root — see `app/(dine)/layout.tsx`.
+   * README §85. The marketplace is back at `/dine` and `/` is the page that
+   * recruits restaurants, so the `/dine → /` hop added in §80 is GONE rather
+   * than reversed — there is nothing left to redirect.
    *
-   * ⚠️ THE OLD PATH CANNOT SIMPLY STOP EXISTING. `/dine` links are already out
-   * in the world and nothing can recall them: `app/platform_bot/links.py`
-   * sends one over WhatsApp from the discovery bot, `app/orders/notify.py`
-   * puts one in a cancellation message, and `app/catalog/product.py` writes
-   * `…/dine?r=<slug>&i=<slug>` into every product pushed to Meta's catalog.
-   * A diner tapping a message from last week must land somewhere real.
+   * ⚠️ THIS IS WHY §80's 307 WAS THE RIGHT CALL. Every `/dine` link the
+   * backend has ever emitted — `app/platform_bot/links.py` over WhatsApp,
+   * `app/orders/notify.py` in a cancellation, `app/catalog/product.py`'s
+   * `…/dine?r=<slug>&i=<slug>` on every product in the Meta catalog — now
+   * resolves directly again, and the generators never had to change in either
+   * direction. Had §80 shipped the 308 that SEO would have preferred, every
+   * browser that hit `/dine` once would still be caching the hop to `/`
+   * today, and this move would have been unshippable without a cache-busting
+   * path.
    *
-   * ⚠️ TEMPORARY (307), NOT PERMANENT. A 308 is what SEO would prefer and it is
-   * the wrong trade here: browsers cache a permanent redirect hard and
-   * effectively forever, so shipping one makes `/dine` unusable for every
-   * visitor who has hit it once, even after a revert. The hop costs nothing
-   * and stays reversible.
-   *
-   * Query strings are carried over by Next automatically, which is what keeps
-   * the catalog's `?r=&i=` intact.
-   *
-   * The backend generators are deliberately NOT changed to emit `/`. Rewriting
-   * `product_link` would change `content_hash` for every product in the
-   * catalog and re-push the lot into a 100-calls-per-hour budget, to save one
-   * redirect.
+   * `/partners` served this page for a day before it moved to `/`. The hop is
+   * cheap insurance for a bookmark or a link in a message, and is 307 for the
+   * same reason: it stays reversible.
    */
   async redirects() {
-    return [{ source: "/dine", destination: "/", permanent: false }];
+    return [{ source: "/partners", destination: "/", permanent: false }];
   },
 
   /**

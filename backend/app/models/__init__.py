@@ -58,6 +58,7 @@ from app.models.subscription import SERVING, Subscription, SubscriptionStatus
 from app.models.terms import CURRENT_VERSION, TermsAcceptance
 from app.models.llm_call import LLMCall
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
+from app.models.partner_lead import LeadStatus, PartnerLead
 from app.models.restaurant import Restaurant
 from app.models.self_delivery import (
     LIVE_RUN,
@@ -148,6 +149,7 @@ __all__ = [
     "Invoice",
     "InvoiceLine",
     "ItemDecision",
+    "LeadStatus",
     "LIFECYCLE",
     "LIVE_RUN",
     "LLMCall",
@@ -182,6 +184,7 @@ __all__ = [
     "OutboxEvent",
     "OutboxStatus",
     "overdue_before",
+    "PartnerLead",
     "PENALTY_STEP",
     "Plan",
     "PlanRow",

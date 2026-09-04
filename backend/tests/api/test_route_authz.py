@@ -66,6 +66,22 @@ PUBLIC_PREFIXES = (
     # a restaurant is asked to sign should be readable by their lawyer without
     # one.
     "/api/terms",
+    # ⚠️ THE ONLY UNAUTHENTICATED SURFACE IN THE PRODUCT THAT TAKES A BODY, and
+    # the only one that WRITES. Everything else on this list either reads, or
+    # carries a token that is itself the credential. A restaurant owner filling
+    # in the form on `/partners` has no account and no token: the account is
+    # what they are applying for, so there is nothing to authenticate with and
+    # nothing a credential would prove.
+    #
+    # What makes it defensible is that it can only ever create one shape of
+    # row, in a table nothing else reads. `app/schemas/partner.py` bounds every
+    # field and forbids extras, `app/api/partners.py` puts a per-address window
+    # and a global ceiling in front of it, and the response is `received: true`
+    # whether the lead was new or a resubmission — so the endpoint cannot be
+    # used to ask whether a number is already in the database. Reading a lead
+    # back needs `require_superadmin` and lives at `/api/admin/leads`, which
+    # the ADMIN sweep below covers.
+    "/api/join",
     # Liveness and readiness. Both must answer without credentials — a probe
     # that needs a session cannot tell you the session machinery is broken.
     # `/ready` names which check failed and nothing else; it exposes no data.

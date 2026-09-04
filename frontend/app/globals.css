@@ -578,3 +578,320 @@ body {
      thing under the pointer is exactly what this preference is asking about. */
   .dine-card:hover { transform: none; }
 }
+
+/* ============================================================================
+   KITCHENS — the partner-facing page at `/partners`.
+
+   ADDITIVE ONLY, on the same terms as the DINE block above: every token and
+   class here is new and `--kitchen-*` / `.kitchen-*` prefixed, so no console
+   or marketplace rule is renamed, redefined, or reachable from here.
+
+   ⚠️ A THIRD REGISTER, AND DELIBERATELY NOT THE SECOND ONE. `/` sells dinner
+   to a diner and runs warm — saffron and chilli on warm paper. This page sells
+   a decision to a restaurant owner who is being asked to move their ordering
+   onto someone else's software, and warmth is the wrong argument for that. It
+   is monochrome: white, grey and black, with no accent hue at all. Emphasis is
+   carried by VALUE — a solid black band between two near-white sections, the
+   key word of the headline at full ink against the rest at 66% — because a
+   page with an accent colour has an easy way to point at things and a page
+   without one has to be composed.
+
+   The material is glass over near-white, and the tell that keeps it from
+   reading as a grey rectangle is the specular top edge: `inset 0 1px 0` white
+   on every panel, plus a short white gradient falling off at a third. Without
+   it, monochrome glass is just a box.
+   ============================================================================ */
+
+:root {
+  /* Achromatic, but not neutral by accident: a chroma of 0.003 at hue 250 is
+     a cool cast small enough to read as silver rather than as blue, and it is
+     what stops the greys looking like the console's. */
+  --kitchen-paper:      oklch(0.985 0.002 250);
+  --kitchen-paper-2:    oklch(0.955 0.002 250);
+  --kitchen-ink:        oklch(0.185 0.004 250);
+  --kitchen-ink-soft:   oklch(0.185 0.004 250 / 0.66);
+  --kitchen-ink-2:      oklch(0.185 0.004 250 / 0.52);
+  --kitchen-ink-3:      oklch(0.185 0.004 250 / 0.34);
+  --kitchen-hairline:   oklch(0.185 0.004 250 / 0.09);
+  --kitchen-hairline-2: oklch(0.185 0.004 250 / 0.19);
+
+  /* The black third of the palette. On this page it is one full-bleed band,
+     used once — spending it twice would make it a stripe pattern rather than
+     the single hard value break the composition is built on. */
+  --kitchen-invert-bg:   oklch(0.185 0.004 250);
+  /* The band is a link, so it needs a hover state — a step up in lightness
+     rather than a tint, because there is no hue on this page to tint with. */
+  --kitchen-invert-hover: oklch(0.235 0.004 250);
+  --kitchen-invert-ink:  oklch(0.975 0.002 250);
+  --kitchen-invert-ink-2: oklch(0.975 0.002 250 / 0.52);
+  --kitchen-invert-hair: oklch(0.975 0.002 250 / 0.16);
+
+  --kitchen-glass:      oklch(1 0 0 / 0.56);
+  --kitchen-glass-2:    oklch(1 0 0 / 0.34);
+  /* ⚠️ THE BAR IS A TINT OF THE PAGE, NOT A WHITE WASH LIKE THE PANELS. A
+     panel floats over a gradient and only has to look like glass; the header
+     has the whole page scrolling underneath it and has to stay READABLE while
+     that happens. At `--kitchen-glass`'s 5% white the section headings passed
+     straight through it and collided with the wordmark. */
+  --kitchen-bar:        oklch(from var(--kitchen-paper) l c h / 0.72);
+  --kitchen-bar-stuck:  oklch(from var(--kitchen-paper) l c h / 0.88);
+  --kitchen-edge:       oklch(0.185 0.004 250 / 0.075);
+  --kitchen-field:      oklch(1 0 0 / 0.5);
+  /* The specular edge and the sheen that falls off below it. */
+  --kitchen-sheen:      oklch(1 0 0 / 0.85);
+  --kitchen-sheen-soft: oklch(1 0 0 / 0.5);
+
+  /* Two layers, two jobs — a 1px contact shadow so the panel sits ON the page,
+     and a wide ambient one so it sits ABOVE it. A single soft blur reads as a
+     glow, which is the thing that dates a glass surface. */
+  --kitchen-lift: 0 1px 2px oklch(0.185 0.004 250 / 0.05),
+                  0 30px 64px -32px oklch(0.185 0.004 250 / 0.24);
+
+  --kitchen-grain: 0.045;
+  --kitchen-wash: oklch(0.185 0.004 250 / 0.055);
+  --kitchen-wash-2: oklch(0.185 0.004 250 / 0.032);
+
+  /* Deceleration into stillness, and nothing that overshoots. An ease with a
+     bounce reads as playful; this page is composed. Durations are longer than
+     a console's on purpose — the whole register is unhurried. */
+  /* The page gutter, and the width of the rail the vertical labels sit in.
+     One token because the fixed header has to line its content up with a
+     section it does not contain. */
+  --kitchen-gut: clamp(1.25rem, 5vw, 4.5rem);
+  --kitchen-rail: 4.25rem;
+
+  --kitchen-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --kitchen-dur: 620ms;
+  --kitchen-dur-slow: 850ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --kitchen-paper:      oklch(0.145 0.003 250);
+    --kitchen-paper-2:    oklch(0.185 0.003 250);
+    --kitchen-ink:        oklch(0.965 0.002 250);
+    --kitchen-ink-soft:   oklch(0.965 0.002 250 / 0.68);
+    --kitchen-ink-2:      oklch(0.965 0.002 250 / 0.54);
+    --kitchen-ink-3:      oklch(0.965 0.002 250 / 0.34);
+    --kitchen-hairline:   oklch(0.965 0.002 250 / 0.11);
+    --kitchen-hairline-2: oklch(0.965 0.002 250 / 0.23);
+
+    /* ⚠️ NOT INVERTED TO WHITE. On a near-black page the band's job is still
+       to be the one hard value break, and a white block would be a hole burnt
+       in the middle of the page rather than a section. A lifted charcoal does
+       the same compositional work at a legible intensity. */
+    --kitchen-invert-bg:    oklch(0.245 0.004 250);
+    --kitchen-invert-hover: oklch(0.295 0.004 250);
+    --kitchen-invert-ink:   oklch(0.975 0.002 250);
+    --kitchen-invert-ink-2: oklch(0.975 0.002 250 / 0.52);
+    --kitchen-invert-hair:  oklch(0.975 0.002 250 / 0.14);
+
+    --kitchen-glass:      oklch(1 0 0 / 0.05);
+    --kitchen-glass-2:    oklch(1 0 0 / 0.03);
+    --kitchen-bar:        oklch(from var(--kitchen-paper) l c h / 0.7);
+    --kitchen-bar-stuck:  oklch(from var(--kitchen-paper) l c h / 0.88);
+    --kitchen-edge:       oklch(0.965 0.002 250 / 0.1);
+    --kitchen-field:      oklch(1 0 0 / 0.04);
+    --kitchen-sheen:      oklch(1 0 0 / 0.12);
+    --kitchen-sheen-soft: oklch(1 0 0 / 0.045);
+
+    --kitchen-lift: 0 1px 2px oklch(0 0 0 / 0.4),
+                    0 36px 76px -36px oklch(0 0 0 / 0.8);
+
+    --kitchen-grain: 0.055;
+    --kitchen-wash: oklch(1 0 0 / 0.055);
+    --kitchen-wash-2: oklch(1 0 0 / 0.028);
+  }
+}
+
+@theme inline {
+  --color-kitchen-paper:      var(--kitchen-paper);
+  --color-kitchen-paper-2:    var(--kitchen-paper-2);
+  --color-kitchen-ink:        var(--kitchen-ink);
+  --color-kitchen-ink-soft:   var(--kitchen-ink-soft);
+  --color-kitchen-ink-2:      var(--kitchen-ink-2);
+  --color-kitchen-ink-3:      var(--kitchen-ink-3);
+  --color-kitchen-hairline:   var(--kitchen-hairline);
+  --color-kitchen-hairline-2: var(--kitchen-hairline-2);
+  --color-kitchen-invert-bg:  var(--kitchen-invert-bg);
+  --color-kitchen-invert-hover: var(--kitchen-invert-hover);
+  --color-kitchen-invert-ink: var(--kitchen-invert-ink);
+  --color-kitchen-invert-ink-2: var(--kitchen-invert-ink-2);
+  --color-kitchen-invert-hair: var(--kitchen-invert-hair);
+  --color-kitchen-glass:      var(--kitchen-glass);
+  --color-kitchen-glass-2:    var(--kitchen-glass-2);
+  --color-kitchen-edge:       var(--kitchen-edge);
+  --color-kitchen-field:      var(--kitchen-field);
+}
+
+/* ------------------------------------------------------------------- room */
+
+/* Grey clouds behind the glass, not colour. Fixed, because the light source
+   should not move when the page does — the parallax in `Ambient.tsx` moves it
+   by a fraction of the scroll, which is a different thing from scrolling away. */
+.kitchen-field {
+  position: fixed;
+  inset: -20vh -10vw;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(52vw 46vw at 78% 6%, var(--kitchen-wash), transparent 62%),
+    radial-gradient(46vw 44vw at 8% 42%, var(--kitchen-wash-2), transparent 60%),
+    radial-gradient(58vw 50vw at 64% 88%, var(--kitchen-wash), transparent 62%);
+  filter: blur(34px);
+  will-change: transform;
+}
+
+/* Finer and fainter than the marketplace's: this surface is silver rather than
+   paper, and grain that reads as texture there reads as dirt here. */
+.kitchen-grain {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: var(--kitchen-grain);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* ----------------------------------------------------------------- pieces */
+
+/* The stacks are written out here rather than routed through a token on
+   `:root`, for the reason `.dine-display` records at length: next/font
+   declares its variable on the ROUTE WRAPPER, and a custom property that
+   references it from `:root` resolves to nothing and is then inherited as
+   nothing — every heading silently staying in Geist, with no error anywhere. */
+.kitchen-display {
+  font-family: var(--font-zen-mincho), "Hiragino Mincho ProN", "Yu Mincho",
+               "Songti SC", Georgia, serif;
+  font-weight: 400;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+
+.kitchen-sans {
+  font-family: var(--font-zen-gothic), "Hiragino Sans", ui-sans-serif,
+               system-ui, sans-serif;
+}
+
+/* Signage down the left margin. Vertical because that is how a Japanese shop
+   front sets a name, and it costs the layout nothing — the rail column is
+   already there to hold the eye off the text block. */
+.kitchen-vlabel {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  letter-spacing: 0.34em;
+  white-space: nowrap;
+}
+@media (max-width: 860px) {
+  .kitchen-vlabel {
+    writing-mode: horizontal-tb;
+    letter-spacing: 0.2em;
+  }
+}
+
+/* Glass, with the specular edge that is the whole tell in a monochrome page.
+   Without the blur these are flat grey rectangles, which is exactly what they
+   were until 2026-09-04 — see the warning below.
+
+   ⚠️ WRITE `backdrop-filter` ALONE. NEVER ALONGSIDE `-webkit-backdrop-filter`.
+   Lightning CSS (Tailwind v4's compiler) generates vendor prefixes from the
+   browser targets itself, and when it finds a hand-written prefixed copy after
+   the standard property it collapses the pair and keeps ONLY the prefixed one.
+   Chrome wants the unprefixed name, so the delivered stylesheet had a
+   `backdrop-filter` that no browser on the targets list could see: every panel
+   on this page rendered as a tinted box with a border, no error anywhere, and
+   `CSS.supports('backdrop-filter', ...)` answering true the whole time. */
+.kitchen-glass {
+  background-color: var(--kitchen-glass);
+  background-image: linear-gradient(180deg, var(--kitchen-sheen-soft), transparent 36%);
+  border: 1px solid var(--kitchen-edge);
+  box-shadow: var(--kitchen-lift), inset 0 1px 0 var(--kitchen-sheen);
+  backdrop-filter: blur(20px) saturate(112%);
+}
+
+/* The bar only draws its hairline once the page has moved under it. */
+.kitchen-bar {
+  background: var(--kitchen-bar);
+  backdrop-filter: blur(16px) saturate(112%);
+  border-bottom: 1px solid transparent;
+  transition: border-color var(--kitchen-dur) var(--kitchen-ease),
+              background-color var(--kitchen-dur) var(--kitchen-ease);
+}
+.kitchen-bar[data-stuck="true"] {
+  background: var(--kitchen-bar-stuck);
+  border-bottom-color: var(--kitchen-hairline);
+}
+
+.kitchen-focus:focus-visible {
+  outline: none;
+  border-color: var(--kitchen-ink-2);
+  box-shadow: 0 0 0 3px var(--kitchen-hairline-2);
+}
+
+/* ----------------------------------------------------------------- motion */
+
+/* Opacity, a short rise, AND a blur clearing to zero. The blur is the part
+   that matters: it reads as something coming into focus through paper rather
+   than as a div sliding up, and it is what ties the motion to the material. */
+[data-reveal] {
+  opacity: 0;
+  transform: translateY(13px);
+  filter: blur(5px);
+}
+[data-reveal][data-shown="true"] {
+  opacity: 1;
+  transform: none;
+  filter: none;
+  transition: opacity var(--kitchen-dur-slow) var(--kitchen-ease),
+              transform var(--kitchen-dur-slow) var(--kitchen-ease),
+              filter var(--kitchen-dur-slow) var(--kitchen-ease);
+  transition-delay: var(--kitchen-delay, 0ms);
+}
+
+/* ⚠️ THE HIDDEN STATE IS SERVER-RENDERED, AND THE ESCAPE HATCH IS A
+   `<noscript>` IN `app/partners/layout.tsx` RATHER THAN A CLASS SET ON MOUNT.
+   A flag written by script means the page paints visible, is blanked when the
+   flag lands, and then fades back in — a flash on every load, on the fastest
+   connections most of all. Hiding from the server costs a page with scripting
+   disabled nothing, because the `<noscript>` block un-hides it before it is
+   ever painted. */
+
+/* ⚠️ AN ANIMATION, NOT THE `[data-reveal]` TRANSITION ABOVE, and the
+   distinction is not stylistic. A transition needs a state to change FROM; a
+   chat bubble that has just been mounted has only ever had one state, so a
+   transition on it never runs and the message simply appears. */
+@keyframes kitchen-arrive {
+  from { opacity: 0; transform: translateY(9px); filter: blur(4px); }
+  to   { opacity: 1; transform: none; filter: none; }
+}
+.kitchen-arrive {
+  animation: kitchen-arrive var(--kitchen-dur) var(--kitchen-ease) both;
+}
+
+@keyframes kitchen-breathe {
+  0%, 100% { opacity: 0.3; }
+  50%      { opacity: 1; }
+}
+.kitchen-breathe { animation: kitchen-breathe 4s var(--kitchen-ease) infinite; }
+
+@keyframes kitchen-tap {
+  0%, 60%, 100% { opacity: 0.25; transform: translateY(0); }
+  30%           { opacity: 0.9; transform: translateY(-2px); }
+}
+.kitchen-tap { animation: kitchen-tap 1.25s var(--kitchen-ease) infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  [data-reveal] {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+  .kitchen-arrive,
+  .kitchen-breathe,
+  .kitchen-tap {
+    animation: none;
+  }
+  .kitchen-field {
+    transform: none !important;
+  }
+}
