@@ -1526,7 +1526,14 @@ export const autocompletePlaces = (
     params.set("lat", String(bias.lat));
     params.set("lng", String(bias.lng));
   }
-  return request<{ suggestions: PlaceSuggestion[] }>(
+  return request<{
+    suggestions: PlaceSuggestion[];
+    /** False when the LOOKUP failed — a key restricted to the wrong IP, the
+     *  wrong API enabled, a quota, a timeout. `true` with an empty list is a
+     *  real answer: Google looked and knows of no such place. The two must not
+     *  render the same, or a refused key looks like a plain text box. */
+    available: boolean;
+  }>(
     `/api/places/autocomplete?${params}`,
   );
 };

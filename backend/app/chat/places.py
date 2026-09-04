@@ -147,8 +147,45 @@ class Places:
         longitude: float | None,
         session_token: str,
     ) -> list[Suggestion]:
-        """What Google thinks this text means. `[]` for every failure."""
-        if not self.configured or not query.strip():
+        """What Google thinks this text means. `[]` for every failure.
+
+        ⚠️ THE DINER PATH'S CONTRACT, UNCHANGED. A Places outage must degrade an
+        address flow, never fail an order — see `_request`. Callers that NEED to
+        tell "Google refused us" from "Google knows of no such place" use
+        `suggest_or_none` below; this stays the lossy, safe one.
+        """
+        return await self.suggest_or_none(
+            query,
+            latitude=latitude,
+            longitude=longitude,
+            session_token=session_token,
+        ) or []
+
+    async def suggest_or_none(
+        self,
+        query: str,
+        *,
+        latitude: float | None,
+        longitude: float | None,
+        session_token: str,
+    ) -> list[Suggestion] | None:
+        """As `suggest`, but `None` means THE LOOKUP FAILED.
+
+        ⚠️ `[]` AND `None` ARE DIFFERENT ANSWERS AND CONFLATING THEM COST REAL
+        TIME. `[]` is Google saying "no such place"; `None` is Google refusing
+        us — a key restricted to the wrong IP, the wrong API enabled, a quota,
+        a timeout. `_request` collapses all of those to `None` on purpose so an
+        order never fails over them, and the console then rendered the result
+        the same way it renders no-matches: an empty dropdown, which draws
+        nothing at all. A staff member typing a restaurant's address into what
+        looked like a plain text box had no way to know Google had 403'd.
+
+        The diner path keeps `suggest`. This exists for the console, where the
+        person on the other side can actually act on the difference.
+        """
+        if not self.configured:
+            return None
+        if not query.strip():
             return []
 
         body: dict = {
@@ -166,7 +203,7 @@ class Places:
 
         payload = await self._post(AUTOCOMPLETE_URL, body)
         if payload is None:
-            return []
+            return None
 
         out: list[Suggestion] = []
         for row in (payload.get("suggestions") or [])[:MAX_SUGGESTIONS]:

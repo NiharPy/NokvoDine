@@ -42,9 +42,16 @@ async def autocomplete(
     lat: float | None = None,
     lng: float | None = None,
 ) -> AutocompleteOut:
-    suggestions = await _places.suggest(
+    # ⚠️ `suggest_or_none`, NOT `suggest`. This is the CONSOLE, where a person
+    # is waiting on the answer and can act on the difference between "Google
+    # knows of no such place" and "Google refused us". The diner path keeps the
+    # lossy `suggest`, because there an outage must degrade an address flow
+    # rather than fail an order — see `app/chat/places.py`.
+    suggestions = await _places.suggest_or_none(
         input, latitude=lat, longitude=lng, session_token=session_token
     )
+    if suggestions is None:
+        return AutocompleteOut(suggestions=[], available=False)
     return AutocompleteOut(
         suggestions=[
             PlaceSuggestion(

@@ -66,12 +66,17 @@ async def test_details_requires_authentication(client):
     assert resp.status_code == 401
 
 
-async def test_unconfigured_key_returns_an_empty_list_not_a_500(
+async def test_an_unconfigured_key_says_unavailable_rather_than_empty(
     client, sign_in, make_user
 ):
-    """The key is unset in the test environment by default. A console typing
-    into the field before it is configured must see "nothing yet", not an
-    error page."""
+    """⚠️ NOT A 500, AND NOT A SHRUG EITHER.
+
+    The key is unset in the test environment by default. This used to answer
+    `{"suggestions": []}` — the same body Google returns when it has looked and
+    found nothing — so the console drew an empty dropdown, which draws nothing
+    at all. A staff member typing into an apparently plain text box could not
+    tell "no such place" from "this feature is not switched on".
+    """
     user = await make_user("staff", role=UserRole.superadmin)
     sign_in(client, user)
 
@@ -81,7 +86,54 @@ async def test_unconfigured_key_returns_an_empty_list_not_a_500(
     )
 
     assert resp.status_code == 200
-    assert resp.json() == {"suggestions": []}
+    assert resp.json() == {"suggestions": [], "available": False}
+
+
+async def test_a_refused_key_says_unavailable(
+    client, sign_in, make_user, monkeypatch
+):
+    """The case that actually happened: the key is set, and Google answers 403
+    PERMISSION_DENIED — restricted to the wrong IP, or the wrong API enabled.
+
+    `Places._request` collapses that to `None` so a DINER's order never dies
+    over it, which is right. The console must not inherit that silence.
+    """
+    async def _refused(*args, **kwargs):
+        return None  # what `_request` returns for every Google failure
+
+    monkeypatch.setattr(Places, "_call", _refused, raising=False)
+    monkeypatch.setattr(Places, "_post", _refused, raising=False)
+    monkeypatch.setattr(settings, "google_places_api_key", "test-key")
+    user = await make_user("staff", role=UserRole.superadmin)
+    sign_in(client, user)
+
+    resp = await client.get(
+        "/api/places/autocomplete",
+        params={"input": "Sai Residency", "session_token": "tok"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"suggestions": [], "available": False}
+
+
+async def test_google_knowing_no_such_place_is_available_and_empty(
+    client, sign_in, make_user, monkeypatch
+):
+    """⚠️ THE OTHER HALF OF THE PAIR. An empty list with `available: true` is a
+    real answer — Google looked, and there is no such place. It must stay
+    distinguishable from the two refusals above, or the fix is only cosmetic."""
+    _fake_call(monkeypatch, autocomplete={"suggestions": []})
+    monkeypatch.setattr(settings, "google_places_api_key", "test-key")
+    user = await make_user("staff", role=UserRole.superadmin)
+    sign_in(client, user)
+
+    resp = await client.get(
+        "/api/places/autocomplete",
+        params={"input": "Nowhere At All", "session_token": "tok"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"suggestions": [], "available": True}
 
 
 async def test_autocomplete_response_shape(client, sign_in, make_user, monkeypatch):
@@ -114,7 +166,8 @@ async def test_autocomplete_response_shape(client, sign_in, make_user, monkeypat
     assert resp.json() == {
         "suggestions": [
             {"place_id": "ChIJ_test", "title": "Sai Residency", "subtitle": "Banjara Hills"}
-        ]
+        ],
+        "available": True,
     }
 
 

@@ -44,7 +44,13 @@ export default function PlacesAutocomplete({
   const [suggestions, setSuggestions] = useState<PlaceSuggestion[]>([]);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  /** ⚠️ TONE, NOT JUST TEXT. "No matches" is Google answering correctly and must
+   *  not be painted as a failure; a refused key must not be painted as a shrug.
+   *  One channel, two tones, because the component now has three outcomes to
+   *  tell apart and they used to render as one blank box. */
+  const [notice, setNotice] = useState<
+    { text: string; tone: "error" | "hint" } | null
+  >(null);
   const token = useRef(crypto.randomUUID());
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const requestId = useRef(0);
@@ -53,7 +59,7 @@ export default function PlacesAutocomplete({
 
   function onChange(next: string) {
     setQuery(next);
-    setProblem(null);
+    setNotice(null);
     clearTimeout(timer.current);
 
     if (next.trim().length < MIN_CHARS) {
@@ -65,7 +71,7 @@ export default function PlacesAutocomplete({
     timer.current = setTimeout(async () => {
       const id = ++requestId.current;
       try {
-        const { suggestions: found } = await autocompletePlaces(
+        const { suggestions: found, available } = await autocompletePlaces(
           next.trim(),
           token.current,
           biasLat !== undefined && biasLng !== undefined
@@ -75,9 +81,31 @@ export default function PlacesAutocomplete({
         if (id !== requestId.current) return; // a newer search already landed
         setSuggestions(found);
         setOpen(true);
+        // ⚠️ THREE OUTCOMES, NOT TWO, AND THEY USED TO LOOK IDENTICAL. Google
+        // refusing us, Google knowing no such place, and the request failing
+        // all ended as an empty list — and the dropdown only renders when the
+        // list is non-empty, so all three drew NOTHING. Somebody typing an
+        // address into an apparently plain text box has no way to tell which.
+        setNotice(
+          !available
+            ? {
+                tone: "error",
+                text: "Address lookup isn’t working — Google is refusing the Places key. Everything else on this step still saves; the location can be set later.",
+              }
+            : found.length === 0
+              ? {
+                  tone: "hint",
+                  text: "No matches. Try the area or a landmark rather than the full name.",
+                }
+              : null,
+        );
       } catch {
         if (id !== requestId.current) return;
         setSuggestions([]);
+        setNotice({
+          tone: "error",
+          text: "Couldn’t reach address lookup. Check the connection and try again.",
+        });
       }
     }, DEBOUNCE_MS);
   }
@@ -85,7 +113,7 @@ export default function PlacesAutocomplete({
   async function pick(suggestion: PlaceSuggestion) {
     setOpen(false);
     setBusy(true);
-    setProblem(null);
+    setNotice(null);
     try {
       const details = await placeDetails(suggestion.place_id, token.current);
       setQuery(details.formatted_address);
@@ -93,11 +121,13 @@ export default function PlacesAutocomplete({
       // Closed — the next search is a new billing session.
       token.current = crypto.randomUUID();
     } catch (err) {
-      setProblem(
-        err instanceof ApiError
-          ? err.message
-          : "Couldn't look that address up. Try again.",
-      );
+      setNotice({
+        tone: "error",
+        text:
+          err instanceof ApiError
+            ? err.message
+            : "Couldn't look that address up. Try again.",
+      });
     } finally {
       setBusy(false);
     }
@@ -144,9 +174,16 @@ export default function PlacesAutocomplete({
           ))}
         </ul>
       )}
-      {problem && (
-        <p className="mt-1.5 text-xs text-red-600 dark:text-red-400">
-          {problem}
+      {notice && (
+        <p
+          role={notice.tone === "error" ? "alert" : undefined}
+          className={`mt-1.5 text-xs ${
+            notice.tone === "error"
+              ? "text-red-600 dark:text-red-400"
+              : "text-neutral-500"
+          }`}
+        >
+          {notice.text}
         </p>
       )}
     </div>
