@@ -1,0 +1,108 @@
+import type { StagedDocument } from "@/lib/api";
+
+import { EMPTY_DRAFT, STEPS, type Draft, type StepId } from "./draft";
+
+/**
+ * The half-finished onboarding, kept across a reload.
+ *
+ * ⚠️ THIS EXISTS BECAUSE THE SPLIT CREATED THE RISK. As one screen, losing the
+ * form cost a minute of retyping. Across seven, a rep can be twenty minutes and
+ * three uploads into a visit — and NOTHING IS SAVED SERVER-SIDE until Meta
+ * returns a code, deliberately, so that an abandoned popup leaves no
+ * half-restaurant behind. That design is right and it means the browser is the
+ * only place the work lives. A refresh on a restaurant's patchy wifi would
+ * otherwise send the rep back to step one in front of the owner.
+ *
+ * ⚠️ sessionStorage, NOT localStorage. The draft dies with the tab, which is
+ * what you want when the next thing that happens on this laptop is onboarding a
+ * DIFFERENT restaurant — a stale draft silently seeding somebody else's details
+ * is a worse failure than retyping. It also means one rep's tab cannot leave a
+ * business's PAN sitting in another's browser profile.
+ */
+const KEY = "nokvo:onboard-draft:v1";
+
+/** How long a `POST /documents/stage` handle lives — `app/kyc/staging.py:TTL`.
+ *  Mirrored so a restored draft can drop handles that are already dead rather
+ *  than presenting them as uploaded. */
+const STAGING_TTL_MS = 2 * 60 * 60 * 1000;
+
+export type Saved = {
+  draft: Draft;
+  plan: string | null;
+  staged: Record<string, StagedDocument>;
+  /** When the documents were staged, so a restore can tell whether their
+   *  handles have expired. */
+  stagedAt: number | null;
+  step: StepId;
+};
+
+export function save(state: Saved): void {
+  try {
+    sessionStorage.setItem(KEY, JSON.stringify(state));
+  } catch {
+    // Private windows and quota refusals. The wizard still works in memory —
+    // failing the save must never fail the visit.
+  }
+}
+
+export function clear(): void {
+  try {
+    sessionStorage.removeItem(KEY);
+  } catch {
+    // As above.
+  }
+}
+
+/**
+ * What was left behind, or null.
+ *
+ * ⚠️ EXPIRED UPLOADS ARE DROPPED HERE RATHER THAN SENT. A stale handle is
+ * refused by the server with "That upload has expired" — cheaply, before Meta
+ * is called, so nothing is actually lost. But it is refused on the LAST step,
+ * after the rep has walked the owner back to the laptop, and the screen would
+ * until then have said "✓ Uploaded". Dropping them puts the re-upload back on
+ * the documents step where it can be done calmly.
+ */
+export function load(): Saved | null {
+  let raw: string | null = null;
+  try {
+    raw = sessionStorage.getItem(KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<Saved>;
+    if (!parsed || typeof parsed !== "object" || !parsed.draft) return null;
+
+    const fresh =
+      parsed.stagedAt !== null &&
+      parsed.stagedAt !== undefined &&
+      Date.now() - parsed.stagedAt < STAGING_TTL_MS;
+    const staged = fresh ? (parsed.staged ?? {}) : {};
+
+    const known = STEPS.some((step) => step.id === parsed.step);
+    // Sent back to the documents step when the uploads were dropped: landing
+    // on "Connect WhatsApp" with nothing staged would be a dead end, and the
+    // Meta popup must not be opened when the server is going to refuse.
+    const step: StepId = !fresh && Object.keys(parsed.staged ?? {}).length
+      ? "documents"
+      : known
+        ? (parsed.step as StepId)
+        : "business";
+
+    return {
+      // Spread over the empty draft so a saved shape from an older build is
+      // completed rather than rejected — a missing key would otherwise render
+      // an uncontrolled input and React would complain at the rep.
+      draft: { ...EMPTY_DRAFT, ...parsed.draft },
+      plan: parsed.plan ?? null,
+      staged,
+      stagedAt: fresh ? (parsed.stagedAt ?? null) : null,
+      step,
+    };
+  } catch {
+    return null;
+  }
+}

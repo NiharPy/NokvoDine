@@ -10436,3 +10436,123 @@ success — *"the weaker of the two credentials outliving its reason to exist"* 
 so `grace_ends_at` goes null at the same moment `enrolled` goes true, and a
 banner keyed on the window rather than on enrolment would have gone red at the
 instant the problem was fixed. It is keyed on `enrolled`.
+
+---
+
+## 79. Onboarding becomes seven steps, and three dead fields come alive (2026-09-04)
+
+The onboarding form was one screen: `RestaurantForm`, 590 lines, with a "Show
+operating details" disclosure hiding two-thirds of it. Splitting it into steps
+was asked for as a legibility change. What made it worth doing was what the
+audit for it turned up.
+
+### What the form was not collecting
+
+`schemas/admin.py` already accepted these. `RestaurantForm` had inputs for none
+of them, so **every restaurant onboarded so far has none of them**:
+
+| field | consequence of its absence |
+|---|---|
+| `opens_at` / `closes_at` | `hours` is a SENTENCE — "11am – 11pm" — and nothing can read it. `app/orders/admission.py` treats a restaurant with no clock times as always open. An order at 3am was accepted without complaint. |
+| `acceptance_sla_minutes` | every kitchen runs on the 20-minute default nobody chose, and that timer auto-cancels real orders |
+| `max_concurrent_orders` | no kitchen has a ceiling |
+| `self_delivery` + fee | the courier router is on whether or not the kitchen has a rider |
+
+And two columns that no schema exposed at all, so **no caller could reach
+them**:
+
+- **`restaurants.business_pan`** — written by nothing, ever. The PAN *document*
+  has been compulsory since the gate existed (§65), so every restaurant has the
+  card sitting in private storage. A scan is not a number: it cannot be queried,
+  cannot be matched against a GSTIN, cannot go on a document. The column had
+  existed the whole time as a place for a value that never arrived.
+- **`restaurants.flat_delivery_fee`** — on the model with its reasoning written
+  out, documented in §51, and in no Pydantic model. The subsidy it describes
+  could not be switched on by any caller, so a restaurant that agreed a flat fee
+  silently got the metered one.
+
+### The PAN checks itself against the GSTIN
+
+`app/kyc/pan.py` validates shape only — five letters, four digits, one letter —
+and the module says at length why it stops there. ⚠️ **The tenth character IS a
+check letter and its algorithm has never been published.** Every "PAN checksum"
+in circulation is reverse-engineered and they disagree with each other on real
+numbers, so enforcing one would refuse a valid PAN and block a real restaurant
+while the rep is standing in it. This is the opposite call from
+`app/invoicing/gstin.py`, where the check digit is specified, is enforced, and
+catches the transposition that would otherwise print a **different real
+taxpayer's** registration on a dinner bill.
+
+⚠️ **The fourth character is not enforced either.** It is the holder type, and
+`P` means an individual — which reads wrong under a field called "business PAN"
+and is not wrong. A sole proprietorship has no PAN of its own: the proprietor's
+personal PAN *is* the business's, and that is the commonest shape of kitchen
+here. Refusing `P` would reject the majority case.
+
+What *does* verify a PAN is the GSTIN, which embeds it at characters 3-12. A
+restaurant supplying both has handed over the same ten characters twice, so a
+`model_validator` refuses a pair that disagrees — the only real check either
+number gets, on a pair that both end up on a tax invoice. ⚠️ **Only when both
+are in the same payload**, which is a real limit: on PATCH an absent field means
+"leave it alone", so a request carrying one number cannot see the stored other,
+and reading the row would make a schema depend on a session. Onboarding sends
+both together, which is the moment that matters.
+
+### The delivery question is asked once, with three answers
+
+`self_delivery` and `flat_delivery_fee` are independent booleans meaning
+genuinely different things — one switches the courier router **off**, the other
+leaves it **on** and has the restaurant absorb the gap to the real quote. As two
+toggles a rep can set both, which describes nothing. The wizard offers three
+sentences instead, each naming who pays, and the fourth state cannot be
+expressed.
+
+⚠️ **`POST /restaurants/onboard` now enforces the self-delivery fee rule that
+`update_restaurant` always had.** The switch was unreachable at creation until
+the wizard started asking, so the rule only ever needed to exist on PATCH. A row
+created with the switch on and the fee NULL is the exact state it prevents:
+nullable means "never configured", so nothing would re-ask, and the kitchen
+would deliver for an amount nobody agreed. It sits among the cheap refusals,
+before Meta is called — the code is single-use, and spending it on something
+answerable offline costs the owner another trip through the popup.
+
+### The steps, and why the draft is mirrored to sessionStorage
+
+    1 Business    trading + legal name, address, PAN, GSTIN, cuisine, tags
+    2 Place       location, opens/closes, timezone, prep time, radius
+    3 Money       fees, tax, the three-way delivery question, SLA, ceiling
+    4 People      owner's number, shop's number, support contact, cover photo
+    5 Plan        unchanged
+    6 Documents   unchanged
+    7 Connect     Embedded Signup — still the only thing that writes anything
+
+⚠️ **Still one act.** Nothing is written until Meta returns a code, so an
+abandoned popup leaves no half-restaurant. The steps are a way of ASKING, not
+stages of a save, and the whole draft is posted in one call.
+
+⚠️ **Which is why `persist.ts` exists.** That design is right and it means the
+browser is the only place twenty minutes of a restaurant visit lives. Survivable
+as one screen; not as seven, on a restaurant's patchy wifi, in front of the
+owner. sessionStorage and **not** localStorage — the draft dies with the tab,
+because the next thing that happens on a rep's laptop is onboarding a *different*
+restaurant, and a stale draft seeding somebody else's details is worse than
+retyping. It also keeps one business's PAN out of another rep's browser profile.
+
+⚠️ **A restored draft drops staged document handles older than two hours**
+(`app/kyc/staging.py:TTL`) and sends the rep back to step 6. A dead handle is
+refused cheaply, before Meta is called, so nothing is lost — but it is refused on
+the *last* step, after the owner has been walked back to the laptop, and the
+screen would until then have said "✓ Uploaded".
+
+Only four things block: a name, a plan, and the two required documents. Steps
+1-4 can be walked past empty; what is refused is a value that was **entered and
+is wrong**, caught on the step where it was typed rather than four screens later.
+
+`RestaurantForm` is untouched and still serves the edit page — the wizard is
+create-only.
+
+### Verified
+
+`2784 passed, 21 skipped` (from 2752 — 32 new, in `tests/kyc/test_pan.py` and
+`tests/api/test_restaurant_identity.py`). Frontend `tsc --noEmit` clean,
+`next build` clean, `eslint` clean on every new file.

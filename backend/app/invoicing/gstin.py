@@ -96,3 +96,13 @@ def validate(raw: str) -> str:
 def state_code(gstin: str) -> str:
     """The first two digits. Derived, never typed — see the model comment."""
     return normalise(gstin)[:2]
+
+
+def pan_of(gstin: str) -> str:
+    """The holder's PAN, which a GSTIN carries at characters 3-12.
+
+    Derived, never typed — same rule as `state_code` above. It is what lets
+    `app/kyc/pan.py:gstin_agrees` check a separately-entered PAN against this
+    number without asking anybody.
+    """
+    return normalise(gstin)[2:12]

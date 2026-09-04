@@ -24,7 +24,7 @@ import re
 from datetime import datetime, time
 from zoneinfo import available_timezones
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.identity.phone import to_e164
 from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
@@ -96,6 +96,21 @@ class _RestaurantFields(BaseModel):
     legal_name: str | None = Field(default=None, max_length=160)
     registered_address: str | None = Field(default=None, max_length=400)
 
+    #: The business's PAN, as ten characters — NOT the scanned card.
+    #:
+    #: ⚠️ THE DOCUMENT AND THE NUMBER ARE DIFFERENT THINGS, and collecting only
+    #: the first is what this closes. `DocumentKind.business_pan` has been
+    #: compulsory at onboarding since the gate existed, so every restaurant has
+    #: the card in private storage — and nothing could ever *query* it, match it
+    #: against a GSTIN, or put it on a document, because a JPEG is not a number.
+    #: `Restaurant.business_pan` has existed as a column the whole time with
+    #: nothing on the platform writing to it.
+    #:
+    #: Shape-checked only — `app/kyc/pan.py` explains why a checksum here would
+    #: be invented rather than verified. The real check is against the GSTIN,
+    #: below.
+    business_pan: str | None = Field(default=None, max_length=10)
+
     #: The photograph the kitchen is shown by on the `/dine` marketplace.
     #:
     #: A URL rather than an upload, because the console already has an upload
@@ -107,6 +122,18 @@ class _RestaurantFields(BaseModel):
 
     #: The delivery router off, the restaurant's own rider on.
     self_delivery: bool | None = None
+
+    #: WHO ABSORBS THE GAP BETWEEN `delivery_fee_paise` AND A COURIER'S QUOTE.
+    #: False, the default: the diner pays what the courier actually quoted.
+    #: True: the diner pays the advertised fee and the RESTAURANT eats the rest.
+    #:
+    #: ⚠️ REACHABLE FOR THE FIRST TIME HERE. The column has existed since README
+    #: §51 with its reasoning written out on the model, and no schema exposed it
+    #: — so the subsidy it describes could not be turned on by any caller, and a
+    #: restaurant that agreed to a flat fee silently got the metered one. It is
+    #: NOT `self_delivery`: a flat fee still routes through a courier, there is
+    #: simply somebody absorbing the difference.
+    flat_delivery_fee: bool | None = None
     #: ⚠️ CAPPED, AND THE CAP LIVES ON THE MODEL. `le=` reads the constant
     #: rather than repeating 3000, so the bound cannot drift between the
     #: validator, the console and the tests — and the one that drifted upward
@@ -237,6 +264,60 @@ class _RestaurantFields(BaseModel):
             return validate(value)
         except InvalidGSTIN as exc:
             raise ValueError(str(exc)) from exc
+
+    @field_validator("business_pan")
+    @classmethod
+    def _business_pan(cls, value: str | None) -> str | None:
+        """Ten characters in the right shape, upper-cased.
+
+        Refused rather than corrected, like the GSTIN above — but for a weaker
+        reason, and the difference is worth stating. A GSTIN carries a
+        SPECIFIED check digit, so a near-miss is detectably wrong. A PAN's
+        tenth character is a check letter whose algorithm was never published,
+        so shape is the whole of what this can honestly assert; see
+        `app/kyc/pan.py`. The real check is `_pan_matches_gstin` below.
+
+        An empty box clears the number rather than storing "".
+        """
+        from app.kyc.pan import InvalidPAN, validate
+
+        if value is None:
+            return None
+        if not value.strip():
+            return None
+        try:
+            return validate(value)
+        except InvalidPAN as exc:
+            raise ValueError(str(exc)) from exc
+
+    @model_validator(mode="after")
+    def _pan_matches_gstin(self):
+        """A GSTIN embeds its holder's PAN. If both were sent, they must agree.
+
+        ⚠️ THIS IS THE ONLY REAL VERIFICATION EITHER NUMBER GETS FROM THE OTHER,
+        and it is free: characters 3-12 of a GSTIN *are* the PAN. A rep reading
+        two laminated cards onto one screen who fat-fingers either one is caught
+        here, before both numbers reach a tax invoice.
+
+        ⚠️ ONLY WHEN BOTH ARE IN THE SAME PAYLOAD, which is a real limit and not
+        a hole to plug. On PATCH, a field that was not sent means "leave it
+        alone" (`app/api/admin.py:update_restaurant`), so a request carrying one
+        number cannot see the stored other — and reading the row here to compare
+        would make a schema depend on a database session. Onboarding sends both
+        together, which is the moment that matters; a later PATCH that breaks
+        the pair is caught the next time both are saved from the console form,
+        which sends them together too.
+        """
+        if self.business_pan and self.gstin:
+            from app.kyc.pan import gstin_agrees
+
+            if not gstin_agrees(self.business_pan, self.gstin):
+                raise ValueError(
+                    "The PAN and the GSTIN disagree — a GSTIN's middle ten "
+                    "characters are the holder's PAN, and these two are "
+                    "different numbers. One of them is mistyped."
+                )
+        return self
 
     @field_validator("support_email")
     @classmethod
@@ -397,11 +478,13 @@ class RestaurantDetail(BaseModel):
     longitude: float | None
     delivery_radius_km: float | None
     gstin: str | None
+    business_pan: str | None
     legal_name: str | None
     registered_address: str | None
     cover_image_url: str | None
     self_delivery: bool
     self_delivery_fee_paise: int | None
+    flat_delivery_fee: bool
     whatsapp_phone: str | None
     owner_phone: str | None
     support_name: str | None

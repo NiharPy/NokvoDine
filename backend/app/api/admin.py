@@ -382,6 +382,30 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             + " before creating this restaurant.",
         )
 
+    # ⚠️ THE SAME RULE `update_restaurant` ENFORCES, NOW THAT THIS ROUTE CAN
+    # REACH IT. `self_delivery` was not settable at creation until the onboarding
+    # wizard started asking the delivery question, so a restaurant could only
+    # ever arrive at the switch through a PATCH — where the check already lives.
+    # It can now arrive here, and a row created with the switch on and the fee
+    # NULL is exactly the state that rule exists to prevent: nullable means
+    # "never configured", so nothing would ever re-ask, and the kitchen would
+    # deliver for an amount nobody agreed.
+    #
+    # Among the cheap refusals, before Meta is called, for this route's stated
+    # reason — the code is single-use, and spending it on a request that was
+    # answerable without a network call costs the owner another trip through the
+    # popup.
+    if (
+        body.restaurant.self_delivery
+        and body.restaurant.self_delivery_fee_paise is None
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Set a delivery fee before switching on self-delivery. Send "
+            "self_delivery_fee_paise as well — 0 for free delivery, up to "
+            f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
+        )
+
     # 1-3. No database. Nothing exists yet if this refuses.
     try:
         grant = await service.exchange(

@@ -921,6 +921,10 @@ export type AdminRestaurantDetail = {
    *  recipient cannot rely on. Null means this kitchen's diners get order
    *  receipts instead, which is deliberate, not degraded. */
   gstin: string | null;
+  /** The business's PAN as ten characters — the number, not the scanned card.
+   *  A GSTIN embeds it at characters 3-12, so when both are present the API
+   *  refuses a pair that disagrees. */
+  business_pan: string | null;
   legal_name: string | null;
   registered_address: string | null;
   /** The delivery router is OFF: the restaurant's own rider carries the food,
@@ -934,6 +938,10 @@ export type AdminRestaurantDetail = {
    *  real choice — free delivery. The switch cannot be turned on while this is
    *  null, which is what makes "configure it the first time" enforceable. */
   self_delivery_fee_paise: number | null;
+  /** The diner pays the advertised delivery fee and the RESTAURANT absorbs the
+   *  gap to the courier's actual quote. Still routes through a courier, which
+   *  is what separates it from `self_delivery`. */
+  flat_delivery_fee: boolean;
   whatsapp_phone: string | null;
   owner_phone: string | null;
   /** Who answers diners when something goes wrong.
@@ -967,6 +975,10 @@ export type AdminRestaurantInput = {
    *  the API refuses `self_delivery: true` while the fee is still null. */
   self_delivery?: boolean;
   self_delivery_fee_paise?: number;
+  /** The diner pays the advertised `delivery_fee_paise` and the RESTAURANT
+   *  absorbs whatever the courier actually charged. Still routes through a
+   *  courier — that is what separates it from `self_delivery`. */
+  flat_delivery_fee?: boolean;
   cuisine?: string | null;
   hours?: string | null;
   delivery_area?: string | null;
@@ -985,6 +997,10 @@ export type AdminRestaurantInput = {
   delivery_radius_km?: number | null;
   cover_image_url?: string | null;
   gstin?: string | null;
+  /** Ten characters, upper-cased by the API. Send it with `gstin` and the two
+   *  are cross-checked; a mismatch is a 422 rather than two numbers on one
+   *  tax invoice. */
+  business_pan?: string | null;
   legal_name?: string | null;
   registered_address?: string | null;
   whatsapp_phone?: string | null;
