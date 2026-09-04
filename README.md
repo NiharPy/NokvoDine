@@ -10371,3 +10371,68 @@ Checked alongside it, because this deploy was the first to run the Caddy
 The 401 is the one to keep an eye on: it is what makes the signed-out path
 render the form and stay there, which is the failure mode a redirect guard on
 a login page invites. Signed out, `/login` stays; signed in, it leaves.
+
+## 78. The deadline nobody was told about (2026-09-04)
+
+The entry above ends on an open item: the sole ultraadmin holds no MFA
+credential and its grace window closes 2026-09-17. That is not a note to keep
+in a README — it is a lockout with a date on it, and the account it locks out
+is the one that would have to let itself back in.
+
+⚠️ **NOTHING ON ANY DAILY SCREEN SAID SO.** `mfa.gate` returns `blocked` the
+moment the window lapses — not a prompt, not a degraded session, a refused
+sign-in (`app/core/mfa.py`). The only place that ever mentioned the deadline
+was `<MfaCard />` on `/account`, a page staff have no routine reason to open.
+So the warning was perfectly written and perfectly placed to arrive after it
+was useful: read it from the account that can no longer sign in.
+
+`<MfaBanner />` puts it where the work is — a bar above every signed-in page,
+counting down, with the enrolment page one press away:
+
+    Set up two-factor authentication — 13 days left
+    Google alone is signing you in. On 17 September that stops, and this
+    account will not be able to sign in until an authenticator is set up.
+
+Once the window has lapsed it turns red and stops counting: *"The next sign-in
+will be refused until an authenticator is set up."* True of a session that
+outlived its own window, which is the only way to be reading it by then.
+
+### Where it hangs, and why not in the layouts
+
+In `AuthProvider`, above `{children}` — so above each shell's sticky nav, on
+`(console)`, `(admin)` and `/account` alike. The alternative was adding it to
+two layouts, and `app/page.tsx` already argued that case for the console fork:
+*"putting the branch in two layouts instead would mean two places for the rule
+to drift"*. Here it would have been three, since `/account` brings its own
+provider. It takes `role` as a prop rather than calling `useAuth`, which would
+be an import cycle through the file that renders it for one field.
+
+⚠️ **`isStaff` DECIDES WHETHER TO ASK; THE SERVER DECIDES WHAT IS DRAWN.**
+Owners are out of scope for MFA entirely (`ENFORCED_ROLES`), so the role check
+skips the request for them — verified in the browser, `mfaRequested: false` on
+an owner session, which is the cost `AuthProvider` was built to avoid in the
+first place. What renders is `status.required` from `/api/auth/mfa`, so the
+rule itself stays where it is enforced.
+
+Not dismissible, and that is the point: dismissal lets the one person who must
+act silence the reminder while the deadline it names keeps running. It ends
+when the enrolment does.
+
+### Verified in a browser, all four states
+
+Against a throwaway SQLite database and the real API — an ultraadmin seeded 13
+days from its deadline, to match the live account exactly:
+
+    grace open, staff      amber, "13 days left", links to /account
+    grace lapsed, staff    red, "The next sign-in will be refused"
+    on /account            suppressed — MfaCard is the control, a banner
+                           linking to the page you are reading is noise
+    owner                  nothing drawn, and no request made
+    after enrolling        gone; enrol + confirm through the real endpoints
+                           returned enrolled: true, grace_ends_at: null
+
+The last one is the one worth having run. `mfa_confirm` closes the window on
+success — *"the weaker of the two credentials outliving its reason to exist"* —
+so `grace_ends_at` goes null at the same moment `enrolled` goes true, and a
+banner keyed on the window rather than on enrolment would have gone red at the
+instant the problem was fixed. It is keyed on `enrolled`.

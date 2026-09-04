@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
+import MfaBanner from "@/components/MfaBanner";
 import { ApiError, logout as apiLogout, me, type User } from "@/lib/api";
 
 /**
@@ -88,7 +89,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
   }
 
+  // ⚠️ THE BANNER HANGS HERE RATHER THAN IN THE TWO LAYOUTS, for the reason
+  // `app/page.tsx` gives about the console fork: a rule copied into `(console)`
+  // and `(admin)` is a rule with two places to drift, and this one would have
+  // needed `/account`'s provider as a third. Every signed-in page passes
+  // through here, so it renders above all of them — including above each
+  // shell's sticky nav — and `<MfaBanner />` itself decides where it is
+  // pointless.
+  //
+  // It takes `role` as a prop instead of calling `useAuth`, which would be an
+  // import cycle through this file for one field it can simply be handed.
   return (
-    <AuthContext.Provider value={{ user, signOut }}>{children}</AuthContext.Provider>
+    <AuthContext.Provider value={{ user, signOut }}>
+      <MfaBanner role={user.role} />
+      {children}
+    </AuthContext.Provider>
   );
 }
