@@ -11168,3 +11168,198 @@ named `app/(dine)/page.js` and `app/partners/layout.js`, and `next build`
 typechecks them — so a directory rename fails the build with four `TS2307`s
 about modules that are supposed to be gone. It is stale cache, not a code
 error; `rm -rf .next` is the fix.
+
+---
+
+## 86. The policies, and the consent that was resting on one (2026-09-04)
+
+Five documents were missing, and one of them was load-bearing for a feature that
+was already switched on.
+
+| Document | Path | Status |
+|---|---|---|
+| Restaurant Terms of Service | `/terms` | **already existed** — v1, §71, untouched |
+| Customer Terms of Service | `/legal/customer-terms` | new |
+| Customer Privacy Policy | `/legal/customer-privacy` | new |
+| Customer Data Deletion Policy | `/legal/customer-deletion` | new |
+| Restaurant Privacy Policy | `/legal/restaurant-privacy` | new |
+| Restaurant Data Deletion Policy | `/legal/restaurant-deletion` | new |
+
+### ⚠️ `taste_graph_enabled` was True against a policy that did not exist
+
+`app/core/config.py` held the requirement in a comment for weeks — cross-restaurant
+sharing "stays off until the privacy policy the App Review submission points at
+describes preference sharing between businesses" — and §62 flipped it to True
+when consent moved to checkout. But `policy_url` was `""`, and
+`app/chat/flow.py` fell back to `https://nokvo.com/terms`: a link, beside a
+required tick reading "I accept the Terms and Privacy Policy", to a document
+that says nothing about preference sharing at all.
+
+§26 makes the consent **text** the agreement. So the tick was resting on a page
+that did not carry the agreement it was collecting.
+
+`app/legal/customer-privacy/v1.md` §5 exists for this specifically: the two
+tiers, what crosses (a taste — "prefers mild") and what never does (orders,
+spend, where you ate, which restaurants, address, name), that the second box is
+never pre-ticked, and that widening what is shared bumps `CONSENT_VERSION` and
+invalidates every earlier agreement rather than stretching it.
+
+⚠️ **Two tests now assert that content**, and they are not documentation tests.
+`test_the_privacy_policy_describes_cross_restaurant_sharing` is what stops the
+flag being lawful on Monday and not on Tuesday because somebody tidied a
+markdown file.
+
+### `POLICY_URL` became a path, resolved at render
+
+It was read raw into the Flow. Now it defaults to `/legal` and
+`app/legal/__init__.py:policy_link()` makes it absolute against
+`PUBLIC_BASE_URL`.
+
+⚠️ **A hardcoded `https://` default is the shape that eventually sends a
+production diner to a test deployment's policy** — the same class of mistake
+`public_base_url` exists to prevent for webhook callbacks. An absolute
+`POLICY_URL` is still honoured, for publishing the policies off this deployment.
+`policy_link()` never returns a bare path: an `EmbeddedLink` to one opens
+nothing while looking exactly like a working control, directly above a required
+consent tick.
+
+It points at the **index**, not at one document, because the tick says "Terms
+**and** Privacy Policy" — two documents, one link.
+
+### Published, not signed
+
+`app/api/legal.py` is a second router rather than more routes on `terms.py`, and
+the line is whether a document is **accepted**. The restaurant agreement has a
+token link, a single-use acceptance and a row naming who signed what and when;
+these five are published, versioned and read. Folding them together would have
+meant one router where half the routes mint acceptance links, and
+`CURRENT_VERSION` meaning two different things.
+
+The restaurant agreement is **not** re-served under `/legal` — two routes
+returning the same contract from different modules is how two copies start to
+disagree. `/legal` links to `/terms` instead, and a test asserts
+`GET /api/legal/terms` is a 404.
+
+⚠️ **The restaurant ToS was deliberately not rewritten.** It is v1, restaurants
+have accepted it, and `terms_acceptances` records the version each of them
+agreed to. Editing v1 in place would silently change what those signatures
+refer to; a v2 would be correct but forces re-acceptance by every restaurant, so
+it is a commercial decision rather than a drafting one.
+
+### `DOCUMENTS` is hand-written, not a directory listing
+
+A document goes live because somebody added it to the tuple, not because a file
+landed in a folder. That is the difference between publishing and deploying —
+and `test_every_document_loads` catches the reverse mistake, an entry with no
+file behind it, which is a 503 in production and a dead link in a Flow.
+
+### The Markdown renderer had to grow, exactly as it predicted
+
+`components/Markdown.tsx` said: *"If the document grows a table, this needs to
+grow with it; a clause nobody can read is worse than an ugly one."* The policies
+grew three things it could not render:
+
+1. **Tables.** The privacy policies use them for what is collected and who it
+   goes to, the deletion policies for retention periods — the rows a reader is
+   most likely looking for. They rendered as pipe soup.
+2. **Fenced blocks.** §5.2 shows the two consent tickboxes as a diner sees them
+   at checkout — the passage the whole cross-restaurant consent rests on — and
+   the fence collapsed into a paragraph with stray backticks through it.
+3. ⚠️ **Same-origin links.** The href allowlist was `http(s):` and `mailto:`
+   only, so every `[Privacy Policy](/legal/customer-privacy)` cross-reference
+   rendered as **dead plain text**. The allowlist now takes a leading `/` — but
+   not `//`, which is protocol-relative and leaves the site. One slash cannot be
+   a scheme; two can be anywhere.
+
+The `javascript:` guard the allowlist exists for is untouched.
+
+### What is deliberately not promised
+
+Both deletion policies name what cannot be erased and why, rather than promising
+erasure that would be broken the first time somebody asked:
+
+- **Tax invoices** — GST record-keeping, currently up to 8 years. DPDP does not
+  require erasure where another law requires retention.
+- **The audit log** — which `app/models/audit.py` deliberately gives no foreign
+  key to `restaurants`, precisely so it survives the deletion of the row it
+  describes. A trail erasable by deleting the thing it describes is not a trail.
+- **Orphaned rather than deleted** — notifications, outbox events, processed
+  messages and preference signals have their restaurant reference nulled. The
+  policy reports these separately rather than counting them as deleted.
+
+The customer policy documents `FORGET ME` as what it actually is: a **hard
+delete** of taste edges, the signal log, the embedding and the consent, run on
+the message — and explicitly *not* a delete of orders, invoices or addresses.
+`app/taste/consent.py` promises "Reply FORGET ME any time to erase it" in a
+WhatsApp message, and a promise made in a message needs a page behind it.
+
+### ⚠️ Left for a human
+
+- **The Grievance Officer is named as the role, not a person.** The Consumer
+  Protection (E-Commerce) Rules, 2020 require a named officer with contact
+  details displayed. `support@nokvo.org` is there; the name is not, because
+  inventing one would be worse than leaving it visible.
+- **None of this has been reviewed by a lawyer.** It is drafted against what the
+  code actually does, which is the part that is usually wrong in a policy — not
+  against Indian consumer, e-commerce and data-protection law, which is the part
+  that needs counsel.
+- **There is no self-serve deletion endpoint.** The customer policy describes an
+  email/WhatsApp request with a 30-day timeline, which is what exists. Meta's
+  App Review also accepts a data-deletion *instructions* URL —
+  `/legal/customer-deletion` is that URL — but a callback endpoint would need
+  building.
+
+### The footer carries both sets
+
+⚠️ **`/` lists the diner policies as well as the restaurant ones, though the
+page talks to restaurants.** Since §85 the root is the front door for everyone:
+a diner who followed a link, and Meta's App Review, both arrive at this footer,
+and "we only listed the restaurant ones because the page is for restaurants" is
+not an answer either of them accepts. Two labelled columns — *For restaurants*
+and *For diners* — three documents each, with `support@nokvo.org` and the
+marketplace link on the rule below.
+
+The restaurant agreement sits in the restaurant column as "Terms of service"
+even though it lives at `/terms` rather than under `/legal`. The split is real
+— signed versus published — but nobody reading a footer should have to know it.
+
+### ⚠️ The Flow was not the only checkout, and it was the only one showing the policies
+
+`app/chat/flow.py` has always carried an `EmbeddedLink` reading "Read the Terms
+and Privacy Policy" above a required tick, and it now opens `/legal`. But
+`CartFlow.offer()` returns `None` for four reasons — no flow id, an empty cart,
+more lines than `MAX_LINES`, a failed send ([§68](#68-the-bot-stopped-using-whatsapp-flows-2026-09-02))
+— and every one of them drops to the chat path, where `render.ask_for_address`
+asked for an address and an order was then placed **with the terms and the
+privacy policy appearing nowhere at all.**
+
+Which document a diner had seen depended on whether a Meta provisioning call had
+succeeded weeks earlier.
+
+`render._policy_line()` now appends the same `policy_link()` to all three shapes
+of that prompt — plain text with nothing saved, buttons with one address, a list
+with several — because WhatsApp has three and one of them missing it is the same
+hole, only narrower. Three parametrised tests assert it.
+
+⚠️ **Acceptance by placing the order, and only for the terms.** A chat message
+has no checkbox. That is fine for terms of service — the customer terms say in
+as many words that submitting the order is the acceptance — and it is **not**
+fine for the cross-restaurant taste permission, which DPDP requires to be
+specific, unbundled and affirmative. That consent stays on the Flow's own tick
+and remains ungranted on the chat path, matching `flow.read_address`, which
+fails closed for the identical reason. A test asserts the chat prompt says
+nothing that could be read as asking for it.
+
+⚠️ **The line is a sentence, not a paragraph, and it cannot be one.**
+`payloads.clip` collapses all whitespace on every body it builds — deliberate,
+because a newline inside a list row renders as a broken row — so a `\n\n` there
+would arrive as a single space and mislead the next reader into thinking there
+is a blank line.
+
+### Verified
+
+`2845 passed, 21 skipped` (was 2823 — 22 new in `tests/api/test_legal.py`).
+`tsc --noEmit` clean, `next build` clean with `/legal` static and
+`/legal/[slug]` dynamic, `npm run lint` unchanged at its pre-existing baseline.
+Every document rendered in the browser against the real router: tables, the
+consent fence and the cross-links all read correctly, in both themes.

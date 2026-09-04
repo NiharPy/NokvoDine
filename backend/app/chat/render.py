@@ -405,6 +405,40 @@ def _address_title(address) -> str:
     return address.label or address.raw
 
 
+def _policy_line() -> str:
+    """The terms and privacy link, for the checkout paths that are not the Flow.
+
+    ⚠️ THE CART FLOW IS NOT THE ONLY WAY A DINER CHECKS OUT, AND UNTIL THIS
+    EXISTED IT WAS THE ONLY WAY THEY SAW THE POLICIES. `CartFlow.offer()`
+    returns `None` for four reasons — no flow id, an empty cart, more lines than
+    `MAX_LINES`, a failed send (README §68) — and every one of them drops to
+    this chat path, where the diner was asked for an address and then had an
+    order placed without the terms or the privacy policy appearing anywhere.
+    Which document a diner had seen depended on whether a Meta provisioning call
+    had succeeded weeks earlier.
+
+    ⚠️ ACCEPTANCE BY PLACING THE ORDER, NOT BY A TICK, AND ONLY FOR THE TERMS.
+    A chat message has no checkbox. That is fine for terms of service — the
+    customer terms say in as many words that submitting the order is the
+    acceptance — and it is NOT fine for the cross-restaurant taste permission,
+    which DPDP requires to be specific, unbundled and affirmative. So the taste
+    consent stays on the Flow's own tick and remains ungranted on this path.
+    `flow.read_address` fails closed for the same reason; do not "fix" this by
+    defaulting it to true here.
+
+    The link is `policy_link()`, so it is the same document the Flow opens.
+
+    ⚠️ A SENTENCE, NOT A SEPARATE PARAGRAPH, because it cannot be one.
+    `payloads.clip` collapses all whitespace on every body it builds — a
+    deliberate rule its docstring explains, since a newline inside a list row
+    renders as a broken row — so a `\n\n` here would arrive as a single space
+    and only mislead the next person into thinking there is a blank line.
+    """
+    from app.legal import policy_link
+
+    return f" Placing the order means you accept our terms and privacy policy: {policy_link()}"
+
+
 def ask_for_address(saved: list) -> dict:
     """Where should this go? The shape depends on how much we already know.
 
@@ -425,14 +459,15 @@ def ask_for_address(saved: list) -> dict:
             "",
             "Where should we deliver this?\n\n"
             "Send me the full address — flat or house number, street, area, "
-            "and a landmark if there is one.",
+            "and a landmark if there is one." + _policy_line(),
         )
 
     if len(saved) == 1:
         only = saved[0]
         return payloads.buttons(
             "",
-            f"Deliver to:\n\n*{_address_title(only)}*\n{only.line}",
+            f"Deliver to:\n\n*{_address_title(only)}*\n{only.line}"
+            + _policy_line(),
             [
                 {"id": f"{ADDR}:{ADDR_USE}:{only.id}", "title": "Yes, deliver here"},
                 {"id": f"{ADDR}:{ADDR_NEW}", "title": "Somewhere else"},
@@ -457,7 +492,7 @@ def ask_for_address(saved: list) -> dict:
     return payloads.list_(
         "",
         "Delivery address",
-        "Where should we send this order?",
+        "Where should we send this order?" + _policy_line(),
         "Choose address",
         [{"title": "Your addresses", "rows": rows}],
     )

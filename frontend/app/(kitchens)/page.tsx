@@ -356,17 +356,73 @@ export default function KitchensPage() {
         </Section>
       </main>
 
-      <footer className="border-t border-kitchen-hairline py-10">
-        <div className="mx-auto flex max-w-[1200px] flex-wrap items-baseline justify-between gap-4 px-[var(--kitchen-gut)] text-[0.78rem] text-kitchen-ink-3">
-          <span>
-            NOKVO Dine · a product of NOKVO AI LLP, Hyderabad, Telangana
-          </span>
-          <Link
-            href="/dine"
-            className="kitchen-focus underline decoration-kitchen-hairline-2 underline-offset-4 transition-colors duration-300 hover:text-kitchen-ink"
-          >
-            See the marketplace
-          </Link>
+      <footer className="border-t border-kitchen-hairline py-12">
+        <div className="mx-auto flex max-w-[1200px] flex-col gap-10 px-[var(--kitchen-gut)]">
+          {/* ⚠️ BOTH SETS, THOUGH THIS PAGE TALKS TO RESTAURANTS. `/` is the
+              front door for everyone since §85 — a diner who followed a link
+              here, and Meta's App Review, both arrive at this footer, and
+              "we only listed the restaurant ones because the page is for
+              restaurants" is not an answer either of them accepts.
+
+              The restaurant agreement is at `/terms`, not under `/legal`,
+              because it is SIGNED — an acceptance recorded against a version,
+              owned by `app/api/terms.py`. Nobody reading a footer should have
+              to know that, so it sits in the column with the rest. */}
+          <div className="grid grid-cols-2 gap-x-8 gap-y-9 sm:grid-cols-[repeat(2,minmax(0,14rem))]">
+            {[
+              {
+                heading: "For restaurants",
+                links: [
+                  { href: "/terms", label: "Terms of service" },
+                  { href: "/legal/restaurant-privacy", label: "Privacy policy" },
+                  { href: "/legal/restaurant-deletion", label: "Data deletion" },
+                ],
+              },
+              {
+                heading: "For diners",
+                links: [
+                  { href: "/legal/customer-terms", label: "Terms of service" },
+                  { href: "/legal/customer-privacy", label: "Privacy policy" },
+                  { href: "/legal/customer-deletion", label: "Data deletion" },
+                ],
+              },
+            ].map((column) => (
+              <nav key={column.heading} className="flex flex-col gap-3">
+                <span className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase">
+                  {column.heading}
+                </span>
+                {column.links.map((link) => (
+                  <Link
+                    key={link.href}
+                    href={link.href}
+                    className="kitchen-focus w-fit text-[0.8rem] text-kitchen-ink-2 transition-colors duration-300 hover:text-kitchen-ink"
+                  >
+                    {link.label}
+                  </Link>
+                ))}
+              </nav>
+            ))}
+          </div>
+
+          <div className="flex flex-col gap-4 border-t border-kitchen-hairline pt-7 text-[0.78rem] text-kitchen-ink-3 sm:flex-row sm:items-baseline sm:justify-between">
+            <span>
+              NOKVO Dine · a product of NOKVO AI LLP, Hyderabad, Telangana
+            </span>
+            <span className="flex flex-wrap items-baseline gap-x-6 gap-y-2">
+              <a
+                href="mailto:support@nokvo.org"
+                className="kitchen-focus transition-colors duration-300 hover:text-kitchen-ink"
+              >
+                support@nokvo.org
+              </a>
+              <Link
+                href="/dine"
+                className="kitchen-focus underline decoration-kitchen-hairline-2 underline-offset-4 transition-colors duration-300 hover:text-kitchen-ink"
+              >
+                See the marketplace
+              </Link>
+            </span>
+          </div>
         </div>
       </footer>
     </>

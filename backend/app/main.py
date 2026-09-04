@@ -26,6 +26,7 @@ from app.api import (
     discovery,
     diner,
     history,
+    legal,
     menu,
     orders,
     partners,
@@ -315,6 +316,11 @@ app.include_router(self_delivery.router)
 app.include_router(history.router)
 app.include_router(support.router)
 app.include_router(terms.router)
+# The published policies — customer terms, both privacy policies, both deletion
+# policies. Public, beside `terms.router` because they are the same kind of
+# thing: a document a stranger has to be able to read. The agreement stays in
+# `terms.py`, which also records who accepted it.
+app.include_router(legal.router)
 app.include_router(wallet.router)
 app.include_router(wallet.hooks)
 app.include_router(router_api)

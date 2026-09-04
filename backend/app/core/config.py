@@ -637,9 +637,17 @@ class Settings(BaseSettings):
     # this document. It must describe cross-restaurant preference sharing, or
     # the tick beside it means nothing.
     #
-    # Unset falls back to the public site, which is honest about the deployment
-    # rather than rendering a dead link.
-    policy_url: str = ""
+    # ⚠️ NOW SATISFIED, AND THIS IS THE DOCUMENT THAT SATISFIES IT.
+    # `app/legal/customer-privacy/v1.md` describes cross-restaurant preference
+    # sharing in the terms the tick relies on — the two tiers, what crosses
+    # ("prefers mild") and what never does (orders, spend, where they ate), and
+    # FORGET ME. Section 5 of it exists for this requirement specifically.
+    #
+    # The default is a PATH, not an absolute URL, resolved against
+    # `public_base_url` by `policy_link()` below — so a deployment cannot
+    # accidentally send diners to another environment's policy, which is what a
+    # hardcoded https:// default would eventually do.
+    policy_url: str = "/legal"
 
     # ⚠️ HOW MANY DINERS MUST STAND BEHIND A FIGURE BEFORE IT IS SHOWN.
     #

@@ -2072,3 +2072,27 @@ export const applyToJoin = (application: JoinApplication) =>
     method: "POST",
     body: JSON.stringify(application),
   });
+
+// ------------------------------------------------------------ the policies
+
+/** One published policy document. `app/api/legal.py` owns the list. */
+export type LegalDocument = {
+  slug: string;
+  title: string;
+  /** "customer" or "restaurant" — which set it belongs to. */
+  audience: string;
+  version: string;
+};
+
+export type LegalDocumentBody = LegalDocument & { markdown: string };
+
+/** Every published policy.
+ *
+ *  ⚠️ `publicRequest`, SO `credentials: "omit"`. A diner reads the privacy
+ *  policy at checkout with no account and never will have one, a restaurant's
+ *  lawyer reads the terms before onboarding, and Meta's App Review reads both.
+ *  Sending a cookie would imply the endpoint reads one. It does not. */
+export const legalIndex = () => publicRequest<LegalDocument[]>("/api/legal");
+
+export const legalDocument = (slug: string) =>
+  publicRequest<LegalDocumentBody>(`/api/legal/${encodeURIComponent(slug)}`);

@@ -237,6 +237,9 @@ async def app(db: AsyncSession):
     # unauthenticated WRITE in the product, and the staff one is the only way
     # to read a lead back — mounting them together is what lets a test assert
     # that a stranger who can create a lead still cannot list one.
+    # The published policies. Mounted so the authz sweep walks them and so
+    # `test_legal.py` reads them over HTTP rather than off the filesystem.
+    from app.api.legal import router as legal_router
     from app.api.partners import public_router as join_router
     from app.api.partners import router as leads_router
 
@@ -248,6 +251,7 @@ async def app(db: AsyncSession):
     application.include_router(terms_router)
     application.include_router(ultra_router)
     application.include_router(documents_router)
+    application.include_router(legal_router)
     application.include_router(join_router)
     application.include_router(leads_router)
     application.dependency_overrides[get_session] = lambda: db

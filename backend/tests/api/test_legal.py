@@ -1,0 +1,261 @@
+"""The published policies: that they are readable, and that they say the thing
+the rest of the system depends on them saying.
+
+⚠️ THE LAST TWO TESTS ARE NOT DOCUMENTATION TESTS. `settings.taste_graph_enabled`
+was held at False for weeks with the comment "it stays off until the privacy
+policy the App Review submission points at describes preference sharing between
+businesses", and README §26 makes the consent TEXT the agreement. The flag is
+now True. What makes that lawful is a specific claim about the content of a
+markdown file, and nothing enforced it until here.
+"""
+
+from __future__ import annotations
+
+import pytest
+from httpx import AsyncClient
+
+from app.api.legal import DOCUMENTS, BY_SLUG
+from app.legal import FALLBACK_POLICY_URL, policy_link
+
+# No `pytestmark = pytest.mark.asyncio`: `pytest.ini` sets `asyncio_mode = auto`,
+# and this module mixes async HTTP tests with synchronous ones for
+# `policy_link()`. A module-level mark lands on the sync ones too and warns.
+
+
+async def test_the_index_lists_every_document(client: AsyncClient):
+    rows = (await client.get("/api/legal")).json()
+
+    assert {row["slug"] for row in rows} == set(BY_SLUG)
+    assert {row["audience"] for row in rows} == {"customer", "restaurant"}
+
+
+@pytest.mark.parametrize("slug", sorted(BY_SLUG), ids=lambda s: s)
+async def test_every_document_loads(client: AsyncClient, slug: str):
+    """A declared document with no file behind it is a 503 in production and a
+    dead link in a WhatsApp Flow. `DOCUMENTS` is hand-written, so this is the
+    check that an entry was added with its file."""
+    body = (await client.get(f"/api/legal/{slug}")).json()
+
+    assert body["slug"] == slug
+    assert body["version"]
+    assert body["markdown"].startswith("# NOKVO Dine —")
+    # The front matter is metadata for us, not for the reader.
+    assert "---\nversion:" not in body["markdown"]
+    assert len(body["markdown"]) > 4_000
+
+
+async def test_an_unknown_document_names_what_exists(client: AsyncClient):
+    """A public documentation surface; guiding a typo costs nothing."""
+    r = await client.get("/api/legal/privacy")
+
+    assert r.status_code == 404
+    assert "customer-privacy" in r.json()["detail"]
+
+
+async def test_a_stranger_can_read_them(client: AsyncClient):
+    """No cookie is set on this client, which is the whole point."""
+    assert (await client.get("/api/legal/customer-privacy")).status_code == 200
+
+
+async def test_the_restaurant_agreement_is_not_served_here(client: AsyncClient):
+    """It is signed, not published. `app/api/terms.py` owns it, and a second
+    route returning the same text is how two copies of a contract diverge."""
+    assert "terms" not in BY_SLUG
+    assert (await client.get("/api/legal/terms")).status_code == 404
+
+
+# ------------------------------------------------- what the consent rests on
+
+
+async def test_the_privacy_policy_describes_cross_restaurant_sharing(
+    client: AsyncClient,
+):
+    """⚠️ `taste_graph_enabled` IS TRUE, AND THIS IS WHAT MAKES THAT DEFENSIBLE.
+
+    The tick at checkout reads "I accept the Terms and Privacy Policy" and sits
+    directly under a link to this document. README §26 makes the consent text
+    the agreement, so a policy that did not describe preference sharing between
+    businesses would leave the tick meaning nothing.
+    """
+    markdown = (await client.get("/api/legal/customer-privacy")).json()["markdown"]
+    lowered = markdown.lower()
+
+    assert "cross-restaurant preference sharing" in lowered
+    # The two tiers, and that the second is separately consented.
+    assert "within one restaurant" in lowered
+    assert "across restaurants" in lowered
+    assert "never pre-ticked" in lowered
+    # What crosses, and what does not.
+    assert "what never crosses" in lowered
+    # The withdrawal route the bot actually implements.
+    assert "forget me" in lowered
+
+
+async def test_forget_me_is_documented_where_a_diner_will_look(
+    client: AsyncClient,
+):
+    """`app/taste/consent.py` promises "Reply FORGET ME any time to erase it"
+    in a WhatsApp message. A promise made in a message needs a page behind it."""
+    deletion = (await client.get("/api/legal/customer-deletion")).json()["markdown"]
+
+    assert "FORGET ME" in deletion
+    # And that it is immediate and hard, which is what the code actually does.
+    assert "hard delete" in deletion.lower()
+    # And honest about what it does not reach.
+    assert "does **not** delete" in deletion
+
+
+async def test_the_deletion_policies_are_honest_about_tax_retention(
+    client: AsyncClient,
+):
+    """Both promise erasure they can deliver and name the record they cannot.
+    A policy promising to delete a GST invoice is a policy that will be broken
+    the first time somebody asks."""
+    for slug in ("customer-deletion", "restaurant-deletion"):
+        markdown = (await client.get(f"/api/legal/{slug}")).json()["markdown"]
+        assert "8 years" in markdown, slug
+        assert "gst" in markdown.lower(), slug
+
+
+# ------------------------------------------------------------ the Flow's link
+
+
+def test_policy_link_resolves_against_the_deployment(monkeypatch):
+    """⚠️ A HARDCODED ABSOLUTE DEFAULT WOULD EVENTUALLY SEND A PRODUCTION DINER
+    TO A TEST DEPLOYMENT'S POLICY."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "policy_url", "/legal")
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org/")
+    assert policy_link() == "https://dine.nokvo.org/legal"
+
+
+def test_policy_link_honours_an_absolute_override(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "policy_url", "https://elsewhere.example/p")
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org")
+    assert policy_link() == "https://elsewhere.example/p"
+
+
+def test_policy_link_never_returns_a_bare_path(monkeypatch):
+    """An `EmbeddedLink` to a relative path opens nothing, and it sits directly
+    above a required consent tick."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "public_base_url", "")
+    for configured in ("/legal", "", "legal"):
+        monkeypatch.setattr(settings, "policy_url", configured)
+        assert policy_link() == FALLBACK_POLICY_URL
+
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org")
+    for configured in ("/legal", "", "legal"):
+        monkeypatch.setattr(settings, "policy_url", configured)
+        assert policy_link().startswith("https://")
+
+
+def test_the_flow_sends_the_resolved_link(monkeypatch):
+    """The Flow reads `policy_link()`, not the raw setting — so a deployment
+    with a path-shaped `POLICY_URL` renders a link that opens."""
+    from types import SimpleNamespace
+
+    from app.core.config import settings
+    from app.chat import flow
+
+    monkeypatch.setattr(settings, "policy_url", "/legal")
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org")
+
+    totals = SimpleNamespace(subtotal_paise=26_000, service_paise=750, total_paise=26_750)
+    built = flow.screen_data([], totals, [], taste_consented=False)
+
+    assert built["data"]["policy_url"] == "https://dine.nokvo.org/legal"
+
+
+def test_every_declared_document_has_a_file():
+    """Cheap, and it fails at import time in CI rather than at 503 in Bombay."""
+    from app.api.legal import _read
+
+    for doc in DOCUMENTS:
+        assert _read(doc).startswith("#"), doc.slug
+
+
+# ------------------------------------------- the other WhatsApp checkout path
+
+
+def _address(id_: int, label: str):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(id=id_, label=label, raw=label, line=f"{label} line")
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        pytest.param([], id="nothing-saved-plain-text"),
+        pytest.param([_address(1, "Home")], id="one-saved-buttons"),
+        pytest.param([_address(1, "Home"), _address(2, "Work")], id="several-list"),
+    ],
+)
+def test_every_chat_checkout_shape_carries_the_policy_link(monkeypatch, saved):
+    """⚠️ THE CART FLOW IS NOT THE ONLY WAY A DINER CHECKS OUT.
+
+    `CartFlow.offer()` returns `None` for four reasons (README §68) and all four
+    drop to this chat path. Before the link was added here, which document a
+    diner had seen depended on whether a Meta provisioning call had succeeded
+    weeks earlier — the Flow showed the terms and the fallback showed nothing.
+
+    `ask_for_address` has three shapes because WhatsApp has three, so the link
+    has to be asserted on all three: one of them missing it is the same hole,
+    only narrower.
+    """
+    from app.chat import render
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "policy_url", "/legal")
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org")
+
+    payload = render.ask_for_address(saved)
+    body = (
+        payload["text"]["body"]
+        if payload["type"] == "text"
+        else payload["interactive"]["body"]["text"]
+    )
+
+    assert "https://dine.nokvo.org/legal" in body
+    assert "terms and privacy policy" in body
+
+
+def test_the_chat_path_and_the_flow_open_the_same_document(monkeypatch):
+    """One document, whichever way a diner got to checkout."""
+    from types import SimpleNamespace
+
+    from app.chat import flow, render
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "policy_url", "/legal")
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org")
+
+    totals = SimpleNamespace(subtotal_paise=26_000, service_paise=750, total_paise=26_750)
+    in_flow = flow.screen_data([], totals, [], taste_consented=False)["data"]["policy_url"]
+    in_chat = render.ask_for_address([])["text"]["body"]
+
+    assert in_flow in in_chat
+
+
+def test_the_chat_path_does_not_grant_the_taste_permission(monkeypatch):
+    """⚠️ TERMS BY PLACING THE ORDER, TASTE ONLY BY THE FLOW'S TICK.
+
+    A chat message has no checkbox. That is fine for terms of service — the
+    customer terms say submitting the order is the acceptance — and it is not
+    fine for cross-restaurant preference sharing, which DPDP requires to be
+    specific, unbundled and affirmative. The chat prompt must therefore say
+    nothing that could be read as asking for it.
+    """
+    from app.chat import render
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.nokvo.org")
+    body = render.ask_for_address([])["text"]["body"].lower()
+
+    assert "remember what i like" not in body
+    assert "other nokvo restaurants" not in body

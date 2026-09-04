@@ -1,0 +1,185 @@
+"""`/api/legal/*` — the policies, readable by anyone.
+
+WHY THIS IS SEPARATE FROM `app/api/terms.py`. That module owns the restaurant
+AGREEMENT: a versioned contract with an acceptance record, a single-use token
+link, and a row in `terms_acceptances` naming who accepted what and when. This
+one owns documents that are **published rather than signed** — the customer
+terms, both privacy policies, both deletion policies. They have versions and
+effective dates, and nothing accepts them by token.
+
+Folding them into `terms.py` would have meant one router where half the routes
+mint acceptance links and half do not, and `CURRENT_VERSION` meaning two
+different things.
+
+⚠️ THE CUSTOMER PRIVACY POLICY IS LOAD-BEARING, NOT DECORATION.
+`app/core/config.py:policy_url` is the link on the address screen of the cart
+Flow, immediately above the tick that says "I accept the Terms and Privacy
+Policy" — and README §26 makes the consent TEXT the agreement. The document
+this serves has to describe cross-restaurant preference sharing, or the tick
+beside it means nothing and `taste_graph_enabled` is switched on against a
+consent nobody actually gave.
+
+⚠️ PUBLIC, AND NECESSARILY SO. A privacy policy behind a login is not a privacy
+policy: Meta requires a reachable URL for App Review, a diner reads it at
+checkout before they have any account at all, and a restaurant's lawyer should
+be able to open it without asking us for access. It is on the same footing as
+`GET /api/terms`, which `tests/api/test_route_authz.py` already argues for.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Path as PathParam, status
+from pydantic import BaseModel
+
+from app.core.ratelimit import SlidingWindow, limiter
+
+log = logging.getLogger("nokvo.api.legal")
+
+
+@dataclass(frozen=True, slots=True)
+class Document:
+    """One published policy.
+
+    `directory` is the folder under `app/legal/`, `version` the file inside it.
+    Both are written out rather than discovered by globbing the directory: a
+    document becomes live because somebody added it here, not because a file
+    landed in a folder. That is the difference between publishing and deploying.
+    """
+
+    slug: str
+    title: str
+    audience: str
+    directory: str
+    version: str
+
+
+#: Every document this router will serve. `terms` is deliberately absent — the
+#: restaurant agreement is served by `app/api/terms.py`, which also records who
+#: accepted it, and a second route returning the same text from a different
+#: module is how two copies of a contract start to disagree.
+DOCUMENTS: tuple[Document, ...] = (
+    Document(
+        slug="customer-terms",
+        title="Customer Terms of Service",
+        audience="customer",
+        directory="customer-terms",
+        version="v1",
+    ),
+    Document(
+        slug="customer-privacy",
+        title="Customer Privacy Policy",
+        audience="customer",
+        directory="customer-privacy",
+        version="v1",
+    ),
+    Document(
+        slug="customer-deletion",
+        title="Customer Data Deletion Policy",
+        audience="customer",
+        directory="customer-deletion",
+        version="v1",
+    ),
+    Document(
+        slug="restaurant-privacy",
+        title="Restaurant Privacy Policy",
+        audience="restaurant",
+        directory="restaurant-privacy",
+        version="v1",
+    ),
+    Document(
+        slug="restaurant-deletion",
+        title="Restaurant Data Deletion Policy",
+        audience="restaurant",
+        directory="restaurant-deletion",
+        version="v1",
+    ),
+)
+
+BY_SLUG = {doc.slug: doc for doc in DOCUMENTS}
+
+#: Generous for a person reading a policy on a phone and following its internal
+#: links; restrictive for anything hammering the filesystem.
+_READS = SlidingWindow(limit=60, window=60.0)
+
+router = APIRouter(prefix="/api/legal", tags=["legal"])
+
+
+def _read(doc: Document) -> str:
+    """The document body, front matter stripped.
+
+    ⚠️ ANCHORED ON THIS MODULE'S DIRECTORY, NOT THE REPOSITORY ROOT, and
+    `app/api/terms.py:_document` records what that cost: the Dockerfile copies
+    `backend/` to `/app/`, so a path resolved from the checkout root resolves to
+    `/` inside the image. Every test passed and the live stack returned 503.
+    """
+    path = Path(__file__).resolve().parent.parent / "legal" / doc.directory / f"{doc.version}.md"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:  # pragma: no cover - a packaging error, not a runtime one
+        log.exception("legal document missing at %s", path)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "That document could not be loaded. Please try again shortly.",
+        ) from None
+
+    # The front matter is metadata for us, not for the reader.
+    if raw.startswith("---"):
+        _, _, rest = raw.partition("---")
+        _, _, raw = rest.partition("---")
+    return raw.strip()
+
+
+class DocumentSummary(BaseModel):
+    slug: str
+    title: str
+    audience: str
+    version: str
+
+
+class DocumentOut(DocumentSummary):
+    markdown: str
+
+
+@router.get("", response_model=list[DocumentSummary])
+async def index() -> list[DocumentSummary]:
+    """Every published policy. Not rate-limited: it reads no files."""
+    return [
+        DocumentSummary(
+            slug=doc.slug, title=doc.title, audience=doc.audience, version=doc.version
+        )
+        for doc in DOCUMENTS
+    ]
+
+
+@router.get(
+    "/{slug}",
+    response_model=DocumentOut,
+    dependencies=[Depends(limiter(_READS, "document reads"))],
+)
+async def document(
+    slug: Annotated[str, PathParam(max_length=40)],
+) -> DocumentOut:
+    """One policy, as markdown.
+
+    A 404 for an unknown slug names what does exist. This is a public
+    documentation surface, not a resource whose existence is a secret, so
+    guiding somebody who mistyped costs nothing and saves a support message.
+    """
+    doc = BY_SLUG.get(slug)
+    if doc is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            f"No such document. Available: {', '.join(sorted(BY_SLUG))}.",
+        )
+    return DocumentOut(
+        slug=doc.slug,
+        title=doc.title,
+        audience=doc.audience,
+        version=doc.version,
+        markdown=_read(doc),
+    )

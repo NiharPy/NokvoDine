@@ -66,6 +66,13 @@ PUBLIC_PREFIXES = (
     # a restaurant is asked to sign should be readable by their lawyer without
     # one.
     "/api/terms",
+    # ⚠️ A PRIVACY POLICY BEHIND A LOGIN IS NOT A PRIVACY POLICY. The published
+    # documents — customer terms, both privacy policies, both deletion policies
+    # — are read by a diner at checkout who has no account and never will, by a
+    # restaurant's lawyer before onboarding, and by Meta's App Review. All of
+    # them are read-only, none takes a body, and the content is published by
+    # definition. `POLICY_URL` links the checkout Flow straight at it.
+    "/api/legal",
     # ⚠️ THE ONLY UNAUTHENTICATED SURFACE IN THE PRODUCT THAT TAKES A BODY, and
     # the only one that WRITES. Everything else on this list either reads, or
     # carries a token that is itself the credential. A restaurant owner filling

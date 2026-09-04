@@ -222,7 +222,8 @@ def _address_data() -> dict:
         },
         "policy_url": {
             "type": "string",
-            "__example__": "https://nokvo.com/terms",
+            # The shape only; the real value is `policy_link()` at render time.
+            "__example__": "https://dine.nokvo.org/legal",
         },
         "taste_default": {"type": "boolean", "__example__": False},
     }
@@ -452,12 +453,14 @@ def screen_data(
         }
     ]
     data["default_choice"] = data["saved"][0]["id"]
-    # ⚠️ FALLS BACK RATHER THAN RENDERING A DEAD LINK. An unset `POLICY_URL` on a
-    # deployment is a configuration gap, and an `EmbeddedLink` to "" opens
-    # nothing while looking exactly like a working control.
-    from app.core.config import settings as _settings
+    # ⚠️ RESOLVED, NOT READ RAW. `POLICY_URL` is a PATH by default and an
+    # `EmbeddedLink` to a bare path opens nothing while looking exactly like a
+    # working control — directly above a required consent tick. `policy_link()`
+    # makes it absolute against `PUBLIC_BASE_URL` and falls back rather than
+    # rendering a dead link. See `app/legal/__init__.py`.
+    from app.legal import policy_link
 
-    data["policy_url"] = _settings.policy_url or "https://nokvo.com/terms"
+    data["policy_url"] = policy_link()
     # What they answered last time. See the `init-values` note on ADDRESS.
     data["taste_default"] = taste_consented
 
