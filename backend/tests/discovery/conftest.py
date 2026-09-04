@@ -21,6 +21,32 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.db import Base
 from app.models.menu import MenuCategory, MenuItem
 from app.models.restaurant import Restaurant
+from app.orders.admission import local_now
+
+#: The timezone `add_restaurant` gives every fixture kitchen. "Is it open" is
+#: asked in the restaurant's own zone (`app/api/discovery.py:_open_now`), so a
+#: window that means "closed" has to be built against this clock and not the
+#: runner's.
+FIXTURE_TIMEZONE = "Asia/Kolkata"
+
+
+def shut_window() -> tuple[time, time]:
+    """Opening hours a fixture kitchen is CLOSED for, whatever time it is now.
+
+    ⚠️ `opens_at=time(3), closes_at=time(4)` WAS WRITTEN INLINE IN THREE TESTS,
+    and it is an assertion that holds 23 hours a day. At 03:23 IST the kitchen
+    named "shut" is open, it is also the nearest one, and so it ranks first —
+    which is how CI came to fail at 3am with three red tests in discovery code
+    nobody had touched, blocking a deploy that had nothing to do with it.
+
+    Two candidates twelve hours apart, so `now` cannot be inside both. Neither
+    crosses midnight, so `is_open_at`'s wrap-around branch never applies and
+    the window means precisely what it reads as.
+    """
+    now = local_now(FIXTURE_TIMEZONE).time()
+    early = (time(2), time(3))
+    late = (time(14), time(15))
+    return late if early[0] <= now < early[1] else early
 
 _TABLES = [
     Base.metadata.tables[name]

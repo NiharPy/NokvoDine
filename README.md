@@ -10280,3 +10280,74 @@ correct on disk and stale in the container, and a login "working" for a user
 who could not get past the login page. Each time, the fastest route to the
 truth was the same: ask what the system can prove — an API log, a header on the
 wire, `/api/auth/me` — rather than what it claims.
+
+### The 3 a.m. test failure, in code nobody had touched
+
+The deploy for the login fixes never ran: CI failed, so the Deploy job reported
+`skipped` and production stayed on the previous build. Three tests failed —
+all in discovery, none in anything the commit changed:
+
+    test_a_closed_kitchen_ranks_below_an_open_one   assert 'shut' == 'open'
+    test_the_new_rail_reaches_a_kitchen_the_spine_did_not   KeyError: 'new'
+    test_a_shut_paid_kitchen_still_loses_to_an_open_free_one
+                                        assert ['shut-payer', 'open-free']
+
+⚠️ **THE CLOCK WAS THE INPUT.** All three built their "closed" kitchen with
+`opens_at=time(3), closes_at=time(4)` — a literal that means "shut" for 23
+hours a day and "open" for one. It was 03:23 IST. The kitchen named `shut` was
+open, and being also the nearest, it ranked first exactly as the ranking code
+is supposed to make it. The previous CI run passed at 02:56 IST and this one
+failed at 03:17: nothing changed but the hour.
+
+`_open_now` asks the question in the RESTAURANT's zone
+(`app/api/discovery.py`), and every fixture kitchen is `Asia/Kolkata`, so the
+window has to be built against that clock rather than the runner's — a CI box
+in UTC would have hit this at a different, equally arbitrary hour.
+
+Replaced with `shut_window()` in `tests/discovery/conftest.py`: two candidate
+windows twelve hours apart, so `now` cannot be inside both, and neither
+crosses midnight — which keeps `is_open_at`'s wrap-around branch
+(`app/orders/admission.py`) out of it, since a window that wraps is *open* at
+both ends of the day and would have reintroduced the same bug wearing a
+disguise. Checked against 120 times of day: never wrapping, never open when it
+must be shut.
+
+Suite: 2,752 passing, 21 skipped, at 03:30 IST — the hour that broke it.
+
+### The report that was right for a fourth time: the fix was never shipped
+
+Reported again the next morning, in the same words: sign in, and the page is
+still `/login`. The redirect fix for exactly this was already written,
+committed and merged to `main` — and it was **not running in production**,
+because the CI failure above had held it there all night.
+
+⚠️ **A COMMIT ON `main` IS NOT A DEPLOY, AND NOTHING IN THE UI SAYS SO.**
+`deploy.yml` triggers on `workflow_run` of CI with `conclusion == 'success'`,
+so a red CI does not fail the deploy — it produces a Deploy run marked
+`skipped`, which is grey rather than red and reads like "nothing to do":
+
+    completed  skipped  Deploy   main  workflow_run  33810213968  2s
+    completed  failure  fix: force caddy ... redirect ...  CI  main  4m40s
+
+Proved from the wire rather than from the workflow log, using the one thing
+that cannot be mistaken — the bundle production actually serves. The deployed
+`AuthForm` chunk still contained `land()` and nothing else:
+
+    function j(){e.push("/"),e.refresh()}    # land(), present
+    replace("/")                             # the redirect guard, 0 matches
+
+`push("/")`: 1. `replace("/")`: 0. The signed-in-visitor guard was absent from
+the shipped JavaScript, which is the whole symptom. (COOP was fine —
+`/login` answers `same-origin-allow-popups` — because that container was
+recreated by hand.)
+
+So there was nothing left to diagnose and nothing to write: the cause was the
+red CI, the cure was the clock fix above, and shipping it is what closes the
+report. Backend 2,752 passed, frontend `next build` and `tsc --noEmit` clean,
+all three previously-failing tests green.
+
+**The lesson, for the fourth time and the same one.** "It is fixed" meant "the
+fix is in `main`". The thing to ask was what production could prove it was
+running, and a served bundle answers that in one `curl` — the same move as
+reading the header on the wire and the config inside the container. Grey is
+not green: a `skipped` deploy is a deploy that did not happen.

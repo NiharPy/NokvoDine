@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.discovery import market
 from app.models import Subscription, SubscriptionStatus
 
-from tests.discovery.conftest import add_item, add_restaurant
+from tests.discovery.conftest import add_item, add_restaurant, shut_window
 from tests.discovery.test_market import HERE, _at, _kitchen, _rails, _slugs
 
 pytestmark = pytest.mark.asyncio
@@ -119,10 +119,10 @@ async def test_an_unapproved_mandate_buys_nothing(db):
 async def test_a_shut_paid_kitchen_still_loses_to_an_open_free_one(db):
     """Money sits BELOW the facts, not above them. A shut kitchen is not a
     useful recommendation however much it paid."""
-    from datetime import time
+    shut_opens, shut_closes = shut_window()
 
     shut = await _kitchen(
-        db, "shut-payer", km=0.5, opens_at=time(3, 0), closes_at=time(4, 0)
+        db, "shut-payer", km=0.5, opens_at=shut_opens, closes_at=shut_closes
     )
     await _kitchen(db, "open-free", km=0.5)
     await _subscribe(db, shut, "growth_12")

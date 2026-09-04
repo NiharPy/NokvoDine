@@ -24,7 +24,7 @@ from app.core.config import settings
 from app.discovery import market
 from app.models import Order
 
-from tests.discovery.conftest import add_item, add_restaurant
+from tests.discovery.conftest import add_item, add_restaurant, shut_window
 
 pytestmark = pytest.mark.asyncio
 
@@ -127,8 +127,9 @@ async def test_a_closed_kitchen_ranks_below_an_open_one(db):
     "Closed" and "we have no idea what their hours are" stay different
     sentences; only the first is a reason to rank below.
     """
+    shut_opens, shut_closes = shut_window()
     await _kitchen(
-        db, "shut", km=0.2, opens_at=time(3), closes_at=time(4)
+        db, "shut", km=0.2, opens_at=shut_opens, closes_at=shut_closes
     )
     await _kitchen(db, "open", km=2.5, opens_at=time(0), closes_at=time(23, 59))
 
@@ -255,8 +256,9 @@ async def test_the_new_rail_reaches_a_kitchen_the_spine_did_not(db):
         established.created_at = datetime.now(UTC) - timedelta(
             days=settings.discovery_new_days + 5
         )
+    fresh_opens, fresh_closes = shut_window()
     fresh = await _kitchen(
-        db, "just-opened", km=1.0, opens_at=time(3), closes_at=time(4)
+        db, "just-opened", km=1.0, opens_at=fresh_opens, closes_at=fresh_closes
     )
     fresh.created_at = datetime.now(UTC) - timedelta(days=2)
     await db.commit()
