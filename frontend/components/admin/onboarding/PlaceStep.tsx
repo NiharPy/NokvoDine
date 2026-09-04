@@ -37,6 +37,12 @@ export default function PlaceStep({
               set("latitude", String(details.latitude));
               set("longitude", String(details.longitude));
               set("location_label", details.formatted_address);
+              // Pidge's coverage fields, free of charge: the same response that
+              // carries the coordinates carries these, and its create-order
+              // refuses to book without them. See `Draft.city`.
+              set("city", details.city ?? "");
+              set("state", details.state ?? "");
+              set("pincode", details.pincode ?? "");
             }}
           />
         </label>

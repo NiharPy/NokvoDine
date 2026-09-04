@@ -67,16 +67,27 @@ async def test_details_requires_authentication(client):
 
 
 async def test_an_unconfigured_key_says_unavailable_rather_than_empty(
-    client, sign_in, make_user
+    client, sign_in, make_user, monkeypatch
 ):
     """⚠️ NOT A 500, AND NOT A SHRUG EITHER.
 
-    The key is unset in the test environment by default. This used to answer
+    ⚠️ THE KEY IS BLANKED EXPLICITLY, NOT ASSUMED ABSENT. This test used to say
+    "the key is unset in the test environment by default" and rely on it — but
+    `Settings` loads `backend/.env`, so on any developer machine with a real key
+    this test reached out to GOOGLE, over the network, on a BILLABLE API. It
+    passed anyway for the whole of its life because that key was being refused
+    (the project's billing was closed), so a live 403 and a missing key produce
+    the same answer. The moment billing was fixed it started returning real
+    Bombay addresses and failing. A test that only passes while a paid
+    dependency is broken is not testing what it claims to.
+
+    This used to answer
     `{"suggestions": []}` — the same body Google returns when it has looked and
     found nothing — so the console drew an empty dropdown, which draws nothing
     at all. A staff member typing into an apparently plain text box could not
     tell "no such place" from "this feature is not switched on".
     """
+    monkeypatch.setattr(settings, "google_places_api_key", "")
     user = await make_user("staff", role=UserRole.superadmin)
     sign_in(client, user)
 

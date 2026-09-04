@@ -58,7 +58,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.admin import SuperAdmin, require_superadmin
 from app.core.audit import changed_fields, record
 from app.core.money import rupees
+from app.api.courier import connect_pidge
 from app.api.wallet import _view as wallet_view
+from app.schemas.courier import DeliverySettingsOut, PartnerConnectIn
 from app.schemas.wallet import AdjustIn, WalletOut
 from app.wallet import service as wallet_service
 from app.wallet.service import wallet_for
@@ -1183,6 +1185,43 @@ async def remove_partner(
         await db.commit()
         await db.refresh(partner)
     return partner
+
+
+@router.put(
+    "/restaurants/{restaurant_id}/delivery/partner",
+    response_model=DeliverySettingsOut,
+)
+async def connect_restaurant_partner(
+    restaurant_id: int,
+    body: PartnerConnectIn,
+    db: SessionDep,
+    actor: SuperAdmin,
+) -> DeliverySettingsOut:
+    """Attach a restaurant's own Pidge account, from the staff console.
+
+    ⚠️ THIS EXISTS BECAUSE A REP CANNOT USE THE OWNER'S ROUTE.
+    `PUT /api/delivery/partner` is scoped by `RestaurantId`, which reads
+    `user.restaurant_id` — and a NOKVO staff account has none, so the rep who
+    just onboarded a restaurant would get a 409 from the one endpoint that could
+    finish the job. Same reason `app/api/places.py` refuses that dependency.
+
+    ⚠️ AND IT IS THE SAME FUNCTION, NOT A SECOND COPY. `courier.connect_pidge`
+    holds the probe-before-write rule (§73.4); duplicating it here would be a
+    second place to forget that a credential must be proven before it is stored.
+    Only how the tenant is established differs: a path id plus `SuperAdmin`
+    rather than the caller's own link.
+
+    ⚠️ WHY A REP TYPES THIS AT ALL. §73.1's model is that the restaurant owns and
+    funds its own Pidge account and NOKVO never touches the money — but NOKVO
+    does hold the credentials to book with, and the moment to collect them is
+    while the owner is standing there. Pidge refuses to book against an empty
+    wallet, so a restaurant that leaves onboarding unconnected is one that looks
+    live and fails on its first order.
+    """
+    await _restaurant(db, restaurant_id)
+    return await connect_pidge(
+        db, restaurant_id=restaurant_id, body=body, actor=actor
+    )
 
 
 @router.get("/restaurants/{restaurant_id}/whatsapp", response_model=ConnectionOut)

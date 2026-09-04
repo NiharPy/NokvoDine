@@ -34,6 +34,15 @@ export type Draft = {
    *  can see WHICH place they picked; two coordinates to four decimals are not
    *  something anybody can check by looking. */
   location_label: string;
+  /** ⚠️ CAPTURED FROM THE PLACE PICKER AND NOT SENT TO `PATCH restaurants`.
+   *  These are Pidge's coverage vocabulary: its create-order refuses to book
+   *  without city, state and pincode spelled out (README §54). Google already
+   *  returns all three in the same `PlaceDetails` the coordinates come from, so
+   *  they were being thrown away and would otherwise have to be retyped on the
+   *  finish screen while the owner waits. */
+  city: string;
+  state: string;
+  pincode: string;
   delivery_area: string;
   delivery_radius_km: string;
   opens_at: string;
@@ -44,10 +53,7 @@ export type Draft = {
 
   // ------------------------------------------------- 3. money and delivery
   delivery_mode: DeliveryMode;
-  delivery_fee: string;
   self_delivery_fee: string;
-  min_order: string;
-  tax_rate: string;
   acceptance_sla_minutes: string;
   max_concurrent_orders: string;
 
@@ -60,17 +66,22 @@ export type Draft = {
 };
 
 /**
- * How this kitchen's delivery is paid for.
+ * Who carries the food. Two answers, because a kitchen has two options.
  *
- * ⚠️ ONE QUESTION, NOT TWO SWITCHES, and that is the point of the union.
- * `self_delivery` and `flat_delivery_fee` are separate booleans on the model
- * with genuinely different meanings — one turns the courier router OFF, the
- * other leaves it on and has the restaurant absorb the difference — and a form
- * offering them as two independent toggles invites the fourth combination,
- * "own rider AND flat fee", which means nothing. Three named answers cannot
- * express the nonsense state.
+ * ⚠️ THIS WAS BRIEFLY A THREE-WAY, AND THE MIDDLE OPTION IS GONE ON PURPOSE.
+ * "A courier, with the restaurant absorbing the difference" is
+ * `flat_delivery_fee` — a real column with real semantics (README §51), and a
+ * subsidy nobody should be signed up to while a rep is standing over them at
+ * onboarding. It stays reachable through `PATCH /api/admin/restaurants/{id}`,
+ * where it is a deliberate later decision rather than a radio button on a
+ * form somebody is trying to get through.
+ *
+ * ⚠️ AND THERE IS NO DELIVERY FEE FOR `pidge`. The courier prices each trip and
+ * the diner pays what was quoted, so a fee typed at onboarding would either be
+ * ignored or become that subsidy by accident. The fee input appears only for
+ * `in_house`, where the restaurant genuinely sets the price.
  */
-export type DeliveryMode = "courier_actual" | "courier_flat" | "own_rider";
+export type DeliveryMode = "pidge" | "in_house";
 
 export const EMPTY_DRAFT: Draft = {
   name: "",
@@ -84,6 +95,9 @@ export const EMPTY_DRAFT: Draft = {
   latitude: "",
   longitude: "",
   location_label: "",
+  city: "",
+  state: "",
+  pincode: "",
   delivery_area: "",
   delivery_radius_km: "",
   opens_at: "",
@@ -91,11 +105,8 @@ export const EMPTY_DRAFT: Draft = {
   hours: "",
   timezone: "Asia/Kolkata",
   prep_time_minutes: "",
-  delivery_mode: "courier_actual",
-  delivery_fee: "",
+  delivery_mode: "pidge",
   self_delivery_fee: "",
-  min_order: "",
-  tax_rate: "",
   acceptance_sla_minutes: "",
   max_concurrent_orders: "",
   owner_phone: "",
@@ -199,25 +210,14 @@ export function validateStep(step: StepId, draft: Draft): string | null {
   }
 
   if (step === "money") {
-    const bad =
-      rupees(draft.delivery_fee, "The delivery fee") ??
-      rupees(draft.min_order, "The minimum order");
-    if (bad) return bad;
-
-    if (draft.tax_rate.trim()) {
-      const rate = Number(draft.tax_rate);
-      if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
-        return "Tax rate is a fraction between 0 and 1 — 0.05 for 5%.";
-      }
-    }
-
-    if (draft.delivery_mode === "own_rider") {
+    if (draft.delivery_mode === "in_house") {
       // ⚠️ REQUIRED HERE, BECAUSE NULL IS "NEVER CONFIGURED" AND 0 IS A REAL
       // CHOICE. `Restaurant.self_delivery_fee_paise` is nullable precisely so
       // that a restaurant which picked free delivery is not re-asked forever —
       // which means the wizard has to make somebody actually answer once.
       const problem = rupees(draft.self_delivery_fee, "The rider fee");
       if (problem) return problem;
+
       if (!draft.self_delivery_fee.trim()) {
         return "Set what this restaurant charges for its own rider — 0 for free delivery.";
       }
@@ -321,12 +321,17 @@ export function draftToInput(
     ? Number(draft.delivery_radius_km)
     : null;
 
-  const fee = parseRupeesToPaise(draft.delivery_fee);
-  if (fee !== null) input.delivery_fee_paise = fee;
-  const min = parseRupeesToPaise(draft.min_order);
-  if (min !== null) input.min_order_paise = min;
-
-  if (draft.tax_rate.trim()) input.tax_rate = Number(draft.tax_rate);
+  // ⚠️ NEITHER `tax_rate` NOR `min_order_paise` IS SENT ANY MORE, AND THE TWO
+  // ABSENCES MEAN DIFFERENT THINGS.
+  //
+  // `tax_rate` is not sent because it is no longer a choice: restaurant supply
+  // is 5% GST, and `Restaurant.tax_rate` now DEFAULTS to `GST_RATE` so an
+  // omitted field lands on 5% rather than on 0. Sending a literal from here
+  // would be a second definition of a number that ends up on a tax invoice.
+  //
+  // `min_order_paise` is not sent because the question was dropped, and its
+  // column default of 0 already means "no minimum" — which is the right answer
+  // for a kitchen nobody asked. Both stay settable by PATCH.
   if (draft.prep_time_minutes.trim()) {
     input.prep_time_minutes = Number(draft.prep_time_minutes);
   }
@@ -337,17 +342,17 @@ export function draftToInput(
     input.max_concurrent_orders = Number(draft.max_concurrent_orders);
   }
 
-  // ⚠️ ALWAYS SENT, ALL THREE, INCLUDING THE FALSE ONES. These are booleans
-  // with real defaults on the model, so omitting them is indistinguishable
-  // from choosing the default — and the rep DID choose, on the money step.
-  // Sending the choice makes the row say what was agreed rather than what the
-  // column happened to default to.
-  input.self_delivery = draft.delivery_mode === "own_rider";
-  input.flat_delivery_fee = draft.delivery_mode === "courier_flat";
-  if (draft.delivery_mode === "own_rider") {
+  // ⚠️ SENT EVEN WHEN FALSE. `self_delivery` is a boolean with a real default,
+  // so omitting it is indistinguishable from choosing the default — and the rep
+  // DID choose, on the money step. Sending it makes the row say what was agreed
+  // rather than what the column happened to default to.
+  input.self_delivery = draft.delivery_mode === "in_house";
+  if (draft.delivery_mode === "in_house") {
     input.self_delivery_fee_paise =
       parseRupeesToPaise(draft.self_delivery_fee) ?? 0;
   }
+  // `flat_delivery_fee` is deliberately NOT sent: onboarding no longer offers
+  // the subsidy, and the column already defaults to false. See `DeliveryMode`.
 
   return input;
 }

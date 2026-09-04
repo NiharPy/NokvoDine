@@ -190,7 +190,9 @@ export default function NewRestaurantPage() {
     window.scrollTo({ top: 0 });
   }
 
-  if (done) return <Finished result={done} onAnother={startAnother} />;
+  if (done) {
+    return <Finished result={done} draft={draft} onAnother={startAnother} />;
+  }
 
   return (
     <>

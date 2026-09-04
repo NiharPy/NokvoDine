@@ -10730,3 +10730,167 @@ callback first, then add the field, then confirm a real echo lands.
 
 `2788 passed, 21 skipped` (from 2784 — 4 new). The parser fix is proved against
 Meta's documented shape rather than against our own fixture.
+
+---
+
+## 82. The money step asks two questions instead of five (2026-09-04)
+
+§79's money step offered a three-way delivery choice, a delivery fee, a minimum
+order, a tax rate, an acceptance SLA and a concurrency ceiling. Four of those
+were not decisions anybody should be making with a rep standing over them.
+
+### Tax is not a question
+
+GST on restaurant supply is 5%. `Restaurant.GST_RATE` is now the one definition
+and **the column defaults to it**, so nothing is typed and nothing can be
+typo'd onto a filed tax invoice.
+
+⚠️ **The default used to be 0, which is why this is a column default and not a
+literal in the console.** Deleting the input alone would have created every new
+restaurant on 0% tax — silently, and visibly only on a diner's bill. It stays
+settable by PATCH: a real exception must be fixable without a deployment, and
+`invoices.tax_rate_percent` snapshots whatever was true at issue time anyway.
+
+### The minimum order is gone, the column is not
+
+Its default of 0 already means "no minimum", which is the right answer for a
+kitchen nobody asked. The settings page can still set one.
+
+### Two answers, not three
+
+`pidge` or `in_house`. The middle option — a courier with the restaurant
+absorbing the difference — is `flat_delivery_fee`, a real subsidy (§51) and not
+something to sign a kitchen up to on a form they are trying to get through. It
+stays reachable by PATCH. There is deliberately **no delivery fee input for
+`pidge`**: the courier prices each trip and the diner pays the quote, so a fee
+typed here would either be ignored or become that subsidy by accident.
+
+### ⚠️ The wallet cannot work the way it was asked for
+
+The request was that choosing third-party should "top-up the delivery wallet
+which will directly top-up pidge wallet". §73.1 already settled that it cannot:
+
+> *"Pidge publishes no recharge API — topping up is a dashboard action, amount,
+> payment type, Recharge — so nothing here can automate it."*
+
+§73.1 also records that the NOKVO-custodied version of this was **considered and
+rejected**, because the restaurant's money would reach NOKVO's account first.
+Two smaller obstacles compound it: `/api/wallet/topup` and
+`/api/delivery/partner` are both tenant-scoped, and the restaurant does not
+exist until the Meta signup on the last step — so there is nothing to attach
+money to mid-wizard even in principle.
+
+Confirmed with the requester, §73's model stands: the restaurant owns and funds
+its own Pidge account, NOKVO stores only credentials to book with. The step
+therefore **states the obligation rather than pretending to discharge it** — an
+unfunded restaurant looks connected and fails on its first order, so saying so
+is the whole job.
+
+### A staff route, because the owner's one 409s at a rep
+
+The finish screen now attaches the Pidge account while the owner is still there.
+It could not use `PUT /api/delivery/partner`: that resolves its tenant through
+`RestaurantId`, which reads `user.restaurant_id`, and **a NOKVO staff account
+has none** — the same reason `app/api/places.py` refuses that dependency. So
+`PUT /api/admin/restaurants/{id}/delivery/partner` exists, scoped by path id and
+`SuperAdmin`.
+
+⚠️ **It is the same function, not a second copy.** `courier.connect_pidge` was
+extracted and both routes call it, so §73.4's probe-before-write rule cannot
+drift between them; a test asserts the 400-with-nothing-stored on the admin
+route and thereby on the owner's.
+
+### Two things that came free
+
+- **Pidge's coverage fields were being thrown away.** Its create-order refuses
+  without city, state and pincode (§54) — and Google returns all three in the
+  same `PlaceDetails` the coordinates come from. The location step now keeps
+  them and the finish screen prefills them.
+- **A saved draft can name a delivery mode that no longer exists.** A rep
+  mid-onboarding when this shipped has `courier_actual` in sessionStorage, and
+  the restore's spread would carry it past the type system into a radio group
+  with nothing selected — a step that cannot be completed and gives no reason
+  why. `persist.load` now falls back to the default.
+
+### ⚠️ A test that only passed while a paid dependency was broken
+
+Fixing the billing in [§83](#83-the-address-field-that-was-never-a-text-box-2026-09-04) made `test_unconfigured_key_returns_an_empty_list_not_a_500`
+fail. It had asserted "the key is unset in the test environment by default" and
+relied on it — but `Settings` loads `backend/.env`, so on any developer machine
+with a real key **that test called Google, over the network, on a billable
+API**. It passed for its whole life because the key was being refused, and a
+live 403 and a missing key produce the same answer. The moment billing worked it
+started returning real Bombay addresses. The key is now blanked explicitly.
+
+### Verified
+
+`2800 passed, 21 skipped` (from 2790). Frontend `tsc`, `eslint` and `next build`
+clean. Both branches of the step rendered in a browser: the Pidge branch shows
+the funding notice and no fee input, the in-house branch swaps in the ₹30-capped
+fee.
+
+---
+
+## 83. The address field that was never a text box (2026-09-04)
+
+Reported as: *"this 'Where is it?' should be powered by google autocomplete"*.
+It already was. `PlaceStep` renders `PlacesAutocomplete`, which proxies Google
+Places (New) through `/api/places/autocomplete`. It behaved like a plain text
+box because **Google was refusing the key**, and nothing anywhere said so.
+
+### Three wrong theories, in order
+
+| theory | verdict |
+|---|---|
+| Not wired to Google | ✗ — it always was |
+| Key IP-restricted to the droplet's egress (`config.py:568` says to do exactly that) | ✗ — the key has **no** IP restriction at all |
+| Places API (New) not enabled, or the key restricted to the legacy API | ✗ — enabled, and `places.googleapis.com` is in the key's API targets |
+| **Project billing closed** | ✓ |
+
+```
+project plenary-cat-507505-c8   billingEnabled: false
+account 012B4B-263DD6-AB824F    open: false
+account 01F84D-4A2670-8AE9A9    open: false
+```
+
+Places API (New) is paid, and a project with no active billing gets
+`403 PERMISSION_DENIED "The caller does not have permission"` — a message that
+distinguishes none of the four causes above. ⚠️ **And because the key was never
+IP-restricted, production was broken identically**, not just local: every
+restaurant onboarded while billing was closed has no coordinates, so it cannot
+be found by "near me" and `app/chat/address.py:too_far` skips its radius check
+entirely. Worth a `SELECT count(*) FROM restaurants WHERE latitude IS NULL`.
+
+A firewall edit was made mid-diagnosis on the IP theory —
+`doctl compute firewall remove-rules … ports:22` — which was chasing the wrong
+system entirely. The DigitalOcean firewall governs **inbound** traffic to the
+droplet; the 403 was on an **outbound** call to Google, against a key with no IP
+restriction. It bought nothing and removed the operator's own SSH address.
+
+### ⚠️ The failure was invisible, and that was the real defect
+
+`Places._request` collapses every Google failure into `None` and `suggest()`
+turns that into `[]`. That is right for the diner path and its docstring says
+so — an outage must degrade an address flow, never fail an order. The console
+inherited the silence: `PlacesAutocomplete` renders its dropdown only when
+`suggestions.length > 0`, so **a refused key, a network failure and a genuine
+no-match all drew nothing at all**.
+
+`suggest_or_none()` now distinguishes them — `None` is "the lookup failed", `[]`
+is "Google knows of no such place" — and `suggest()` is a thin wrapper over it,
+so the diner path's never-raise contract is untouched. `AutocompleteOut` carries
+`available`, and the component renders three outcomes with tone: a refused key
+in red, a no-match as a neutral hint, unreachable in red. A test pins the pair,
+because `{suggestions: [], available: true}` staying distinguishable from
+`{suggestions: [], available: false}` is the whole fix.
+
+### Verified
+
+After linking the project to the reopened `01E680-05C1EC-9D4546`:
+
+    5 suggestions for "Paradise Biryani Secunderabad"
+    details → Sarojini Devi Rd, Ramgopalpet, Secunderabad, Telangana 500003
+    coords  → (17.4417141, 78.4872154)
+
+Both halves — autocomplete and the details call that resolves the coordinates
+`PlaceStep` actually stores.

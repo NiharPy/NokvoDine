@@ -22,6 +22,22 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.db import Base, JSONColumn
 
 
+#: The GST rate every restaurant on the platform charges: 5%.
+#:
+#: ⚠️ ONE RATE, NOT A PER-RESTAURANT CHOICE, and the column stays a column
+#: anyway. Restaurant supply under GST is 5% without input tax credit, so the
+#: onboarding wizard no longer asks — a rep typing a rate is a rep who can typo
+#: one onto a filed tax invoice. It remains settable through `PATCH
+#: /api/admin/restaurants/{id}` because a real exception (a different
+#: registration, a rate change) must be fixable without a deployment, and
+#: because `invoices.tax_rate_percent` snapshots whatever was true at issue
+#: time regardless.
+#:
+#: ⚠️ THE DEFAULT USED TO BE 0, WHICH IS WHY THIS IS A COLUMN DEFAULT AND NOT A
+#: LITERAL IN THE CONSOLE. Simply deleting the input would have created every
+#: new restaurant on 0% tax — silently, and visibly only on a diner's bill.
+GST_RATE = 0.05
+
 #: The most a restaurant may charge for its own delivery person: ₹30.
 #:
 #: ONE DEFINITION, because this number appears in three places that must agree —
@@ -102,7 +118,12 @@ class Restaurant(Base):
     self_delivery_fee_paise: Mapped[int | None] = mapped_column(BigInteger)
 
     # Exact, not float: this multiplies money.
-    tax_rate: Mapped[float] = mapped_column(Numeric(5, 4), default=0)
+    #
+    # ⚠️ DEFAULTS TO `GST_RATE`, NOT TO ZERO. See the constant: onboarding
+    # stopped asking, so the default is now the answer rather than a placeholder
+    # for one. Existing rows are untouched — a column default applies to new
+    # inserts only, which is the intended blast radius.
+    tax_rate: Mapped[float] = mapped_column(Numeric(5, 4), default=GST_RATE)
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)
 
     # ------------------------------------------------------ operating rules

@@ -243,13 +243,37 @@ async def set_location(
 async def connect_partner(
     body: PartnerConnectIn, db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
 ) -> DeliverySettingsOut:
-    """Connect, or replace, this restaurant's own Pidge account.
+    """Connect, or replace, THIS restaurant's own Pidge account.
+
+    The owner's route. `app/api/admin.py` has a staff one that reaches the same
+    `connect_pidge` below with an id from the path — see that route for why the
+    two cannot be one.
+    """
+    return await connect_pidge(db, restaurant_id=restaurant_id, body=body, actor=user)
+
+
+async def connect_pidge(
+    db: AsyncSession,
+    *,
+    restaurant_id: int,
+    body: PartnerConnectIn,
+    actor,
+) -> DeliverySettingsOut:
+    """Connect, or replace, a restaurant's own Pidge account.
 
     ⚠️ PROVEN BEFORE IT IS STORED. `verify_credentials()` is asked first, on a
     throwaway `Pidge` instance nothing has written yet; only a pass reaches
     `db.add`/`db.commit`. `enabled` stays exactly what it was — connecting is
     not agreeing to use it, the same distinction `courier_accounts.enabled`'s
     docstring draws and `app/couriers.py attach` already respects.
+
+    ⚠️ EXTRACTED FROM THE ROUTE BECAUSE THE TENANT ARRIVES TWO WAYS. An owner is
+    scoped by `RestaurantId`, which reads `user.restaurant_id`; a NOKVO rep
+    finishing an onboarding has no `restaurant_id` at all and would get a 409
+    from it — the same reason `app/api/places.py` refuses to use that dependency.
+    So the id is a parameter here and each route decides how it earned one.
+    Everything below this line is identical for both, deliberately: two copies
+    of a credential path is two places to forget the probe.
     """
     if not crypto.configured():
         raise HTTPException(
@@ -307,7 +331,7 @@ async def connect_partner(
 
     record(
         db,
-        actor=user,
+        actor=actor,
         action="courier_account.connected" if is_new else "courier_account.reconnected",
         target_type="courier_account",
         # `None` for a new row: nothing has assigned it an id until the

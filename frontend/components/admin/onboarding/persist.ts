@@ -1,6 +1,22 @@
 import type { StagedDocument } from "@/lib/api";
 
-import { EMPTY_DRAFT, STEPS, type Draft, type StepId } from "./draft";
+import {
+  EMPTY_DRAFT,
+  STEPS,
+  type DeliveryMode,
+  type Draft,
+  type StepId,
+} from "./draft";
+
+/** The modes that exist today. ⚠️ A SAVED DRAFT CAN NAME ONE THAT DOES NOT.
+ *  The delivery question used to offer `courier_actual`, `courier_flat` and
+ *  `own_rider`; a rep who was mid-onboarding when that shipped has one of those
+ *  strings in sessionStorage, and the spread below would carry it straight past
+ *  the type system into a radio group where NOTHING is selected — a step that
+ *  cannot be completed and gives no reason why. Restores fall back to the
+ *  default instead, which is the safe direction: `pidge` is what a restaurant
+ *  gets if nobody chooses. */
+const MODES: readonly DeliveryMode[] = ["pidge", "in_house"];
 
 /**
  * The half-finished onboarding, kept across a reload.
@@ -92,11 +108,18 @@ export function load(): Saved | null {
         ? (parsed.step as StepId)
         : "business";
 
+    const draft: Draft = { ...EMPTY_DRAFT, ...parsed.draft };
+    if (!MODES.includes(draft.delivery_mode)) {
+      draft.delivery_mode = EMPTY_DRAFT.delivery_mode;
+    }
+
     return {
       // Spread over the empty draft so a saved shape from an older build is
       // completed rather than rejected — a missing key would otherwise render
-      // an uncontrolled input and React would complain at the rep.
-      draft: { ...EMPTY_DRAFT, ...parsed.draft },
+      // an uncontrolled input and React would complain at the rep. A key that
+      // is PRESENT but no longer valid needs the check above; the spread keeps
+      // it, and only an explicit test drops it.
+      draft,
       plan: parsed.plan ?? null,
       staged,
       stagedAt: fresh ? (parsed.stagedAt ?? null) : null,

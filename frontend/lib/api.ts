@@ -1012,6 +1012,32 @@ export type AdminRestaurantInput = {
   tags?: string[];
 };
 
+/** A restaurant's own Pidge credentials, attached by a NOKVO rep.
+ *
+ *  ⚠️ POSTS TO THE ADMIN ROUTE, NOT `/api/delivery/partner`. That one is scoped
+ *  by the caller's own `restaurant_id`, which a staff account does not have —
+ *  a rep calling it gets a 409. */
+export type PartnerConnectInput = {
+  username: string;
+  /** Write-only. Nothing the API returns ever contains it. */
+  password: string;
+  radius_km?: number | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  city?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+};
+
+export const connectRestaurantPartner = (
+  restaurantId: number,
+  body: PartnerConnectInput,
+) =>
+  request<unknown>(
+    `/api/admin/restaurants/${restaurantId}/delivery/partner`,
+    { method: "PUT", body: JSON.stringify(body) },
+  );
+
 export type AdminListFilters = {
   q?: string;
   connection?: ConnectionStatus;

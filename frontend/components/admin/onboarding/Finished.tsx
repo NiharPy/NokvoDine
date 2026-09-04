@@ -6,6 +6,9 @@ import MenuImport from "@/components/menu/MenuImport";
 import { PageHeader } from "@/components/PageHeader";
 import { staffImports, type OnboardResult } from "@/lib/api";
 
+import PidgeConnect from "./PidgeConnect";
+import type { Draft } from "./draft";
+
 /**
  * What to tell the owner before the laptop closes.
  *
@@ -31,9 +34,15 @@ const REFUSALS: Record<string, string> = {
 
 export default function Finished({
   result,
+  draft,
   onAnother,
 }: {
   result: OnboardResult;
+  /** ⚠️ THE DRAFT OUTLIVES THE CREATE, AND IT HAS TO. Pidge needs coverage —
+   *  city, state, pincode, a centre and a radius — and Google returned all of
+   *  it on the location step. Re-deriving it from `result.restaurant` would
+   *  lose city/state/pincode, which are not columns on `restaurants`. */
+  draft: Draft;
   /** ⚠️ A CALLBACK, NOT A LINK BACK TO THIS ROUTE. "Onboard another" used to be
    *  a `<Link>` to the page it is already on, so Next had nothing to navigate
    *  to and the success screen simply stayed put — a dead end at the exact
@@ -109,6 +118,25 @@ export default function Finished({
                 "No owner account was created for this restaurant."}
             </p>
           </section>
+        )}
+
+        {/* ⚠️ ONLY FOR A COURIER RESTAURANT. A kitchen with its own rider has no
+            Pidge account, no wallet and no courier to book — offering the form
+            would invite a rep to attach one that nothing will ever use. */}
+        {!restaurant.self_delivery && (
+          <div className="mt-6">
+            <PidgeConnect
+              restaurantId={restaurant.id}
+              coverage={{
+                latitude: restaurant.latitude,
+                longitude: restaurant.longitude,
+                radius_km: restaurant.delivery_radius_km,
+                city: draft.city,
+                state: draft.state,
+                pincode: draft.pincode,
+              }}
+            />
+          </div>
         )}
 
         {/* THE MOMENT THE MENU IS IN THE ROOM. The rep is standing with the
