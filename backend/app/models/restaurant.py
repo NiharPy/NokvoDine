@@ -245,6 +245,30 @@ class Restaurant(Base):
     #: broken. See README §64.
     cover_image_url: Mapped[str | None] = mapped_column(String(500))
 
+    #: Up to five more pictures of the same kitchen — the room, the counter, the
+    #: front, the people. Ordered: index 0 is shown first.
+    #:
+    #: ⚠️ SEPARATE FROM `cover_image_url` RATHER THAN THE FIRST ELEMENT OF THIS
+    #: LIST, and that is a product decision, not a schema one. The cover is the
+    #: one picture a kitchen is IDENTIFIED by — it is what a card renders and
+    #: what a diner recognises in a rail of twelve — and folding it into a
+    #: gallery makes it reorderable, which makes a restaurant's identity change
+    #: because somebody dragged a photo. `Cover.tsx`'s three tiers read this
+    #: column and nothing else.
+    #:
+    #: ⚠️ AND THE GALLERY IS NOT A FALLBACK FOR THE COVER. A kitchen with five
+    #: gallery photos and no cover still gets tier two and then tier three,
+    #: because a picture chosen to sit third in a gallery was not chosen to be
+    #: the thing the kitchen is known by. See README §64 and §87.
+    #:
+    #: A JSON array rather than a `restaurant_photos` table, following `tags`
+    #: below: a bounded, ordered list of scalars with no per-row metadata, read
+    #: whole or not at all. A table would buy per-photo captions and independent
+    #: deletion, and neither exists. Bounded in `schemas/admin.py` for the same
+    #: reason `tags` is — the model should not be the only thing standing
+    #: between a caller and an unbounded array.
+    gallery_image_urls: Mapped[list[str]] = mapped_column(JSONColumn, default=list)
+
     # E.164 digits, no '+' — the form `wa.me/<number>` wants.
     #
     # Discovery hands a diner off to the restaurant's OWN WhatsApp to order, so

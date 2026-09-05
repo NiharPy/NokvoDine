@@ -324,6 +324,15 @@ async def _open_support_ticket(db, restaurant, order, issue: str):
         ticket.id, order.code, restaurant.id,
     )
 
+    # ⚠️ AFTER THE COMMIT, AND IT CANNOT FAIL THIS HANDLER. The ticket exists
+    # and the diner is about to be told so; the email is the restaurant's
+    # notification and nothing about the diner's outcome depends on it.
+    # `ticket_raised` swallows everything and the mailer has a short timeout,
+    # because this runs inside a webhook Meta is timing.
+    from app.support import notify as support_notify
+
+    await support_notify.ticket_raised(restaurant, ticket, order.code)
+
     # ⚠️ NO PROMISE ABOUT TIMING. The restaurant sees this in the console and,
     # until a mail sender exists, nowhere else — so "shortly" would be a
     # commitment the product cannot keep. What IS true is that it arrived and

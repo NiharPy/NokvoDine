@@ -11363,3 +11363,630 @@ is a blank line.
 `/legal/[slug]` dynamic, `npm run lint` unchanged at its pre-existing baseline.
 Every document rendered in the browser against the real router: tables, the
 consent fence and the cross-links all read correctly, in both themes.
+
+---
+
+## 87. A cover and five more pictures, and the email nobody sends (2026-09-05)
+
+### The gallery
+
+`restaurants.cover_image_url` was the only photograph a kitchen could have.
+`gallery_image_urls` adds up to five more — the front, the counter, the seating,
+the people.
+
+⚠️ **A SECOND COLUMN, NOT THE COVER MOVED INTO ELEMENT ZERO OF A LIST.** The
+cover is the one picture a kitchen is *identified* by: it is what a market card
+renders and what a diner recognises in a rail of twelve, and
+`components/dine/market/Cover.tsx` reads that column and nothing else. Folding
+it into a gallery makes it reorderable, which makes a restaurant's identity
+change because somebody dragged a photo. A test asserts the two never reach into
+each other.
+
+⚠️ **And the gallery is not a fallback for the cover.** A kitchen with five
+gallery pictures and no cover still gets `Cover.tsx` tier two (its first dish
+photo) and then tier three (the typographic cover). A picture chosen to sit
+third in a gallery was not chosen to be the thing the kitchen is known by.
+
+A **JSON array rather than a `restaurant_photos` table**, following `tags`: a
+bounded, ordered list of scalars with no per-row metadata, read whole or not at
+all. A table buys per-photo captions and independent deletion; neither exists.
+Bounded in `schemas/admin.py` at `MAX_GALLERY = 5` for the same reason `tags`
+is bounded there — five is a product limit, since every one of these is fetched
+over a diner's mobile connection and the eleventh photograph of a dining room
+persuades nobody.
+
+The validator **drops blanks rather than refusing them** — the console renders
+five inputs and a kitchen with two photographs leaves three empty, so a 422
+there would be the form fighting the person filling it in — de-duplicates, and
+⚠️ **checks the scheme.** Unlike a tag, a value that is not an `http(s)` URL
+fails at a diner's browser days later as a broken picture with nothing in any
+log. `javascript:` is refused for the reason `components/Markdown.tsx` refuses
+it in an href.
+
+⚠️ **COLLECTED, NOT YET RENDERED.** Nothing shows these to a diner — there is no
+gallery on the market card or the listing, and `PlaceMenu` was deliberately not
+widened to carry them, because it is "what +N more expands into" rather than a
+place profile. They are stored so the pictures exist the day a gallery does,
+which is the same trade `support_email` made below. The console field says so in
+as many words rather than implying a feature that is not there.
+
+### ⚠️ An explicit `null` cannot clear a field on `PATCH /api/admin/restaurants/{id}`
+
+Found while testing the above, pre-existing, and not specific to pictures.
+`update_restaurant` filters `if v is not None` **after** `exclude_unset`, so a
+sent `null` is dropped rather than applied and **no nullable field on that route
+can be cleared.** Clearing the gallery works only because `[]` is not None;
+clearing a cover has no route at all today.
+
+`PATCH /api/admin/leads` deliberately went the other way
+([§84](#84-a-landing-page-for-restaurants-and-the-form-behind-it-2026-09-04)) —
+`exclude_unset` alone, so a rep can erase their own note by sending null. The
+two are a real inconsistency rather than a rule, and a test now records it where
+somebody will find it. Fixing it is a change to every nullable field on the
+route — `self_delivery_fee_paise` NULL means "unconfigured" and 0 means "free",
+which is exactly the kind of field that would break — so it is left alone here.
+
+### The support email is not sent to, by anything
+
+Asked directly, so it is recorded here rather than only in two column comments.
+
+**There is no mail vendor on this deployment and no code that sends email.** No
+SMTP client, no SendGrid, SES, Mailgun, Postmark or Resend — the string "send an
+email" appears nowhere in `backend/app/`. `restaurants.support_email` is a
+column, a validated schema field and a value read back into the console, and
+nothing else reads it.
+
+Every message the product sends goes over **WhatsApp**, through
+`app/messaging/notifier.py` and the `whatsapp_accounts` channel registry:
+order status, the tracker, the rider link, sign-in codes (as an authentication
+template, since a login is by definition outside the 24-hour window).
+
+So the practical position today:
+
+| Address | What happens |
+|---|---|
+| `restaurants.support_email` | stored; a diner's complaint reaches the restaurant **through the console and nowhere else** |
+| `support@nokvo.org` in the policies | an **inbound** mailbox a human reads. Nothing automated sends from it, and the 48-hour acknowledgement it promises is a person, not a job |
+
+⚠️ **The gap is real and `app/models/restaurant.py` already names it:** a rep who
+never opens the console never finds out a ticket exists, and the support-standing
+penalty in discovery punishes exactly that. A notification when a ticket is
+raised is the missing piece — and until a sender exists it should probably be a
+WhatsApp message to the owner rather than an email, because WhatsApp is the
+channel this product already knows how to reach a restaurant on.
+
+### Verified
+
+`2859 passed, 21 skipped` (was 2845 — 14 new in
+`tests/api/test_restaurant_gallery.py`). Migration `e7b2f4a91c60` compared
+column-by-column against the model, single head, server default dropped after
+backfill exactly as `6e8ee5b3c174` does. `tsc --noEmit` clean, `next build`
+clean, `npm run lint` unchanged at its pre-existing baseline.
+
+---
+
+## 88. Email, on Azure Communication Services (2026-09-05)
+
+> ⚠️ **SUPERSEDED BY [§89](#89-smtp-replaces-acs-2026-09-05).** The ACS
+> client was written, tested and never sent a message, because no ACS
+> resource was ever provisioned. The `Mailer` seam it introduced is what
+> made replacing it a file rather than a refactor, and the reasoning below
+> about *how a mail send must behave* — after the commit, never raising,
+> short timeout, NullMailer default — all survives unchanged in §89.
+
+[§87](#87-a-cover-and-five-more-pictures-and-the-email-nobody-sends-2026-09-05)
+recorded that nothing in the product sent email and that
+`restaurants.support_email` was a column nothing read. This closes it: a diner's
+complaint now reaches the restaurant's inbox as well as its console.
+
+### Why ACS rather than a mail vendor
+
+The hosting is already Azure (§14) — Postgres, Key Vault and blob storage all in
+`rg-nokvo-dine-test`. The credential lands in the same vault, the bill on the
+same subscription, the sending domain is verified in the same portal. SendGrid
+or Postmark would be a fourth account to hold, a fourth key to rotate, and a
+fourth processor to name in the privacy policies.
+
+### ⚠️ httpx and a hand-signed request, not `azure-communication-email`
+
+Every other outbound integration here is an httpx call — Meta Graph, Google,
+Gupshup, Pidge, Uber Direct, Shadowfax — and the test suite's discipline depends
+on it: the fixtures swap `httpx.AsyncClient`'s transport so the **real client
+code** runs against a controlled response, for the reason `tests/api/conftest.py`
+gives at length — request construction is the thing most likely to be wrong, and
+a mock asserting on recorded kwargs passes through every one of those mistakes.
+An SDK would have been the one integration that could not be tested that way,
+for one endpoint. It also keeps `requirements.txt` where it is.
+
+The cost is that the HMAC signing is ours. It is twenty lines, and the two ways
+it goes wrong are both tested:
+
+* ⚠️ **The access key is base64 and ends in `=` padding**, so the connection
+  string is split on the FIRST `=` only. Splitting on every one truncates the
+  key and produces a signature that is wrong in a way nothing local can see.
+* ⚠️ **The bytes that are hashed are the bytes that are sent.** The payload is
+  serialised once and handed to both the hash and to httpx. Hashing a
+  re-serialised dict and letting the client serialise its own gives two
+  different byte strings whenever separators or key order differ — and the only
+  symptom is a 401 from Azure with nothing wrong locally.
+
+The query string is part of the documented string-to-sign, and a test asserts
+that dropping it changes the signature, because omitting it is the classic way
+to get a 401 that looks like a wrong key.
+
+### ⚠️ It has not been sent against a live ACS resource
+
+**No ACS resource is provisioned on this subscription.** The request shape and
+the signing scheme are written from Microsoft's documented contract. The tests
+prove the client is self-consistent and correctly shaped; they cannot prove
+Azure agrees.
+
+On the first real send, check in this order:
+
+1. **401** → the signature. Log the string-to-sign and compare byte for byte;
+   the usual causes are the padding split and the content hash above.
+2. **202 but nothing arrives** → the sender domain is not verified, or is
+   verified but not connected to the ACS resource. This is the failure that
+   looks like success, which is why `ACS_SENDER_ADDRESS` is required
+   separately rather than defaulted.
+3. **`InvalidSenderAddress`** → the address is not on the connected domain.
+
+`az communication email domain show` answers 2 and 3 faster than reading logs.
+
+### Where it is called from, and what it must not do
+
+One caller: `_open_support_ticket` in `app/api/webhooks.py`, **after**
+`await db.commit()`. The line it replaced was a comment saying the restaurant
+sees a ticket "in the console and, until a mail sender exists, nowhere else".
+
+⚠️ **The ticket is committed before the email is attempted, and nothing about
+the email can fail the webhook.** `notify.ticket_raised` returns False for "no
+address on file", "no mail configured" and "Azure refused it" alike —
+deliberately, because no caller can tell those apart or act differently on them
+— and it catches broadly around `Mailer.send` as a belt for the day an
+implementation forgets its own promise not to raise. The timeout is four
+seconds because this runs inside a webhook Meta is timing.
+
+⚠️ **`NullMailer` is the default and is not an error.** Every deployment is
+unconfigured today and must keep working exactly as it did. A caller is written
+once against a `Mailer` and never learns whether mail exists.
+
+### What the email says, and what it does not
+
+⚠️ **The diner's phone number is not in it.** The restaurant already has it — it
+came with the order and is in the console — and `support_email` may be a shared
+mailbox, a forwarding alias, or a phone left signed in at a counter. Widening
+where a diner's number lives buys nothing, and the customer Privacy Policy says
+we share what is needed to fulfil the order rather than whatever is convenient.
+The complaint text **is** included: without it the mail says only "go and look",
+which is the notification a busy kitchen learns to ignore.
+
+⚠️ **It says plainly that replying to it reaches nobody.** There is no inbound
+mail. A restaurant answering by hitting reply would believe it had answered a
+diner who never hears from them — worse than the silence this email exists to
+fix, and it costs them their support standing as well. No `replyTo` is set, so
+no client can offer a route that goes nowhere.
+
+### Still open
+
+* **No retry.** A refused send is lost; the ticket is not. Durable delivery
+  belongs in the `notifications` table and the `Notifier` loop, which already
+  exist for WhatsApp and would need a channel dimension — a bigger change than
+  this, and not one to make before a single real message has been sent.
+* **`support@nokvo.org` is still inbound-only.** The policies' 48-hour
+  acknowledgement is a person, not a job.
+* **Nothing else emails.** Invoices, order updates and sign-in codes stay on
+  WhatsApp, which is the channel this product knows how to reach people on.
+
+### Verified
+
+`2884 passed, 21 skipped` (was 2859 — 25 new across
+`tests/support/test_mailer.py` and `tests/support/test_ticket_notification.py`).
+Settings documented in `.env.example` and `.env.production.example` with the
+`az` commands to provision the resource.
+
+---
+
+## 89. SMTP replaces ACS (2026-09-05)
+
+[§88](#88-email-on-azure-communication-services-2026-09-05) built an Azure
+Communication Services client. It never sent a message, because provisioning an
+ACS resource means a new resource, a purchased or verified sending domain, and a
+DNS change — and none of that had happened.
+
+SMTP against a mailbox that already exists needs none of it. `smtp.gmail.com:587`
+with an app password on `officialnokvo@nokvo.org` works today, which the other
+one did not.
+
+⚠️ **The `Mailer` seam is why this was a file and not a refactor.** `NullMailer`,
+`build_mailer()`, `app/support/notify.py` and the webhook call site are all
+untouched: one `Protocol` with one verb, and the provider behind it changed.
+Every rule §88 established about how a send must behave — after the commit,
+never raising, short timeout, unconfigured is not an error — survives verbatim.
+The ACS client is one `git revert` away if volume outgrows a mailbox.
+
+### ⚠️ `smtplib` is blocking, and this is an async application
+
+A direct call would stall the event loop — every other diner's message included
+— for the length of a TLS handshake against Gmail. Every send runs in a worker
+thread:
+
+```python
+await asyncio.wait_for(asyncio.to_thread(self._send_blocking, message), timeout)
+```
+
+⚠️ **And the socket carries the same timeout.** `wait_for` cancels the *await*,
+never the thread; without a socket timeout a hung server leaks a worker on every
+ticket. A test asserts the loop keeps ticking while a slow send is in flight,
+because that is the whole reason the thread is there.
+
+### Two ways SMTP fails that only appear against a real server
+
+* ⚠️ **`ehlo` happens twice, and the second one is not redundant.** The
+  capabilities a server advertises *before* STARTTLS are not the ones that apply
+  after it, and Gmail refuses AUTH on the pre-upgrade set. A test asserts the
+  order `ehlo → starttls → ehlo → login → send_message`.
+* ⚠️ **465 means implicit TLS; everything else means STARTTLS.** Both are called
+  "TLS" and the wrong one does not fail cleanly — it hangs until the timeout,
+  because each side is waiting for the other to speak first. The port decides,
+  and a test asserts 465 never calls `starttls`.
+
+`smtplib` has no equivalent of `httpx.MockTransport`, so unlike every other
+integration here the client cannot be run against a controlled wire. The tests
+substitute the `smtplib.SMTP` class and record the **call order**, which is the
+part that actually breaks.
+
+### ⚠️ Gmail rewrites a From it does not recognise
+
+`SMTP_FROM_EMAIL` must be the authenticated mailbox or one of its verified
+aliases. Anything else does not bounce — it **arrives, from the wrong sender**,
+and nothing local says so. Blank falls back to `SMTP_USERNAME`, the only value
+guaranteed correct. `build_mailer()` requires host, username, password and a
+from-address together, because a half-configured sender fails once per ticket at
+send time in a log nobody is watching, rather than once at start-up.
+
+Headers are collapsed to one line before they are set. ⚠️ **A newline in a
+subject is header injection.** Nothing reaching this today is diner-supplied —
+the subject is built from an order code — but a mailer is a generic thing and
+the next caller will not think about it.
+
+### ⚠️ Three things about this account that are worth deciding on purpose
+
+1. **The sender is the sole ultraadmin.** `officialnokvo@nokvo.org` is the
+   account [§71.9](#71-plans-kyc-the-agreement-ultraadmin-and-mfa-2026-09-02)
+   describes as the SOLE ultraadmin holding no MFA credential, with a grace
+   window closing **2026-09-17**. An app password on the identity that owns the
+   platform is a blast radius; enrolling that account in 2-Step Verification —
+   which is required to mint app passwords at all — may also change what happens
+   to the existing one. A dedicated `no-reply@nokvo.org` mailbox would separate
+   "can send mail" from "can do anything".
+2. **`SMTP_FROM_NAME` is `Nokvo One`.** That is the other product. Mail sent by
+   NOKVO Dine about a NOKVO Dine order will arrive from "Nokvo One", which is
+   the config as supplied and is a one-line change to `NOKVO Dine` if it was not
+   intended.
+3. **Gmail's sending limits apply.** Roughly 500 messages a day on a consumer
+   account, 2,000 on Workspace, and volume from a new sender attracts
+   rate-limiting before it attracts a block. One email per support ticket is far
+   inside that today; a per-order receipt would not be.
+
+### Where the credential lives
+
+`backend/.env`, which is gitignored — **not** the repository-root `.env`, which
+feeds the legacy stdlib webhook (`start.sh`, `webhook.py`) and sends no mail.
+⚠️ `Settings.model_config` sets `env_file=".env"` **relative to the process
+working directory**, so the two files are read by two different applications and
+a value in the wrong one is silently absent. The tracked templates carry the
+keys and no values, which `tests/security/test_repo_hygiene.py` enforces.
+
+Production reads `/opt/nokvo/.env` through `docker-compose.prod.yml`; the app
+password belongs in Key Vault beside `database-url`.
+
+### ⚠️ An app password is displayed with spaces and is not one
+
+Google shows an app password as four groups of four — `abcd efgh ijkl mnop` —
+and the credential is the **sixteen characters**. Pasting what is on the screen
+produces a 535 that reads exactly like a wrong password, and the next hour goes
+on regenerating one that was never wrong.
+
+`build_mailer()` strips all whitespace from `SMTP_PASSWORD`. **All of it, not
+just the ends** — the spaces are internal, which is the whole problem, and
+`.strip()` would leave them. A password with meaningful internal spaces would be
+mangled by that; no SMTP provider issues one, and the failure it prevents is the
+one that actually happens.
+
+### `python -m app.mailcheck <recipient>`
+
+⚠️ **THE ONLY REAL TEST OF SMTP IS SENDING SOMETHING.** The suite substitutes
+`smtplib.SMTP` and asserts the call order, which catches the mistakes that are
+ours — the missing second `ehlo`, the wrong TLS mode for a port, a newline in a
+header. It cannot catch the ones that are the account's: a revoked app password,
+a mailbox that no longer exists, a sending limit already spent, an egress rule
+on the host. Those answer only to a real connection, from the host that will be
+making it.
+
+Same reasoning and the same discipline as `app/storage_check.py`: it prints
+findings, never a credential, and the recipient is a required argument with no
+default — a check that silently mailed somebody would be a worse tool than none.
+
+### ⚠️ Measured: the 4-second production timeout has under a second of headroom
+
+A real message was sent on 2026-09-05 — `python -m app.mailcheck
+officialnokvo@nokvo.org`, accepted by `smtp.gmail.com`. Timing the handshake
+three times from a laptop on a domestic connection in India:
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| TCP connect | 1.46s | 1.36s | 1.47s |
+| `ehlo` | 1.97s | 1.71s | 1.98s |
+| `starttls` | 2.26s | 2.04s | 2.27s |
+| second `ehlo` | 2.68s | 2.31s | 2.61s |
+| `login` **(cumulative)** | **3.04s** | **2.64s** | **3.14s** |
+
+That is **before** the message body is transferred, against
+`EMAIL_TIMEOUT_SECONDS = 4.0`. The first attempt at a test send failed on
+exactly this — reported as a timeout, from a configuration that was entirely
+correct.
+
+⚠️ **This does not mean raise the timeout.** Four seconds is a cap on how long a
+DINER waits, not an estimate of how long Gmail takes: the send runs inside the
+WhatsApp webhook Meta is timing. Raising it to cover a slow handshake makes a
+complaint acknowledgement wait longer for an email the diner never sees.
+
+**The real fix is to stop sending inside the webhook** — enqueue and let a loop
+deliver, which `notifications` and `Notifier` already do for WhatsApp and would
+need a channel dimension. Until then the behaviour on a slow handshake is the
+designed one: the ticket is kept, the email is lost.
+
+⚠️ **Measure it on the host that will send.** These numbers are a laptop's;
+production is a DigitalOcean droplet ([§66](#66-observability-and-production-on-digitalocean-2026-09-01))
+and may be well inside four seconds. `python -m app.mailcheck` is how to find
+out, and it deliberately uses **30 seconds of its own** rather than inheriting
+the production cap — a diagnostic that reports "timeout" for working
+credentials is a check that lies, and the hour after it goes on regenerating a
+password that was never wrong.
+
+### Putting it on production
+
+⚠️ **`/opt/nokvo/.env` IS NOT IN THIS REPOSITORY AND IS NOT DEPLOYED.**
+`.github/workflows/deploy.yml` excludes `.env` from the rsync **in both
+directions**, deliberately — "both must survive every deploy, and `--delete`
+would take them otherwise" — and the runner is self-hosted on the droplet, so
+there is no SSH from GitHub and no `DEPLOY_KEY` to steal. Production secrets are
+edited **on the droplet**, by hand. Shipping code does not carry them.
+
+`scripts/set-smtp.sh <path-to-env-file>` does the edit, following
+`scripts/set-spaces.sh` exactly: the password is read from a prompt with echo
+off, never passed as a shell argument (where it would sit in `~/.zsh_history`
+and be visible in `ps` to every process on the machine), asked twice, stripped
+of the spaces Google prints, and the block is **rewritten in place rather than
+appended** — two `SMTP_PASSWORD` lines leave which one wins depending on how the
+file is read, which shows up as "the credentials are wrong" with both values
+looking correct.
+
+⚠️ **EVERY ONE OF THESE RUNS ON THE DROPLET, NOT ON A LAPTOP.** `/opt/nokvo/`
+does not exist anywhere else, and running the sequence locally fails four times
+in a row — the script refuses on a missing file, `cd` refuses, and
+`docker compose` then reads the REPOSITORY's compose file and dies interpolating
+`GRAFANA_ADMIN_PASSWORD` from an env file that is also only on the droplet.
+Nothing is damaged by that, but nothing is achieved either. `set-smtp.sh` now
+says so when the target starts with `/opt/nokvo/`.
+
+⚠️ **AND THE ORDER MATTERS, BECAUSE THE SECRET OUTLIVES THE CODE.**
+`/opt/nokvo/.env` survives every deploy by design; `scripts/set-smtp.sh` and
+`app/mailcheck.py` only reach the droplet when a deploy rsyncs them. So set the
+credential first, ship second, and the deploy's own container rebuild picks the
+values up — no manual recreate at all.
+
+```bash
+# 1. from the laptop: carry the script over (it is not deployed yet)
+scp scripts/set-smtp.sh root@206.189.133.47:/tmp/
+
+# 2. on the droplet: write the credential
+ssh root@206.189.133.47
+chmod +x /tmp/set-smtp.sh && /tmp/set-smtp.sh /opt/nokvo/.env
+
+# 3. from the laptop: ship the code. The deploy rebuilds the api container,
+#    which is what makes `env_file` take effect.
+git push
+
+# 4. on the droplet: prove it
+cd /opt/nokvo/app
+docker compose -f docker-compose.prod.yml exec api python -m app.mailcheck you@nokvo.org
+```
+
+If the credential is set AFTER a deploy instead, the running container still
+holds its old environment — `env_file` is applied when a container is CREATED,
+not when it starts — and it needs
+`docker compose -f docker-compose.prod.yml up -d --no-deps api` to pick it up.
+
+⚠️ **STEP 4 IS THE ONLY THING THAT PROVES ANY OF IT**, and it has to run there
+rather than on a laptop — see the timing table above. The droplet is in `blr1`;
+the numbers that decide whether `EMAIL_TIMEOUT_SECONDS = 4.0` is survivable are
+that host's, not a laptop's.
+
+⚠️ **SSH may not be available to you either.** The firewall admits port 22 from
+`103.105.103.61/32` alone, and this repository's own deploy uses a **self-hosted
+runner on the droplet** precisely so that no SSH is needed to ship. If
+`ssh root@206.189.133.47` answers `Permission denied (publickey)`, the
+DigitalOcean web console (Droplet → Access → Launch Droplet Console) is a root
+shell that needs no key, and steps 2 and 4 can be typed there.
+
+### Verified
+
+`2887 passed, 21 skipped` (was 2884 — the ACS suite replaced by 19 SMTP tests),
+plus one real message accepted by Gmail from a development machine.
+
+⚠️ **Production is NOT configured.** `/opt/nokvo/.env` carries no `SMTP_*` keys,
+so `build_mailer()` returns a `NullMailer` there and a support ticket stays
+console-only — the state §87 describes. The droplet firewall admits SSH from one
+address (`103.105.103.61/32`) and this session could not authenticate to it, so
+the change is an operator's to make with the script above.
+`build_mailer()` confirmed to resolve a real `SmtpMailer` from `backend/.env`
+with the right host, port, STARTTLS mode, sender and timeout.
+
+⚠️ **No message has actually been sent.** The credentials are wired and the
+client is exercised against a substituted `smtplib.SMTP`, but nothing has spoken
+to Gmail. The first real send is the only thing that proves the app password,
+and it should be a deliberate test to a NOKVO mailbox rather than a diner's
+first complaint.
+
+---
+
+## 90. Key Vault stops being a filing cabinet (2026-09-05)
+
+Asked whether secrets could come from a vault instead of hand-edited env files.
+They already could: **`nokvo-dine-kv-82cdcc` has existed since
+[§14](#14-azure) and nothing has ever read it.**
+`infra/provision-test.sh` writes `database-url`, `session-secret-key` and
+`storage-connection-string` into it with `az keyvault secret set`, and then
+prints the `az keyvault secret show` commands for a human to copy values out by
+hand. Every "pull this from Key Vault" comment in `app/core/config.py` meant a
+person opening a terminal. The vault was documentation.
+
+That is what made `/opt/nokvo/.env` a file edited on a droplet, which is the
+thing that just went wrong.
+
+### ⚠️ Deploy time, not boot time, and that is the whole decision
+
+The obvious design — `Settings` fetches from Key Vault at start-up — was
+rejected. **The app runs on a DigitalOcean droplet in `blr1` and the vault is
+Azure `centralindia`.** Fetching at container start makes every boot depend on a
+cross-cloud egress path it does not need today, which means a network problem
+between two clouds stops the product taking orders. A `.env` read cannot fail.
+
+Fetching at deploy time trades that away for nothing that matters here:
+
+| | deploy-time (built) | boot-time (rejected) |
+|---|---|---|
+| Hand-editing on the droplet | gone | gone |
+| App starts if the vault is down | **yes** | **no** |
+| Rotation takes effect | next deploy | next restart |
+| Application code changed | **none** | `config.py` |
+
+A fetch failure fails the **deploy** — a person watching a log — and the running
+containers keep serving the values they already have.
+
+⚠️ **THE BOOT-TIME MODEL IS THE RIGHT ONE IF COMPUTE MOVES TO AZURE.** There,
+Managed Identity means no credential on the host at all, which is the version of
+this idea worth having. On a droplet there is no managed identity, so it needs a
+service principal secret in a file — trading N secrets for 1, which is a real
+improvement but not the one the model is usually sold on. Doing it while on
+DigitalOcean buys the availability coupling without the payoff.
+
+### `scripts/pull-secrets.py`
+
+Runs on the self-hosted runner, which *is* the droplet, between the rsync and
+the build.
+
+⚠️ **Stdlib only, and no `az`.** It runs on the HOST rather than in a container,
+so `pip install` there would put deploy tooling into whatever Python the box
+happens to have, and assuming the Azure CLI is installed is assuming something
+about a machine nobody provisions by hand. It is `urllib` against the OAuth2
+token endpoint and the Key Vault REST API.
+
+⚠️ **It never prints a secret** — not on success, not in an error, not in
+`--dry-run`. Its output is a GitHub Actions log. HTTP error bodies are dropped
+rather than echoed, because an AAD error repeats the request and the request
+carries the client secret.
+
+### ⚠️ The write is the dangerous part, not the fetch
+
+A wrong token fails loudly. Rewriting `/opt/nokvo/.env` — the file holding every
+credential the product runs on — fails silently, so that is what the tests are
+about:
+
+* **Unmapped keys are left alone.** `infra/secrets.map` starts with four entries
+  and that file holds dozens of values. A run that dropped what it did not fetch
+  would take production down on the first deploy, and would force the vault to
+  be populated perfectly before anything could ship. This is what makes the
+  migration incremental: **a secret moves into the vault one line at a time.**
+* **A mapped key is replaced, never appended.** Two `DATABASE_URL=` lines leave
+  which one wins depending on how the file is read — "the credentials are wrong"
+  with both values looking correct. The rule `set-spaces.sh` and `set-smtp.sh`
+  are both written to.
+* **A commented `# DATABASE_URL=…` is a note, not a setting**, and survives.
+* **Every secret is fetched before anything is written**, then written through a
+  temporary and renamed. A partial write is a production env file with half its
+  secrets, and it happens exactly when the network is already misbehaving.
+* **Values go in verbatim** — a connection string carries `=`, `;`, `/` and `+`,
+  and anything clever would corrupt precisely the secrets that matter most.
+* The file is left `600`, even if it was not.
+
+### ⚠️ The step is skipped until the service principal exists
+
+`if: ${{ secrets.AZURE_CLIENT_ID != '' }}`. Without that guard, merging this
+would break every deploy from the moment it landed until somebody finished a
+task in the Azure portal. Setup is in `infra/README-secrets.md`.
+
+⚠️ **`Key Vault Secrets User`, not `Secrets Officer`.** The deploy only reads.
+An Officer can also write and delete, and a credential living on a build runner
+should not be able to empty the vault. The vault's only existing assignment is
+`Secrets Officer` to a *human*, which a deploy cannot use.
+
+### What moved, and what has not
+
+`infra/secrets.map` ships with the four secrets actually in the vault today —
+`database-url`, `session-secret-key`, `storage-connection-string`, and
+`event-hubs-send-connection-string`.
+
+⚠️ **The vault holds a listen AND a send connection string; the application only
+publishes.** The map takes the send one. Wiring the listen policy would fail at
+the first order with an authorisation error that says nothing about which of the
+two it used.
+
+Everything else — Meta tokens, Google, couriers, `SMTP_PASSWORD` — is still in
+`/opt/nokvo/.env` and untouched. Moving each is `az keyvault secret set` plus one
+line in the map.
+
+⚠️ **`/opt/nokvo/app/.env`, the compose interpolation file, is NOT handled.** It
+is a second file with a different job — `DOMAIN`, `GRAFANA_ADMIN_PASSWORD`,
+`NEXT_PUBLIC_IMAGE_HOST` — read by `docker compose` itself rather than passed to
+a container, which is why running the prod compose file on a laptop fails
+interpolating `GRAFANA_ADMIN_PASSWORD`. Collapsing the two is worth doing and is
+not this change.
+
+### Verified
+
+`2898 passed, 21 skipped` (was 2887 — 11 new in
+`tests/deployment/test_pull_secrets.py`). The workflow parses and the step is
+ordered after `Ship the code` and before `Migrate, restart, verify`. The merge
+was exercised against a fixture env file: unmapped keys, comments and file mode
+all survive; no duplicate lines; no temporary left behind.
+
+### Provisioned and verified against the live vault
+
+| | |
+|---|---|
+| Service principal | `nokvo-dine-deploy`, appId `d4b62cdb-922d-4943-a9ac-2c6d7d6da589` |
+| Role | `Key Vault Secrets User` on `nokvo-dine-kv-82cdcc` |
+| GitHub `production` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` + variable `AZURE_KEY_VAULT` |
+
+`pull-secrets.py --dry-run` read all four mapped secrets from the real vault —
+token acquired, values fetched, nothing written. **The deploy step is no longer
+skipped**, so the next merge to `main` writes `/opt/nokvo/.env` from Key Vault.
+
+⚠️ **Read-only was verified from the role definition, not assumed.**
+`Key Vault Secrets User` grants `secrets/getSecret` and `secrets/readMetadata`;
+`Secrets Officer` — deliberately not granted — grants `secrets/*`, which
+includes delete and purge.
+
+⚠️ **No copy of the client secret was kept.** It exists only in GitHub's
+production environment, cannot be read back from there, and is regenerated with
+`az ad app credential reset --id d4b62cdb-922d-4943-a9ac-2c6d7d6da589` rather
+than recovered.
+
+### ⚠️ Still hand-managed: everything the vault does not hold yet
+
+The mail credentials are the ones that matter — production still sends nothing,
+because `SMTP_*` lives only in `backend/.env` on a laptop. `infra/README-secrets.md`
+has the seven `az keyvault secret set` commands and the map lines that finish it.
+
+⚠️ **Vault entries first, map lines second.** `pull-secrets.py` refuses the whole
+deploy when a mapped name is missing — which is the right behaviour and the
+wrong order to discover it in.
+
+⚠️ **Only `smtp-password` is a secret; the other six are configuration**, and
+they go in the vault anyway. The vault is now the DELIVERY mechanism rather than
+just the safe: it is what puts a value on the droplet without anyone opening an
+SSH session, which was the entire problem. Splitting them across two places
+would put half the mail config back where it started.

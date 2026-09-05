@@ -916,6 +916,15 @@ export type AdminRestaurantDetail = {
    *  Null is the common case and is designed for — the card falls back to a
    *  dish photo, then to a typographic cover. */
   cover_image_url: string | null;
+  /** Up to five more pictures of the same kitchen, in the order to show them.
+   *
+   *  ⚠️ NOT A FALLBACK FOR THE COVER, and the cover is not element zero of it.
+   *  The cover is the one picture a kitchen is identified by; these are the
+   *  rest of the room. Always an array — empty is the common case.
+   *
+   *  ⚠️ COLLECTED, NOT YET RENDERED. Nothing on the marketplace shows these
+   *  today; they are stored so they exist the day a gallery does. */
+  gallery_image_urls: string[];
   /** The GST registration. All three are needed before a tax invoice can be
    *  issued — an incomplete one is not a lesser document, it is one a
    *  recipient cannot rely on. Null means this kitchen's diners get order
@@ -996,6 +1005,9 @@ export type AdminRestaurantInput = {
   longitude?: number | null;
   delivery_radius_km?: number | null;
   cover_image_url?: string | null;
+  /** Up to five, http(s) only, de-duplicated and blank-stripped by the API.
+   *  Send the whole list: it replaces what is stored rather than appending. */
+  gallery_image_urls?: string[];
   gstin?: string | null;
   /** Ten characters, upper-cased by the API. Send it with `gstin` and the two
    *  are cross-checked; a mismatch is a 422 rather than two numbers on one

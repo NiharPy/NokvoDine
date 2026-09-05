@@ -37,6 +37,16 @@ SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 MAX_TAGS = 12
 MAX_TAG_LENGTH = 24
 
+#: How many pictures a kitchen may add BESIDES its cover.
+#:
+#: ⚠️ FIVE IS A PRODUCT LIMIT, NOT A STORAGE ONE. Every one of these is fetched
+#: over a diner's mobile connection on a page they are waiting on, and the
+#: eleventh photograph of a dining room persuades nobody. It is also what keeps
+#: the JSON column a bounded value rather than an unbounded one — the argument
+#: `MAX_TAGS` makes for the same reason one field down.
+MAX_GALLERY = 5
+MAX_IMAGE_URL = 500
+
 
 def derive_slug(name: str) -> str:
     """A URL-safe id from a restaurant's name.
@@ -118,7 +128,11 @@ class _RestaurantFields(BaseModel):
     #: picture the restaurant almost always already has online. Length-bounded
     #: at the column width so a paste that is really a data URI fails here with
     #: a message rather than at the database with a 500.
-    cover_image_url: str | None = Field(default=None, max_length=500)
+    cover_image_url: str | None = Field(default=None, max_length=MAX_IMAGE_URL)
+
+    #: Up to `MAX_GALLERY` more pictures of the kitchen. Ordered as sent.
+    #: Separate from the cover on purpose — see the model column.
+    gallery_image_urls: list[str] | None = None
 
     #: The delivery router off, the restaurant's own rider on.
     self_delivery: bool | None = None
@@ -187,6 +201,46 @@ class _RestaurantFields(BaseModel):
 
         if len(seen) > MAX_TAGS:
             raise ValueError(f"at most {MAX_TAGS} tags")
+        return list(seen)
+
+    @field_validator("gallery_image_urls")
+    @classmethod
+    def _clean_gallery(cls, value: list[str] | None) -> list[str] | None:
+        """Trim, drop blanks, de-duplicate, bound, and require a real URL.
+
+        ⚠️ BLANKS ARE DROPPED RATHER THAN REFUSED, because the console renders
+        five inputs and a restaurant with two photographs leaves three of them
+        empty. A 422 on "you sent an empty string" would be the form fighting
+        the person filling it in. Order is preserved: the first picture they
+        put in is the first one shown, and a `set` would shuffle that.
+
+        ⚠️ THE SCHEME IS CHECKED, AND THAT IS NOT PEDANTRY. These URLs are
+        rendered by `next/image` and, unlike a tag, a value that is not a URL
+        fails at the browser rather than here — as a broken image on a diner's
+        card, days later, with nothing in any log. `javascript:` is refused for
+        the reason `components/Markdown.tsx` refuses it in an href.
+
+        De-duplicated because the same picture twice is a gallery bug every
+        viewer can see and nobody meant.
+        """
+        if value is None:
+            return None
+
+        seen: dict[str, None] = {}
+        for raw in value:
+            url = str(raw).strip()
+            if not url:
+                continue
+            if not url.startswith(("http://", "https://")):
+                raise ValueError(
+                    "each picture must be an http:// or https:// URL"
+                )
+            if len(url) > MAX_IMAGE_URL:
+                raise ValueError(f"a picture URL may be at most {MAX_IMAGE_URL} characters")
+            seen.setdefault(url, None)
+
+        if len(seen) > MAX_GALLERY:
+            raise ValueError(f"at most {MAX_GALLERY} pictures besides the cover")
         return list(seen)
 
     @field_validator("timezone")
@@ -482,6 +536,7 @@ class RestaurantDetail(BaseModel):
     legal_name: str | None
     registered_address: str | None
     cover_image_url: str | None
+    gallery_image_urls: list[str]
     self_delivery: bool
     self_delivery_fee_paise: int | None
     flat_delivery_fee: bool

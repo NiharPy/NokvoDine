@@ -65,6 +65,11 @@ type Form = {
   latitude: string;
   longitude: string;
   cover_image_url: string;
+  // ⚠️ ALWAYS `GALLERY_SLOTS` LONG, EVEN WHEN EMPTY. A controlled input needs a
+  // string at its index on every render; a sparse array gives it `undefined`,
+  // React switches the input to uncontrolled, and the warning arrives three
+  // fields away from the cause. Compacted on submit, not while typing.
+  gallery_image_urls: string[];
   gstin: string;
   legal_name: string;
   registered_address: string;
@@ -95,6 +100,7 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
       latitude: "",
       longitude: "",
       cover_image_url: "",
+      gallery_image_urls: emptyGallery(),
       gstin: "",
       legal_name: "",
       registered_address: "",
@@ -117,6 +123,7 @@ function toForm(restaurant: AdminRestaurantDetail | null): Form {
     tax_rate: String(restaurant.tax_rate),
     prep_time_minutes: String(restaurant.prep_time_minutes),
     cover_image_url: restaurant.cover_image_url ?? "",
+    gallery_image_urls: toSlots(restaurant.gallery_image_urls),
     gstin: restaurant.gstin ?? "",
     legal_name: restaurant.legal_name ?? "",
     registered_address: restaurant.registered_address ?? "",
@@ -151,6 +158,24 @@ function previewSlug(name: string): string {
 const field =
   "mt-1.5 w-full rounded-lg border border-black/15 bg-transparent px-3 py-2 text-sm outline-none transition focus:border-neutral-500 dark:border-white/15";
 const label = "block text-sm font-medium";
+
+/** How many pictures a kitchen may add besides its cover.
+ *
+ *  ⚠️ MIRRORS `MAX_GALLERY` IN `app/schemas/admin.py`, which is the one that
+ *  enforces it. Rendering six boxes against a backend that accepts five is a
+ *  422 the person filling the form cannot act on. */
+const GALLERY_SLOTS = 5;
+
+const emptyGallery = () => Array.from({ length: GALLERY_SLOTS }, () => "");
+
+/** Stored URLs into fixed-length slots, so every input stays controlled. */
+function toSlots(urls: string[] | null | undefined): string[] {
+  const slots = emptyGallery();
+  (urls ?? []).slice(0, GALLERY_SLOTS).forEach((url, i) => {
+    slots[i] = url;
+  });
+  return slots;
+}
 
 export default function RestaurantForm({
   restaurant,
@@ -243,6 +268,14 @@ export default function RestaurantForm({
     // string that every `card.cover_image_url ? ...` check reads as absent
     // anyway, but that only agrees by accident.
     input.cover_image_url = form.cover_image_url.trim() || null;
+
+    // ⚠️ COMPACTED HERE, NOT AS SOMEBODY TYPES. Five inputs are rendered and a
+    // kitchen with two photographs leaves three empty; dropping the blanks on
+    // every keystroke would renumber the boxes under the cursor. The backend
+    // drops blanks too — this is not the check, it is just not sending noise.
+    input.gallery_image_urls = form.gallery_image_urls
+      .map((url) => url.trim())
+      .filter(Boolean);
 
     // ⚠️ ALL THREE OR NONE, AS FAR AS INVOICING IS CONCERNED — the backend
     // needs the GSTIN, the legal name AND the registered address before it will
@@ -501,12 +534,47 @@ export default function RestaurantForm({
               placeholder="https://…/storefront.jpg"
             />
             <span className="mt-1.5 block text-xs text-neutral-500">
-              The picture this kitchen is shown by on NOKVO Dine. The room or
-              the counter works better than a plate of food. Leave it empty and
-              the card falls back to a dish photo, then to a lettered cover —
-              it never looks unfinished.
+              The one picture this kitchen is shown by on NOKVO Dine. The room
+              or the counter works better than a plate of food. Leave it empty
+              and the card falls back to a dish photo, then to a lettered cover
+              — it never looks unfinished.
             </span>
           </label>
+
+          {/* ⚠️ A SEPARATE BLOCK FROM THE COVER, NOT SIX BOXES IN A ROW. The
+              cover is what a card renders and what a diner recognises in a rail
+              of twelve; these are the rest of the room. Presenting them as one
+              list would invite somebody to reorder it and change which picture
+              the kitchen is known by. */}
+          <div className="sm:col-span-2">
+            <span className={label}>More pictures</span>
+            <span className="mt-1.5 mb-2 block text-xs text-neutral-500">
+              Up to {GALLERY_SLOTS} more, in the order they should be shown —
+              the front, the counter, the seating, the people. Optional, and
+              blanks are ignored.
+            </span>
+            <div className="space-y-2">
+              {form.gallery_image_urls.map((url, index) => (
+                <input
+                  key={index}
+                  value={url}
+                  onChange={(event) => {
+                    const next = [...form.gallery_image_urls];
+                    next[index] = event.target.value;
+                    set("gallery_image_urls", next);
+                  }}
+                  className={field}
+                  placeholder={`https://…/photo-${index + 1}.jpg`}
+                  aria-label={`Picture ${index + 1} of ${GALLERY_SLOTS}`}
+                />
+              ))}
+            </div>
+            <span className="mt-1.5 block text-xs text-neutral-500">
+              ⚠️ Collected but not shown to diners yet — there is no gallery on
+              the marketplace card or the listing. Stored now so the pictures
+              are there the day one exists.
+            </span>
+          </div>
           {/* ⚠️ THE THREE THAT DECIDE WHETHER A DINER GETS A TAX INVOICE OR A
               RECEIPT. `app/invoicing/service.py` requires all three, because
               an incomplete tax invoice is one a recipient cannot rely on —

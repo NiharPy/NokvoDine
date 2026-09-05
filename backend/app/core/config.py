@@ -212,6 +212,45 @@ class Settings(BaseSettings):
     # UNSET MEANS LOG-ONLY, not an error. Publishing is a consequence of the
     # database write, never a precondition for it, so a missing secret must
     # never be able to stop a restaurant taking orders.
+    # ------------------------------------------------------------------- mail
+    #
+    # SMTP, the product's only mail sender. Unset on a deployment is a supported
+    # state: `build_mailer()` returns a `NullMailer` and nothing else changes.
+    # See README §89.
+    #
+    # ⚠️ SMTP REPLACED AN AZURE COMMUNICATION SERVICES CLIENT (§88) THAT NEVER
+    # SENT A MESSAGE, because no ACS resource was ever provisioned. This runs
+    # against a mailbox that already exists.
+    smtp_host: str = ""
+
+    # ⚠️ 465 MEANS IMPLICIT TLS AND EVERYTHING ELSE MEANS STARTTLS. Both are
+    # called "TLS" and choosing the wrong one does not fail cleanly — it hangs
+    # until the timeout, because each side waits for the other to speak first.
+    smtp_port: int = 587
+    smtp_use_tls: bool = True
+
+    smtp_username: str = ""
+
+    # ⚠️ A CREDENTIAL. For Gmail this is an app password, not the account
+    # password, and it belongs in Key Vault beside `database-url` and
+    # `storage-connection-string` (README §14) — never in a compose file or a
+    # tracked template.
+    smtp_password: str = ""
+
+    # ⚠️ MUST BE THE AUTHENTICATED MAILBOX OR ONE OF ITS VERIFIED ALIASES.
+    # Gmail silently rewrites anything else to the account that authenticated,
+    # so a mismatch does not bounce — it arrives, from the wrong sender, and
+    # nothing local says so. Empty falls back to `smtp_username`, which is the
+    # only value guaranteed to be correct.
+    smtp_from_email: str = ""
+    smtp_from_name: str = "NOKVO Dine"
+
+    # ⚠️ SHORT, BECAUSE THE ONLY CALLER IS ON META'S CLOCK. The support-ticket
+    # email is sent from inside a WhatsApp webhook, after the ticket is already
+    # committed; a slow mail server must not turn into a slow webhook and a Meta
+    # retry. It bounds both the socket and the wait on the worker thread.
+    email_timeout_seconds: float = 4.0
+
     event_hubs_connection_string: str = ""
     event_hubs_topic: str = "nokvo.orders"
 
