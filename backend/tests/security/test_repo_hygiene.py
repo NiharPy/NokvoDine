@@ -29,7 +29,11 @@ def _tracked() -> list[str]:
 
 #: The only env files that may ever be tracked. Every value in them is blank,
 #: which is the property that makes them safe — see `.gitignore`.
-ALLOWED = {".env.example", ".env.development.example", ".env.production.example"}
+#:
+#: ⚠️ `.env.dev` AND `.env.prod` ARE NOT HERE AND MUST NEVER BE. They are the
+#: real files — a developer's machine and /opt/nokvo/.env.prod on the droplet.
+#: Only the `.example` templates are tracked.
+ALLOWED = {".env.example", ".env.dev.example", ".env.prod.example"}
 
 
 def test_no_env_file_with_values_is_tracked():
@@ -43,6 +47,41 @@ def test_env_bak_specifically_is_gone():
     assert ".env.bak" not in _tracked()
 
 
+#: Names whose value is configuration rather than a credential, so a template
+#: may ship one filled in. Keyed by template, because the same NAME is safe in
+#: one and dangerous in the other.
+#:
+#: ⚠️ `SECRET_KEY` IS THE REASON THIS IS PER-TEMPLATE RATHER THAN ONE SET.
+#: It was globally allowed so that `.env.dev.example` could carry the obvious
+#: `dev-only-not-a-real-key-0000000000000000` — and that exemption is exactly
+#: what let a REAL `openssl rand -hex 32` value sit in the production template
+#: from commit ad8f0b7 until it was found by reading the file. The key that
+#: signs sessions, rider links, tracking links and order-history links was in
+#: the repository, and the test written to prevent that was allowing it by
+#: name. A blanket allowlist is a hole shaped like whatever is on it.
+CONFIG_NOT_CREDENTIAL = {
+    "ENVIRONMENT", "LOG_LEVEL", "DEBUG", "SENTRY_ENVIRONMENT",
+    "SPACES_REGION", "COOKIE_SECURE", "CORS_ORIGINS",
+    "DEV_ALLOWED_RECIPIENTS", "PUBLIC_BASE_URL",
+    # README §76. A domain list, the same shape as CORS_ORIGINS above
+    # and equally not a secret — NOKVO's own domain, not a credential.
+    "STAFF_EMAIL_DOMAINS",
+}
+
+#: What each template may carry ON TOP of the shared set above.
+EXTRA = {
+    # ⚠️ THE DEVELOPMENT TEMPLATE MAY SHIP WORKING VALUES, AND SHOULD. They are
+    # a localhost database, a key that says it is not a key, and a webhook
+    # string Meta echoes back — none of them opens anything. A dev template
+    # nobody can run is a dev template nobody uses.
+    ".env.dev.example": {"DATABASE_URL", "SECRET_KEY", "DINER_API_KEY",
+                         "WHATSAPP_VERIFY_TOKEN"},
+    # ⚠️ AND THE PRODUCTION TEMPLATE MAY SHIP NONE. Every name above is a live
+    # credential here. This empty set is the point of the whole file.
+    ".env.prod.example": set(),
+}
+
+
 @pytest.mark.parametrize(
     "template", sorted(ALLOWED - {".env.example"})
 )
@@ -54,13 +93,7 @@ def test_the_tracked_templates_hold_no_values(template):
     if not path.exists():
         pytest.skip(f"{template} not present")
 
-    SAFE = {"ENVIRONMENT", "LOG_LEVEL", "DEBUG", "SENTRY_ENVIRONMENT",
-            "SPACES_REGION", "COOKIE_SECURE", "CORS_ORIGINS",
-            "DEV_ALLOWED_RECIPIENTS", "WHATSAPP_VERIFY_TOKEN",
-            "DATABASE_URL", "PUBLIC_BASE_URL", "SECRET_KEY", "DINER_API_KEY",
-            # README §76. A domain list, the same shape as CORS_ORIGINS above
-            # and equally not a secret — NOKVO's own domain, not a credential.
-            "STAFF_EMAIL_DOMAINS"}
+    SAFE = CONFIG_NOT_CREDENTIAL | EXTRA[template]
 
     for line in path.read_text().splitlines():
         if not line or line.startswith("#") or "=" not in line:

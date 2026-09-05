@@ -1,7 +1,7 @@
 # Secrets, from Key Vault
 
 Production secrets live in **Azure Key Vault `nokvo-dine-kv-82cdcc`**
-(`rg-nokvo-dine-test`, `centralindia`) and are written into `/opt/nokvo/.env` by
+(`rg-nokvo-dine-test`, `centralindia`) and are written into `/opt/nokvo/.env.prod` by
 the deploy. Nothing is edited on the droplet by hand any more.
 
 Read README §90 for why it is deploy-time rather than boot-time. In short: the
@@ -11,6 +11,67 @@ taking orders. A fetch failure here fails the *deploy* instead, with a person
 watching, and the running containers keep serving.
 
 ---
+
+## The one-time move: `/opt/nokvo/.env` → `/opt/nokvo/.env.prod`
+
+Dev and prod were split by filename: a developer's machine reads `.env.dev`,
+the droplet reads `.env.prod`, and neither is called `.env` any more.
+
+**There is nothing to do. The deploy performs this move itself**, in the "Move
+the environment file into place, once" step of `.github/workflows/deploy.yml`.
+Deploy `main` as usual and read on only if it fails.
+
+⚠️ **It is deliberately not a manual step, and the first draft of this document
+got that wrong.** It said to SSH in and run four commands — and the first person
+to try ran them on a laptop, where `cd /opt/nokvo` failed, the rest of the
+sequence carried on in the checkout, and `mv .env .env.prod` hit a local file
+holding a live WhatsApp token. Nothing was lost, but nothing about that was
+lucky by design. The self-hosted runner **is** the droplet: it is already root
+there, already authorised to restart the product, and cannot be in the wrong
+directory. Handing a human a `cd` into a path that exists on exactly one machine
+is how you get that machine confused with another one. This is the same
+argument `scripts/pull-secrets.py` makes about the vault — see README §90.
+
+What the step does, in order:
+
+1. **Nothing, if `/opt/nokvo/.env.prod` already exists.** Idempotent, so it
+   stays in the workflow rather than being a one-shot somebody must delete.
+2. Copies the original to `/opt/nokvo/.env.pre-split.<timestamp>`, mode 600.
+   This file was never in git; a backup is the only way back.
+3. Builds the merged result in `.env.prod.new`, folding in `/opt/nokvo/app/.env`
+   if it is still there — inserting a newline first if the original lacks a
+   trailing one, or the last variable of one file and the first of the other
+   would land on a single line.
+4. **Refuses if any variable would be defined twice**, naming the keys, having
+   changed nothing. Last-wins is deterministic but it is not obviously *right*,
+   and choosing for you is how a certificate ends up on the wrong `DOMAIN`.
+5. Commits with one `mv`, then removes `/opt/nokvo/.env` and
+   `/opt/nokvo/app/.env`.
+
+⚠️ **Step 3 builds a temporary rather than appending in place, and that is not
+fastidiousness.** The version that appended straight onto `.env` and *then*
+checked left the file half-merged on failure — so the next deploy appended
+`app/.env` a second time and failed identically. Not a failed migration: one
+that could never succeed, getting worse on every attempt.
+
+⚠️ **The two droplet env files become one.** `/opt/nokvo/app/.env` held the
+compose interpolation values (`DOMAIN`, `NEXT_PUBLIC_IMAGE_HOST`,
+`GRAFANA_ADMIN_PASSWORD`) because Compose auto-loads a file called exactly
+`.env` from the project directory. Once the secrets file is no longer called
+`.env`, every `docker compose` call has to pass `--env-file` anyway — so it
+passes the one file, and the second stops existing.
+
+If step 4 stops the deploy, the fix is on the droplet and the deploy is safe to
+re-run afterwards:
+
+```bash
+ssh root@<droplet>
+cd /opt/nokvo || exit 1          # `|| exit 1`: this path is droplet-only
+grep -n '^DOMAIN=' .env app/.env  # or whichever key it named
+```
+
+Remove the wrong line from whichever file has it, then re-run the deploy.
+
 
 ## Status — done on 2026-09-05
 
@@ -35,7 +96,7 @@ Key Vault Secrets Officer   secrets/*                 ← what was NOT granted
 ```
 
 The deploy step is no longer skipped: `secrets.AZURE_CLIENT_ID` is set, so the
-next deploy to `main` will fetch and write `/opt/nokvo/.env`.
+next deploy to `main` will fetch and write `/opt/nokvo/.env.prod`.
 
 ---
 
@@ -85,7 +146,7 @@ moment until somebody finished a task in the Azure portal.
 ## Moving a secret into the vault
 
 One line at a time. Anything not in `infra/secrets.map` keeps whatever
-`/opt/nokvo/.env` already holds, so this is never a big-bang cutover.
+`/opt/nokvo/.env.prod` already holds, so this is never a big-bang cutover.
 
 ```bash
 az keyvault secret set --vault-name nokvo-dine-kv-82cdcc \
@@ -119,7 +180,7 @@ trade this model makes on purpose; see README §90.
 On the droplet, or anywhere with the four variables exported:
 
 ```bash
-python3 scripts/pull-secrets.py /opt/nokvo/.env --dry-run
+python3 scripts/pull-secrets.py /opt/nokvo/.env.prod --dry-run
 ```
 
 It reports which secrets it could read and writes nothing. It never prints a
@@ -130,7 +191,7 @@ value — not on success, not in an error, not in a dry run.
 ## Next: SMTP, so nobody has to SSH into the droplet
 
 This is the change that motivated the whole model. The mail credentials are
-still only in `backend/.env` on a laptop, so production sends nothing.
+still only in `backend/.env.dev` on a laptop, so production sends nothing.
 
 ⚠️ **Put the values in the vault FIRST, then add the map lines.**
 `pull-secrets.py` refuses the whole deploy if a mapped name is missing, so the
@@ -173,6 +234,6 @@ the safe — it is what gets a value onto the droplet without anyone opening an
 SSH session. That is the point of the model, and splitting these across two
 places would put half the mail config back where it was.
 
-⚠️ **`smtp-from-name` is `Nokvo One` in `backend/.env`** — the other product's
+⚠️ **`smtp-from-name` is `Nokvo One` in `backend/.env.dev`** — the other product's
 name, on NOKVO Dine's mail. The command above sets `NOKVO Dine`; use whichever
 is intended, but decide it here rather than inheriting it.

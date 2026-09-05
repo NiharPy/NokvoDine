@@ -1,14 +1,21 @@
-# Every push and every pull request.
+# Every push to `main` or `dev`, and every pull request.
 #
 # ⚠️ THIS IS THE GATE THE DEPLOY WORKFLOW WAITS ON. `deploy.yml` runs only on a
 # green run of this one, so a failing suite stops a release rather than being a
 # notification somebody reads afterwards.
+#
+# ⚠️ THE SAME SUITE RUNS ON BOTH BRANCHES, AND THAT IS THE POINT OF RUNNING IT
+# ON `dev` AT ALL. `dev` is where work happens and `main` is what the droplet
+# deploys, so the only useful question on `dev` is "would this be safe to merge"
+# — which is answered by running exactly what `main` will run, not less. What
+# differs between the two is the ENVIRONMENT, and CI holds neither: it runs as
+# `development` against in-memory SQLite, with the throwaway values below.
 
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 concurrency:

@@ -18,13 +18,28 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if [ ! -f /opt/nokvo/.env ]; then
-  echo "No /opt/nokvo/.env — copy .env.production.example and fill it in." >&2
+# ⚠️ ONE FILE, AND COMPOSE MUST BE TOLD ABOUT IT EXPLICITLY. Compose only
+# auto-loads a file literally named `.env` from the project directory, so
+# renaming it to `.env.prod` means every `docker compose` call below needs
+# `--env-file` or `${DOMAIN}` silently interpolates to the empty string and
+# Caddy comes up serving nothing. That is what $COMPOSE is for — never call
+# `docker compose` here without it.
+ENV_PROD=/opt/nokvo/.env.prod
+
+if [ ! -f "$ENV_PROD" ]; then
+  echo "No $ENV_PROD — copy .env.prod.example and fill it in." >&2
+  if [ -f /opt/nokvo/.env ]; then
+    echo "Found the old /opt/nokvo/.env. This deploy renamed it:" >&2
+    echo "    mv /opt/nokvo/.env $ENV_PROD" >&2
+    echo "  Merge /opt/nokvo/app/.env into it first if that file exists." >&2
+  fi
   exit 1
 fi
 
+COMPOSE="docker compose --env-file $ENV_PROD -f docker-compose.prod.yml"
+
 set -a
-. /opt/nokvo/.env
+. "$ENV_PROD"
 set +a
 
 : "${DOMAIN:?DOMAIN must be set}"
@@ -35,17 +50,16 @@ echo "==> Pulling"
 git pull --ff-only
 
 echo "==> Building"
-docker compose -f docker-compose.prod.yml build
+$COMPOSE build
 
 echo "==> Migrating"
 # A one-shot container on the API image: same dependencies, same code, no
 # server. `--rm` so a failed migration leaves nothing behind to confuse the
 # next run.
-docker compose -f docker-compose.prod.yml run --rm --no-deps \
-  --entrypoint alembic api upgrade head
+$COMPOSE run --rm --no-deps --entrypoint alembic api upgrade head
 
 echo "==> Starting"
-docker compose -f docker-compose.prod.yml up -d --remove-orphans
+$COMPOSE up -d --remove-orphans
 
 echo "==> Waiting for readiness"
 # ⚠️ `/ready`, NOT `/health`. `/health` answers 200 the instant uvicorn binds,
@@ -64,5 +78,5 @@ done
 echo "!! Not ready after 5 minutes. Last answer:" >&2
 curl -sS "https://${DOMAIN}/ready" >&2 || true
 echo >&2
-echo "!! Logs: docker compose -f docker-compose.prod.yml logs --tail=100 api" >&2
+echo "!! Logs: docker compose --env-file $ENV_PROD -f docker-compose.prod.yml logs --tail=100 api" >&2
 exit 1

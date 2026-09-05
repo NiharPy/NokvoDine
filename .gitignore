@@ -5,6 +5,15 @@
 # phone number — was committed on 2026-08-18 while its own first line said
 # "LOCAL ONLY, gitignored". A pattern that matches only the name you thought of
 # is not a pattern.
+#
+# THE TWO REAL FILES THIS PATTERN EXISTS TO CATCH, neither ever committed:
+#
+#     .env.dev    a developer's own machine, on the `dev` branch. Never real
+#                 credentials — `ENVIRONMENT=development` and the deployment
+#                 guard in `app/core/deployment.py` refuse a production database.
+#     .env.prod   ONLY ever at /opt/nokvo/.env.prod on the droplet. It does not
+#                 belong in a checkout at all, on any branch, which is why there
+#                 is no negation for it and never should be.
 .env
 .env.*
 !.env.example
@@ -17,9 +26,9 @@
 # on 2026-08-18 while its own first line claimed it was gitignored. Adding a
 # negation is therefore the one edit in this file to make carefully: it is only
 # safe while the file holds NO values, and anything filled in must go to
-# /opt/nokvo/.env on the droplet instead.
-!.env.production.example
-!.env.development.example
+# /opt/nokvo/.env.prod on the droplet instead.
+!.env.prod.example
+!.env.dev.example
 __pycache__/
 
 # backend

@@ -2,7 +2,7 @@
 
 ⚠️ THE FETCH IS NOT WHAT THESE TEST. A wrong token or a missing secret fails the
 deploy loudly, which is the easy failure. The dangerous one is the WRITE: this
-script rewrites `/opt/nokvo/.env`, the file holding every credential the product
+script rewrites `/opt/nokvo/.env.prod`, the file holding every credential the product
 runs on, and the ways it could go wrong are silent — dropping a key nobody
 mapped, leaving two lines for one variable, or writing half a file when the
 network dies mid-run.
@@ -42,7 +42,7 @@ def env_file(tmp_path: Path) -> Path:
 
 def test_unmapped_secrets_are_left_alone(env_file: Path):
     """⚠️ THE WHOLE INCREMENTAL MIGRATION DEPENDS ON THIS. `infra/secrets.map`
-    starts with four entries and `/opt/nokvo/.env` holds dozens of values; if a
+    starts with four entries and `/opt/nokvo/.env.prod` holds dozens of values; if a
     run dropped everything it did not fetch, the first deploy would take the
     product down and the vault would have to be populated perfectly first."""
     pull.merge(env_file, {"DATABASE_URL": "postgresql://NEW"})

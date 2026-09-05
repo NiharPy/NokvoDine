@@ -31,7 +31,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     restart: unless-stopped
-    env_file: [/opt/nokvo/.env]
+    env_file: [/opt/nokvo/.env.prod]
     environment:
       # The two the dispatcher reads from `os.environ` directly rather than
       # through pydantic settings — see README §66. They must be in the real

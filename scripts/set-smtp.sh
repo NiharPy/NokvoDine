@@ -7,7 +7,7 @@
 #
 # On the production droplet that is:
 #
-#   scripts/set-smtp.sh /opt/nokvo/.env
+#   scripts/set-smtp.sh /opt/nokvo/.env.prod
 #
 # ⚠️ THE PASSWORD IS READ FROM A PROMPT WITH ECHO OFF, the rule
 # `scripts/set-spaces.sh` and `app/promote.py` already state: a value passed on
@@ -20,7 +20,7 @@
 # reads exactly like a wrong password (README §89).
 #
 # ⚠️ WRITING THE FILE IS NOT ENOUGH ON THE DROPLET. `docker-compose.prod.yml`
-# reads `/opt/nokvo/.env` through `env_file`, which is applied when a container
+# reads `/opt/nokvo/.env.prod` through `env_file`, which is applied when a container
 # is CREATED — an existing container keeps the environment it started with. The
 # reminder at the end says how to pick it up.
 
@@ -32,7 +32,7 @@ if [ $# -ne 1 ]; then
 fi
 
 TARGET="$1"
-# ⚠️ THE MISTAKE THIS CATCHES IS RUNNING IT ON A LAPTOP. `/opt/nokvo/.env` only
+# ⚠️ THE MISTAKE THIS CATCHES IS RUNNING IT ON A LAPTOP. `/opt/nokvo/.env.prod` only
 # exists on the droplet: `.github/workflows/deploy.yml` excludes `.env` from the
 # rsync in both directions on purpose, so production secrets live there and are
 # edited there. "does not exist" alone sends somebody looking for a broken

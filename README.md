@@ -11990,3 +11990,119 @@ they go in the vault anyway. The vault is now the DELIVERY mechanism rather than
 just the safe: it is what puts a value on the droplet without anyone opening an
 SSH session, which was the entire problem. Splitting them across two places
 would put half the mail config back where it started.
+
+## 91. Dev and prod stop sharing a filename (2026-09-05)
+
+The environment split had been a convention, not a mechanism. One branch,
+`main`. One filename, `.env`. Which `.env` you were looking at depended on which
+machine you were on — `backend/.env` on a laptop, `/opt/nokvo/.env` on the
+droplet, plus a third at `/opt/nokvo/app/.env` for Compose's interpolation — and
+nothing in a filename told you which. That is the same shape as the failure in
+§69: a value whose meaning depends on context nobody can see from the value.
+
+Now:
+
+```
+dev branch    backend/.env.dev       ENVIRONMENT=development, laptop only
+main branch   /opt/nokvo/.env.prod   ENVIRONMENT=production, droplet only
+```
+
+⚠️ **§§66–90 ABOVE STILL SAY `/opt/nokvo/.env`, AND THEY ARE LEFT THAT WAY.**
+This file is a dated log of what was decided when; editing sixty sections to
+match today would make the record a lie about what those decisions were. But
+some of them carry commands — §89's `set-smtp.sh /opt/nokvo/.env` is the one
+to watch — and running those verbatim now edits a file nothing reads, which
+looks like it worked. **From this section on, the path is `.env.prod`.**
+
+⚠️ **THE NAME IS THE CONTROL, WHICH IS THE WHOLE IDEA.** `.env` is the name that
+gets copied between machines — it is precisely how `.env.bak` came to be
+committed on 2026-08-18 carrying a live WhatsApp token, while its own first line
+said it was gitignored. A file called `.env.dev` holding a production
+`DATABASE_URL` looks wrong at a glance. A file called `.env` does not, and never
+did. The guard in `app/core/deployment.py` still catches it either way; this
+catches it a step earlier, at the point where a human is reading rather than a
+process is booting.
+
+⚠️ **`ENV_FILE`, NOT `ENVIRONMENT`, SELECTS THE FILE.** They are different
+questions — which file to read, and which deployment this is — and conflating
+them would mean setting `ENVIRONMENT=production` on a laptop silently started
+reading a file that laptop should never have. `config.py` defaults to `.env.dev`
+and production never consults a dotenv at all: the containers get their values
+from the real environment, put there by `env_file:` reading `/opt/nokvo/.env.prod`.
+
+⚠️ **THREE DROPLET ENV FILES BECAME ONE, AND `--env-file` IS THE PRICE.** Compose
+auto-loads a file named exactly `.env` from the project directory and nothing
+else, which is the only reason `/opt/nokvo/app/.env` existed as a separate file
+holding `DOMAIN`, `NEXT_PUBLIC_IMAGE_HOST` and `GRAFANA_ADMIN_PASSWORD`. Renaming
+the secrets file forces `--env-file` onto every `docker compose` call anyway — so
+it now points at `.env.prod` and the second file is deleted. The trap this
+introduces is worth naming: a **missed** `--env-file` is not a syntax error. Only
+`GRAFANA_ADMIN_PASSWORD` is written `${...:?}`; `DOMAIN` and
+`NEXT_PUBLIC_IMAGE_HOST` interpolate to the empty string, so Caddy would request
+a certificate for nothing and the deploy would go green. `scripts/deploy.sh` uses
+a single `$COMPOSE` variable and `tests/deployment/test_env_split.py` fails on any
+bare `docker compose` line in either file.
+
+⚠️ **THE RENAME COULD HAVE TAKEN PRODUCTION DOWN, AND ALMOST SILENTLY.**
+`pull-secrets.py` `merge()` reads a missing target as "no existing lines". The
+vault map has four entries; `/opt/nokvo/.env` has dozens of values. Pointing the
+script at the new path before moving the file would have written a well-formed
+four-line env file and started the product with no `DOMAIN`, no WhatsApp
+credentials and no SMTP — a deploy that goes green on an outage caused by a
+filename. `pull-secrets.py` now refuses a target that does not exist unless
+`--create` is passed.
+
+⚠️ **AND THE MOVE ITSELF IS DONE BY THE DEPLOY, BECAUSE THE FIRST VERSION OF
+THIS SECTION HANDED IT TO A HUMAN AND THAT WENT WRONG IMMEDIATELY.** The
+instructions were four commands starting `cd /opt/nokvo`. They were run on a
+laptop. `cd` failed, the rest of the sequence carried on in the checkout — zsh
+does not stop on a failed `cd` in a pasted block — and `mv .env .env.prod`
+renamed a local file holding a live WhatsApp token. Nothing was lost, only
+because `app/.env` happened not to exist locally so the `cat` short-circuited.
+(The trailing `# duplicate keys` comment also became three arguments to `uniq`:
+interactive zsh has `interactivecomments` off by default.)
+
+The fix is not a better-worded instruction. The self-hosted runner **is** the
+droplet — already root, already authorised to restart the product, incapable of
+being in the wrong directory. So `deploy.yml` does the move: idempotent, backs
+the original up to `.env.pre-split.<stamp>` first, and refuses on a duplicate
+key rather than picking a winner. **A step that only works from one directory on
+one machine should not be given to a person who is on a different machine.**
+That is the same argument §90 makes about the vault, applied to the thing §90
+itself left behind.
+
+⚠️ **THE MERGE IS ATOMIC, AND THE FIRST DRAFT WAS NOT.** It appended `app/.env`
+onto `.env` and *then* checked for duplicates — so a duplicate left `.env`
+half-merged, and the next deploy appended the same file again and failed
+identically. Not a failed migration: one that could never succeed, corrupting
+the file a little more on every attempt. It now builds a temporary and commits
+with one `mv`, the same rule `merge()` in `pull-secrets.py` already followed.
+Caught by running it against a simulated droplet, not by reading it.
+
+⚠️ **CI RUNS ON BOTH BRANCHES; ONLY `main` DEPLOYS.** The same suite, deliberately
+— the useful question on `dev` is "would this be safe to merge", which is answered
+by running what `main` runs, not less. `deploy.yml` filters `branches: [main]` and
+re-checks `head_branch == 'main'` in the job's `if:`, because the two failure
+directions are not symmetrical: too narrow is a deploy that does not happen and
+somebody notices within the hour, too wide is `dev` reaching production and nobody
+noticing at all.
+
+### The leak this turned up
+
+Reading `.env.production.example` to rename it found
+`SECRET_KEY=ffd42af49a…` — a real `openssl rand -hex 32` value, committed in
+`ad8f0b7`, in the file whose own `.gitignore` note says the negation exempting it
+"is only safe while the file holds NO values". It signs sessions, rider links,
+tracking links and order-history links.
+
+`tests/security/test_repo_hygiene.py` existed to prevent exactly this and was
+allowing it: `SECRET_KEY` was on a single global `SAFE` list so that the
+development template could carry `dev-only-not-a-real-key-0000000000000000`. One
+allowlist for two files with opposite threat models. It is now per-template, and
+the production template's is empty — every name that carries a value there is a
+live credential. **A blanket allowlist is a hole shaped like whatever is on it.**
+
+Still outstanding, and not fixed by blanking the line: the value is in history at
+`ad8f0b7`, and `WHATSAPP_VERIFY_TOKEN` is in history in `.env.bak` at `a0e28d5`
+and still matches the live one. Rotating `SECRET_KEY` invalidates every
+outstanding rider and tracking link, so it is a decision, not a chore.

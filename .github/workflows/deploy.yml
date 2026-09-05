@@ -21,6 +21,11 @@ name: Deploy
 on:
   workflow_run:
     workflows: [CI]
+    # ⚠️ `main` ONLY, AND THIS LINE IS THE WHOLE DEV/PROD BOUNDARY. CI now runs
+    # on `dev` too, so this filter is the only thing standing between a push to
+    # a working branch and the production droplet. The job below re-checks it —
+    # see `if:` — because a filter that is wrong deploys the wrong commit
+    # silently, and there is no second chance to notice.
     branches: [main]
     types: [completed]
 
@@ -33,7 +38,14 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event.workflow_run.conclusion == 'success'
+    # ⚠️ BELT AND BRACES: the `branches:` filter above should already make the
+    # head-branch test redundant. It is here anyway because the two failures
+    # are not symmetrical — a filter that is too NARROW means a deploy that
+    # does not happen and somebody notices within the hour, and one that is too
+    # WIDE means `dev` reached production and nobody notices at all.
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == 'main'
     runs-on: [self-hosted, production]
     environment: production
 
@@ -49,16 +61,102 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Ship the code
-        # ⚠️ `.env` IS EXCLUDED IN BOTH DIRECTIONS. `/opt/nokvo/app/.env` holds
-        # the compose interpolation values and `/opt/nokvo/.env` the container
-        # secrets; both must survive every deploy, and `--delete` would take
-        # them otherwise.
+        # ⚠️ `.env*` IS EXCLUDED IN BOTH DIRECTIONS, so no checkout can push an
+        # env file onto the droplet and `--delete` cannot take the one that is
+        # already there. `/opt/nokvo/.env.prod` is the only one that matters and
+        # it deliberately sits ABOVE this directory, out of rsync's reach.
         run: |
           rsync -a --delete \
             --exclude '.git' --exclude '.venv' --exclude 'node_modules' \
             --exclude '.next' --exclude '__pycache__' --exclude '*.pyc' \
             --exclude '.env' --exclude '.env.*' --exclude '*.db' \
             ./ /opt/nokvo/app/
+
+      - name: Move the environment file into place, once
+        # ⚠️ THIS STEP DOES THE MIGRATION RATHER THAN ASKING FOR IT, AND THAT IS
+        # THE SAME ARGUMENT `scripts/pull-secrets.py` ALREADY MAKES. The vault
+        # was write-only until that script existed, which is what made
+        # `/opt/nokvo/.env` "a thing edited on a droplet at 1am". Replacing one
+        # hand-edit on a droplet with a different hand-edit on a droplet would
+        # have been no improvement — and the runner IS the droplet, running as
+        # the user that owns the file, inside a deploy already authorised to
+        # restart the product. A human adds nothing here except the opportunity
+        # to run it in the wrong directory on a laptop, which is exactly what
+        # happened the first time these commands were handed over.
+        #
+        # ⚠️ IDEMPOTENT, WHICH IS WHAT MAKES IT SAFE TO LEAVE IN. Once
+        # `.env.prod` exists this is a no-op forever — not a one-shot script
+        # somebody has to remember to delete.
+        #
+        # ⚠️ THE ORIGINAL IS COPIED, NOT JUST RENAMED. `.env.pre-split.<stamp>`
+        # stays beside it. This step rewrites the file holding every credential
+        # the product runs on, at the start of a deploy, with nobody
+        # necessarily watching — so what existed before it ran has to survive
+        # somewhere, and it was never in a git history to recover it from.
+        #
+        # ⚠️ AND IT REFUSES ON DUPLICATE KEYS RATHER THAN GUESSING. Folding
+        # `app/.env` in can leave two lines for one variable — the failure
+        # `scripts/set-spaces.sh` and `merge()` in `pull-secrets.py` both call
+        # out, which reads as "the credentials are wrong" with both values
+        # looking correct. Last-wins is deterministic but it is not obviously
+        # RIGHT, and choosing for you is how a certificate gets the wrong
+        # DOMAIN.
+        #
+        # ⚠️ THE MERGE HAPPENS IN A TEMPORARY AND IS COMMITTED WITH ONE `mv`,
+        # for the same reason `merge()` in `pull-secrets.py` is atomic. An
+        # earlier version appended `app/.env` onto `.env` IN PLACE and then
+        # checked for duplicates — so a duplicate left `.env` half-merged, and
+        # the next deploy appended `app/.env` onto it AGAIN and failed the same
+        # way. That is not a failed migration, it is a migration that can never
+        # succeed, and each attempt makes the file worse. Nothing is modified
+        # here until it is known to be correct.
+        run: |
+          set -euo pipefail
+          cd /opt/nokvo
+
+          if [ -f .env.prod ]; then
+            echo "/opt/nokvo/.env.prod already in place — nothing to migrate."
+            exit 0
+          fi
+
+          if [ ! -f .env ]; then
+            echo "::error::Neither /opt/nokvo/.env.prod nor /opt/nokvo/.env exists."
+            echo "::error::This droplet has no environment file at all. Install one from"
+            echo "::error::.env.prod.example first — see infra/README-secrets.md."
+            exit 1
+          fi
+
+          umask 077
+          stamp=$(date +%Y%m%d-%H%M%S)
+          cp -p .env ".env.pre-split.$stamp"
+          echo "Backed up /opt/nokvo/.env -> /opt/nokvo/.env.pre-split.$stamp"
+
+          # Built beside the originals; neither is touched until this is known
+          # good. The trailing newline matters: appending to a file whose last
+          # line lacks one would join two variables into a single line.
+          cp -p .env .env.prod.new
+          if [ -f app/.env ]; then
+            [ -n "$(tail -c1 .env.prod.new)" ] && echo >> .env.prod.new
+            cat app/.env >> .env.prod.new
+            echo "Folded /opt/nokvo/app/.env in."
+          fi
+
+          duplicates=$(grep -vE '^[[:space:]]*(#|$)' .env.prod.new | grep '=' \
+            | cut -d= -f1 | tr -d '[:blank:]' | sort | uniq -d || true)
+          if [ -n "$duplicates" ]; then
+            rm -f .env.prod.new
+            echo "::error::Two lines would define the same variable, so which one wins"
+            echo "::error::depends on how the file is read. Nothing has been changed."
+            echo "$duplicates" | while read -r key; do echo "::error::  $key"; done
+            echo "::error::Remove the wrong one from /opt/nokvo/.env or /opt/nokvo/app/.env"
+            echo "::error::on the droplet, then re-run this deploy."
+            exit 1
+          fi
+
+          mv .env.prod.new .env.prod
+          chmod 600 .env.prod
+          rm -f .env app/.env
+          echo "Migrated -> /opt/nokvo/.env.prod ($(grep -c '=' .env.prod) values)"
 
       - name: Pull secrets from Key Vault
         # ⚠️ AFTER THE RSYNC, BECAUSE THE SCRIPT ARRIVES WITH IT, and before the
@@ -74,7 +172,7 @@ jobs:
         # adding the step would break every deploy from the moment it merged
         # until somebody finished a task in the Azure portal. `infra/secrets.map`
         # is likewise a list that grows: what is not in it keeps whatever
-        # `/opt/nokvo/.env` already holds. See infra/README-secrets.md.
+        # `/opt/nokvo/.env.prod` already holds. See infra/README-secrets.md.
         #
         # ⚠️ `env.HAS_KEY_VAULT`, NOT `secrets.AZURE_CLIENT_ID`. The `secrets`
         # context is NOT available in an `if:` — GitHub rejects the whole
@@ -89,19 +187,28 @@ jobs:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_KEY_VAULT: ${{ vars.AZURE_KEY_VAULT }}
-        run: python3 scripts/pull-secrets.py /opt/nokvo/.env
+        run: python3 scripts/pull-secrets.py /opt/nokvo/.env.prod
 
       - name: Migrate, restart, verify
         working-directory: /opt/nokvo/app
+        # ⚠️ `--env-file` ON EVERY CALL, BECAUSE COMPOSE ONLY AUTO-LOADS A FILE
+        # LITERALLY NAMED `.env` FROM THE PROJECT DIRECTORY. Renaming the file
+        # made `${DOMAIN}`, `${NEXT_PUBLIC_IMAGE_HOST}` and
+        # `${GRAFANA_ADMIN_PASSWORD}` resolve to the empty string instead — and
+        # only the last of those is written with `:?`, so two of the three fail
+        # SILENTLY: Caddy would request a certificate for the empty domain and
+        # the web image would bake an empty image host. A missed `--env-file` is
+        # therefore not a syntax error, it is a bad deploy that goes green.
+        env:
+          COMPOSE: docker compose --env-file /opt/nokvo/.env.prod -f docker-compose.prod.yml
         run: |
-          docker compose -f docker-compose.prod.yml build
+          $COMPOSE build
 
           # One shot, before anything starts. Two API workers racing this
           # against one database is a half-applied schema.
-          docker compose -f docker-compose.prod.yml run --rm --no-deps \
-            --entrypoint alembic api upgrade head
+          $COMPOSE run --rm --no-deps --entrypoint alembic api upgrade head
 
-          docker compose -f docker-compose.prod.yml up -d --remove-orphans
+          $COMPOSE up -d --remove-orphans
 
           # ⚠️ CADDY IS RECREATED EXPLICITLY, AND `up -d` ABOVE IS NOT ENOUGH.
           # `deploy/Caddyfile` is bind-mounted as a SINGLE FILE, and a
@@ -116,13 +223,13 @@ jobs:
           # did not arrive". Recreating the container rebinds the mount.
           # (Mounting the DIRECTORY instead would fix this structurally; this is
           # the smaller change, and a caddy restart costs about a second.)
-          docker compose -f docker-compose.prod.yml up -d --force-recreate caddy
+          $COMPOSE up -d --force-recreate caddy
 
           # ⚠️ `/ready`, NEVER `/health`. `/health` answers 200 the instant
           # uvicorn binds and would call this a success with the database
           # unreachable and every background loop dead.
           for i in $(seq 1 30); do
-            if docker compose -f docker-compose.prod.yml exec -T api \
+            if $COMPOSE exec -T api \
                  python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/ready',timeout=5).status==200 else 1)" 2>/dev/null; then
               echo "ready after ${i}0s"
               exit 0
@@ -131,7 +238,7 @@ jobs:
           done
 
           echo "NOT READY after 5 minutes" >&2
-          docker compose -f docker-compose.prod.yml logs --tail=60 api >&2
+          $COMPOSE logs --tail=60 api >&2
           exit 1
 
       - name: Roll back
@@ -143,5 +250,5 @@ jobs:
         # backward-compatible with the release before it, and this enforces that
         # by refusing the alternative.
         run: |
-          docker compose -f docker-compose.prod.yml up -d
+          docker compose --env-file /opt/nokvo/.env.prod -f docker-compose.prod.yml up -d
           echo "::error::Deploy failed. Containers restarted; the schema was NOT reverted."

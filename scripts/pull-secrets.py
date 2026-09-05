@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Write Key Vault secrets into an env file, at deploy time.
 
-    scripts/pull-secrets.py <path-to-env-file> [--map infra/secrets.map] [--dry-run]
+    scripts/pull-secrets.py <path-to-env-file> [--map infra/secrets.map] [--dry-run] [--create]
 
 ⚠️ THE VAULT WAS WRITE-ONLY UNTIL THIS EXISTED. `infra/provision-test.sh` puts
 secrets in with `az keyvault secret set`, and nothing ever read them back —
 every "pull this from Key Vault" comment in `app/core/config.py` meant a human
 opening a terminal and copying a value into a file by hand. That is what made
-`/opt/nokvo/.env` a thing edited on a droplet at 1am. See README §90.
+`/opt/nokvo/.env.prod` a thing edited on a droplet at 1am. See README §90.
 
 ⚠️ DEPLOY TIME, NOT BOOT TIME, AND THAT IS THE WHOLE DESIGN. Fetching at
 container start would mean the product cannot take orders when Key Vault is
@@ -172,6 +172,11 @@ def main() -> int:
         action="store_true",
         help="fetch and report, write nothing",
     )
+    parser.add_argument(
+        "--create",
+        action="store_true",
+        help="allow writing a target that does not exist yet (first provision only)",
+    )
     args = parser.parse_args()
 
     missing = [
@@ -185,6 +190,32 @@ def main() -> int:
         return 2
 
     vault = os.environ["AZURE_KEY_VAULT"]
+
+    # ⚠️ A MISSING TARGET IS AN EMERGENCY, NOT A BLANK SLATE, AND THIS GUARD IS
+    # THE WHOLE REASON THE `/opt/nokvo/.env` -> `/opt/nokvo/.env.prod` RENAME IS
+    # SURVIVABLE. `merge` treats a non-existent file as no existing lines and
+    # writes only what the vault returned. `infra/secrets.map` holds FOUR
+    # entries; the droplet's env file holds dozens. So pointing this script at a
+    # path that does not exist yet produces a valid-looking 4-line env file, and
+    # the deploy that follows starts containers with no DOMAIN, no WhatsApp
+    # credentials and no SMTP — an outage whose cause is a filename.
+    #
+    # Refusing costs a `mv` on the droplet, once. See infra/README-secrets.md.
+    if not args.dry_run and not args.create and not args.target.exists():
+        print(f"refused: {args.target} does not exist", file=sys.stderr)
+        print(
+            "  This script REWRITES the mapped keys of an existing env file; it "
+            "does not\n  build one. Writing a fresh file here would drop every "
+            "value that is not\n  in infra/secrets.map — which is most of them.",
+            file=sys.stderr,
+        )
+        print(
+            "\n  If this is the rename from /opt/nokvo/.env, move it first:\n"
+            "      mv /opt/nokvo/.env /opt/nokvo/.env.prod\n"
+            "  If this really is a first provision, pass --create.",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         pairs = mapping(args.map)

@@ -130,5 +130,5 @@ cat <<DONE
       3. CREATE THE BUCKET in the console (doctl cannot — see the script).
          Spaces -> Create -> $BUCKET, region $REGION, restrict file listing ON.
       4. Enable its CDN and note the endpoint.
-      5. Put /opt/nokvo/.env on the droplet, chmod 600, ENVIRONMENT=production.
+      5. Put /opt/nokvo/.env.prod on the droplet, chmod 600, ENVIRONMENT=production.
 DONE

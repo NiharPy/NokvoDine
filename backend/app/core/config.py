@@ -1,19 +1,45 @@
 """Application settings.
 
-Everything is read from the environment (or backend/.env), so nothing outside
-this module touches os.environ directly.
+Everything is read from the environment (or backend/.env.dev), so nothing
+outside this module touches os.environ directly.
 """
 
+import os
 import secrets
 from typing import Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+#: The dotenv file a LOCAL process reads, relative to the working directory —
+#: so `backend/.env.dev` when running from `backend/`, which is where uvicorn
+#: and pytest are started.
+#:
+#: ⚠️ THE DEFAULT IS THE DEVELOPMENT FILE, AND NAMING IT `.env` AGAIN WOULD
+#: UNDO THE SPLIT. `.env` is the name that gets copied between machines — it is
+#: how `.env.bak` ended up carrying a live token — so the file a laptop reads
+#: is now called what it is. A file named `.env.dev` sitting next to a
+#: `DATABASE_URL` pointing at production reads as wrong at a glance; a file
+#: named `.env` does not.
+#:
+#: ⚠️ IT IS NOT CONSULTED IN PRODUCTION AND MUST NOT BE. The containers get
+#: their values from the real environment, put there by `env_file:` in
+#: `docker-compose.prod.yml` reading `/opt/nokvo/.env.prod`; no `.env.dev`
+#: exists in the image, and `.dockerignore` keeps every `.env*` out of the
+#: build context so none can. Pydantic tolerates a missing `env_file`, so this
+#: is simply inert there.
+#:
+#: `ENV_FILE` overrides it for the rare case of running two configurations
+#: against one checkout. It is deliberately not `ENVIRONMENT`: which file to
+#: read and which deployment this is are different questions, and conflating
+#: them would mean `ENVIRONMENT=production` on a laptop started reading a file
+#: that laptop should never have.
+_ENV_FILE = os.environ.get("ENV_FILE", ".env.dev")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        env_file=_ENV_FILE, env_file_encoding="utf-8", extra="ignore"
     )
 
     # SQLite for now. Switching to Postgres is a URL change and nothing else:

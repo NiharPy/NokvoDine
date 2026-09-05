@@ -5,7 +5,7 @@
 # shipped every credential in this system.
 **/.env
 **/.env.*
-!.env.production.example
+!.env.prod.example
 
 **/.venv
 **/node_modules
