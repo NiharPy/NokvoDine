@@ -49,12 +49,6 @@ jobs:
     runs-on: [self-hosted, production]
     environment: production
 
-    # ⚠️ THE COMPARISON HAPPENS HERE BECAUSE `secrets` IS USABLE IN `env` AND
-    # NOT IN `if`. Only the boolean crosses into the job, so the app id itself
-    # does not end up in the environment of every step that follows.
-    env:
-      HAS_KEY_VAULT: ${{ secrets.AZURE_CLIENT_ID != '' }}
-
     steps:
       - uses: actions/checkout@v4
         with:
@@ -158,38 +152,19 @@ jobs:
           rm -f .env app/.env
           echo "Migrated -> /opt/nokvo/.env.prod ($(grep -c '=' .env.prod) values)"
 
-      - name: Pull secrets from Key Vault
-        # ⚠️ AFTER THE RSYNC, BECAUSE THE SCRIPT ARRIVES WITH IT, and before the
-        # build, because `env_file` is applied when a container is CREATED.
-        #
-        # ⚠️ DEPLOY TIME, NOT BOOT TIME. Fetching at container start would mean
-        # the product cannot take orders when Key Vault is unreachable — the app
-        # is on a droplet in `blr1` and the vault is Azure `centralindia`. Here a
-        # fetch failure fails the DEPLOY, with a person watching, and the running
-        # containers keep serving the values they already have.
-        #
-        # ⚠️ SKIPPED UNTIL THE SERVICE PRINCIPAL EXISTS. Without this guard,
-        # adding the step would break every deploy from the moment it merged
-        # until somebody finished a task in the Azure portal. `infra/secrets.map`
-        # is likewise a list that grows: what is not in it keeps whatever
-        # `/opt/nokvo/.env.prod` already holds. See infra/README-secrets.md.
-        #
-        # ⚠️ `env.HAS_KEY_VAULT`, NOT `secrets.AZURE_CLIENT_ID`. The `secrets`
-        # context is NOT available in an `if:` — GitHub rejects the whole
-        # WORKFLOW FILE, so the failure is not "this step is skipped", it is
-        # every deploy failing in 0s with "This run likely failed because of a
-        # workflow file issue" and no line number. The documented way to branch
-        # on a secret is to project it into `env` first, which the job does.
-        if: env.HAS_KEY_VAULT == 'true'
+      - name: Sync production variables with Key Vault
+        # Required: new variables in the host file are uploaded before pulling
+        # vault values. A missing credential or failed sync stops the deployment.
         working-directory: /opt/nokvo/app
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_KEY_VAULT: ${{ vars.AZURE_KEY_VAULT }}
-        run: python3 scripts/pull-secrets.py /opt/nokvo/.env.prod
+        run: bash scripts/sync-secrets.sh
 
       - name: Migrate, restart, verify
+        id: release
         working-directory: /opt/nokvo/app
         # ⚠️ `--env-file` ON EVERY CALL, BECAUSE COMPOSE ONLY AUTO-LOADS A FILE
         # LITERALLY NAMED `.env` FROM THE PROJECT DIRECTORY. Renaming the file
@@ -242,7 +217,9 @@ jobs:
           exit 1
 
       - name: Roll back
-        if: failure()
+        # A sync failure must leave the running containers alone, even if the
+        # sync step built a newer API image before contacting Key Vault.
+        if: failure() && steps.release.outcome == 'failure'
         working-directory: /opt/nokvo/app
         # ⚠️ THE CONTAINERS ROLL BACK; THE MIGRATION DOES NOT. Downgrades exist
         # for a developer's local database — running one against live rows drops

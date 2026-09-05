@@ -11,7 +11,14 @@ network dies mid-run.
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
+import os
+import shutil
 import stat
+import subprocess
+import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -145,3 +152,263 @@ def test_an_empty_mapping_is_refused(tmp_path: Path):
 
     with pytest.raises(pull.Failed):
         pull.mapping(empty)
+
+
+@pytest.fixture
+def vault(monkeypatch, tmp_path):
+    """Exercise the CLI and real HTTP encoding against an in-memory vault."""
+    values = {"database-url": "postgresql://rotated", "session-secret-key": "rotated-key"}
+    writes = []
+    errors = {}
+    target = tmp_path / ".env.prod"
+    target.write_text("DATABASE_URL=postgresql://stale\nSECRET_KEY=stale-key\n")
+    aliases = tmp_path / "secrets.map"
+    aliases.write_text("database-url DATABASE_URL\nsession-secret-key SECRET_KEY\n")
+    for key, value in {
+        "AZURE_TENANT_ID": "test-tenant", "AZURE_CLIENT_ID": "test-client",
+        "AZURE_CLIENT_SECRET": "do-not-log-this", "AZURE_KEY_VAULT": "test-vault",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def request(req, timeout):
+        assert timeout == pull.TIMEOUT
+        if req.get_method() == "POST":
+            return io.BytesIO(json.dumps({"access_token": "test-token"}).encode())
+        assert req.get_header("Authorization") == "Bearer test-token"
+        name = req.full_url.split("/secrets/", 1)[1].split("?", 1)[0]
+        code = errors.get((req.get_method(), name))
+        if code is not None:
+            raise urllib.error.HTTPError(req.full_url, code, "private response body", {}, None)
+        if req.get_method() == "PUT":
+            value = json.loads(req.data)["value"]
+            writes.append((name, value))
+            values[name] = value
+        if name not in values:
+            raise urllib.error.HTTPError(req.full_url, 404, "missing", {}, None)
+        return io.BytesIO(json.dumps({"value": values[name]}).encode())
+
+    monkeypatch.setattr(pull.urllib.request, "urlopen", request)
+
+    def run(*extra):
+        monkeypatch.setattr(sys, "argv", [
+            "pull-secrets.py", str(target), "--map", str(aliases), "--sync-new", *extra,
+        ])
+        return pull.main()
+
+    return target, values, writes, errors, run
+
+
+def parsed_values(path):
+    return {item.key: item.value for item in pull.bindings(path.read_text()) if item.key}
+
+
+def test_new_variables_are_uploaded_and_subsequent_deploys_only_read(vault, capsys):
+    target, values, writes, _, run = vault
+    target.write_text(target.read_text() + "SMTP_PASSWORD='new $password # literal'\nEMPTY=\n")
+    assert run() == 0
+    assert writes == [("smtp-password", "new $password # literal"), ("empty", "")]
+    assert parsed_values(target) == {
+        "DATABASE_URL": "postgresql://rotated", "SECRET_KEY": "rotated-key",
+        "SMTP_PASSWORD": "new $password # literal", "EMPTY": "",
+    }
+    once = target.read_text()
+    assert run() == 0
+    assert len(writes) == 2
+    assert target.read_text() == once
+
+    values["smtp-password"] = "rotated-in-vault"
+    assert run() == 0
+    assert parsed_values(target)["SMTP_PASSWORD"] == "rotated-in-vault"
+    assert len(writes) == 2
+    output = capsys.readouterr()
+    for secret in ["new $password # literal", "rotated-in-vault", "do-not-log-this"]:
+        assert secret not in output.out + output.err
+
+
+def test_missing_legacy_secret_is_seeded_under_its_alias(vault):
+    target, values, writes, _, run = vault
+    del values["session-secret-key"]
+    assert run() == 0
+    assert writes == [("session-secret-key", "stale-key")]
+    assert "secret-key" not in values
+
+
+def test_dry_run_reads_but_writes_neither_vault_nor_file(vault):
+    target, _, writes, _, run = vault
+    original = target.read_text() + "SMTP_PASSWORD=private-new-value\n"
+    target.write_text(original)
+    target.chmod(0o640)
+    assert run("--dry-run") == 0
+    assert writes == []
+    assert target.read_text() == original
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_a_failed_read_prevents_all_writes_and_preserves_file(vault, status, capsys):
+    target, _, writes, errors, run = vault
+    original = target.read_text() + "FIRST_NEW=first-value\nLAST_NEW=last-value\n"
+    target.write_text(original)
+    errors[("GET", "last-new")] = status
+    assert run() == 1
+    assert writes == []
+    assert target.read_text() == original
+    output = capsys.readouterr()
+    assert "private response body" not in output.out + output.err
+
+
+def test_a_failed_upload_leaves_file_intact_and_retry_is_idempotent(vault):
+    target, values, writes, errors, run = vault
+    original = target.read_text() + "FIRST_NEW=first-value\nLAST_NEW=last-value\n"
+    target.write_text(original)
+    errors[("PUT", "last-new")] = 403
+    assert run() == 1
+    assert target.read_text() == original
+    assert writes == [("first-new", "first-value")]
+    errors.clear()
+    assert run() == 0
+    assert writes == [("first-new", "first-value"), ("last-new", "last-value")]
+    assert values["last-new"] == "last-value"
+
+
+def test_missing_secret_without_a_local_value_stops_before_upload(vault):
+    target, values, writes, _, run = vault
+    del values["session-secret-key"]
+    original = "NEW_TOKEN=new-value\n"
+    target.write_text(original)
+    assert run() == 1
+    assert writes == []
+    assert target.read_text() == original
+
+
+@pytest.mark.parametrize("content", [
+    "TOKEN=private-first\nexport TOKEN=private-second\n",
+    "TOKEN='unterminated-private-value\n",
+    "bad-name=private-value\n",
+    "TOKEN\n",
+    "'private-invalid-name'=private-value\n",
+])
+def test_bad_input_fails_without_leaking_values_or_contacting_azure(vault, monkeypatch, content, capsys):
+    target, _, writes, _, run = vault
+    target.write_text(content)
+    monkeypatch.setattr(pull, "token", lambda *args: pytest.fail("must validate before authentication"))
+    assert run() == 1
+    assert target.read_text() == content
+    assert writes == []
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+
+
+def test_automatic_alias_collision_fails_before_upload(vault):
+    target, _, writes, _, run = vault
+    target.write_text(target.read_text() + "SESSION_SECRET_KEY=another-value\n")
+    assert run() == 1
+    assert writes == []
+
+
+def test_missing_credentials_cannot_silently_skip_sync(vault, monkeypatch):
+    target, _, writes, _, run = vault
+    original = target.read_text()
+    monkeypatch.delenv("AZURE_CLIENT_ID")
+    assert run() == 2
+    assert writes == []
+    assert target.read_text() == original
+
+
+def test_sync_requires_existing_file_even_in_dry_run_or_create_mode(vault):
+    target, _, writes, _, run = vault
+    target.unlink()
+    assert run("--dry-run") == 2
+    assert run("--create") == 2
+    assert not target.exists()
+    assert writes == []
+
+
+def test_concurrent_file_edit_is_not_lost(vault, monkeypatch):
+    target, _, _, _, run = vault
+    original_secret = pull.secret
+    edited = target.read_text() + "ADDED_WHILE_SYNCING=keep-this\n"
+
+    def secret(*args):
+        target.write_text(edited)
+        return original_secret(*args)
+
+    monkeypatch.setattr(pull, "secret", secret)
+    assert run() == 1
+    assert target.read_text() == edited
+
+
+def test_secret_created_during_preflight_is_not_overwritten(vault, monkeypatch):
+    target, values, writes, _, run = vault
+    target.write_text(target.read_text() + "NEW_TOKEN=stale-local\n")
+    original_secret = pull.secret
+
+    def secret(vault, name, access):
+        try:
+            return original_secret(vault, name, access)
+        except pull.MissingSecret:
+            values[name] = "created-by-another-writer"
+            raise
+
+    monkeypatch.setattr(pull, "secret", secret)
+    assert run() == 0
+    assert writes == []
+    assert parsed_values(target)["NEW_TOKEN"] == "created-by-another-writer"
+
+
+def test_quoted_values_comments_and_multiline_bindings_are_preserved(tmp_path):
+    target = tmp_path / ".env.prod"
+    target.write_text("# heading\nexport FLOW_PRIVATE_KEY='old\nkey'\nKEEP='keep # this'\n")
+    values = {
+        "FLOW_PRIVATE_KEY": "new\nprivate\nkey",
+        "TOKEN": "a$b ${UNSET} # hash 'quote' \\\\ backslash\\",
+        "CORS_ORIGINS": '["https://example.org"]',
+        "SMTP_FROM_NAME": "NOKVO Dine",
+    }
+    assert pull.merge(target, values) == (1, 3)
+    assert parsed_values(target) == {"KEEP": "keep # this", **values}
+    assert target.read_text().startswith("# heading\n")
+    assert "old\nkey" not in target.read_text()
+
+
+def test_serialized_values_reach_compose_unchanged(tmp_path):
+    if shutil.which("docker") is None:
+        pytest.skip("Docker Compose is not installed")
+    version = subprocess.run(["docker", "compose", "version"], capture_output=True)
+    if version.returncode:
+        pytest.skip("Docker Compose is not installed")
+    target = tmp_path / ".env.prod"
+    compose = tmp_path / "compose.yml"
+    compose.write_text('services:\n  api:\n    image: busybox\n    env_file: [.env.prod]\n')
+    values = {
+        "TOKEN": "literal $NAME ${NAME} # 'quote' \\\\ doubled \\ slash",
+        "PRIVATE_KEY": "line1\nline2\n",
+        "JSON_VALUE": '["https://example.org"]',
+        "EMPTY": "",
+        "TRAILING_SLASH": "trailing\\",
+    }
+    pull.merge(target, values)
+    result = subprocess.run(
+        ["docker", "compose", "--env-file", str(target), "-f", str(compose),
+         "config", "--format", "json"],
+        capture_output=True, text=True, env={**os.environ, "NAME": "must-not-expand"},
+    )
+    assert result.returncode == 0, result.stderr
+    # Compose escapes dollars when rendering config so that the output can be
+    # loaded again. The runtime environment itself has the original dollars.
+    assert json.loads(result.stdout)["services"]["api"]["environment"] == {
+        key: value.replace("$", "$$") for key, value in values.items()
+    }
+
+
+def test_atomic_write_failure_cleans_up_and_preserves_original(env_file, monkeypatch):
+    original = env_file.read_text()
+
+    def fail(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    with pytest.raises(OSError):
+        pull.merge(env_file, {"SECRET_KEY": "new"})
+    assert env_file.read_text() == original
+    assert list(env_file.parent.iterdir()) == [env_file]

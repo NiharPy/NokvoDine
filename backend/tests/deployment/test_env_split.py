@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2].parent
 
@@ -44,8 +45,12 @@ def test_the_operational_sites_use_the_new_path():
     """
     checks = {
         ".github/workflows/deploy.yml": [
-            f"python3 scripts/pull-secrets.py {PROD_ENV}",
+            "run: bash scripts/sync-secrets.sh",
             f"docker compose --env-file {PROD_ENV}",
+        ],
+        "scripts/sync-secrets.sh": [
+            f"ENV_PROD={PROD_ENV}",
+            'nokvo-secrets-sync scripts/pull-secrets.py "$ENV_PROD" --sync-new',
         ],
         "scripts/deploy.sh": [
             f"ENV_PROD={PROD_ENV}",
@@ -65,6 +70,7 @@ def test_the_operational_sites_use_the_new_path():
         # auto-loads one called literally `.env` from the project directory.
         ".github/workflows/deploy.yml",
         "scripts/deploy.sh",
+        "scripts/sync-secrets.sh",
     ],
 )
 def test_every_compose_call_names_the_env_file(invocation):
@@ -88,3 +94,25 @@ def test_every_compose_call_names_the_env_file(invocation):
 def test_the_compose_file_reads_the_production_env_file():
     text = (ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
     assert f"env_file: [{PROD_ENV}]" in text
+
+
+def test_sync_is_required_before_release_and_failure_cannot_restart_services():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    deploy = workflow["jobs"]["deploy"]
+    steps = deploy["steps"]
+    sync = next(step for step in steps if step.get("run") == "bash scripts/sync-secrets.sh")
+    release = next(step for step in steps if step.get("id") == "release")
+    rollback = next(step for step in steps if step.get("name") == "Roll back")
+    assert "if" not in sync
+    assert not sync.get("continue-on-error")
+    assert steps.index(sync) < steps.index(release)
+    assert rollback["if"] == "failure() && steps.release.outcome == 'failure'"
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+
+
+def test_manual_deployment_syncs_before_building_or_migrating():
+    script = (ROOT / "scripts/deploy.sh").read_text()
+    assert "set -euo pipefail" in script
+    assert script.index("bash scripts/sync-secrets.sh") < script.index("$COMPOSE build")
+    assert script.index("bash scripts/sync-secrets.sh") < script.index("alembic api upgrade head")
+    assert '. "$ENV_PROD"' not in script

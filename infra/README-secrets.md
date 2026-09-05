@@ -1,239 +1,146 @@
-# Secrets, from Key Vault
+# Production environment and Key Vault
 
-Production secrets live in **Azure Key Vault `nokvo-dine-kv-82cdcc`**
-(`rg-nokvo-dine-test`, `centralindia`) and are written into `/opt/nokvo/.env.prod` by
-the deploy. Nothing is edited on the droplet by hand any more.
+Production uses Azure Key Vault `nokvo-dine-kv-82cdcc` in
+`rg-nokvo-dine-test`, `centralindia`. The application runs on the DigitalOcean
+droplet and receives its environment from `/opt/nokvo/.env.prod`.
 
-Read README §90 for why it is deploy-time rather than boot-time. In short: the
-app runs on a DigitalOcean droplet and the vault is on Azure, so fetching at
-container start would mean a cross-cloud network problem stops the product
-taking orders. A fetch failure here fails the *deploy* instead, with a person
-watching, and the running containers keep serving.
+## Adding a variable
 
----
+Add the variable and its production value to **the droplet's**
+`/opt/nokvo/.env.prod`, then deploy `main` as usual. For example:
 
-## The one-time move: `/opt/nokvo/.env` → `/opt/nokvo/.env.prod`
+```dotenv
+NEW_PROVIDER_TOKEN='the-production-value'
+```
 
-Dev and prod were split by filename: a developer's machine reads `.env.dev`,
-the droplet reads `.env.prod`, and neither is called `.env` any more.
+Every deployment discovers all variables in this file, including configuration
+such as `SMTP_HOST` and `NEXT_PUBLIC_IMAGE_HOST`. `NEW_PROVIDER_TOKEN` maps to
+the Key Vault name `new-provider-token`: lowercase, with underscores replaced
+by hyphens. Existing aliases in `infra/secrets.map` are retained, including
+`SECRET_KEY` -> `session-secret-key`. No map edit is needed for a new variable.
 
-**There is nothing to do. The deploy performs this move itself**, in the "Move
-the environment file into place, once" step of `.github/workflows/deploy.yml`.
-Deploy `main` as usual and read on only if it fails.
+The deployment:
 
-⚠️ **It is deliberately not a manual step, and the first draft of this document
-got that wrong.** It said to SSH in and run four commands — and the first person
-to try ran them on a laptop, where `cd /opt/nokvo` failed, the rest of the
-sequence carried on in the checkout, and `mv .env .env.prod` hit a local file
-holding a live WhatsApp token. Nothing was lost, but nothing about that was
-lucky by design. The self-hosted runner **is** the droplet: it is already root
-there, already authorised to restart the product, and cannot be in the wrong
-directory. Handing a human a `cd` into a path that exists on exactly one machine
-is how you get that machine confused with another one. This is the same
-argument `scripts/pull-secrets.py` makes about the vault — see README §90.
+1. Parses and validates the complete file and checks for name collisions.
+2. Reads each corresponding secret from Key Vault.
+3. Creates missing secrets using the file's values, then reads them back.
+4. Atomically updates `.env.prod` with vault values, with file mode `0600`.
+5. Builds the frontend, migrates the database, and starts the containers.
 
-What the step does, in order:
+The first deployment with this behavior imports all previously unmanaged
+variables. Empty assignments (`OPTIONAL_SETTING=`) are included. Existing
+vault values always win, including the value of a newly discovered variable
+whose secret already exists. Repeated deployments do not create new versions
+of existing secrets. Removing a variable from the file does not delete its
+secret from Key Vault; unmapped secrets absent from the file are not loaded.
 
-1. **Nothing, if `/opt/nokvo/.env.prod` already exists.** Idempotent, so it
-   stays in the workflow rather than being a one-shot somebody must delete.
-2. Copies the original to `/opt/nokvo/.env.pre-split.<timestamp>`, mode 600.
-   This file was never in git; a backup is the only way back.
-3. Builds the merged result in `.env.prod.new`, folding in `/opt/nokvo/app/.env`
-   if it is still there — inserting a newline first if the original lacks a
-   trailing one, or the last variable of one file and the first of the other
-   would land on a single line.
-4. **Refuses if any variable would be defined twice**, naming the keys, having
-   changed nothing. Last-wins is deterministic but it is not obviously *right*,
-   and choosing for you is how a certificate ends up on the wrong `DOMAIN`.
-5. Commits with one `mv`, then removes `/opt/nokvo/.env` and
-   `/opt/nokvo/app/.env`.
+**Local laptop `.env.prod` files are not uploaded by GitHub Actions.** Env files
+remain excluded from Git, rsync, and Docker images. Editing an example file
+does not change production values.
 
-⚠️ **Step 3 builds a temporary rather than appending in place, and that is not
-fastidiousness.** The version that appended straight onto `.env` and *then*
-checked left the file half-merged on failure — so the next deploy appended
-`app/.env` a second time and failed identically. Not a failed migration: one
-that could never succeed, getting worse on every attempt.
+## Values and failures
 
-⚠️ **The two droplet env files become one.** `/opt/nokvo/app/.env` held the
-compose interpolation values (`DOMAIN`, `NEXT_PUBLIC_IMAGE_HOST`,
-`GRAFANA_ADMIN_PASSWORD`) because Compose auto-loads a file called exactly
-`.env` from the project directory. Once the secrets file is no longer called
-`.env`, every `docker compose` call has to pass `--env-file` anyway — so it
-passes the one file, and the second stops existing.
+Use uppercase environment variable names. Values are literal: the sync does
+not expand `$OTHER_VARIABLE`, `${OTHER_VARIABLE}`, or shell commands. Dotenv
+quotes, inline comments, `export`, JSON strings, spaces, empty values, and
+quoted multiline values are supported. The generated file escapes values for
+Docker Compose. Duplicate keys, malformed assignments, unsupported control
+characters, and conflicting secret names fail before any upload.
 
-If step 4 stops the deploy, the fix is on the droplet and the deploy is safe to
-re-run afterwards:
+Missing credentials, denied reads or writes, and network errors fail the
+deployment. The sync is mandatory, with no skip when `AZURE_CLIENT_ID` is
+unset. A sync failure does not run migrations, restart the running services,
+or invoke the workflow's rollback step. The app does not contact Key Vault
+at startup or during requests.
+
+All reads are checked before uploading anything. If a later upload fails,
+earlier successful uploads remain in the vault, while `.env.prod` remains
+unchanged; retrying imports only the remaining missing secrets. A concurrent
+edit detected before the local file write aborts the sync instead of replacing
+that edit. Logs contain names and counts, never secret values or API bodies.
+
+GitHub production deployments are serialized. Run manual deployments and
+first-time imports separately from other secret writers. Key Vault's
+[Set Secret API](https://learn.microsoft.com/en-us/rest/api/keyvault/secrets/set-secret/set-secret)
+creates a new version when a name exists and has no atomic create-if-absent
+option. The sync rechecks each missing name immediately before creating it,
+but an independent writer can still race that final check.
+
+## Deployment permissions
+
+The deployment identity needs permission to **read and set** secrets. Its old
+`Key Vault Secrets User` role alone cannot upload new variables.
+
+The checked-in custom role grants only `getSecret` and `setSecret`, scoped at
+assignment to this vault. It grants no delete, purge, or permission-management
+access. Azure's set permission also permits updates; preserving existing
+values is enforced by the sync script. See Microsoft's
+[Key Vault RBAC documentation](https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide).
+
+Run the one-time setup using an Azure CLI account permitted to create custom
+roles and role assignments:
 
 ```bash
-ssh root@<droplet>
-cd /opt/nokvo || exit 1          # `|| exit 1`: this path is droplet-only
-grep -n '^DOMAIN=' .env app/.env  # or whichever key it named
+bash infra/configure-secret-sync.sh
 ```
 
-Remove the wrong line from whichever file has it, then re-run the deploy.
+This creates the role defined in `infra/key-vault-deploy-role.json` in Azure and
+assigns it to the existing `nokvo-dine-deploy` service principal. It does not
+rotate credentials or alter stored secret values. Allow Azure RBAC changes to
+propagate before the first deployment that needs to create secrets.
 
+| GitHub `production` setting | Kind |
+| --- | --- |
+| `AZURE_TENANT_ID` | Secret |
+| `AZURE_CLIENT_ID` | Secret |
+| `AZURE_CLIENT_SECRET` | Secret |
+| `AZURE_KEY_VAULT=nokvo-dine-kv-82cdcc` | Variable |
 
-## Status — done on 2026-09-05
+These GitHub settings were recorded as configured on 2026-09-05. The deploy
+application ID is `d4b62cdb-922d-4943-a9ac-2c6d7d6da589`. The custom read/set
+role was created and assigned successfully by `configure-secret-sync.sh` on
+2026-09-05. The setup command is retained for recovery or reapplying the
+assignment. The new sync workflow still needs to be merged and deployed.
 
-| | |
-|---|---|
-| Service principal | `nokvo-dine-deploy`, appId `d4b62cdb-922d-4943-a9ac-2c6d7d6da589` |
-| Role | `Key Vault Secrets User` on `nokvo-dine-kv-82cdcc` |
-| GitHub `production` secrets | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` |
-| GitHub `production` variable | `AZURE_KEY_VAULT=nokvo-dine-kv-82cdcc` |
-| Verified | read 4 secrets from the live vault with `--dry-run` |
+## Manual deployment and dry run
 
-The client secret exists only in GitHub's production environment. It cannot be
-read back from there, and no copy was kept — losing it means
-`az ad app credential reset --id d4b62cdb-922d-4943-a9ac-2c6d7d6da589`, not
-another look.
+Both GitHub Actions and `scripts/deploy.sh` call `scripts/sync-secrets.sh`.
+The wrapper builds a tooling image from the API Dockerfile to reuse its pinned
+`python-dotenv` dependency. It does not install packages on the host, launch
+the API, or parse the secrets through Compose before validation. Azure
+credentials are passed by environment-variable name to the temporary container.
 
-⚠️ **Read-only, verified from the role definition rather than assumed:**
-
-```
-Key Vault Secrets User      secrets/getSecret, secrets/readMetadata
-Key Vault Secrets Officer   secrets/*                 ← what was NOT granted
-```
-
-The deploy step is no longer skipped: `secrets.AZURE_CLIENT_ID` is set, so the
-next deploy to `main` will fetch and write `/opt/nokvo/.env.prod`.
-
----
-
-## The setup, for reference or a second environment
-
-### 1. A machine identity
-
-The vault's only role assignment today is to a **human** — `provision-test.sh`
-grants `Key Vault Secrets Officer` to `az ad signed-in-user`. A deploy cannot
-use that.
+On the droplet, with the four Azure settings exported:
 
 ```bash
-SUB=82cdccc8-4766-4436-8162-d67f956fbb25
-VAULT=nokvo-dine-kv-82cdcc
-RG=rg-nokvo-dine-test
-
-az ad sp create-for-rbac \
-  --name nokvo-dine-deploy \
-  --role "Key Vault Secrets User" \
-  --scopes "/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.KeyVault/vaults/$VAULT"
+cd /opt/nokvo/app
+bash scripts/sync-secrets.sh --dry-run
 ```
 
-⚠️ **`Secrets User`, not `Secrets Officer`.** The deploy only ever reads. An
-Officer can also write and delete, and a credential that sits on a build runner
-should not be able to empty the vault.
+This reads the vault and reports names that would be created, without writing
+the vault or the env file. The tooling image may still be built. A dry run
+verifies reads but cannot prove write permission.
 
-⚠️ **The `password` it prints is shown once.** There is no way to read it back;
-losing it means `az ad app credential reset`, not another look.
-
-### 2. Give them to GitHub
-
-Repository → Settings → Environments → **production**:
-
-| kind | name | value |
-|---|---|---|
-| secret | `AZURE_TENANT_ID` | the `tenant` from the output above |
-| secret | `AZURE_CLIENT_ID` | the `appId` |
-| secret | `AZURE_CLIENT_SECRET` | the `password` |
-| variable | `AZURE_KEY_VAULT` | `nokvo-dine-kv-82cdcc` |
-
-⚠️ **The deploy step is skipped while `AZURE_CLIENT_ID` is empty.** That guard
-is deliberate: without it, merging the step would break every deploy from that
-moment until somebody finished a task in the Azure portal.
-
----
-
-## Moving a secret into the vault
-
-One line at a time. Anything not in `infra/secrets.map` keeps whatever
-`/opt/nokvo/.env.prod` already holds, so this is never a big-bang cutover.
+For direct use in a Python environment with `backend/requirements.txt` installed:
 
 ```bash
-az keyvault secret set --vault-name nokvo-dine-kv-82cdcc \
-    --name smtp-password --value 'the-value'
+python scripts/pull-secrets.py /opt/nokvo/.env.prod --sync-new --dry-run
 ```
 
-Then add the mapping and deploy:
+Without `--sync-new`, the Python script retains the mapped-only pull behavior.
 
-```
-smtp-password    SMTP_PASSWORD
-```
+## Rotating an existing value
 
-⚠️ **A name in the map must exist in the vault.** `pull-secrets.py` refuses the
-whole deploy rather than skipping a missing one — a silently skipped secret is
-how a container boots with a stale value that nothing reports.
+Update the existing secret in Key Vault, then redeploy. Editing its value only
+in `.env.prod` does not overwrite the vault's value. A running container gets
+the new value when the deployment recreates it, not when the vault is edited.
+Changes to `NEXT_PUBLIC_*` values are applied during the frontend rebuild.
 
-## Rotating one
+## First deployment after the filename change
 
-```bash
-az keyvault secret set --vault-name nokvo-dine-kv-82cdcc \
-    --name session-secret-key --value 'the-new-value'
-```
-
-…then redeploy. ⚠️ **The vault is the source of truth, but a running container
-is not re-read.** `env_file` is applied when a container is CREATED, so a
-rotation reaches production on the next deploy and not before. That is the
-trade this model makes on purpose; see README §90.
-
-## Checking without changing anything
-
-On the droplet, or anywhere with the four variables exported:
-
-```bash
-python3 scripts/pull-secrets.py /opt/nokvo/.env.prod --dry-run
-```
-
-It reports which secrets it could read and writes nothing. It never prints a
-value — not on success, not in an error, not in a dry run.
-
----
-
-## Next: SMTP, so nobody has to SSH into the droplet
-
-This is the change that motivated the whole model. The mail credentials are
-still only in `backend/.env.dev` on a laptop, so production sends nothing.
-
-⚠️ **Put the values in the vault FIRST, then add the map lines.**
-`pull-secrets.py` refuses the whole deploy if a mapped name is missing, so the
-order matters — map lines before vault entries would break the next deploy.
-
-```bash
-V=nokvo-dine-kv-82cdcc
-az keyvault secret set --vault-name $V --name smtp-host       --value 'smtp.gmail.com'
-az keyvault secret set --vault-name $V --name smtp-port       --value '587'
-az keyvault secret set --vault-name $V --name smtp-use-tls    --value 'true'
-az keyvault secret set --vault-name $V --name smtp-username   --value 'officialnokvo@nokvo.org'
-az keyvault secret set --vault-name $V --name smtp-password   --value '<the app password, no spaces>'
-az keyvault secret set --vault-name $V --name smtp-from-email --value 'officialnokvo@nokvo.org'
-az keyvault secret set --vault-name $V --name smtp-from-name  --value 'NOKVO Dine'
-```
-
-Then append to `infra/secrets.map`:
-
-```
-smtp-host          SMTP_HOST
-smtp-port          SMTP_PORT
-smtp-use-tls       SMTP_USE_TLS
-smtp-username      SMTP_USERNAME
-smtp-password      SMTP_PASSWORD
-smtp-from-email    SMTP_FROM_EMAIL
-smtp-from-name     SMTP_FROM_NAME
-```
-
-…and deploy. The rebuild recreates the api container, which is what makes
-`env_file` take effect. Then, on the droplet:
-
-```bash
-docker compose -f docker-compose.prod.yml exec api \
-    python -m app.mailcheck officialnokvo@nokvo.org
-```
-
-⚠️ **Only `smtp-password` is a secret; the other six are configuration.** They go
-in the vault anyway because the vault is now the DELIVERY mechanism, not just
-the safe — it is what gets a value onto the droplet without anyone opening an
-SSH session. That is the point of the model, and splitting these across two
-places would put half the mail config back where it was.
-
-⚠️ **`smtp-from-name` is `Nokvo One` in `backend/.env.dev`** — the other product's
-name, on NOKVO Dine's mail. The command above sets `NOKVO Dine`; use whichever
-is intended, but decide it here rather than inheriting it.
+The GitHub workflow still migrates the old `/opt/nokvo/.env` automatically if
+`.env.prod` does not exist. It backs up the old file as `.env.pre-split.<stamp>`,
+merges `/opt/nokvo/app/.env` when present, and refuses duplicate keys before
+committing the rename. If neither env file exists, provision `.env.prod` from
+`.env.prod.example` with real production values first. The sync never creates
+an incomplete environment file from the four legacy mappings alone.

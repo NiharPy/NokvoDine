@@ -38,16 +38,11 @@ fi
 
 COMPOSE="docker compose --env-file $ENV_PROD -f docker-compose.prod.yml"
 
-set -a
-. "$ENV_PROD"
-set +a
-
-: "${DOMAIN:?DOMAIN must be set}"
-: "${DATABASE_URL:?DATABASE_URL must be set}"
-: "${SECRET_KEY:?SECRET_KEY must be set}"
-
 echo "==> Pulling"
 git pull --ff-only
+
+echo "==> Syncing production variables with Key Vault"
+bash scripts/sync-secrets.sh
 
 echo "==> Building"
 $COMPOSE build
@@ -66,17 +61,18 @@ echo "==> Waiting for readiness"
 # which would declare a deploy successful while the database is unreachable and
 # every loop is dead. This is the check that can actually say no.
 for attempt in $(seq 1 30); do
-  if curl -fsS "https://${DOMAIN}/ready" >/dev/null 2>&1; then
+  if $COMPOSE exec -T api python -c \
+      "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=5)" \
+      >/dev/null 2>&1; then
     echo "==> Ready after ${attempt}0s"
-    curl -fsS "https://${DOMAIN}/ready"
-    echo
     exit 0
   fi
   sleep 10
 done
 
 echo "!! Not ready after 5 minutes. Last answer:" >&2
-curl -sS "https://${DOMAIN}/ready" >&2 || true
+$COMPOSE exec -T api python -c \
+    "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/ready', timeout=5).read().decode())" >&2 || true
 echo >&2
 echo "!! Logs: docker compose --env-file $ENV_PROD -f docker-compose.prod.yml logs --tail=100 api" >&2
 exit 1

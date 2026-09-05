@@ -1,0 +1,15 @@
+{
+  "Name": "Nokvo Dine Production Secret Sync",
+  "IsCustom": true,
+  "Description": "Read and set NOKVO Dine production secrets without delete, purge, or permission management.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.KeyVault/vaults/secrets/getSecret/action",
+    "Microsoft.KeyVault/vaults/secrets/setSecret/action"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/82cdccc8-4766-4436-8162-d67f956fbb25/resourceGroups/rg-nokvo-dine-test"
+  ]
+}
