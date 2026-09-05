@@ -37,6 +37,12 @@ jobs:
     runs-on: [self-hosted, production]
     environment: production
 
+    # ⚠️ THE COMPARISON HAPPENS HERE BECAUSE `secrets` IS USABLE IN `env` AND
+    # NOT IN `if`. Only the boolean crosses into the job, so the app id itself
+    # does not end up in the environment of every step that follows.
+    env:
+      HAS_KEY_VAULT: ${{ secrets.AZURE_CLIENT_ID != '' }}
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,7 +75,14 @@ jobs:
         # until somebody finished a task in the Azure portal. `infra/secrets.map`
         # is likewise a list that grows: what is not in it keeps whatever
         # `/opt/nokvo/.env` already holds. See infra/README-secrets.md.
-        if: ${{ secrets.AZURE_CLIENT_ID != '' }}
+        #
+        # ⚠️ `env.HAS_KEY_VAULT`, NOT `secrets.AZURE_CLIENT_ID`. The `secrets`
+        # context is NOT available in an `if:` — GitHub rejects the whole
+        # WORKFLOW FILE, so the failure is not "this step is skipped", it is
+        # every deploy failing in 0s with "This run likely failed because of a
+        # workflow file issue" and no line number. The documented way to branch
+        # on a secret is to project it into `env` first, which the job does.
+        if: env.HAS_KEY_VAULT == 'true'
         working-directory: /opt/nokvo/app
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
