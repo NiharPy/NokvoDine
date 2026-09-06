@@ -1,0 +1,8 @@
+{
+  "hosts": [
+    "private-nokvo-pg-do-user-43410294-0.f.db.ondigitalocean.com",
+    "nokvo-pg-do-user-43410294-0.f.db.ondigitalocean.com"
+  ],
+  "port": 25060,
+  "database": "nokvo_prod"
+}

@@ -24,4 +24,5 @@ docker run --rm --user "$(id -u):$(id -g)" \
     --env AZURE_CLIENT_SECRET --env AZURE_KEY_VAULT \
     --volume /opt/nokvo:/opt/nokvo \
     --workdir /opt/nokvo/app --entrypoint python \
-    nokvo-secrets-sync scripts/pull-secrets.py "$ENV_PROD" --sync-new "$@"
+    nokvo-secrets-sync scripts/pull-secrets.py "$ENV_PROD" --sync-new --discover-vault \
+    --database-policy infra/production-database.json "$@"

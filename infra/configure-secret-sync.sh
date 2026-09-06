@@ -13,6 +13,18 @@ ROLE_ID=$(az role definition list --name "$ROLE_NAME" \
 if [ -z "$ROLE_ID" ]; then
     ROLE_ID=$(az role definition create --role-definition infra/key-vault-deploy-role.json \
         --subscription "$SUBSCRIPTION_ID" --query name -o tsv --only-show-errors)
+else
+    # Reconcile existing installations too: discovery now needs readMetadata.
+    ROLE_DEFINITION=$(python3 -c '
+import json, sys
+from pathlib import Path
+definition = json.loads(Path("infra/key-vault-deploy-role.json").read_text())
+definition["id"] = sys.argv[1]
+definition["roleName"] = definition.pop("Name")
+print(json.dumps(definition))
+' "/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.Authorization/roleDefinitions/$ROLE_ID")
+    az role definition update --role-definition "$ROLE_DEFINITION" \
+        --subscription "$SUBSCRIPTION_ID" --output none --only-show-errors
 fi
 
 DEPLOY_OBJECT_ID=$(az ad sp show --id "$DEPLOY_APP_ID" --query id -o tsv --only-show-errors)
@@ -25,4 +37,4 @@ if [ "$ASSIGNMENT_COUNT" -eq 0 ]; then
         --scope "$VAULT_SCOPE" --subscription "$SUBSCRIPTION_ID" \
         --output none --only-show-errors
 fi
-echo "Production deploy identity can read and set secrets in nokvo-dine-kv-82cdcc."
+echo "Production deploy identity can list, read and set secrets in nokvo-dine-kv-82cdcc."

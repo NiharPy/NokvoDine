@@ -202,6 +202,256 @@ def parsed_values(path):
     return {item.key: item.value for item in pull.bindings(path.read_text()) if item.key}
 
 
+PRODUCTION_POLICY = Path(__file__).resolve().parents[3] / "infra/production-database.json"
+PRODUCTION_HOST = "private-nokvo-pg-do-user-43410294-0.f.db.ondigitalocean.com"
+PRODUCTION_URL = f"postgresql+asyncpg://deploy:hidden-password@{PRODUCTION_HOST}:25060/nokvo_prod?ssl=require"
+
+
+@pytest.fixture
+def production_vault(vault):
+    target, values, _, _, _ = vault
+    values["database-url"] = PRODUCTION_URL
+    values["environment"] = "production"
+    target.write_text(f"DATABASE_URL={PRODUCTION_URL}\nSECRET_KEY=stale-key\nENVIRONMENT=production\n")
+    return vault
+
+
+@pytest.mark.parametrize("host", [PRODUCTION_HOST, PRODUCTION_HOST.removeprefix("private-")])
+def test_production_database_accepts_the_configured_do_cluster(production_vault, host):
+    target, values, writes, _, run = production_vault
+    values["database-url"] = PRODUCTION_URL.replace(PRODUCTION_HOST, host)
+    assert run("--database-policy", str(PRODUCTION_POLICY)) == 0
+    assert parsed_values(target)["DATABASE_URL"] == values["database-url"]
+    assert writes == []
+
+
+@pytest.mark.parametrize("url", [
+    PRODUCTION_URL.replace(PRODUCTION_HOST, "nokvo-dine-pg-test.postgres.database.azure.com"),
+    PRODUCTION_URL.replace(PRODUCTION_HOST, "another-cluster.db.ondigitalocean.com"),
+    PRODUCTION_URL.replace("nokvo_prod", "nokvo_dev"),
+    PRODUCTION_URL.replace(":25060/", ":5432/"),
+    PRODUCTION_URL.replace(":25060/", ":invalid/"),
+    PRODUCTION_URL.replace("ssl=require", "ssl=disable"),
+    PRODUCTION_URL.replace("?ssl=require", ""),
+    PRODUCTION_URL.replace("postgresql+asyncpg", "postgresql"),
+    PRODUCTION_URL.replace("deploy:hidden-password@", ""),
+])
+def test_wrong_production_database_stops_sync_before_any_write(production_vault, url, capsys):
+    target, values, writes, _, run = production_vault
+    original = target.read_text() + "LOCAL_NEW=local-value\n"
+    target.write_text(original)
+    values["database-url"] = url
+    assert run("--database-policy", str(PRODUCTION_POLICY)) == 1
+    assert target.read_text() == original
+    assert writes == []
+    output = capsys.readouterr()
+    assert "production must use the DigitalOcean database" in output.err
+    assert "hidden-password" not in output.out + output.err
+
+
+def test_production_database_refuses_development_environment(production_vault):
+    target, values, writes, _, run = production_vault
+    original = target.read_text()
+    values["environment"] = "development"
+    assert run("--database-policy", str(PRODUCTION_POLICY), "--dry-run") == 1
+    assert target.read_text() == original
+    assert writes == []
+
+
+def test_production_database_is_checked_again_after_import_recheck(production_vault, monkeypatch):
+    target, values, writes, _, run = production_vault
+    original = target.read_text()
+    del values["database-url"]
+    original_secret = pull.secret
+
+    def secret(vault_name, name, access):
+        try:
+            return original_secret(vault_name, name, access)
+        except pull.MissingSecret:
+            if name == "database-url":
+                values[name] = PRODUCTION_URL.replace("nokvo_prod", "nokvo_dev")
+            raise
+
+    monkeypatch.setattr(pull, "secret", secret)
+    assert run("--database-policy", str(PRODUCTION_POLICY)) == 1
+    assert target.read_text() == original
+    assert writes == []
+
+
+def test_missing_database_policy_does_not_change_production(production_vault, tmp_path):
+    target, _, writes, _, run = production_vault
+    original = target.read_text()
+    assert run("--database-policy", str(tmp_path / "missing.json")) == 1
+    assert target.read_text() == original
+    assert writes == []
+
+
+@pytest.fixture
+def vault_pages(vault, monkeypatch):
+    """Add the real paginated list endpoint to the fake vault's get/set API."""
+    first = f"https://test-vault.vault.azure.net/secrets?api-version={pull.API_VERSION}"
+    pages = {first: {"value": []}}
+    reads = []
+    original = pull.urllib.request.urlopen
+
+    def request(req, timeout):
+        if pull.urllib.parse.urlsplit(req.full_url).path != "/secrets":
+            return original(req, timeout)
+        assert req.get_method() == "GET"
+        assert req.get_header("Authorization") == "Bearer test-token"
+        assert timeout == pull.TIMEOUT
+        reads.append(req.full_url)
+        payload = pages[req.full_url]
+        if isinstance(payload, int):
+            raise urllib.error.HTTPError(req.full_url, payload, "private list body", {}, None)
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(pull.urllib.request, "urlopen", request)
+    return pages, first, reads
+
+
+def production_item(name):
+    return {
+        "id": f"https://test-vault.vault.azure.net/secrets/{name}",
+        "tags": {"nokvo-environment": "production"},
+    }
+
+
+def test_vault_discovery_adds_and_edits_variables_across_pages(vault, vault_pages, capsys):
+    target, values, writes, _, run = vault
+    pages, first, reads = vault_pages
+    second = first.replace(".net/", ".net:443/") + "&$skiptoken=next"
+    pages[first] = {"value": [production_item("new-provider-token")], "nextLink": second}
+    pages[second] = {"value": [production_item("empty"), production_item("session-secret-key")]}
+    values.update({"new-provider-token": "new $token # private", "empty": ""})
+
+    assert run("--discover-vault") == 0
+    assert reads == [first, second]
+    assert writes == []
+    assert parsed_values(target) == {
+        "DATABASE_URL": "postgresql://rotated", "SECRET_KEY": "rotated-key",
+        "NEW_PROVIDER_TOKEN": "new $token # private", "EMPTY": "",
+    }
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    once = target.read_text()
+    assert run("--discover-vault") == 0
+    assert target.read_text() == once
+    values["new-provider-token"] = "edited-in-vault"
+    assert run("--discover-vault") == 0
+    assert parsed_values(target)["NEW_PROVIDER_TOKEN"] == "edited-in-vault"
+    assert writes == []
+    output = capsys.readouterr()
+    assert "new $token # private" not in output.out + output.err
+    assert "edited-in-vault" not in output.out + output.err
+
+
+def test_vault_discovery_ignores_unrelated_and_development_secrets(vault, vault_pages):
+    target, _, writes, _, run = vault
+    pages, first, _ = vault_pages
+    development = production_item("development-token")
+    development["tags"]["nokvo-environment"] = "development"
+    pages[first]["value"] = [
+        {"id": "https://test-vault.vault.azure.net/secrets/listen-connection-string"},
+        development,
+    ]
+    # Values deliberately do not exist: any attempt to fetch these would fail.
+    assert run("--discover-vault") == 0
+    assert set(parsed_values(target)) == {"DATABASE_URL", "SECRET_KEY"}
+    assert writes == []
+
+
+def test_vault_discovery_dry_run_does_not_write(vault, vault_pages, capsys):
+    target, values, writes, _, run = vault
+    pages, first, _ = vault_pages
+    pages[first]["value"] = [production_item("new-token")]
+    values["new-token"] = "production-token"
+    original = target.read_text()
+    assert run("--discover-vault", "--dry-run") == 0
+    assert target.read_text() == original
+    assert writes == []
+    output = capsys.readouterr().out
+    assert "env additions: NEW_TOKEN" in output
+    assert "env updates: DATABASE_URL, SECRET_KEY" in output
+    assert "production-token" not in output
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_later_vault_page_failure_prevents_import_and_file_changes(vault, vault_pages, status, capsys):
+    target, values, writes, _, run = vault
+    pages, first, _ = vault_pages
+    second = first + "&$skiptoken=next"
+    pages[first] = {"value": [production_item("new-token")], "nextLink": second}
+    pages[second] = status
+    values["new-token"] = "private-vault-value"
+    original = target.read_text() + "LOCAL_NEW=private-local-value\n"
+    target.write_text(original)
+    assert run("--discover-vault") == 1
+    assert writes == []
+    assert target.read_text() == original
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+
+
+@pytest.mark.parametrize("name", ["secret-key", "1-invalid-env"])
+def test_vault_name_collision_or_invalid_variable_prevents_all_writes(vault, vault_pages, name):
+    target, _, writes, _, run = vault
+    pages, first, _ = vault_pages
+    pages[first]["value"] = [production_item(name)]
+    original = target.read_text() + "LOCAL_NEW=local-value\n"
+    target.write_text(original)
+    assert run("--discover-vault") == 1
+    assert target.read_text() == original
+    assert writes == []
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_unreadable_discovered_secret_is_not_recreated_or_skipped(vault, vault_pages, status):
+    target, _, writes, errors, run = vault
+    pages, first, _ = vault_pages
+    pages[first]["value"] = [production_item("new-token")]
+    original = target.read_text() + "NEW_TOKEN=stale-local-value\nLOCAL_NEW=local-value\n"
+    target.write_text(original)
+    errors[("GET", "new-token")] = status
+    assert run("--discover-vault") == 1
+    assert writes == []
+    assert target.read_text() == original
+
+
+@pytest.mark.parametrize("payload", [
+    [], {"value": {}}, {"value": [None]}, {"value": [{"tags": "invalid"}]},
+    {"value": [{"tags": {"nokvo-environment": "production"}}]},
+    {"value": [], "nextLink": 7}, {"value": [], "nextLink": ""},
+    {"value": [], "nextLink": "https://other.vault.azure.net/secrets"},
+    {"value": [], "nextLink": "http://test-vault.vault.azure.net/secrets"},
+    {"value": [], "nextLink": "https://test-vault.vault.azure.net:444/secrets"},
+    {"value": [], "nextLink": "https://test-vault.vault.azure.net/secrets/token"},
+    {"value": [], "nextLink": "https://test-vault.vault.azure.net/secrets?api-version=7.4"},
+])
+def test_invalid_list_response_fails_before_any_followup_or_write(vault, vault_pages, payload, capsys):
+    target, _, writes, _, run = vault
+    pages, first, reads = vault_pages
+    pages[first] = payload
+    original = target.read_text()
+    assert run("--discover-vault") == 1
+    assert reads == [first]
+    assert writes == []
+    assert target.read_text() == original
+    output = capsys.readouterr()
+    assert "test-token" not in output.out + output.err
+
+
+def test_vault_discovery_still_imports_new_local_variables(vault, vault_pages):
+    target, values, writes, _, run = vault
+    pages, first, _ = vault_pages
+    pages[first]["value"] = [production_item("new-remote")]
+    values["new-remote"] = "remote-value"
+    target.write_text(target.read_text() + "NEW_LOCAL=local-value\n")
+    assert run("--discover-vault") == 0
+    assert writes == [("new-local", "local-value")]
+    assert parsed_values(target)["NEW_REMOTE"] == "remote-value"
+    assert parsed_values(target)["NEW_LOCAL"] == "local-value"
+
+
 def test_new_variables_are_uploaded_and_subsequent_deploys_only_read(vault, capsys):
     target, values, writes, _, run = vault
     target.write_text(target.read_text() + "SMTP_PASSWORD='new $password # literal'\nEMPTY=\n")

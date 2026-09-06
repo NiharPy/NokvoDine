@@ -20,8 +20,9 @@ decision, not afterwards.
 | Stack | FastAPI (backend) + Next.js / AI SDK (frontend) — see [§3](#3-stack) |
 | Building first | Restaurant / merchant console — see [§7](#7-first-build-restaurant-console) |
 | Runtime present | Python 3.13.5, Node v20.20.2, npm 10.8.2 |
-| Azure | Postgres + Key Vault live in `rg-nokvo-dine-test` — see [§14](#14-azure) |
-| Production secrets | Deploys import new variables from the server's `.env.prod` into Key Vault, then refresh existing values. Requires the read/set deploy role; see [the current secrets guide](infra/README-secrets.md). |
+| Production database | DigitalOcean Managed PostgreSQL `nokvo-pg`, database `nokvo_prod`, over the private network. Azure's `nokvo-dine-pg-test` is a separate test database. |
+| Azure | Key Vault and the test database live in `rg-nokvo-dine-test` — see [§14](#14-azure) |
+| Production secrets | Add or edit values in Key Vault; deploys discover new secrets tagged `nokvo-environment=production` and update the server's `.env.prod` automatically. Requires list/read/set permissions; see [the current secrets guide](infra/README-secrets.md). |
 
 ### Meta platform identifiers
 

@@ -50,7 +50,8 @@ def test_the_operational_sites_use_the_new_path():
         ],
         "scripts/sync-secrets.sh": [
             f"ENV_PROD={PROD_ENV}",
-            'nokvo-secrets-sync scripts/pull-secrets.py "$ENV_PROD" --sync-new',
+            'nokvo-secrets-sync scripts/pull-secrets.py "$ENV_PROD" --sync-new --discover-vault',
+            '--database-policy infra/production-database.json',
         ],
         "scripts/deploy.sh": [
             f"ENV_PROD={PROD_ENV}",
@@ -101,11 +102,15 @@ def test_sync_is_required_before_release_and_failure_cannot_restart_services():
     deploy = workflow["jobs"]["deploy"]
     steps = deploy["steps"]
     sync = next(step for step in steps if step.get("run") == "bash scripts/sync-secrets.sh")
+    migrate = next(step for step in steps if step.get("name") == "Build and migrate")
     release = next(step for step in steps if step.get("id") == "release")
     rollback = next(step for step in steps if step.get("name") == "Roll back")
     assert "if" not in sync
     assert not sync.get("continue-on-error")
-    assert steps.index(sync) < steps.index(release)
+    assert steps.index(sync) < steps.index(migrate) < steps.index(release)
+    assert "alembic api upgrade head" in migrate["run"]
+    assert "$COMPOSE up" not in migrate["run"]
+    assert "alembic" not in release["run"]
     assert rollback["if"] == "failure() && steps.release.outcome == 'failure'"
     assert workflow["concurrency"]["cancel-in-progress"] is False
 

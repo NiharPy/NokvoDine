@@ -1,10 +1,11 @@
 {
   "Name": "Nokvo Dine Production Secret Sync",
   "IsCustom": true,
-  "Description": "Read and set NOKVO Dine production secrets without delete, purge, or permission management.",
+  "Description": "List, read and set NOKVO Dine production secrets without delete, purge, or permission management.",
   "Actions": [],
   "NotActions": [],
   "DataActions": [
+    "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
     "Microsoft.KeyVault/vaults/secrets/getSecret/action",
     "Microsoft.KeyVault/vaults/secrets/setSecret/action"
   ],

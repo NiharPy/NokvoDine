@@ -4,6 +4,8 @@
 With --sync-new, every variable in the target file is managed automatically.
 Existing vault values win; missing secrets are seeded from the file. The map
 preserves legacy secret names. No secret values are logged, even on failure.
+With --discover-vault, secrets tagged nokvo-environment=production are also
+discovered, so new variables can be added without editing the server's file.
 
 Requires python-dotenv from backend/requirements.txt. Production runs this in
 the API image through scripts/sync-secrets.sh, before migrations or restarts.
@@ -36,6 +38,7 @@ SECRET_NAME = re.compile(r"[a-zA-Z0-9-]{1,127}\Z")
 UNQUOTED_VALUE = re.compile(r"[a-zA-Z0-9_./:;=+?@,%~-]*\Z")
 INVALID_VALUE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 MARKER = "# --- from Key Vault, written by scripts/pull-secrets.py ---"
+PRODUCTION_TAG = "nokvo-environment"
 
 
 class Failed(Exception):
@@ -102,6 +105,75 @@ def secret(vault: str, name: str, access: str) -> str:
     if not isinstance(payload, dict) or not isinstance(payload.get("value"), str):
         raise Failed(f"{name!r} exists but has no value")
     return payload["value"]
+
+
+def vault_url(url: str, vault: str) -> urllib.parse.SplitResult:
+    """Validate URLs from the list API before sending them an access token."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        valid = (
+            parsed.scheme == "https"
+            and parsed.hostname == f"{vault}.vault.azure.net".lower()
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.fragment
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise Failed("vault returned an invalid secret-list URL")
+    return parsed
+
+
+def production_secrets(vault: str, access: str) -> list[str]:
+    """List every page, selecting only explicitly marked production secrets."""
+    url = f"https://{vault}.vault.azure.net/secrets?api-version={API_VERSION}"
+    visited: set[str] = set()
+    names: set[str] = set()
+    while url:
+        if vault_url(url, vault).path != "/secrets" or url in visited:
+            raise Failed("vault returned an invalid secret-list continuation")
+        visited.add(url)
+        request = urllib.request.Request(url)
+        request.add_header("Authorization", f"Bearer {access}")
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                raise Failed(
+                    "refused listing secrets: deploy identity needs "
+                    "secrets/readMetadata permission; see infra/README-secrets.md"
+                ) from None
+            raise Failed(f"listing secrets failed: HTTP {exc.code}") from None
+        except (OSError, ValueError):
+            raise Failed("could not read a valid vault secret list") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+            raise Failed("vault returned an invalid secret list")
+        for item in payload["value"]:
+            if not isinstance(item, dict):
+                raise Failed("vault returned invalid secret metadata")
+            tags = item.get("tags") or {}
+            if not isinstance(tags, dict):
+                raise Failed("vault returned invalid secret tags")
+            if tags.get(PRODUCTION_TAG) != "production":
+                continue
+            identifier = item.get("id")
+            if not isinstance(identifier, str):
+                raise Failed("vault returned an invalid production secret identifier")
+            parsed = vault_url(identifier, vault)
+            parts = parsed.path.split("/")
+            if (
+                len(parts) != 3 or parts[1] != "secrets"
+                or not SECRET_NAME.fullmatch(parts[2]) or parsed.query
+            ):
+                raise Failed("vault returned an invalid production secret identifier")
+            names.add(parts[2].lower())
+        url = payload.get("nextLink")
+        if url is not None and (not isinstance(url, str) or not url):
+            raise Failed("vault returned an invalid secret-list continuation")
+    return sorted(names)
 
 
 def set_secret(vault: str, name: str, value: str, access: str) -> None:
@@ -190,6 +262,24 @@ def discovered_mapping(
     return [(name, env) for env, name in by_env.items()]
 
 
+def vault_mapping(
+    pairs: list[tuple[str, str]], names: list[str]
+) -> list[tuple[str, str]]:
+    by_env = {env: name for name, env in pairs}
+    by_secret = {name.lower(): env for name, env in pairs}
+    for name in names:
+        if name.lower() in by_secret:
+            continue  # Explicit aliases and existing variables retain their names.
+        env = name.upper().replace("-", "_")
+        if not ENV_NAME.fullmatch(env):
+            raise Failed(f"{name!r} cannot be converted to an environment variable")
+        if env in by_env:
+            raise Failed(f"multiple vault secrets map to {env}")
+        by_env[env] = name
+        by_secret[name.lower()] = env
+    return [(name, env) for env, name in by_env.items()]
+
+
 def env_value(value: str) -> str:
     if INVALID_VALUE.search(value):
         raise Failed("vault value contains an unsupported control character")
@@ -198,6 +288,32 @@ def env_value(value: str) -> str:
     # Double quotes agree on backslash escaping in Compose and python-dotenv;
     # escaped dollar signs prevent Compose from substituting runner variables.
     return json.dumps(value, ensure_ascii=False).replace("$", "\\$")
+
+
+def validate_production_database(values: dict[str, str], policy_path: Path) -> None:
+    """Keep production on its DigitalOcean database, even after a vault edit."""
+    try:
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        target = urllib.parse.urlsplit(values.get("DATABASE_URL", ""))
+        valid = (
+            values.get("ENVIRONMENT") == "production"
+            and target.scheme == "postgresql+asyncpg"
+            and isinstance(policy["hosts"], list)
+            and target.hostname in policy["hosts"]
+            and target.hostname.endswith(".db.ondigitalocean.com")
+            and target.port == policy["port"]
+            and target.path == "/" + policy["database"]
+            and bool(target.username) and bool(target.password)
+            and not target.fragment
+            and urllib.parse.parse_qs(target.query).get("ssl") == ["require"]
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        valid = False
+    if not valid:
+        raise Failed(
+            "production must use the DigitalOcean database in "
+            "infra/production-database.json with ENVIRONMENT=production and ssl=require"
+        )
 
 
 def merge(
@@ -237,6 +353,14 @@ def main() -> int:
     parser.add_argument(
         "--sync-new", action="store_true",
         help="discover env variables and create missing vault secrets before pulling",
+    )
+    parser.add_argument(
+        "--discover-vault", action="store_true",
+        help="also load secrets tagged nokvo-environment=production",
+    )
+    parser.add_argument(
+        "--database-policy", type=Path,
+        help="require the resolved production database to match this JSON policy",
     )
     parser.add_argument(
         "--dry-run",
@@ -282,6 +406,11 @@ def main() -> int:
             os.environ["AZURE_CLIENT_ID"],
             os.environ["AZURE_CLIENT_SECRET"],
         )
+        discovered: set[str] = set()
+        if args.discover_vault:
+            names = production_secrets(vault, access)
+            discovered = set(names)
+            pairs = vault_mapping(pairs, names)
         values: dict[str, str] = {}
         pending: list[tuple[str, str]] = []
         # Validate every read before writing anything. A denied read is not a
@@ -290,13 +419,21 @@ def main() -> int:
             try:
                 values[env] = secret(vault, name, access)
             except MissingSecret:
-                if not args.sync_new or env not in local:
+                # A secret listed moments ago must not be recreated from stale
+                # local data if another writer deleted it during this sync.
+                if not args.sync_new or env not in local or name.lower() in discovered:
                     raise
                 values[env] = local[env]
                 pending.append((name, env))
             env_value(values[env])
 
+        if args.database_policy:
+            validate_production_database(values, args.database_policy)
         print(f"resolved {len(values)} variables from {vault}; {len(pending)} to create")
+        added_names = sorted(values.keys() - local.keys())
+        edited_names = sorted(env for env in values if env in local and values[env] != local[env])
+        print("env additions: " + (", ".join(added_names) or "none"))
+        print("env updates: " + (", ".join(edited_names) or "none"))
         if args.dry_run:
             print("would create: " + (", ".join(env for _, env in pending) or "none"))
             print(f"dry run: vault and {args.target} not written")
@@ -313,6 +450,8 @@ def main() -> int:
                 values[env] = secret(vault, name, access)
                 print(f"created {env} as {name}")
 
+        if args.database_policy:
+            validate_production_database(values, args.database_policy)
         replaced, added = merge(args.target, values, expected=original)
     except Failed as exc:
         print(f"refused: {exc}", file=sys.stderr)
