@@ -89,9 +89,16 @@ export type FacebookAppConfig = {
  * Open Meta's popup. Call this straight from a click handler, never after an
  * `await`, and read the top of this file before changing that.
  *
- * `onResult` receives the authorisation code, or null when the popup was
- * closed or Meta refused — which is not an error worth shouting about, since
- * nothing has happened yet and the person can simply press the button again.
+ * `onResult` receives the authorisation code, or null.
+ *
+ * ⚠️ NULL IS AS MUCH AS ANYONE CAN KNOW, so do not add a parameter for the
+ * reason. Measured against the live app on 2026-09-08: an owner cancelling the
+ * popup and Meta refusing the host domain outright BOTH deliver the identical
+ * `{authResponse: null, status: "unknown"}` to this callback. Meta renders the
+ * reason inside the popup, on facebook.com, cross-origin, so it is not
+ * reachable from the opener at all. Callers must phrase their failure copy to
+ * cover both cases; `components/admin/EmbeddedSignup.tsx` shows the wording and
+ * README §92 shows what it cost to find out.
  */
 export function startFacebookLogin(
   config: FacebookAppConfig,

@@ -12108,3 +12108,121 @@ Still outstanding, and not fixed by blanking the line: the value is in history a
 `ad8f0b7`, and `WHATSAPP_VERIFY_TOKEN` is in history in `.env.bak` at `a0e28d5`
 and still matches the live one. Rotating `SECRET_KEY` invalidates every
 outstanding rider and tracking link, so it is a decision, not a chore.
+
+## 92. The signup popup was locked to a dead tunnel (2026-09-08)
+
+Clicking **Start WhatsApp signup** on `https://dine.nokvo.org` failed before
+Meta's popup existed:
+
+> The domain you are hosting the Facebook Javascript SDK is not in your app's
+> Javascript SDK host domain list. Please specify your host domain in the App
+> Dashboard login settings.
+
+Nothing in this repo was wrong. `devtools_app advanced_settings` on app
+`1380264684311808` reported:
+
+    oauth_redirect_uris:  ["https://shindig-vigorous-aside.ngrok-free.dev/"]
+    js_sdk_host_domains:  ["https://shindig-vigorous-aside.ngrok-free.dev/"]
+
+⚠️ **THIS IS §81's DEAD TUNNEL, ON TWO MORE FIELDS.** §81 found
+`shindig-vigorous-aside` still registered as the *webhook callback URL* and
+concluded it was "almost certainly set for an Embedded Signup test … and never
+set back". That was right, and it undercounted. One test put the same hostname
+in **three** Meta-side settings, and §81 only looked at the one it was chasing.
+`backend/.env:84` carries it a fourth time as `PUBLIC_BASE_URL` — local-only and
+harmless, but the same string.
+
+⚠️ **AND `grep -r shindig-vigorous-aside .` DOES NOT FIND THAT FOURTH ONE.**
+BSD `grep -r` on macOS does not descend into dotfiles, so every `.env` in this
+repo is invisible to the obvious search — the one that reports "3 hits, all in
+README" and reads like an all-clear. Name the files:
+
+    grep -rn shindig-vigorous-aside . --exclude-dir=.git ; grep -n shindig */.env .env
+
+Checked while here: §81's own field is **already clean**. `devtools_webhook_list
+list_subscriptions` now reports the `whatsapp_business_account` callback at
+`https://dine.nokvo.org/…`, enabled, with all five fields subscribed. That one
+was repointed after §81; these two were missed because nobody knew to look.
+
+The lesson is not "remember to change it back". It is that **a tunnel URL entered
+anywhere in the Meta dashboard displaces a value nobody wrote down**, and the
+displacement is silent until a customer is watching. `components/admin/
+EmbeddedSignup.tsx` had the rule in a comment the whole time — "the popup returns
+a code only to a page whose domain is in the app's Allowed Domains and Valid
+OAuth Redirect URIs … That is an App Dashboard setting, not something this
+component can compensate for." The comment was correct and the dashboard drifted
+out from under it.
+
+### Fixed in the dashboard, because there is no other route
+
+⚠️ **The MCP surface is read-only for app settings.** `devtools_app` exposes
+`basic_settings`, `advanced_settings`, `security`, `restrictions` and
+`data_protection_officer` — all reads, no write. And `devtools_app security`
+reports `allow_api_access_to_settings: false`, so a hand-rolled Graph API write
+would be refused as well. **Facebook Login for Business → Settings** in the App
+Dashboard is the only place these two lists can change. Note the path: the
+product is registered as *Facebook Login for Business*, so `/fb-login/settings/`
+and `/fb-login-business/settings/` both bounce to the dashboard; the real URL is
+`/apps/<id>/business-login/settings/`.
+
+Both lists now read exactly `https://dine.nokvo.org/`, verified by re-reading
+`advanced_settings` rather than by trusting the dashboard's own "Changes saved".
+
+⚠️ **The two fields do not save the same way**, which is worth knowing before
+editing them. *Allowed Domains for the JavaScript SDK* commits on Enter and
+autosaves immediately. *Valid OAuth Redirect URIs* is a combobox: Enter does
+nothing, the typed text just sits there looking committed, and the value is only
+taken when the dropdown suggestion beneath it is clicked — after which it still
+needs **Save Changes** at the foot of the page. A read-back is the only way to
+tell the two apart, because both look identical on screen.
+
+The ngrok entries were **removed**, not left alongside. These are allow-lists; an
+ngrok free hostname is reclaimable by a stranger, and leaving it in authorises
+whoever holds it next to receive an OAuth code for this app.
+
+Everything else on that page was already right and was left alone: Client OAuth
+login `Yes`, Web OAuth login `Yes`, Login with the JavaScript SDK `Yes`, Enforce
+HTTPS `Yes`, Strict Mode `Yes`, Login from devices `No`, Embedded browser OAuth
+`No`. Strict Mode is why the trailing slash matters — it demands an exact match.
+
+### Verified against the real popup
+
+Production has no restaurants, so the console's signup step is unreachable
+without walking the wizard and creating one — and Meta's code is single-use, so
+that is not a test you run twice. Instead the SDK was driven directly on the
+production origin: load `sdk.js` on `dine.nokvo.org`, attach `FB.login` with the
+real `config_id` to a button, and click it for a genuine user gesture. Meta
+opened `dialog/oauth?…&domain=dine.nokvo.org` and rendered the real first screen
+("Continue as …") rather than the domain error. Closed there — nothing is created
+until the code comes back.
+
+### ⚠️ The console could not have told you, and still cannot
+
+The obvious follow-up — "make the component say *why* it failed instead of
+'you can start again'" — **is not implementable**, and it is worth writing down
+so nobody spends an afternoon discovering that twice.
+
+`FB.login`'s callback was measured in both states against the live app:
+
+    domain refused (from example.com)  ->  {"authResponse":null,"status":"unknown"}
+    owner cancelled (from dine.nokvo.org) -> {"authResponse":null,"status":"unknown"}
+
+**Byte-for-byte identical.** There is no error field, and `status` does not
+move. Meta renders the reason — a page headed *"JSSDK unknown host domain"* —
+**inside the popup**, which is `facebook.com`, cross-origin to the opener. The
+page that launched it cannot read a word of it. So the SDK never told the
+console anything, the console was not swallowing it, and no amount of inspecting
+the response will change that.
+
+What *was* wrong is that the copy asserted the cheerful half of an ambiguity:
+"The signup didn't finish. Nothing was saved — you can start again." Both
+branches are silent, so a rep facing a dead allow-list would have retried all
+day against a setting no retry can fix. The copy now names both possibilities
+and says that a second failure means a settings problem rather than a flaky
+popup. `lib/fb.ts` carries the measurement next to `onResult` so the next person
+does not add a `reason` parameter that can only ever be null.
+
+⚠️ **The reproduction is the useful part**: load `sdk.js` on any origin, attach
+`FB.login` to a real button, click it, and read the popup. From a non-allow-listed
+origin it renders the exact error a customer sees. That is a five-line check that
+does not require breaking the live setting to test it.

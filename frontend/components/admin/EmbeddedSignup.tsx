@@ -122,10 +122,24 @@ export default function EmbeddedSignup({
       },
       (code) => {
         if (!code) {
-          // The owner closed the popup, or Meta refused. Not an error to shout
-          // about — the rep can simply start again.
+          // ⚠️ THIS BRANCH CANNOT TELL YOU WHY, AND THAT IS META'S DOING, NOT
+          // A SHORTCUT TAKEN HERE. Measured against the live app on 2026-09-08:
+          // an owner cancelling and Meta refusing the domain outright BOTH give
+          // the callback the identical `{authResponse: null, status:
+          // "unknown"}`. There is no error field to read. Meta renders the
+          // reason ("JSSDK unknown host domain") inside the popup, on
+          // facebook.com, cross-origin — so the page it was opened from can
+          // never see it. Do not "improve" this by inspecting the response.
+          //
+          // So the copy names both possibilities instead of asserting the
+          // cheerful one. §92 exists because this said "you can start again"
+          // while the real answer was an App Dashboard setting no amount of
+          // starting again would fix, and a rep could have retried all day.
           setProblem(
-            "The signup didn't finish. Nothing was saved — you can start again.",
+            "The signup didn't finish — either it was closed, or Meta refused " +
+              "this domain. Nothing was saved. Try once more; if it fails again " +
+              "the domain is not allow-listed on the Meta app, which is a " +
+              "settings fix, not something retrying will solve.",
           );
           return;
         }
