@@ -133,6 +133,10 @@ def test_the_shipped_mapping_parses():
     pairs = pull.mapping(path)
 
     assert ("database-url", "DATABASE_URL") in pairs
+    assert ("spaces-key", "SPACES_KEY") in pairs
+    assert ("spaces-secret", "SPACES_SECRET") in pairs
+    assert ("spaces-bucket", "SPACES_BUCKET") in pairs
+    assert ("spaces-region", "SPACES_REGION") in pairs
     assert all(env.isupper() for _, env in pairs), "env vars are upper case"
     assert len({env for _, env in pairs}) == len(pairs), "one source per variable"
 

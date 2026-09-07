@@ -41,9 +41,11 @@ Every deployment discovers all production-tagged secrets across all vault
 pages, plus every variable already in the server's file. Configuration such as
 `SMTP_HOST` and `NEXT_PUBLIC_IMAGE_HOST` follows the same rules as credentials.
 Existing aliases in `infra/secrets.map` are retained, including
-`session-secret-key` -> `SECRET_KEY`. Untagged secrets that are neither mapped
-nor present in the server's file are left alone; this avoids importing unrelated
-credentials such as the Event Hubs listen policy.
+`session-secret-key` -> `SECRET_KEY`. DigitalOcean Spaces is explicitly mapped
+there as `spaces-key`, `spaces-secret`, `spaces-bucket` and `spaces-region`, so
+KYC storage cannot be silently omitted from a fresh production env file. Untagged
+secrets that are neither mapped nor present in the server's file are left alone;
+this avoids importing unrelated credentials such as the Event Hubs listen policy.
 
 The deployment:
 
