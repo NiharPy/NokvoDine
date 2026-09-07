@@ -5,6 +5,7 @@ import { useState } from "react";
 import {
   ApiError,
   stageDocument,
+  type BusinessType,
   type DocumentKind,
   type StagedDocument,
 } from "@/lib/api";
@@ -28,32 +29,58 @@ const KINDS: {
   kind: DocumentKind;
   label: string;
   hint: string;
-  required: boolean;
 }[] = [
   {
     kind: "incorporation",
     label: "Certificate of incorporation",
     hint: "The registration certificate for the business entity.",
-    required: true,
   },
   {
     kind: "business_pan",
     label: "Business PAN",
-    hint: "The PAN card in the business's name, not the owner's personal one.",
-    required: true,
+    hint: "For a company or LLP, upload the entity PAN. For a sole proprietor, the proprietor's PAN is the business PAN.",
   },
   {
     kind: "gstin",
     label: "GSTIN certificate",
     hint: "Only if they are registered. Skip it if they are not.",
-    required: false,
   },
 ];
 
+function rowsFor(businessType: BusinessType) {
+  if (businessType !== "sole_proprietor") {
+    return KINDS.map((kind) => ({
+      ...kind,
+      required: kind.kind === "incorporation" || kind.kind === "business_pan",
+    }));
+  }
+
+  return [
+    {
+      kind: "business_pan" as const,
+      label: "Proprietor PAN",
+      hint: "Upload the proprietor's PAN card. For a sole proprietorship, this is the business PAN.",
+      required: true,
+    },
+    {
+      kind: "incorporation" as const,
+      label: "Business registration proof",
+      hint: "Optional: FSSAI, shop establishment, Udyam, trade licence, or another registration proof.",
+      required: false,
+    },
+    {
+      ...KINDS[2],
+      required: false,
+    },
+  ];
+}
+
 export default function DocumentUpload({
+  businessType,
   staged,
   onChange,
 }: {
+  businessType: BusinessType;
   staged: Record<string, StagedDocument>;
   onChange: (next: Record<string, StagedDocument>) => void;
 }) {
@@ -89,7 +116,7 @@ export default function DocumentUpload({
       </div>
 
       <div className="space-y-2.5">
-        {KINDS.map(({ kind, label, hint, required }) => {
+        {rowsFor(businessType).map(({ kind, label, hint, required }) => {
           const done = staged[kind];
           return (
             <div
@@ -147,7 +174,10 @@ export default function DocumentUpload({
 /** Which required documents are still missing. Named once so the wizard and
  *  the server cannot disagree about what "required" means. */
 export function missingRequired(
+  businessType: BusinessType,
   staged: Record<string, StagedDocument>,
 ): string[] {
-  return KINDS.filter((k) => k.required && !staged[k.kind]).map((k) => k.label);
+  return rowsFor(businessType)
+    .filter((k) => k.required && !staged[k.kind])
+    .map((k) => k.label);
 }

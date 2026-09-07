@@ -1,9 +1,7 @@
 "use client";
 
-import ChipInput from "@/components/ChipInput";
-
-import { previewSlug, type Draft } from "./draft";
-import { Fields, Hint, Text } from "./fields";
+import type { Draft } from "./draft";
+import { Choice, Fields, Text } from "./fields";
 
 /**
  * Who this business is, on paper and above the door.
@@ -14,22 +12,6 @@ import { Fields, Hint, Text } from "./fields";
  * invoice then names a company that does not legally exist.
  */
 
-/** Starting points, not a taxonomy — a kitchen may type anything. Spans three
- *  axes (what it cooks, when it serves, who it feeds) so it reads as something
- *  other than a second cuisine field. */
-const TAG_SUGGESTIONS = [
-  "biryani",
-  "tiffin",
-  "late-night",
-  "pure-veg",
-  "family",
-  "budget",
-  "desserts",
-  "north-indian",
-  "south-indian",
-  "chinese",
-];
-
 export default function BusinessStep({
   draft,
   set,
@@ -39,6 +21,26 @@ export default function BusinessStep({
 }) {
   return (
     <Fields>
+      <Choice
+        label="Business type"
+        value={draft.business_type}
+        onChange={(value) => set("business_type", value)}
+        options={[
+          {
+            value: "company",
+            title: "Company or LLP",
+            detail:
+              "Use this when the restaurant has an incorporated entity and entity PAN.",
+          },
+          {
+            value: "sole_proprietor",
+            title: "Sole proprietor",
+            detail:
+              "Use this when the proprietor's own PAN is the business PAN.",
+          },
+        ]}
+      />
+
       <Text
         wide
         autoFocus
@@ -47,22 +49,6 @@ export default function BusinessStep({
         onChange={(value) => set("name", value)}
         placeholder="Paradise Biryani, Secunderabad"
         hint="The name above the door — what a diner would search for."
-      />
-
-      <Text
-        wide
-        mono
-        label="Address in links"
-        value={draft.slug}
-        onChange={(value) => set("slug", value)}
-        placeholder={previewSlug(draft.name)}
-        hint={
-          <>
-            Leave blank for{" "}
-            <span className="font-mono">{previewSlug(draft.name)}</span>. This
-            can&apos;t be changed later — it names the WhatsApp connection.
-          </>
-        }
       />
 
       <Text
@@ -113,22 +99,29 @@ export default function BusinessStep({
         hint="Leave empty if they aren't registered — their diners then get order receipts instead of tax invoices, which is a supported case."
       />
 
-      <div className="sm:col-span-2">
-        <ChipInput
-          label="How diners might search for this kitchen"
-          values={draft.tags}
-          onChange={(next) => set("tags", next)}
-          placeholder="tiffin, then Enter"
-          suggestions={TAG_SUGGESTIONS}
-          max={12}
-        />
-        <Hint>
-          Words in the restaurant&apos;s own language — what it cooks, when it
-          opens, who it feeds. These are matched against what a diner types, so
-          &ldquo;late-night&rdquo; finds a kitchen whose cuisine only says
-          &ldquo;Hyderabadi&rdquo;.
-        </Hint>
-      </div>
+      <Text
+        numeric
+        label="Owner's personal WhatsApp number"
+        value={draft.owner_phone}
+        onChange={(value) => set("owner_phone", value)}
+        placeholder="919000000001"
+        hint="Digits only, with the country code and no “+”. This is where their sign-in code goes."
+      />
+
+      <Text
+        label="Support contact"
+        value={draft.support_name}
+        onChange={(value) => set("support_name", value)}
+        placeholder="Asha Reddy"
+      />
+
+      <Text
+        label="Support email"
+        value={draft.support_email}
+        onChange={(value) => set("support_email", value)}
+        placeholder="support@zaiqa.example"
+        hint="Optional. Notifications and support follow-ups can use it after the restaurant exists."
+      />
     </Fields>
   );
 }

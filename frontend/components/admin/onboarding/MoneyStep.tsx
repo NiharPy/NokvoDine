@@ -94,24 +94,6 @@ export default function MoneyStep({
           </p>
         </div>
       )}
-
-      <Text
-        numeric
-        label="Time to accept an order (minutes)"
-        value={draft.acceptance_sla_minutes}
-        onChange={(value) => set("acceptance_sla_minutes", value)}
-        placeholder="20"
-        hint="After this the order is auto-cancelled. A slow kitchen should raise it — this timer destroys real orders, so it is theirs to set, not ours. Defaults to 20."
-      />
-
-      <Text
-        numeric
-        label="Orders at once"
-        value={draft.max_concurrent_orders}
-        onChange={(value) => set("max_concurrent_orders", value)}
-        placeholder="0"
-        hint="How many live orders the kitchen will hold before refusing more. 0 means no limit, which is the default."
-      />
     </Fields>
   );
 }

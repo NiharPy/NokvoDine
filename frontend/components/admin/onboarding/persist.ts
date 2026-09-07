@@ -22,7 +22,7 @@ const MODES: readonly DeliveryMode[] = ["pidge", "in_house"];
  * The half-finished onboarding, kept across a reload.
  *
  * ⚠️ THIS EXISTS BECAUSE THE SPLIT CREATED THE RISK. As one screen, losing the
- * form cost a minute of retyping. Across seven, a rep can be twenty minutes and
+ * form cost a minute of retyping. Across six, a rep can be twenty minutes and
  * three uploads into a visit — and NOTHING IS SAVED SERVER-SIDE until Meta
  * returns a code, deliberately, so that an abandoned popup leaves no
  * half-restaurant behind. That design is right and it means the browser is the

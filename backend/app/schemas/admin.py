@@ -27,7 +27,13 @@ from zoneinfo import available_timezones
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.identity.phone import to_e164
-from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
+from app.models.document import DocumentKind
+from app.models.restaurant import (
+    BUSINESS_TYPE_COMPANY,
+    BUSINESS_TYPE_SOLE_PROPRIETOR,
+    BUSINESS_TYPES,
+    SELF_DELIVERY_FEE_CAP_PAISE,
+)
 from app.schemas.whatsapp import ConnectionOut
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
@@ -515,6 +521,7 @@ class RestaurantDetail(BaseModel):
     id: int
     slug: str
     name: str
+    business_type: str
     cuisine: str | None
     hours: str | None
     delivery_area: str | None
@@ -593,6 +600,14 @@ class SignupConfig(BaseModel):
     ready: bool
 
 
+def required_document_kinds(business_type: str) -> tuple[DocumentKind, ...]:
+    """Documents the onboarding gate needs before spending Meta's code."""
+
+    if business_type == BUSINESS_TYPE_SOLE_PROPRIETOR:
+        return (DocumentKind.business_pan,)
+    return (DocumentKind.incorporation, DocumentKind.business_pan)
+
+
 class OnboardIn(BaseModel):
     """Create a restaurant and link its WABA, in one call.
 
@@ -615,13 +630,28 @@ class OnboardIn(BaseModel):
     #: choice the owner makes rather than a field with an obvious default.
     plan_code: str = Field(min_length=1, max_length=32)
 
+    #: Determines which business documents are required. A sole proprietor is
+    #: not incorporated, so requiring a certificate of incorporation there makes
+    #: the form ask for a document that may not exist. The PAN remains required:
+    #: for a proprietor, the proprietor's PAN is the business PAN.
+    business_type: str = Field(default=BUSINESS_TYPE_COMPANY)
+
+    @field_validator("business_type")
+    @classmethod
+    def _known_business_type(cls, value: str) -> str:
+        if value not in BUSINESS_TYPES:
+            raise ValueError(
+                "business_type must be company or sole_proprietor"
+            )
+        return value
+
     #: Handles from `POST /api/admin/documents/stage`, one per document.
     #:
-    #: ⚠️ INCORPORATION CERTIFICATE AND BUSINESS PAN ARE BOTH REQUIRED, and the
-    #: route refuses without them rather than creating a restaurant that owes
-    #: them. GSTIN is accepted and optional — §65 already treats a missing GSTIN
-    #: as "issue receipts, not tax invoices", so a restaurant without one is a
-    #: supported case rather than an incomplete one.
+    #: ⚠️ REQUIRED DOCUMENTS DEPEND ON `business_type`, and the route refuses
+    #: without them rather than creating a restaurant that owes them. GSTIN is
+    #: accepted and optional — §65 already treats a missing GSTIN as "issue
+    #: receipts, not tax invoices", so a restaurant without one is a supported
+    #: case rather than an incomplete one.
     documents: list[str] = Field(default_factory=list, max_length=8)
 
     # HINTS, NOT INPUTS. The popup hands the browser these alongside the code

@@ -1,4 +1,4 @@
-import type { AdminRestaurantInput } from "@/lib/api";
+import type { AdminRestaurantInput, BusinessType } from "@/lib/api";
 import { parseRupeesToPaise } from "@/lib/money";
 
 /**
@@ -17,6 +17,7 @@ import { parseRupeesToPaise } from "@/lib/money";
 export type Draft = {
   // ---------------------------------------------------------- 1. the business
   name: string;
+  business_type: BusinessType;
   slug: string;
   legal_name: string;
   registered_address: string;
@@ -57,7 +58,7 @@ export type Draft = {
   acceptance_sla_minutes: string;
   max_concurrent_orders: string;
 
-  // ---------------------------------------------------------- 4. the people
+  // ------------------------------------------------------------- 4. contact
   owner_phone: string;
   whatsapp_phone: string;
   support_name: string;
@@ -85,6 +86,7 @@ export type DeliveryMode = "pidge" | "in_house";
 
 export const EMPTY_DRAFT: Draft = {
   name: "",
+  business_type: "company",
   slug: "",
   legal_name: "",
   registered_address: "",
@@ -135,10 +137,9 @@ export function previewSlug(name: string): string {
 // --------------------------------------------------------------------- steps
 
 export const STEPS = [
-  { id: "business", title: "The business", short: "Business" },
-  { id: "place", title: "Where and when", short: "Place" },
-  { id: "money", title: "Money and delivery", short: "Money" },
-  { id: "people", title: "People", short: "People" },
+  { id: "business", title: "Restaurant and owner", short: "Owner" },
+  { id: "place", title: "Operations", short: "Ops" },
+  { id: "money", title: "Delivery", short: "Delivery" },
   { id: "plan", title: "Plan", short: "Plan" },
   { id: "documents", title: "Documents", short: "Documents" },
   { id: "connect", title: "Connect WhatsApp", short: "Connect" },
@@ -149,7 +150,7 @@ export type StepId = (typeof STEPS)[number]["id"];
 // ---------------------------------------------------------------- validation
 //
 // ⚠️ VALIDATED PER STEP, AND ONLY ON WHAT WAS TYPED. A rep can walk past any
-// of steps 1-4 leaving boxes empty — the only field that blocks is the name,
+// of the first steps leaving boxes empty — the only field that blocks is the name,
 // because a restaurant needs one. What is refused is a value that was ENTERED
 // and is wrong, caught on the step where it was typed rather than four screens
 // later when the mistake is no longer on screen.
@@ -157,6 +158,10 @@ export type StepId = (typeof STEPS)[number]["id"];
 function rupees(raw: string, what: string): string | null {
   if (!raw.trim()) return null;
   return parseRupeesToPaise(raw) === null ? `${what} is not a valid amount.` : null;
+}
+
+function limit(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 3)}...`;
 }
 
 export function validateStep(step: StepId, draft: Draft): string | null {
@@ -177,6 +182,19 @@ export function validateStep(step: StepId, draft: Draft): string | null {
     // character is caught on this screen rather than at the very last step.
     if (pan && gstin.length === 15 && gstin.slice(2, 12) !== pan) {
       return "The PAN and the GSTIN disagree — a GSTIN's middle ten characters are the PAN. One of them is mistyped.";
+    }
+    const owner = draft.owner_phone.trim();
+    if (owner) {
+      if (!/^\d+$/.test(owner)) {
+        return "The owner's number must be digits only, with no “+” or spaces.";
+      }
+      if (owner.length < 8 || owner.length > 15) {
+        return "The owner's number must be between 8 and 15 digits.";
+      }
+    }
+    const email = draft.support_email.trim();
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return "That support address does not look like an email address.";
     }
     return null;
   }
@@ -227,39 +245,6 @@ export function validateStep(step: StepId, draft: Draft): string | null {
       }
     }
 
-    if (draft.acceptance_sla_minutes.trim()) {
-      const minutes = Number(draft.acceptance_sla_minutes);
-      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
-        return "Time to accept is a whole number of minutes, between 1 and 240.";
-      }
-    }
-    if (draft.max_concurrent_orders.trim()) {
-      const most = Number(draft.max_concurrent_orders);
-      if (!Number.isInteger(most) || most < 0) {
-        return "Orders at once is a whole number — 0 for no limit.";
-      }
-    }
-    return null;
-  }
-
-  if (step === "people") {
-    for (const [value, what] of [
-      [draft.owner_phone, "The owner's number"],
-      [draft.whatsapp_phone, "The shop's number"],
-    ] as const) {
-      const digits = value.trim();
-      if (!digits) continue;
-      if (!/^\d+$/.test(digits)) {
-        return `${what} must be digits only, with no “+” or spaces.`;
-      }
-      if (digits.length < 8 || digits.length > 15) {
-        return `${what} must be between 8 and 15 digits.`;
-      }
-    }
-    const email = draft.support_email.trim();
-    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-      return "That support address does not look like an email address.";
-    }
     return null;
   }
 
@@ -291,23 +276,29 @@ export function draftToInput(
     name: draft.name.trim(),
   };
 
-  if (draft.slug.trim()) input.slug = draft.slug.trim();
-
   const text = (value: string) => value.trim() || null;
+  const generatedHours =
+    draft.opens_at && draft.closes_at
+      ? `${draft.opens_at}–${draft.closes_at}`
+      : null;
+  const generatedDeliveryArea =
+    draft.delivery_radius_km.trim() && draft.location_label.trim()
+      ? limit(
+          `Within ${draft.delivery_radius_km.trim()} km of ${draft.location_label.trim()}`,
+          200,
+        )
+      : null;
 
   input.cuisine = text(draft.cuisine);
   input.legal_name = text(draft.legal_name);
   input.registered_address = text(draft.registered_address);
   input.gstin = draft.gstin.trim().toUpperCase() || null;
   input.business_pan = draft.business_pan.trim().toUpperCase() || null;
-  input.delivery_area = text(draft.delivery_area);
-  input.hours = text(draft.hours);
-  input.cover_image_url = text(draft.cover_image_url);
+  input.delivery_area = generatedDeliveryArea;
+  input.hours = generatedHours;
   input.support_name = text(draft.support_name);
   input.support_email = text(draft.support_email);
   input.owner_phone = text(draft.owner_phone);
-  input.whatsapp_phone = text(draft.whatsapp_phone);
-  input.tags = draft.tags;
 
   if (draft.timezone.trim()) input.timezone = draft.timezone.trim();
 
@@ -334,12 +325,6 @@ export function draftToInput(
   // for a kitchen nobody asked. Both stay settable by PATCH.
   if (draft.prep_time_minutes.trim()) {
     input.prep_time_minutes = Number(draft.prep_time_minutes);
-  }
-  if (draft.acceptance_sla_minutes.trim()) {
-    input.acceptance_sla_minutes = Number(draft.acceptance_sla_minutes);
-  }
-  if (draft.max_concurrent_orders.trim()) {
-    input.max_concurrent_orders = Number(draft.max_concurrent_orders);
   }
 
   // ⚠️ SENT EVEN WHEN FALSE. `self_delivery` is a boolean with a real default,

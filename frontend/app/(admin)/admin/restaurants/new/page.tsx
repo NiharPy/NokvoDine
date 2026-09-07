@@ -11,7 +11,6 @@ import PlanPicker from "@/components/admin/PlanPicker";
 import BusinessStep from "@/components/admin/onboarding/BusinessStep";
 import Finished from "@/components/admin/onboarding/Finished";
 import MoneyStep from "@/components/admin/onboarding/MoneyStep";
-import PeopleStep from "@/components/admin/onboarding/PeopleStep";
 import PlaceStep from "@/components/admin/onboarding/PlaceStep";
 import StepShell from "@/components/admin/onboarding/StepShell";
 import Stepper from "@/components/admin/onboarding/Stepper";
@@ -33,9 +32,9 @@ import {
 } from "@/lib/api";
 
 /**
- * Onboarding a restaurant: seven short steps, in one visit.
+ * Onboarding a restaurant: six short steps, in one visit.
  *
- * ⚠️ STILL ONE ACT, DESPITE BEING SEVEN SCREENS. Nothing is written until Meta
+ * ⚠️ STILL ONE ACT, DESPITE BEING SIX SCREENS. Nothing is written until Meta
  * returns a code on the last step — a restaurant with no WhatsApp connection
  * cannot take an order and would sit in the list looking real, holding a slug,
  * doing nothing. So the whole draft is held here and posted once. The steps are
@@ -43,7 +42,7 @@ import {
  *
  * ⚠️ WHICH IS WHY THE DRAFT IS MIRRORED INTO sessionStorage. Holding twenty
  * minutes of a restaurant visit in React state alone was survivable as one
- * screen and is not as seven — see `persist.ts`. The mirror is a convenience
+ * screen and is not as six — see `persist.ts`. The mirror is a convenience
  * for the rep; it is never the source of truth, and the server still sees a
  * single request.
  *
@@ -142,7 +141,7 @@ export default function NewRestaurantPage() {
   }
 
   /** Everything the server checks before it calls Meta, checked here first. */
-  const missing = missingRequired(staged);
+  const missing = missingRequired(draft.business_type, staged);
   const ready = Boolean(draft.name.trim()) && Boolean(plan) && missing.length === 0;
 
   async function onCode(
@@ -156,6 +155,7 @@ export default function NewRestaurantPage() {
         restaurant: draftToInput(draft),
         code,
         plan_code: plan!,
+        business_type: draft.business_type,
         documents: Object.values(staged).map((document) => document.handle),
         // Hints only. The server derives the real WABA from the token and
         // refuses one these name but the grant does not cover.
@@ -218,7 +218,7 @@ export default function NewRestaurantPage() {
       {step === "business" && (
         <StepShell
           step={step}
-          subtitle="Who this business is, on paper and above the door."
+          subtitle="Who the restaurant is and who owns the console account."
           problem={problem}
           onBack={() => router.push("/admin/restaurants")}
           onNext={next}
@@ -230,7 +230,7 @@ export default function NewRestaurantPage() {
       {step === "place" && (
         <StepShell
           step={step}
-          subtitle="Where the kitchen is, and the hours it will actually take orders in."
+          subtitle="Where the kitchen is, when it serves, and how far it delivers."
           problem={problem}
           onBack={back}
           onNext={next}
@@ -242,24 +242,12 @@ export default function NewRestaurantPage() {
       {step === "money" && (
         <StepShell
           step={step}
-          subtitle="What the diner pays, and who carries the food."
+          subtitle="Who carries the food. Order timers and search tuning can be changed later."
           problem={problem}
           onBack={back}
           onNext={next}
         >
           <MoneyStep draft={draft} set={set} />
-        </StepShell>
-      )}
-
-      {step === "people" && (
-        <StepShell
-          step={step}
-          subtitle="Who signs in, who answers the phone, and the photo the kitchen is shown by."
-          problem={problem}
-          onBack={back}
-          onNext={next}
-        >
-          <PeopleStep draft={draft} set={set} />
         </StepShell>
       )}
 
@@ -290,6 +278,7 @@ export default function NewRestaurantPage() {
           }
         >
           <DocumentUpload
+            businessType={draft.business_type}
             staged={staged}
             onChange={(nextStaged) => {
               setStaged(nextStaged);

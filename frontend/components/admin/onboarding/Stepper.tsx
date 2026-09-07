@@ -5,10 +5,10 @@ import { STEPS, type StepId } from "./draft";
 /**
  * Where the rep is, and how much is left.
  *
- * ⚠️ THE WHOLE POINT OF SPLITTING THE FORM IS LOST WITHOUT THIS. Seven screens
- * with no rail is seven screens of "how many more of these are there?" — which
+ * ⚠️ THE WHOLE POINT OF SPLITTING THE FORM IS LOST WITHOUT THIS. Six screens
+ * with no rail is six screens of "how many more of these are there?" — which
  * is a worse feeling than one long form, because a long form at least shows its
- * own end. The rail is the thing that makes seven short steps read as progress
+ * own end. The rail is the thing that makes six short steps read as progress
  * rather than as an ambush.
  *
  * ⚠️ COMPLETED STEPS ARE CLICKABLE, AHEAD ONES ARE NOT. Going back is free —

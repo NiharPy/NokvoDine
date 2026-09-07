@@ -69,7 +69,6 @@ from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
 from app.core.storage import delete_blob
 from app.models import (
-    REQUIRED_KINDS,
     DeliveryPartner,
     Restaurant,
     RestaurantDocument,
@@ -100,6 +99,7 @@ from app.schemas.admin import (
     RestaurantUpdate,
     SignupConfig,
     derive_slug,
+    required_document_kinds,
 )
 from app.channels.meta import GRAPH_VERSION
 from app.schemas.menu_json import MenuJSONResult
@@ -372,14 +372,20 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
 
     present = {item["kind"] for item in staged}
-    missing = [k for k in REQUIRED_KINDS if k not in present]
+    required = required_document_kinds(body.business_type)
+    missing = [k for k in required if k not in present]
     if missing:
         # ⚠️ FAIL CLOSED. "Compulsory" that can be skipped is a field, not a
         # requirement — and the moment to insist is while the owner is standing
         # there with their phone, not in a chase-up a fortnight later.
+        business = (
+            "a sole proprietor"
+            if body.business_type == "sole_proprietor"
+            else "this business"
+        )
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "Upload the "
+            f"Upload the required document(s) for {business}: "
             + " and the ".join(k.value.replace("_", " ") for k in missing)
             + " before creating this restaurant.",
         )
@@ -423,6 +429,7 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
     restaurant = Restaurant(
         name=body.restaurant.name,
         slug=body.restaurant.slug or derive_slug(body.restaurant.name),
+        business_type=body.business_type,
         **{k: v for k, v in fields.items() if v is not None},
     )
     _derive_state_code(restaurant)

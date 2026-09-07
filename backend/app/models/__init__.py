@@ -59,7 +59,12 @@ from app.models.terms import CURRENT_VERSION, TermsAcceptance
 from app.models.llm_call import LLMCall
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
 from app.models.partner_lead import LeadStatus, PartnerLead
-from app.models.restaurant import Restaurant
+from app.models.restaurant import (
+    BUSINESS_TYPE_COMPANY,
+    BUSINESS_TYPE_SOLE_PROPRIETOR,
+    BUSINESS_TYPES,
+    Restaurant,
+)
 from app.models.self_delivery import (
     LIVE_RUN,
     TERMINAL_RUN,
@@ -115,6 +120,9 @@ __all__ = [
     "AdminAuditEvent",
     "BY_CODE",
     "BotSentMessage",
+    "BUSINESS_TYPE_COMPANY",
+    "BUSINESS_TYPE_SOLE_PROPRIETOR",
+    "BUSINESS_TYPES",
     "CancelledBy",
     "Cart",
     "CartItem",

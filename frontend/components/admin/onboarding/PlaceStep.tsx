@@ -77,22 +77,6 @@ export default function PlaceStep({
       />
 
       <Text
-        wide
-        label="Hours, as a diner should read them"
-        value={draft.hours}
-        onChange={(value) => set("hours", value)}
-        placeholder="11am – 11pm, closed Tuesdays"
-        hint="Shown in the chat. The clock above is what actually decides whether an order is accepted — this is the sentence that explains it, including anything the clock can't hold, like a weekly day off."
-      />
-
-      <Text
-        label="Timezone"
-        value={draft.timezone}
-        onChange={(value) => set("timezone", value)}
-        hint="Wrong here means orders accepted at 3am. Almost always Asia/Kolkata."
-      />
-
-      <Text
         numeric
         label="Prep time (minutes)"
         value={draft.prep_time_minutes}
@@ -103,19 +87,12 @@ export default function PlaceStep({
 
       <Text
         wide
-        label="Delivery area, as a diner should read it"
-        value={draft.delivery_area}
-        onChange={(value) => set("delivery_area", value)}
-        placeholder="Within 6 km of Banjara Hills"
-      />
-
-      <Text
         numeric
         label="Delivery radius (km)"
         value={draft.delivery_radius_km}
         onChange={(value) => set("delivery_radius_km", value)}
         placeholder="8"
-        hint="Orders further out are refused before the kitchen sees them. Leave empty to deliver anywhere."
+        hint="Orders further out are refused before the kitchen sees them. Leave empty to deliver anywhere. The diner-facing area text is generated from this and the selected place."
       />
     </Fields>
   );

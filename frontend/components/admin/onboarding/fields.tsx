@@ -6,8 +6,8 @@ import type { ReactNode } from "react";
  * The inputs every onboarding step is built from.
  *
  * ⚠️ EXTRACTED SO SEVEN SCREENS CANNOT DRIFT. The same three Tailwind strings
- * were repeated at every field in the old single form; across seven files that
- * becomes seven slightly different forms, and the rep notices before anybody
+ * were repeated at every field in the old single form; across six files that
+ * becomes six slightly different forms, and the rep notices before anybody
  * else does. Same classes as `RestaurantForm`, deliberately — the edit page
  * still uses it, and the two must look like one product.
  */

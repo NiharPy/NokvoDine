@@ -87,6 +87,37 @@ async def test_the_incorporation_certificate_is_required(staff, db, graph):
     assert not await _restaurants(db)
 
 
+async def test_a_sole_proprietor_does_not_need_incorporation(staff, db, graph):
+    client, _ = staff
+
+    r = await _post(
+        client,
+        business_type="sole_proprietor",
+        documents=staged_documents(DocumentKind.business_pan),
+    )
+
+    assert r.status_code == 201, r.text
+    kinds = {
+        d.kind
+        for d in (await db.execute(select(RestaurantDocument))).scalars().all()
+    }
+    assert kinds == {DocumentKind.business_pan}
+
+
+async def test_a_sole_proprietor_still_needs_pan(staff, db, graph):
+    client, _ = staff
+
+    r = await _post(
+        client,
+        business_type="sole_proprietor",
+        documents=staged_documents(DocumentKind.incorporation),
+    )
+
+    assert r.status_code == 422
+    assert "business pan" in r.json()["detail"].lower()
+    assert not await _restaurants(db)
+
+
 async def test_the_business_pan_is_required(staff, db, graph):
     client, _ = staff
 
@@ -101,6 +132,15 @@ async def test_no_documents_at_all_is_refused(staff, db, graph):
     client, _ = staff
 
     r = await _post(client, documents=[])
+
+    assert r.status_code == 422
+    assert not await _restaurants(db)
+
+
+async def test_unknown_business_type_is_refused(staff, db, graph):
+    client, _ = staff
+
+    r = await _post(client, business_type="partnership")
 
     assert r.status_code == 422
     assert not await _restaurants(db)

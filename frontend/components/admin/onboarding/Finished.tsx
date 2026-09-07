@@ -68,7 +68,7 @@ export default function Finished({
         {terms_url && (
           <section className="mb-5 rounded-xl border border-amber-500/40 bg-amber-50 p-5 dark:bg-amber-950/25">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-amber-900 dark:text-amber-200">
-              One thing left — the owner has to do this
+              Owner approval needed
             </h2>
             <p className="mt-2 text-sm text-amber-900 dark:text-amber-100">
               <strong>{restaurant.name} cannot take orders yet.</strong> The
@@ -87,8 +87,8 @@ export default function Finished({
               </button>
             </div>
             <p className="mt-2 text-xs text-amber-800 dark:text-amber-300">
-              The link works for 24 hours. Orders switch on the moment they
-              accept.
+              The link works for 24 hours. After that, finish the delivery and
+              menu setup below before sending traffic to the restaurant.
             </p>
           </section>
         )}

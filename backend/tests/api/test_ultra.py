@@ -423,6 +423,31 @@ async def test_documents_count_only_when_a_human_ticked_them(
     ] is False
 
 
+async def test_sole_proprietor_document_verification_needs_only_pan(
+    ultra, client, db, restaurant
+):
+    """A proprietor has no incorporation certificate to verify."""
+    from app.models import DocumentKind, RestaurantDocument
+
+    restaurant.business_type = "sole_proprietor"
+    db.add(
+        RestaurantDocument(
+            restaurant_id=restaurant.id,
+            kind=DocumentKind.business_pan,
+            blob_name="kyc/business_pan.pdf",
+            content_type="application/pdf",
+            size_bytes=10,
+            verified_at=datetime.now(UTC),
+        )
+    )
+    await db.commit()
+
+    rows = (await client.get("/api/ultra/restaurants")).json()
+    assert next(r for r in rows if r["id"] == restaurant.id)[
+        "documents_verified"
+    ] is True
+
+
 # ----------------------------------------------------------------- the audit
 
 

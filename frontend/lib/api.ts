@@ -469,6 +469,7 @@ export const PLANS: Plan[] = [
 // ---------------------------------------------------------------- documents
 
 export type DocumentKind = "incorporation" | "business_pan" | "gstin";
+export type BusinessType = "company" | "sole_proprietor";
 
 export type StagedDocument = {
   handle: string;
@@ -894,6 +895,7 @@ export type AdminRestaurantDetail = {
   id: number;
   slug: string;
   name: string;
+  business_type: BusinessType;
   cuisine: string | null;
   hours: string | null;
   delivery_area: string | null;
@@ -1776,8 +1778,9 @@ export type OnboardInput = {
   /** One of `PLANS`. Required — a restaurant nobody agreed a price with is a
    *  gap that only surfaces when somebody tries to bill it. */
   plan_code: string;
-  /** Signed handles from `stageDocument`. Incorporation certificate and
-   *  business PAN are both required; GSTIN is accepted and optional. */
+  business_type: BusinessType;
+  /** Signed handles from `stageDocument`. Required business documents depend on
+   *  `business_type`; GSTIN is accepted and optional. */
   documents: string[];
   waba_id?: string;
   phone_number_id?: string;

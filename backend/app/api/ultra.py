@@ -51,6 +51,7 @@ from app.models import (
     UserRole,
 )
 from app.models.document import REQUIRED_KINDS
+from app.schemas.admin import required_document_kinds
 from app.models.plan import BY_CODE
 
 log = logging.getLogger("nokvo.ultra")
@@ -521,6 +522,7 @@ async def tenants(db: SessionDep) -> list[TenantRow]:
     rows = []
     for r in restaurants:
         sub = subs.get(r.id)
+        required = required_document_kinds(r.business_type)
         rows.append(
             TenantRow(
                 id=r.id,
@@ -530,10 +532,8 @@ async def tenants(db: SessionDep) -> list[TenantRow]:
                 plan_code=sub.plan_code if sub else None,
                 subscription_status=sub.status.value if sub else None,
                 charges_collected=sub.charges_collected if sub else 0,
-                # Both required kinds, both ticked by a human. Anything less is
-                # not verified, and rounding up here would be the whole control
-                # quietly failing open.
-                documents_verified=verified.get(r.id, 0) >= len(REQUIRED_KINDS),
+                # Required kinds for this business type, ticked by a human.
+                documents_verified=verified.get(r.id, 0) >= len(required),
                 terms_accepted=r.id in accepted,
                 orders_30d=orders.get(r.id, 0),
             )

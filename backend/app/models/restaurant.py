@@ -22,6 +22,11 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.db import Base, JSONColumn
 
 
+BUSINESS_TYPE_COMPANY = "company"
+BUSINESS_TYPE_SOLE_PROPRIETOR = "sole_proprietor"
+BUSINESS_TYPES = (BUSINESS_TYPE_COMPANY, BUSINESS_TYPE_SOLE_PROPRIETOR)
+
+
 #: The GST rate every restaurant on the platform charges: 5%.
 #:
 #: ⚠️ ONE RATE, NOT A PER-RESTAURANT CHOICE, and the column stays a column
@@ -62,6 +67,9 @@ class Restaurant(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(120))
+    business_type: Mapped[str] = mapped_column(
+        String(32), default=BUSINESS_TYPE_COMPANY
+    )
     cuisine: Mapped[str | None] = mapped_column(String(80))
     hours: Mapped[str | None] = mapped_column(String(80))
     delivery_area: Mapped[str | None] = mapped_column(String(200))
