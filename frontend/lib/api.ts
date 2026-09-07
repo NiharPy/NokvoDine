@@ -2015,6 +2015,30 @@ export type AuditRow = {
   created_at: string;
 };
 
+export type LeadStatus = "new" | "contacted" | "onboarded" | "declined";
+
+export type Lead = {
+  id: number;
+  restaurant_name: string;
+  owner_name: string;
+  phone: string;
+  area: string;
+  cuisine: string | null;
+  daily_orders: string | null;
+  notes: string | null;
+  status: LeadStatus;
+  rep_notes: string | null;
+  source: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type LeadPage = {
+  leads: Lead[];
+  total: number;
+  by_status: Partial<Record<LeadStatus, number>>;
+};
+
 export const ultraConfig = () => request<UltraConfig>("/api/ultra/config");
 
 export const ultraStaff = () => request<Staff[]>("/api/ultra/staff");
@@ -2049,6 +2073,28 @@ export const ultraTenants = () => request<Tenant[]>("/api/ultra/restaurants");
 
 export const ultraAudit = (limit = 100) =>
   request<AuditRow[]>(`/api/ultra/audit?limit=${limit}`);
+
+export const adminLeads = (options: {
+  status?: LeadStatus;
+  limit?: number;
+  offset?: number;
+} = {}) => {
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  if (options.limit) params.set("limit", String(options.limit));
+  if (options.offset) params.set("offset", String(options.offset));
+  const query = params.size ? `?${params.toString()}` : "";
+  return request<LeadPage>(`/api/admin/leads${query}`);
+};
+
+export const updateAdminLead = (
+  id: number,
+  body: { status?: LeadStatus; rep_notes?: string | null },
+) =>
+  request<Lead>(`/api/admin/leads/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
 
 // ------------------------------------------------------- joining the network
 

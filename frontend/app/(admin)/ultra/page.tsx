@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
+import AuditTable from "@/components/ultra/AuditTable";
+import LeadTable from "@/components/ultra/LeadTable";
 import StaffTable from "@/components/ultra/StaffTable";
 import TenantTable from "@/components/ultra/TenantTable";
-import AuditTable from "@/components/ultra/AuditTable";
 import { useAuth } from "@/components/AuthContext";
 import { isUltraAdmin } from "@/lib/api";
 
@@ -27,7 +28,9 @@ import { isUltraAdmin } from "@/lib/api";
  */
 export default function UltraPage() {
   const { user } = useAuth();
-  const [tab, setTab] = useState<"staff" | "tenants" | "audit">("staff");
+  const [tab, setTab] = useState<"staff" | "tenants" | "leads" | "audit">(
+    "staff",
+  );
 
   if (!isUltraAdmin(user.role)) {
     return (
@@ -44,6 +47,7 @@ export default function UltraPage() {
   const tabs = [
     { key: "staff" as const, label: "Staff" },
     { key: "tenants" as const, label: "Restaurants" },
+    { key: "leads" as const, label: "Leads" },
     { key: "audit" as const, label: "Activity" },
   ];
 
@@ -72,6 +76,7 @@ export default function UltraPage() {
 
       {tab === "staff" && <StaffTable />}
       {tab === "tenants" && <TenantTable />}
+      {tab === "leads" && <LeadTable />}
       {tab === "audit" && <AuditTable />}
     </>
   );
