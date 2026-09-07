@@ -1617,9 +1617,10 @@ export type DeliveryPartnerAccount = {
   };
   circuit_open_until: string | null;
   funds_exhausted_at: string | null;
-  /** ⚠️ `null` MEANS "WE CANNOT SEE IT", NEVER ZERO. No Pidge balance endpoint
-   *  is known to exist; render "your balance lives on Pidge" for `null`,
-   *  never a ₹0. */
+  funds_warned_at: string | null;
+  /** ⚠️ `null` MEANS "WE CANNOT SEE IT", NEVER ZERO. It is populated only
+   *  when the backend has a configured Pidge balance endpoint; render "your
+   *  balance lives on Pidge" for `null`, never a ₹0. */
   balance_paise: number | null;
   balance_checked_at: string | null;
   topup_url: string | null;

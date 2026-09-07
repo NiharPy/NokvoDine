@@ -17,10 +17,10 @@ the real API. `funds_exhausted_at` / `funds_warned_at` / `balance_paise` /
 `balance_checked_at` track a wallet, but ⚠️ NOT `delivery_wallets` (§58) — that
 one is NOKVO-custodied and Razorpay-funded. This one is a wallet on the
 PROVIDER'S OWN account, funded by the restaurant directly, and NOKVO never
-holds the money. `balance_paise` starts and mostly stays NULL: no documented
-Pidge endpoint reports a balance, so NULL here means "we cannot see it", never
-zero — the same distinction §58 draws about a missing wallet row, applied to a
-balance that may never be readable at all.
+holds the money. `balance_paise` starts as NULL: it is populated only when a
+deployment has a configured Pidge balance endpoint, so NULL means "we cannot
+see it", never zero — the same distinction §58 draws about a missing wallet row,
+applied to a balance that may not be readable at all.
 
 `diner_addresses.state` (Google's `administrative_area_level_1`) closes a gap
 `app/delivery/pricing.py` has documented since §54: Pidge's create-order

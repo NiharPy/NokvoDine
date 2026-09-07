@@ -534,6 +534,8 @@ function ConnectForm({
 
 // -------------------------------------------------------------- the wallet
 
+const PIDGE_LOW_BALANCE_PAISE = 10_000;
+
 function WalletSection({
   partner,
   onChange,
@@ -544,6 +546,10 @@ function WalletSection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const exhausted = partner.funds_exhausted_at !== null;
+  const low =
+    partner.balance_paise !== null &&
+    partner.balance_paise < PIDGE_LOW_BALANCE_PAISE;
+  const warned = partner.funds_warned_at !== null;
 
   async function iToppedUp() {
     setBusy(true);
@@ -560,7 +566,7 @@ function WalletSection({
   return (
     <div
       className={`mt-6 rounded-lg border p-4 ${
-        exhausted
+        exhausted || low
           ? "border-red-500/40 bg-red-500/5"
           : "border-black/10 dark:border-white/10"
       }`}
@@ -582,11 +588,14 @@ function WalletSection({
         )}
       </p>
 
-      {exhausted && (
+      {(exhausted || low) && (
         <p className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-300">
-          Pidge refused a booking because this account&rsquo;s wallet is empty.
-          Orders will hold until it&rsquo;s topped up. Top up on Pidge, then
-          tell us — deliveries pick back up automatically once we confirm it.
+          {exhausted
+            ? "Pidge refused a booking because this account's wallet is empty. Orders will hold until it's topped up."
+            : "This Pidge wallet is below ₹100. Top it up before the next delivery fails."}
+          {warned
+            ? " A refill email has been sent to the kitchen support email."
+            : ""}
         </p>
       )}
 

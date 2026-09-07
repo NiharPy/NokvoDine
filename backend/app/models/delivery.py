@@ -203,10 +203,10 @@ class CourierAccount(Base):
     #: when a WhatsApp warning goes out, cleared with `funds_exhausted_at`.
     funds_warned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    #: ⚠️ NULL MEANS "WE CANNOT SEE IT", NEVER ZERO. Only populated if a real
-    #: balance endpoint is ever found on the provider's API; until then this
-    #: column exists but nothing writes it, and the console says the balance
-    #: lives on the provider's own dashboard.
+    #: ⚠️ NULL MEANS "WE CANNOT SEE IT", NEVER ZERO. Populated only when this
+    #: deployment has a configured Pidge balance endpoint; otherwise the console
+    #: says the balance lives on Pidge and funds state is inferred from booking
+    #: refusals.
     balance_paise: Mapped[int | None] = mapped_column(BigInteger)
     balance_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)

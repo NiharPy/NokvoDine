@@ -51,6 +51,7 @@ from app.events.relay import OutboxRelay
 from app.messaging.notifier import Notifier
 from app.catalog.syncer import CatalogSyncer
 from app.delivery.dispatcher import DeliveryDispatcher
+from app.delivery.wallet import PidgeWalletMonitor
 from app.self_delivery.notify import RiderNotifier
 from app.wallet.warn import WalletWarner
 from app.onboarding.reconciler import OnboardingReconciler
@@ -244,9 +245,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("wallet warner failed to start; low wallets go unannounced")
 
+    # Restaurant-owned Pidge wallets -> support email. This is separate from
+    # NOKVO's prepaid delivery wallet: it mirrors provider funds when Pidge
+    # exposes them, and otherwise warns from a funds-refused booking.
+    pidge_wallet_monitor = PidgeWalletMonitor(SessionLocal)
+    app.state.pidge_wallet_monitor = pidge_wallet_monitor
+    try:
+        await pidge_wallet_monitor.start()
+    except Exception:  # noqa: BLE001
+        log.exception("pidge wallet monitor failed to start; provider wallets may drift")
+
     try:
         yield
     finally:
+        await pidge_wallet_monitor.stop()
         await wallet_warner.stop()
         await rider_notifier.stop()
         # Reverse start order, and the two loops that WRITE ORDERS first: the

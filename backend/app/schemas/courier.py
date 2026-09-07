@@ -99,8 +99,9 @@ class PartnerOut(BaseModel):
     # ⚠️ NOT `delivery_wallets` — a wallet on Pidge's OWN account. See
     # `app/models/delivery.py:CourierAccount`.
     funds_exhausted_at: datetime | None = None
-    #: ⚠️ NULL MEANS "WE CANNOT SEE IT", NEVER ZERO. No Pidge balance endpoint
-    #: is known to exist yet — see `app/delivery/pidge.py`.
+    funds_warned_at: datetime | None = None
+    #: ⚠️ NULL MEANS "WE CANNOT SEE IT", NEVER ZERO. Populated only when
+    #: `PIDGE_WALLET_BALANCE_PATH` points at a provider endpoint.
     balance_paise: int | None = None
     balance_checked_at: datetime | None = None
     topup_url: str | None = None
@@ -162,6 +163,7 @@ def partner_out(
         coverage=account.coverage or {},
         circuit_open_until=account.circuit_open_until,
         funds_exhausted_at=account.funds_exhausted_at,
+        funds_warned_at=account.funds_warned_at,
         balance_paise=account.balance_paise,
         balance_checked_at=account.balance_checked_at,
         topup_url=topup_url,

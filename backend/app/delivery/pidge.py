@@ -311,6 +311,23 @@ class Pidge(Courier):
         """
         await self._token()
 
+
+    async def wallet_balance(self, path: str | None = None) -> int | None:
+        """Read the provider wallet balance when this Pidge account exposes it.
+
+        Pidge's public help pages document token generation and dashboard
+        recharge, but not a balance-read endpoint. Deployments that receive a
+        private endpoint can set ``PIDGE_WALLET_BALANCE_PATH``; without it the
+        wallet stays unknown and the funds-refusal fallback remains active.
+        """
+        endpoint = (path or "").strip()
+        if not endpoint:
+            return None
+        if not endpoint.startswith("/"):
+            endpoint = f"/{endpoint}"
+        payload = await self._request("GET", endpoint)
+        return _wallet_balance_paise(payload)
+
     # ------------------------------------------------------------------ verbs
     async def quote(
         self,
@@ -563,3 +580,41 @@ def _booking(payload: dict, *, fallback_fee: int, reference: str) -> Booking:
         courier_phone=rider.get("mobile") or rider.get("phone"),
         raw=payload,
     )
+
+
+def _wallet_balance_paise(payload: dict[str, Any]) -> int | None:
+    """Extract a rupee/paise balance from the provider's response.
+
+    The exact private response shape is intentionally not baked into the rest of
+    the app. Paise wins when present; otherwise rupees are converted at the
+    boundary like quote prices.
+    """
+    stack: list[Any] = [payload]
+    rupee_candidate: Any = None
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normal = str(key).lower()
+                if normal in {"balance_paise", "wallet_balance_paise", "available_paise"}:
+                    return _int_paise(child)
+                if normal in {"balance", "wallet_balance", "available_balance", "amount"}:
+                    rupee_candidate = child
+                if isinstance(child, (dict, list)):
+                    stack.append(child)
+        elif isinstance(value, list):
+            stack.extend(value)
+
+    if rupee_candidate is None:
+        return None
+    try:
+        return int((Decimal(str(rupee_candidate)) * 100).quantize(Decimal("1")))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _int_paise(value: Any) -> int | None:
+    try:
+        return int(Decimal(str(value)).quantize(Decimal("1")))
+    except (InvalidOperation, ValueError, TypeError):
+        return None

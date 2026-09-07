@@ -36,6 +36,7 @@ from app.core.tenancy import RestaurantId
 from app.delivery import registry
 from app.delivery.base import CourierError
 from app.delivery.pidge import Pidge
+from app.delivery.wallet import sync_account
 from app.models.delivery import CourierAccount, CourierProvider
 from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE, Restaurant
 from app.schemas.courier import (
@@ -127,6 +128,10 @@ async def _settings_out(
 async def get_settings(db: SessionDep, restaurant_id: RestaurantId) -> DeliverySettingsOut:
     restaurant = await _restaurant(db, restaurant_id)
     account = await _pidge_account(db, restaurant_id)
+    if account is not None:
+        await sync_account(db, account, restaurant)
+        await db.commit()
+        await db.refresh(account)
     return await _settings_out(db, restaurant, account)
 
 
@@ -328,6 +333,10 @@ async def connect_pidge(
     account.circuit_open_until = None
     account.funds_exhausted_at = None
     account.funds_warned_at = None
+    account.balance_paise = None
+    account.balance_checked_at = None
+
+    await sync_account(db, account, restaurant)
 
     record(
         db,
@@ -430,6 +439,7 @@ async def probe_partner(
     account.funds_exhausted_at = None
     account.funds_warned_at = None
     registry.persist_credentials(account, courier)
+    await sync_account(db, account, restaurant)
     await db.commit()
     await db.refresh(account)
 

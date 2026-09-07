@@ -371,6 +371,7 @@ class Settings(BaseSettings):
     #: the same way §54 pinned each endpoint — by looking at the live site,
     #: not by guessing again.
     pidge_topup_url: str = "https://pidge.in/login"
+    pidge_wallet_balance_path: str = ""
 
     # Where this API is reachable from the public internet, e.g.
     # "https://api.nokvo.dine" or an ngrok URL in development. The inbound
