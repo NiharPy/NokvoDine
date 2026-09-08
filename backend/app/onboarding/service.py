@@ -74,6 +74,22 @@ def _tracking_endpoint() -> str | None:
     return f"{base}/api/webhooks/flows/{settings.delivery_callback_token}"
 
 
+def _repair_blocked(reason: str, restaurant_id: int | None) -> None:
+    """Record that the flow repair could not even be attempted, and why.
+
+    ⚠️ ONE FUNCTION SO THE REASONS STAY A CLOSED SET — the same discipline
+    `app/chat/navigation.py:_flow_skipped` applies to the send path, and for
+    the same reason: ad-hoc `return`s are how "why is it not using flows"
+    becomes unanswerable again.
+    """
+    from app.core.observability import FLOW_REPAIR_BLOCKED
+
+    FLOW_REPAIR_BLOCKED.labels(reason=reason).inc()
+    log.warning(
+        "restaurant %s: flow repair could not start: %s", restaurant_id, reason
+    )
+
+
 def provider_for(name: ChannelProvider) -> OnboardingProvider:
     if name is ChannelProvider.gupshup:
         return GupshupOnboardingProvider()
@@ -475,14 +491,23 @@ class OnboardingService:
         try:
             creds = crypto.decrypt_json(account.credentials_encrypted)
         except Exception:  # noqa: BLE001 — an unreadable grant is not fixable here
-            log.warning(
-                "restaurant %s: cannot repair flows, credentials unreadable",
-                account.restaurant_id,
-            )
+            _repair_blocked("credentials_unreadable", account.restaurant_id)
             return []
 
+        # ⚠️ TWO REASONS, NAMED SEPARATELY, AND NEITHER USED TO SAY ANYTHING.
+        # This was one bare `return []`. §68 closed the silence on why a flow is
+        # not SENT and left the repair itself mute, so a tenant whose repair
+        # could never START looked identical on every dashboard to one whose
+        # repair kept failing against Meta — `FLOWS_MISSING` pinned at the same
+        # non-zero value either way, with no log line and no counter between
+        # them. The distinction is the whole diagnosis: a failed repair is
+        # Meta's answer, a blocked one is this row.
         token = creds.get("access_token") or ""
-        if not (token and account.waba_id):
+        if not token:
+            _repair_blocked("no_access_token", account.restaurant_id)
+            return []
+        if not account.waba_id:
+            _repair_blocked("no_waba_id", account.restaurant_id)
             return []
 
         meta = self._meta()

@@ -285,3 +285,115 @@ async def test_the_reconciler_backs_off_rather_than_hammering_meta(
     assert len(meta.calls) == calls_after_first, "the second tick backed off"
     await db.refresh(account)
     assert account.polled_at is not None
+
+
+# ------------------------------------ why the repair never started, named
+
+
+def _blocked(reason: str) -> float:
+    from app.core.observability import FLOW_REPAIR_BLOCKED
+
+    return FLOW_REPAIR_BLOCKED.labels(reason=reason)._value.get()  # noqa: SLF001
+
+
+async def test_a_row_with_no_waba_id_says_so_instead_of_returning_silently(
+    db, restaurant, make_account
+):
+    """⚠️ THE SECOND SILENCE, AND THE ONE §68 LEFT BEHIND.
+
+    §68 named every reason a flow is not SENT and left `repair_flows` with a
+    bare `return []` for a missing WABA id. On every dashboard that is
+    indistinguishable from a repair that ran and was refused by Meta —
+    `FLOWS_MISSING` sits at the same non-zero value either way — and the two
+    need opposite responses: one is a broken row here, the other is Meta's
+    answer. Nothing was logged and nothing was counted.
+    """
+    account = await make_account(
+        restaurant, status=ConnectionStatus.live, waba_id=None
+    )
+    meta = FakeMeta()
+    before = _blocked("no_waba_id")
+
+    assert await _service(db, meta).repair_flows(account) == []
+
+    assert _blocked("no_waba_id") == before + 1, "the reason is named"
+    assert meta.calls == [], "nothing was put on the wire"
+
+
+async def test_a_credential_bundle_without_an_access_token_is_its_own_reason(
+    db, restaurant, make_account
+):
+    """A DIFFERENT FAULT FROM A MISSING WABA ID, and they are repaired
+    differently — one is re-consent, the other is a row that never finished
+    onboarding. Collapsing them into one counter would put both behind the same
+    number again."""
+    account = await make_account(
+        restaurant, status=ConnectionStatus.live, access_token=""
+    )
+    meta = FakeMeta()
+    before = _blocked("no_access_token")
+
+    assert await _service(db, meta).repair_flows(account) == []
+
+    assert _blocked("no_access_token") == before + 1
+    assert meta.calls == []
+
+
+async def test_a_row_with_no_credentials_yet_is_not_called_unreadable(
+    db, restaurant, make_account
+):
+    """⚠️ A NULL COLUMN IS NOT A CORRUPT ONE, and `app/core/crypto.py` says so
+    outright: `decrypt_json` returns an empty bundle for a null token because
+    "a row that exists before onboarding has finished legitimately holds no
+    credentials yet, and that is not the same failure as a key mismatch."
+
+    So this lands on `no_access_token` — the honest reason — and reporting it
+    as `credentials_unreadable` would send whoever reads the metric looking for
+    a key rotation that never happened.
+    """
+    account = await make_account(
+        restaurant, status=ConnectionStatus.live, credentials=False
+    )
+    before = _blocked("no_access_token")
+
+    assert await _service(db, FakeMeta()).repair_flows(account) == []
+
+    assert _blocked("no_access_token") == before + 1
+
+
+async def test_ciphertext_that_will_not_decrypt_is_its_own_reason(
+    db, restaurant, make_account
+):
+    """The key-mismatch case the branch above is careful not to claim. A
+    rotated or wrong `whatsapp_credentials_key` is a deployment fault and needs
+    a different repair from a row that never finished onboarding."""
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.credentials_encrypted = "not-a-fernet-token"
+    await db.commit()
+    before = _blocked("credentials_unreadable")
+
+    assert await _service(db, FakeMeta()).repair_flows(account) == []
+
+    assert _blocked("credentials_unreadable") == before + 1
+
+
+async def test_a_healthy_account_is_never_counted_as_blocked(
+    db, restaurant, make_account
+):
+    """⚠️ THE COUNTER MUST STAY QUIET ON THE PATH THAT WORKS, or a sustained
+    non-zero value stops meaning anything and the metric becomes noise."""
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    before = (
+        _blocked("no_waba_id")
+        + _blocked("no_access_token")
+        + _blocked("credentials_unreadable")
+    )
+
+    assert await _service(db, FakeMeta()).repair_flows(account) != []
+
+    after = (
+        _blocked("no_waba_id")
+        + _blocked("no_access_token")
+        + _blocked("credentials_unreadable")
+    )
+    assert after == before

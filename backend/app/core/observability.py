@@ -178,6 +178,21 @@ FLOWS_MISSING = _gauge(
     ("flow",),
 )
 
+#: ⚠️ WHY THE HOURLY REPAIR DECLINED TO RUN AT ALL, which is a different
+#: question from `FLOW_SKIPS` and was the one nothing could answer. §68 named
+#: every reason a flow is not SENT, but `repair_flows` still had a bare
+#: `return []` for a missing token or WABA id — so a tenant whose repair could
+#: never start looked exactly like one whose repair kept failing, and neither
+#: `FLOWS_MISSING` falling nor a log line distinguished them.
+#:
+#: A sustained non-zero value here means the row itself is wrong, not Meta:
+#: no repair request was ever put on the wire.
+FLOW_REPAIR_BLOCKED = _counter(
+    "nokvo_flow_repair_blocked_total",
+    "Times the flow repair pass could not start, by reason.",
+    ("reason",),
+)
+
 #: ⚠️ A GOOGLE-VERIFIED PICK IS NOW REQUIRED TO PLACE AN ORDER — there is no
 #: verbatim fallback left (see `app/chat/address.py`, `app/chat/navigation.py`
 #: `AddressNavigation.from_text`/`._picked`). `reason="unconfigured"` sustained

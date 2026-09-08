@@ -12601,3 +12601,105 @@ both-provider notification coverage in the existing tracking-Flow suite. No
 published Flow definitions or database schema were changed. Live delivery still
 requires the tenant's configured, published Flow IDs and a working encrypted
 endpoint/keypair for the tracker.
+
+
+---
+
+## 97. The flow repair that declined to start, and said nothing (2026-09-09)
+
+Reported as "whatsapp flow isnt working when its supposed to" — the same
+sentence as [§68](#68-the-bot-stopped-using-whatsapp-flows-2026-09-02), seven
+days later. This time **all three** flows were missing on a live production
+number.
+
+### What was ruled out first, and how
+
+| Suspect | Verdict | Evidence |
+|---|---|---|
+| Not deployed | ✗ | CI and Deploy both green for `6c6b584` at 01:00 IST; `/ready` reports `database ok, loops ok` |
+| A regression in §96's dispatch rewrite | ✗ | 37 tests across `test_flow_dispatch.py` and `test_flow_repair.py` pass |
+| App Review permission missing | ✗ | Meta MCP: `whatsapp_business_management` is `is_live: true`, `DEVOPS_APPROVED`, **advanced** — as is `whatsapp_business_messaging` |
+| Key Vault secrets absent | ✗ | `public-base-url` and `delivery-callback-token` exist; untagged is the normal state — `--sync-new` creates vault entries **from** the droplet's file, which is how 36 of 41 got that way |
+| §68's two repair bugs regressing | ✗ | The "no early return" comment and the `polled_at`-before-attempt stamp are both still in `reconciler.py` |
+
+⚠️ **`ChannelProvider` is irrelevant here and looked relevant for a while.**
+`repair_flows` calls `self._meta()` unconditionally, so a Gupshup tenant is
+repaired against Meta Graph like any other. That is correct — the WABA is the
+restaurant's own either way — but it means provider is not a candidate cause,
+and half an hour went into confirming that.
+
+### ⚠️ The real finding: §68 closed one silence and left another
+
+§68's whole subject was that `CartFlow.offer()` returned `None` for four
+reasons without saying which. It named all four. It did not look one layer
+down, at the thing that would actually **fix** a null id:
+
+```python
+token = creds.get("access_token") or ""
+if not (token and account.waba_id):
+    return []          # no log, no counter, every hour, forever
+```
+
+A repair that **never starts** and a repair that **starts and is refused by
+Meta** are indistinguishable on every dashboard — `nokvo_flows_missing` sits at
+the same non-zero value for both — and they need opposite responses. One is a
+broken row here; the other is Meta's answer. The failing branch at least logged
+through `log.exception`; this one produced nothing at all.
+
+`nokvo_flow_repair_blocked_total{reason}` now counts it, through one
+`_repair_blocked` helper so the reasons stay a closed set — the same discipline
+`_flow_skipped` applies on the send path. Three reasons, deliberately separate:
+`no_access_token`, `no_waba_id`, `credentials_unreadable`.
+
+⚠️ **A NULL credentials column is NOT `credentials_unreadable`, and the test
+caught the assumption.** `app/core/crypto.py:decrypt_json` returns an empty
+bundle for a null token *on purpose* — "a row that exists before onboarding has
+finished legitimately holds no credentials yet, and that is not the same failure
+as a key mismatch." So a null column reports `no_access_token`. Calling it
+unreadable would send whoever reads the metric hunting a key rotation that never
+happened. Both states are now pinned by their own test.
+
+### ⚠️ The answer only ever existed where nobody could reach it
+
+This is the part worth keeping. §68 made the question answerable — from
+Prometheus, which `deploy/Caddyfile` **deliberately does not route** (that
+omission is its access control), or from container logs on a droplet whose
+firewall admits SSH from one address, or from a database whose trusted sources
+list three IPs. All three are correct security decisions. Together they meant
+the diagnosis required being at one particular laptop, and the loop that would
+fix it runs **hourly**, so each guess cost an hour.
+
+`python -m app.onboarding.flows` closes that:
+
+```
+cd backend
+../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows status
+../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows repair [restaurant_id]
+```
+
+⚠️ **From `backend/`, not the repo root** — the virtualenv is `backend/.venv`
+and the package is `backend/app`, and `with-db.sh` ends in `exec "$@"` so it
+runs wherever it was called from. From the root it fails on both counts. This
+was got wrong once already, in the first version of this section.
+
+`status` prints exactly what the repair decides on — provider, connection
+status, whether a WABA id and an access token are present, and the three flow
+ids — and flags the tracker's separate endpoint precondition. It reports token
+**presence, never the value**: `scripts/with-db.sh` goes to some length to keep
+a password out of scrollback and shell history, and printing a Meta grant would
+undo that for a credential of the same weight.
+
+`repair` runs the same `OnboardingService.repair_flows` the reconciler runs,
+immediately, with `logging.basicConfig` turned up so **Meta's own refusal text
+reaches the terminal** rather than being swallowed by `log.exception` into a
+file nobody can read. It ignores `polled_at`: the hourly backoff exists so a
+WABA that cannot hold flows does not become a rate limit, and one person typing
+one command is not that. It exits non-zero while a flow is still missing, so it
+is usable in a check rather than only by eye.
+
+### Still outstanding
+
+The runtime cause is **not yet known** — it needs one of those two commands run
+from an address on the allow-list. What has changed is that the answer now takes
+one command instead of an hour and a guess, and that the branch which was
+previously silent will name itself the next time.
