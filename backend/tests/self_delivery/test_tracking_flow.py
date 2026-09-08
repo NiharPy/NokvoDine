@@ -165,11 +165,14 @@ def test_the_order_lines_are_one_block_because_flow_json_has_no_repeater():
 # ----------------------------------------------------------------- the send
 
 
+@pytest.mark.parametrize("provider", [ChannelProvider.meta_cloud, ChannelProvider.gupshup])
 async def test_accepting_an_order_sends_the_tracker_instead_of_plain_text(
-    db, sessions, restaurant, account, window_open, make_order
+    db, sessions, restaurant, account, window_open, make_order, provider,
 ):
     from app.messaging.notifier import Notifier
 
+    account.provider = provider
+    await db.commit()
     order = await make_order(status=OrderStatus.new)
     await OrderService(db).set_status(
         restaurant.id, order.code, OrderStatus.preparing

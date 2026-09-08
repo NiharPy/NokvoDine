@@ -17,6 +17,7 @@ second one.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -614,6 +615,28 @@ _CART_VIEW = frozenset({
     "my order", "show my order", "order summary", "cart summary",
     "basket", "my basket", "show basket", "show my basket",
     "total", "my total", "order total", "how much", "how much is it",
+    "edit cart", "edit my cart", "update cart", "update my cart",
+    "change cart", "change my cart", "modify cart", "modify my cart",
+    "edit the cart", "update the cart", "modify the cart",
+    "cart dikhao", "mera cart dikhao", "cart chupinchu",
+})
+
+_ADDRESS_VIEW = frozenset({
+    "address", "my address", "delivery address", "add address", "add my address",
+    "add delivery address", "add a delivery address", "add a new address",
+    "new address", "change address", "change my address", "edit address",
+    "update address", "update my address", "change delivery address",
+    "change my delivery address", "add my delivery address",
+})
+_CHECKOUT_VIEW = frozenset({
+    "checkout", "check out", "proceed to checkout", "place order",
+    "place my order", "confirm order", "confirm my order",
+})
+_TRACKING_VIEW = frozenset({
+    "track order", "track my order", "order status", "my order status",
+    "where is my order", "wheres my order", "where is my food",
+    "where is my rider", "where is the rider", "track delivery",
+    "track my delivery", "mera order kahan hai", "order status enti",
 })
 
 _STRIP = str.maketrans("", "", "?!.,'’\"")
@@ -645,8 +668,32 @@ def looks_like_cart_view(text: str | None) -> bool:
     """
     if not text:
         return False
-    normalised = " ".join(text.lower().translate(_STRIP).split())
-    return normalised in _CART_VIEW
+    return _navigation_text(text) in _CART_VIEW
+
+
+def _navigation_text(text: str | None) -> str:
+    normalised = " ".join((text or "").lower().translate(_STRIP).split())
+    normalised = re.sub(
+        r"^(?:(?:can|could|would) (?:you|i) |i (?:want|need|would like) to |please |pls )+",
+        "", normalised,
+    )
+    return re.sub(r" (?:please|pls)$", "", normalised)
+
+
+def looks_like_address_view(text: str | None) -> bool:
+    return _navigation_text(text) in _ADDRESS_VIEW
+
+
+def looks_like_checkout(text: str | None) -> bool:
+    return _navigation_text(text) in _CHECKOUT_VIEW
+
+
+def looks_like_tracking(text: str | None) -> bool:
+    normalised = _navigation_text(text)
+    return normalised in _TRACKING_VIEW or bool(re.fullmatch(
+        r"(?:track(?: order)? |order status |status of (?:order )?)nd[a-z0-9]{4,14}",
+        normalised,
+    ))
 
 
 # ----------------------------------------------------------- the cart as a Flow
@@ -731,7 +778,10 @@ class CartFlow:
         self._carts = CartService(db)
         self._nav = CartNavigation(db)
 
-    async def offer(self, account, restaurant: Restaurant, diner_wa_id: str):
+    async def offer(
+        self, account, restaurant: Restaurant, diner_wa_id: str,
+        *, screen: str = flowmod.CART, new_address: bool = False,
+    ):
         """The flow message, or None when a flow is not the right surface.
 
         Returning None rather than raising is deliberate: no flow configured, a
@@ -774,6 +824,8 @@ class CartFlow:
         # before — a saved address that is not in this payload does not exist as
         # far as the form is concerned.
         saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
+        if new_address:
+            saved = []
         # What they answered last time, so the box reflects their current
         # state rather than silently revoking. See `flow.py`'s `init-values`.
         from app.taste.consent import status as consent_status
@@ -787,6 +839,10 @@ class CartFlow:
         built = flowmod.screen_data(
             lines, totals, saved, taste_consented=bool(consented)
         )
+        if screen == flowmod.ADDRESS:
+            # Opening ADDRESS skips CART's navigate action, so carry the actual
+            # quantities instead of the placeholders used by the first screen.
+            built["data"] = flowmod.address_screen_data(built["data"], lines)
         # Unguessable, and minted per send. It is the ONLY thing tying a
         # submitted form back to the cart it was rendered from, so a predictable
         # value would let one diner's submission be replayed against another's.
@@ -808,16 +864,18 @@ class CartFlow:
             "",
             flow_id=account.cart_flow_id,
             flow_token=token,
-            cta="Review & order",
+            cta="Delivery address" if screen == flowmod.ADDRESS else "Review & order",
             body=(
                 f"*Your order* — {rupees(totals.total_paise)}\n\n"
-                "Tap below to set quantities, choose where to deliver, and "
-                "place your order."
+                + (
+                    "Where should we deliver?"
+                    if screen == flowmod.ADDRESS else
+                    "Tap below to set quantities, choose where to deliver, and "
+                    "place your order."
+                )
             ),
-            # The screen the flow OPENS on, which is the cart. The address
-            # screen is reached by `navigate` from inside the form and is never
-            # named in the send payload.
-            screen=flowmod.CART,
+            # Checkout can enter ADDRESS directly with its carried data seeded.
+            screen=screen,
             data=built["data"],
             # PUBLISHED, NOT DRAFT, and the difference is who receives it.
             #

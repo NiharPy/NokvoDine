@@ -478,6 +478,15 @@ def screen_data(
     return {"data": data, "slots": slots}
 
 
+def address_screen_data(data: dict, lines: list) -> dict:
+    """Seed a direct ADDRESS open with the values CART normally forwards."""
+    result = {key: data[key] for key in _address_data()}
+    result.update({f"q{n}": str(line.quantity) for n, line in enumerate(lines, 1)})
+    for key in _CARRIED:
+        result.setdefault(key, EMPTY)
+    return result
+
+
 def fits(lines: list) -> bool:
     """Whether this cart can be shown as a flow at all."""
     return 0 < len(lines) <= MAX_LINES

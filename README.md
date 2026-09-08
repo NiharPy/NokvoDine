@@ -12570,3 +12570,34 @@ alongside the unchanged `robots` and `canonical` tags.
 * **Bing Webmaster Tools**, which is also what several answer engines read.
 * **`nokvo.org` returning 404** is the largest remaining SEO problem and is not
   this repository's to fix.
+
+## 96. Chat requests were bypassing the WhatsApp Flows (2026-09-09)
+
+The Flows existed, but the chatbot did not consistently dispatch to them:
+typed cart edits missed the cart-view shortcut, cart mutations rendered only
+buttons, checkout and new-address buttons entered the old chat address prompt,
+and `order_status` only produced prose. The notification tracker also filtered
+out Gupshup accounts even when they had a configured tracking Flow.
+
+The webhook now sends the cart Flow for explicit cart navigation and successful
+cart mutations, preserving clarification and customization responses. Checkout
+and new-address requests open the existing order Flow's ADDRESS screen directly.
+Its payload contains the current quantities and all declared address fields;
+opening it does not place an order. Address collection remains part of checkout,
+not a standalone address-book editor, and empty/below-minimum carts still refuse
+checkout. Navigation shortcuts precede typed-address capture and match whole
+requests so item edits and actual address text still reach their handlers.
+
+Order-status requests and acceptance notifications share the live tracker
+builder for both providers. Lookups are scoped to restaurant and diner; multiple
+active orders produce a selection list, otherwise the latest order remains
+available after completion. A new tracker replaces the prior token, matching
+the existing tracking-token policy. A rejected chatbot send restores the old
+token and returns the database status. Cart/address send failures retain the
+button/text fallback and clear the failed form's pending session state.
+
+Regression coverage lives in `backend/tests/cart/test_flow_dispatch.py`, with
+both-provider notification coverage in the existing tracking-Flow suite. No
+published Flow definitions or database schema were changed. Live delivery still
+requires the tenant's configured, published Flow IDs and a working encrypted
+endpoint/keypair for the tracker.

@@ -38,6 +38,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, status
@@ -66,6 +67,7 @@ from app.core.db import SessionLocal
 from app.models.messaging import BotSentMessage, MessageStatus
 from app.models.restaurant import Restaurant
 from app.models.menu import MenuItem
+from app.models.order import IN_FLIGHT, STATUS_LABELS, Order
 from app.models.whatsapp import ChannelProvider, WhatsAppAccount
 from app.router.service import get_router
 
@@ -179,8 +181,101 @@ async def _send_cart(db, channel, restaurant, diner_wa_id: str) -> None:
             return
         log.warning("flow send refused (%s); falling back to the button cart", exc)
 
+    session = await navigation._session(db, restaurant.id, diner_wa_id)
+    session.stage = "new"
+    session.pending_flow = None
+    await db.commit()
     buttons = await navigation.CartNavigation(db).summary(restaurant.id, diner_wa_id)
     await _send_all(channel, render.addressed(buttons, diner_wa_id))
+
+
+async def _send_address(
+    db, channel, restaurant, diner_wa_id: str, *, new_address: bool = False,
+) -> None:
+    from app.chat import flow as flowmod
+
+    nav = navigation.CartNavigation(db)
+    lines, totals = await nav._view(restaurant.id, diner_wa_id)
+    fallback = await nav._checkout(restaurant, diner_wa_id)
+    if not lines or not totals.meets_minimum:
+        await _send_all(channel, render.addressed(fallback, diner_wa_id))
+        return
+    account = (
+        await db.execute(select(WhatsAppAccount).where(
+            WhatsAppAccount.restaurant_id == restaurant.id,
+        ))
+    ).scalar_one_or_none()
+    if account is not None:
+        try:
+            offered = await navigation.CartFlow(db).offer(
+                account, restaurant, diner_wa_id,
+                screen=flowmod.ADDRESS, new_address=new_address,
+            )
+            if offered is not None:
+                await channel.send(render.addressed([offered], diner_wa_id)[0])
+                return
+        except Exception:  # noqa: BLE001 — the address prompt remains usable
+            log.exception("could not send address flow; falling back to chat")
+    session = await navigation._session(db, restaurant.id, diner_wa_id)
+    session.stage = navigation.ADDRESS_STAGE
+    session.pending_flow = None
+    await db.commit()
+    if new_address:
+        fallback = [render.ask_for_address([])]
+    await _send_all(channel, render.addressed(fallback, diner_wa_id))
+
+
+async def _send_tracking(db, channel, restaurant, diner_wa_id: str, text: str) -> None:
+    from app.chat import tracking_flow
+
+    owned = select(Order).where(
+        Order.restaurant_id == restaurant.id, Order.diner_wa_id == diner_wa_id,
+    )
+    codes = re.findall(r"\bND[A-Z0-9]{4,14}\b", text.upper())
+    if codes:
+        query = owned.where(Order.code.in_(codes))
+    else:
+        query = owned.where(Order.status.in_(IN_FLIGHT))
+    orders = list((await db.execute(
+        query.order_by(Order.created_at.desc(), Order.id.desc()).limit(10)
+    )).scalars())
+    if not orders and not codes:
+        orders = list((await db.execute(
+            owned.order_by(Order.created_at.desc(), Order.id.desc()).limit(1)
+        )).scalars())
+    if not orders:
+        await _reply(channel, diner_wa_id, (
+            "I couldn't find that order for you at this restaurant."
+            if codes else "You don't have an order at this restaurant yet."
+        ))
+        return
+    if len(orders) > 1:
+        await _send_all(channel, [payloads.list_(
+            diner_wa_id, header="Your orders", body="Which order would you like to track?",
+            button="Choose order", sections=[{
+                "title": "Your orders", "rows": [
+                    {"id": f"track:{o.code}", "title": o.code,
+                     "description": STATUS_LABELS[o.status]} for o in orders
+                ],
+            }],
+        )])
+        return
+    order = orders[0]
+    body = f"Order {order.code}: {STATUS_LABELS[order.status]}."
+    previous_hash = order.tracking_token_hash
+    try:
+        offered = await tracking_flow.offer(
+            db, restaurant.id, diner_wa_id, order.code, body,
+        )
+        if offered is not None:
+            await channel.send(offered)
+            await db.commit()
+            return
+    except Exception:  # noqa: BLE001 — a tracker failure still gets a status
+        log.exception("could not send tracking flow; falling back to status")
+        order.tracking_token_hash = previous_hash
+        await db.commit()
+    await _reply(channel, diner_wa_id, body)
 
 
 async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
@@ -761,6 +856,17 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # and asking a classifier to interpret it would be both wasteful
             # and unreliable.
             tapped = reply_id(message)
+            if tapped and tapped.startswith("track:"):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                code = tapped.split(":", 1)[1]
+                if re.fullmatch(r"ND[A-Z0-9]{4,14}", code):
+                    await _send_tracking(db, channel, restaurant, diner_wa_id, code)
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(provider_message_id)
+                continue
             if render.is_menu_action(tapped):
                 if provider_message_id and not await IdempotencyGuard(db).claim(
                     provider_message_id, restaurant_id, diner_wa_id
@@ -790,6 +896,9 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 # the ways a diner actually gets here.
                 if tapped.split(":", 1)[0] in (render.CART, render.EDIT):
                     await _send_cart(db, channel, restaurant, diner_wa_id)
+                    replies = None
+                elif tapped == render.CHECKOUT:
+                    await _send_address(db, channel, restaurant, diner_wa_id)
                     replies = None
                 else:
                     replies = await navigation.CartNavigation(db).handle(
@@ -851,9 +960,15 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     provider_message_id, restaurant_id, diner_wa_id
                 ):
                     continue
-                replies = await navigation.AddressNavigation(db).handle(
-                    restaurant, diner_wa_id, tapped
-                )
+                if tapped == f"{render.ADDR}:{render.ADDR_NEW}":
+                    await _send_address(
+                        db, channel, restaurant, diner_wa_id, new_address=True,
+                    )
+                    replies = None
+                else:
+                    replies = await navigation.AddressNavigation(db).handle(
+                        restaurant, diner_wa_id, tapped
+                    )
                 if replies is not None:
                     await _send_all(channel, render.addressed(replies, diner_wa_id))
                 if provider_message_id:
@@ -888,6 +1003,29 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # them in prose. Matched whole, never by substring — "add 2 naan to
             # my cart" must still reach the pipeline.
             typed = message_text(message)
+
+            if (
+                navigation.looks_like_cart_view(typed)
+                or navigation.looks_like_address_view(typed)
+                or navigation.looks_like_checkout(typed)
+                or navigation.looks_like_tracking(typed)
+            ):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                if navigation.looks_like_tracking(typed):
+                    await _send_tracking(db, channel, restaurant, diner_wa_id, typed)
+                elif navigation.looks_like_cart_view(typed):
+                    await _send_cart(db, channel, restaurant, diner_wa_id)
+                else:
+                    await _send_address(
+                        db, channel, restaurant, diner_wa_id,
+                        new_address=navigation.looks_like_address_view(typed),
+                    )
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(provider_message_id)
+                continue
 
             # ---- a typed delivery address
             #
@@ -947,19 +1085,6 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     await db.commit()
                 continue
 
-            if navigation.looks_like_cart_view(typed):
-                if provider_message_id and not await IdempotencyGuard(db).claim(
-                    provider_message_id, restaurant_id, diner_wa_id
-                ):
-                    continue
-                await _send_cart(db, channel, restaurant, diner_wa_id)
-                if provider_message_id:
-                    await IdempotencyGuard(db).complete(
-                        provider_message_id, MessageStatus.processed
-                    )
-                    await db.commit()
-                continue
-
             text = typed
             if not text:
                 log.info(
@@ -998,6 +1123,16 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 log.info("duplicate delivery %s ignored", provider_message_id)
                 continue
 
+            if getattr(outcome, "intent", "") == "order_status":
+                await _send_tracking(db, channel, restaurant, diner_wa_id, text)
+                continue
+            if (
+                getattr(outcome, "effect", None) is Effect.mutated
+                and getattr(outcome, "intent", "") != "simple_cancellation_request"
+            ):
+                await _send_cart(db, channel, restaurant, diner_wa_id)
+                continue
+
             # ---- render, rather than narrate
             #
             # `ReplyComposer` writes good sentences for QUESTIONS. "Show me the
@@ -1030,9 +1165,6 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
 # composer's prose — a question about allergens wants a sentence, not a list.
 GREETING = "greeting"
 MENU_LOOKUP = "menu_lookup"
-CART_INTENTS = frozenset(
-    {"simple_cart_add", "simple_cart_remove", "simple_cart_update"}
-)
 
 
 async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] | None:
@@ -1067,18 +1199,6 @@ async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] |
         if intent == MENU_LOOKUP:
             return await navigation.menu(db, restaurant)
 
-        # A cart that CHANGED is shown, not narrated. "Your cart has Chicken 65
-        # x1 and Paneer Tikka x1, total ₹669" is a paragraph a diner has to
-        # parse and cannot act on; the same information with ➕ ➖ under it is
-        # something they can use.
-        if intent in CART_INTENTS or getattr(outcome, "effect", None) is Effect.mutated:
-            cart = getattr(outcome, "cart", None)
-            if cart is not None and cart.items:
-                # Buttons, not the flow: this path RETURNS replies for the
-                # caller to send, so it cannot catch a flow refusal and fall
-                # back. The cart is offered as a flow where the diner asks for
-                # it, and where the failure is recoverable.
-                return [render.cart_summary(cart.items, cart.totals)]
     except Exception:  # noqa: BLE001 — a rendering failure must not eat the reply
         log.exception("could not render %s; falling back to text", intent)
     return None

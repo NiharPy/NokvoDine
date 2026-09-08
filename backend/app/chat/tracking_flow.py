@@ -67,6 +67,34 @@ _RATINGS: list[dict[str, str]] = [
 ]
 
 
+async def offer(db, restaurant_id: int, diner_wa_id: str, order_code: str, body: str):
+    """Build the same live tracker for notifications and customer requests."""
+    from sqlalchemy import select
+
+    from app.channels import payloads
+    from app.models.order import Order
+    from app.models.whatsapp import WhatsAppAccount
+    from app.self_delivery import tracking
+
+    account = (await db.execute(select(WhatsAppAccount).where(
+        WhatsAppAccount.restaurant_id == restaurant_id,
+    ))).scalar_one_or_none()
+    if account is None or not account.tracking_flow_id:
+        return None
+    order = (await db.execute(select(Order).where(
+        Order.restaurant_id == restaurant_id,
+        Order.diner_wa_id == diner_wa_id,
+        Order.code == order_code,
+    ))).scalar_one_or_none()
+    if order is None:
+        return None
+    return payloads.flow(
+        diner_wa_id, flow_id=account.tracking_flow_id,
+        flow_token=tracking.mint_link(order), cta="Track order", body=body,
+        screen=TRACK, data={}, live=True, draft=False,
+    )
+
+
 def _track_screen() -> dict:
     return {
         "id": TRACK,
