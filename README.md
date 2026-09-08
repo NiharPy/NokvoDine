@@ -760,6 +760,7 @@ refusing preflight, not a flag day).
 | 2026-09-08 | **A later status never overwrites a category already recorded.** Meta does not send `pricing` on every status, so counts would drain into `unknown` with nothing looking broken. The fill-in runs one way only. |
 | 2026-09-08 | **The platform number's messages are kept with a null tenant, not dropped.** Sign-in codes are `authentication` — the priciest category — and NOKVO's own spend is the line nobody else watches. `whatsapp_message_usage` is therefore an ORPHAN table, not a cascade: a departing restaurant does not un-send what Meta already billed for. |
 | 2026-09-08 | **The Search Console token is served from the page, not held as a secret.** Its whole job is to be public in the `<head>` where Google reads it; it grants no access and proves only domain ownership, so it sits beside `SITE_ORIGIN` in `lib/site.ts` rather than in Key Vault. Declared once at the ROOT layout and inherited — Next merges metadata down the segment chain, and neither public layout overrides `verification`. |
+| 2026-09-09 | **Two Search Console verification methods are held at once**, an HTML file in `public/` and the meta tag, on different tokens. Losing verification stops reporting and re-verifying is a console round-trip, so the redundancy costs a 53-byte file. ⚠️ The browser's ` (1)` duplicate-download suffix is fatal and silent — Google fetches the exact filename — and `output: "standalone"` does not ship `public/`, so `frontend/Dockerfile`'s copy of it is load-bearing. |
 | 2026-09-08 | **Either form Search Console hands out is accepted.** The same token is offered bare (for the meta tag) and prefixed `google-site-verification=` (for the DNS TXT record); the prefixed one pasted into a meta tag verifies nothing and fails silently, so the prefix is stripped in code rather than left as a trap. |
 
 ---
@@ -12491,6 +12492,40 @@ The lesson is worth keeping because the instinct was wrong in a specific way.
 Perfect technical SEO on a domain nothing links to and nobody has submitted is
 a locked building with excellent signage. **Discovery and markup are separate
 problems, and only one of them was solved.**
+
+### Two verification methods, kept on purpose
+
+Search Console accepts several proofs of ownership and is happy to hold more
+than one at a time. Both are in place, and the redundancy is the point: a
+property that loses verification stops reporting, and re-verifying is a
+round-trip through a console rather than a deploy.
+
+| Method | Where it lives | Token |
+|---|---|---|
+| HTML file | `frontend/public/google8e17d3b5e818aacb.html` | `google8e17d3b5e818aacb` |
+| Meta tag | `lib/site.ts` → root layout | `yFjtTc3WuR8EYmuHXyR-BJa-jOQ1ivk-EA757X0X4tY` |
+
+They are DIFFERENT tokens, and that is normal — Search Console issues one per
+method. Neither supersedes the other.
+
+⚠️ **THE ` (1)` A BROWSER APPENDS TO A SECOND DOWNLOAD IS FATAL AND SILENT.**
+Google fetches the exact path `/google8e17d3b5e818aacb.html`, and the file's own
+body names that exact filename. Committing
+`google8e17d3b5e818aacb (1).html` serves a 404 at the path Google asks for while
+the file sits in the repository looking correct. It is renamed on the way in.
+
+⚠️ **`output: "standalone"` DOES NOT SHIP `public/`.** Next traces dependencies
+into `.next/standalone` and leaves `public/` and `.next/static` behind —
+verified here: the built `.next/standalone` contains `node_modules`,
+`package.json` and `server.js` and nothing else. `frontend/Dockerfile` line 30
+copies `public/` in at the runtime stage, which is the only reason this works.
+Anything that ever replaces that Dockerfile must keep that line, or verification
+breaks with no other symptom.
+
+Proved rather than assumed: the Dockerfile's runtime layout was reconstructed
+locally, `node server.js` started against it, and
+`GET /google8e17d3b5e818aacb.html` returned **200** with the exact expected body
+— while the `(1)` filename returned 404, confirming nothing catches it.
 
 ### The verification tag, and why it is not a secret
 
