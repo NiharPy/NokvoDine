@@ -59,11 +59,15 @@ export function LocationGate({ radiusKm, onLocated, onDeclined }: Props) {
     <div className="mx-auto flex w-full max-w-[34rem] flex-1 flex-col justify-center px-5 py-16">
       <div className="dine-rise">
         <BrandMark size={46} />
-        <h1 className="dine-display mt-5 text-[34px] leading-[1.1] text-dine-ink sm:text-[40px]">
+        {/* ⚠️ AN `h2`, NOT AN `h1`. The page already has one, in the header
+            above — this was the second, which left `/dine` with two competing
+            top-level headings and no single statement of what the page is.
+            The type is unchanged; only the element is. */}
+        <h2 className="dine-display mt-5 text-[34px] leading-[1.1] text-dine-ink sm:text-[40px]">
           What&rsquo;s good
           <br />
           around you?
-        </h1>
+        </h2>
         <p className="mt-3.5 text-[15px] leading-relaxed text-dine-ink-2">
           NOKVO only recommends kitchens within {radiusKm} km of where you are,
           so it needs to know roughly where that is.

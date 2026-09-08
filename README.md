@@ -12226,3 +12226,91 @@ does not add a `reason` parameter that can only ever be null.
 `FB.login` to a real button, click it, and read the popup. From a non-allow-listed
 origin it renders the exact error a customer sees. That is a five-line check that
 does not require breaking the live setting to test it.
+
+## 93. Both public pages were invisible (2026-09-08)
+
+`/` and `/dine` are the only two surfaces that face the open web. Measured
+against production before this section, neither was findable:
+
+| | `/` | `/dine` |
+|---|---|---|
+| Indexable words | 701 | **64** |
+| canonical · OG · Twitter | none | none |
+| JSON-LD | none | none |
+| `<h1>` | 1 | **2**, one a logo |
+| `rel=preload` tags | **363** | 5 |
+| HTML | **150 KB** | 14 KB |
+
+`robots.txt` **404**. `sitemap.xml` **404**. No `metadataBase`, so Next was
+dropping OG images rather than emitting them — which is why every `/dine` link
+the bot has ever sent over WhatsApp rendered as a grey rectangle.
+
+### ⚠️ `/dine`'s 64 words were the permission prompt, all of them
+
+The page was `"use client"` and rendered `LocationGate` until the diner decided.
+A crawler grants no geolocation, so it never reached the rails: not one kitchen
+name, cuisine, locality or price was in the HTML. The marketplace was, to a
+search engine, a page that asks for your location and offers nothing.
+
+**The gate stays a wall — that was the explicit call.** So the fix is not to
+render the market on the server; it is that `app/dine/page.tsx` is a SERVER
+component again, wrapping the client island (`components/dine/market/
+MarketShell.tsx`) and adding page copy **below** the gate: what the product is,
+how ordering works, and eight questions. 64 → **550 words**.
+
+⚠️ **AND THAT DISTINCTION IS THE WHOLE OF WHY IT IS ALLOWED.** Everyone gets
+the same bytes — scroll past the gate and the text is there. Serving a crawler
+prose a person cannot reach is cloaking, and it is penalised. The copy sits in
+the DOM for both or for neither.
+
+⚠️ **The ceiling is therefore deliberate and should not be mistaken for a
+finished job.** These pages can now win brand and category terms. `/dine`
+cannot win *"biryani in Banjara Hills"*, because no dish or kitchen name is in
+its HTML for anything to match. That needs the market server-rendered, or
+per-kitchen pages at `/dine/<slug>` — which is where the long-tail traffic
+actually is.
+
+### ⚠️ 363 font preloads, and `subsets: ["latin"]` was not stopping them
+
+`/` shipped **363** `<link rel="preload" as="font">` tags. The cause is that
+`Zen_Old_Mincho` and `Zen_Kaku_Gothic_New` are Japanese families, and Google
+serves those as hundreds of NUMBERED unicode-range slices — `[0]`, `[1]`, … —
+not as the named subsets the `subsets` option filters on. The filter matches
+nothing, and next/font preloads every slice. The layout's own comment claimed
+the subset option had this covered; it covers what is DOWNLOADED, not what is
+PRELOADED, and that gap cost the page its LCP.
+
+`preload: false` on both families: **363 → 4** tags, 150 KB → 81 KB of HTML.
+The fonts still load on use, and `display: "swap"` still governs the gap.
+
+### One array per FAQ, rendered and marked up from the same source
+
+`FAQPage` schema describing text a visitor cannot see is one of the few SEO
+mistakes that draws a **manual action** rather than a quiet ranking loss. So
+each page defines its questions once and maps that array twice — into the
+visible `<dl>` and into `faqPage()`. Structurally incapable of drifting.
+
+Proved rather than assumed: a script parses the JSON-LD out of the built HTML,
+strips tags to visible text, and asserts every question AND every answer
+appears. **32/32 strings present.** Worth re-running whenever the copy moves.
+
+Every number in those answers is checked against code, not against the pitch —
+₹7,500/month and "monthly on the 1st, nothing upfront" from
+`backend/app/models/plan.py`, the twenty-minute window and courier list from
+the page's own `NIGHT` beats, the languages from `backend/app/chat/api.py`.
+An answer engine quotes these verbatim to somebody deciding whether to call us.
+
+### ⚠️ robots.txt groups do not inherit
+
+`app/robots.ts` names GPTBot, OAI-SearchBot, ClaudeBot, PerplexityBot,
+Google-Extended and the rest as explicitly allowed. **Each named group repeats
+the full `Disallow` list**, because robots.txt is not additive: a crawler obeys
+the single most specific matching group and ignores every other one, `*`
+included. A bare `User-agent: GPTBot / Allow: /` would not have inherited the
+wildcard's rules — it would have REVOKED them for that bot.
+
+Which matters here because the disallowed prefixes are `/r/`, `/t/`, `/h/` and
+`/a/` — README §70's token pages, whose URLs **are** bearer credentials. Only
+`/h/` carried `robots: {index:false}`; the other three had nothing at all, so
+until this file existed a shared tracking link was one crawl away from a search
+index.

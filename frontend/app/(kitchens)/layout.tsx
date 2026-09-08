@@ -36,10 +36,31 @@ import Ambient from "@/components/kitchens/Ambient";
  * latin subset alone, so nothing leaves for Google at request time and the
  * page is not paying for kana it never renders.
  */
+/**
+ * ⚠️ `preload: false`, AND IT REMOVED 358 `<link rel="preload">` TAGS FROM THIS
+ * PAGE. Measured on production before the change: `/` shipped **363** font
+ * preloads in **150 KB** of HTML, against 5 in 14 KB for `/dine`.
+ *
+ * The note above about `subsets: ["latin"]` is true about what is DOWNLOADED
+ * and wrong about what is PRELOADED, which is the distinction that cost the
+ * page its Core Web Vitals. Google serves these two families as hundreds of
+ * numbered unicode-range slices — `[0]`, `[1]`, … — rather than as the named
+ * subsets the option filters on, so the filter matches nothing and next/font
+ * dutifully preloads every slice. 363 preloads do not make fonts arrive
+ * sooner; they saturate the connection and push out the LCP resource, and LCP
+ * is a ranking input.
+ *
+ * Dropping the preload does NOT drop the font. Both are still requested by
+ * `@font-face` the moment they are used, and `display: "swap"` still governs
+ * what shows meanwhile — the trade is a brief flash of the fallback on the
+ * display face, against a page that stops fetching a third of a megabyte of
+ * kana slices it will never render.
+ */
 const displayMincho = Zen_Old_Mincho({
   weight: ["400", "600"],
   subsets: ["latin"],
   display: "swap",
+  preload: false,
   variable: "--font-zen-mincho",
 });
 
@@ -47,13 +68,57 @@ const bodyGothic = Zen_Kaku_Gothic_New({
   weight: ["300", "400", "500"],
   subsets: ["latin"],
   display: "swap",
+  preload: false,
   variable: "--font-zen-gothic",
 });
 
+const TITLE = "WhatsApp ordering for restaurants — NOKVO Dine for Kitchens";
+const DESCRIPTION =
+  "Your kitchen, answering on WhatsApp. An AI that knows your menu, your hours and your voice — taking orders on your own number. Live in Hyderabad.";
+
+/**
+ * ⚠️ `alternates.canonical` IS THE ONE LINE THAT STOPS THIS PAGE COMPETING
+ * WITH ITSELF. `/` is also reachable as `/partners` (a 307 in
+ * `next.config.ts`), and any campaign parameter — `?utm_source=…` — is a
+ * distinct URL to a crawler. Without a self-referencing canonical every one of
+ * those is a separate candidate splitting the same signals.
+ *
+ * ⚠️ NO `openGraph.images` HERE ON PURPOSE. `opengraph-image.tsx` in this
+ * folder is a file convention: Next generates the `og:image` and
+ * `twitter:image` tags from it, at the right absolute url, with width, height
+ * and type filled in. Setting `images` by hand here would override the
+ * generated tags with worse ones.
+ *
+ * `max-image-preview: large` is what allows a full-width thumbnail in a result
+ * and in Discover; `max-snippet: -1` lifts the cap on how much of the page an
+ * answer engine may quote — which is the entire point of doing this for AEO.
+ */
 export const metadata: Metadata = {
-  title: "NOKVO Dine for Kitchens",
-  description:
-    "Your kitchen, answering on WhatsApp. An AI that knows your menu, your hours and your voice — taking orders on your own number.",
+  title: TITLE,
+  description: DESCRIPTION,
+  alternates: { canonical: "/" },
+  keywords: [
+    "WhatsApp ordering for restaurants",
+    "restaurant WhatsApp bot",
+    "take orders on WhatsApp",
+    "restaurant ordering system Hyderabad",
+    "WhatsApp Business API for restaurants",
+    "commission free food ordering",
+  ],
+  openGraph: {
+    type: "website",
+    url: "/",
+    siteName: "NOKVO Dine",
+    title: TITLE,
+    description: DESCRIPTION,
+    locale: "en_IN",
+  },
+  twitter: { card: "summary_large_image", title: TITLE, description: DESCRIPTION },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: { index: true, follow: true, "max-image-preview": "large", "max-snippet": -1, "max-video-preview": -1 },
+  },
 };
 
 export const viewport: Viewport = {

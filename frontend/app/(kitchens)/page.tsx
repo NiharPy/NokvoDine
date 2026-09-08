@@ -4,6 +4,16 @@ import JoinForm from "@/components/kitchens/JoinForm";
 import Reveal from "@/components/kitchens/Reveal";
 import Thread from "@/components/kitchens/Thread";
 import TopBar from "@/components/kitchens/TopBar";
+import JsonLd from "@/components/seo/JsonLd";
+import {
+  faqPage,
+  graph,
+  organization,
+  service,
+  webPage,
+  website,
+  type Faq,
+} from "@/lib/seo/schema";
 
 /**
  * `/` — the front door, and the page that asks a restaurant to join.
@@ -108,9 +118,82 @@ const INCLUDED = [
   },
 ];
 
+/**
+ * The questions an owner actually asks, and the last section before the form.
+ *
+ * ⚠️ THIS ARRAY IS RENDERED AND MARKED UP FROM THE SAME SOURCE. It draws the
+ * visible list below AND feeds `faqPage()` in the JSON-LD. Google treats
+ * `FAQPage` describing text a visitor cannot see as spam and hands out a
+ * manual action for it, so the two must not be separate copies that drift —
+ * hence one array, mapped twice.
+ *
+ * ⚠️ EVERY NUMBER HERE IS CHECKED AGAINST THE CODE, NOT THE PITCH.
+ * ₹7,500/month and "monthly on the 1st, nothing upfront" are
+ * `backend/app/models/plan.py`; the twenty-minute window and the courier list
+ * are the beats in `NIGHT` above; the languages are the system prompt in
+ * `backend/app/chat/api.py`. An answer engine will quote these verbatim to
+ * somebody deciding whether to call us, so a number that flatters is a number
+ * that gets us caught.
+ */
+const FAQ: readonly Faq[] = [
+  {
+    q: "Do I need a new phone number?",
+    a: "No. NOKVO Dine runs on the number your regulars already have. You keep it, and the WhatsApp Business app you already use keeps working on your phone.",
+  },
+  {
+    q: "Can I still reply to customers myself?",
+    a: "Yes. Type into the same thread from your own phone and the assistant goes quiet for ten minutes so it never talks over you. It picks back up on its own once you are done.",
+  },
+  {
+    q: "What does NOKVO Dine cost?",
+    a: "A flat ₹7,500 a month, billed monthly on the 1st, with nothing paid upfront. There is no commission on orders — the monthly fee is the whole of what we charge, whatever the kitchen sells.",
+  },
+  {
+    q: "How do orders reach my kitchen?",
+    a: "They land in your console the moment they are placed, with a timer on them. Accept inside the window you set — twenty minutes by default — or the order cancels itself and tells the guest. You also set how many orders may run at once.",
+  },
+  {
+    q: "Who delivers the food?",
+    a: "Pidge, Uber Direct, or your own rider on your own fee. The cheapest courier that can actually reach you is quoted at checkout, before the guest pays, so a delivery charge is never a surprise on either side.",
+  },
+  {
+    q: "Does it understand Telugu and Hindi?",
+    a: "Yes. The assistant answers in the language and script the diner wrote in — Telugu script, Devanagari, or romanised Hinglish — rather than pushing everyone into English.",
+  },
+  {
+    q: "How long does setup take?",
+    a: "About a week. A rep comes to you, sets the number up in person, puts your menu in your own words, and stays on the first night of service.",
+  },
+  {
+    q: "Where is NOKVO Dine available?",
+    a: "Hyderabad, and we are taking kitchens now. NOKVO Dine is built and run by NOKVO AI LLP in Hyderabad, Telangana.",
+  },
+];
+
 export default function KitchensPage() {
   return (
     <>
+      {/* Server-rendered, so the crawlers that never run JavaScript still get
+          it. One `@graph` rather than four loose blocks — see `lib/seo/schema`. */}
+      <JsonLd
+        schema={graph([
+          organization(),
+          website(),
+          webPage({
+            path: "/",
+            name: "WhatsApp ordering for restaurants — NOKVO Dine for Kitchens",
+            description:
+              "Your kitchen, answering on WhatsApp. An AI that knows your menu, your hours and your voice — taking orders on your own number. Live in Hyderabad.",
+          }),
+          service({
+            name: "WhatsApp ordering for restaurants",
+            description:
+              "An AI assistant that takes orders on a restaurant's own WhatsApp number, routes delivery, and hands the thread back the moment the owner replies themselves.",
+            audience: "Restaurant owners",
+          }),
+          faqPage(FAQ),
+        ])}
+      />
       <TopBar />
       <Reveal />
 
@@ -353,6 +436,46 @@ export default function KitchensPage() {
           >
             <JoinForm />
           </div>
+        </Section>
+
+        {/* ------------------------------------------------------------- asked */}
+        {/* Last before the footer on purpose: it catches the reader who has
+            been persuaded by the four movements and is now looking for the
+            reason to say no. Answering the money question in plain text is
+            also what makes this section quotable — an answer engine asked
+            "what does NOKVO Dine cost" has one sentence to lift. */}
+        <Section
+          label="Asked"
+          className="pt-[clamp(4rem,9vh,6rem)] pb-[clamp(5.5rem,13vh,9rem)]"
+        >
+          <h2
+            data-reveal
+            className="kitchen-display max-w-[22ch] text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
+          >
+            The questions owners ask first.
+          </h2>
+
+          <dl className="mt-[clamp(2.5rem,5.5vh,4rem)] grid grid-cols-1 gap-x-[clamp(1.5rem,3.2vw,2.75rem)] sm:grid-cols-2">
+            {FAQ.map((item) => (
+              <div
+                key={item.q}
+                data-reveal
+                className="border-t border-kitchen-hairline py-7"
+              >
+                {/* `dt`/`dd` is the honest element pair for a question and its
+                    answer, and `h3` inside the `dt` keeps the heading outline
+                    intact — the questions are what a search result shows. */}
+                <dt>
+                  <h3 className="text-[clamp(1.02rem,1.42vw,1.18rem)] font-medium">
+                    {item.q}
+                  </h3>
+                </dt>
+                <dd className="mt-2 max-w-[46ch] text-[0.92rem] font-light text-kitchen-ink-2">
+                  {item.a}
+                </dd>
+              </div>
+            ))}
+          </dl>
         </Section>
       </main>
 

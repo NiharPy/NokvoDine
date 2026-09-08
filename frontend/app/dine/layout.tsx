@@ -59,9 +59,48 @@ const displaySerif = Instrument_Serif({
   variable: "--font-instrument-serif",
 });
 
+const TITLE = "Order food on WhatsApp in Hyderabad — NOKVO Dine";
+const DESCRIPTION =
+  "Find kitchens near you in Hyderabad and order on WhatsApp — no app to install. Delivery quoted before you pay, and a tracking link that knows where your rider is.";
+
+/**
+ * ⚠️ THE CANONICAL MATTERS MORE ON THIS ROUTE THAN ANYWHERE ELSE IN THE
+ * PRODUCT. Every `/dine` link the backend emits carries query parameters —
+ * `app/catalog/product.py` puts `…/dine?r=<slug>&i=<slug>` on every product in
+ * the Meta catalog, and `app/platform_bot/links.py` sends its own over
+ * WhatsApp. To a crawler each of those is a separate URL with the same
+ * content, which is a duplicate-content set the size of the catalogue. One
+ * self-referencing canonical collapses the lot back onto `/dine`.
+ *
+ * `openGraph.images` is deliberately absent — `opengraph-image.tsx` in this
+ * folder is a file convention and Next generates better tags from it than a
+ * hand-written url would be.
+ */
 export const metadata: Metadata = {
-  title: "NOKVO Dine",
-  description: "Find something worth eating, near you.",
+  title: TITLE,
+  description: DESCRIPTION,
+  alternates: { canonical: "/dine" },
+  keywords: [
+    "order food on WhatsApp",
+    "food delivery Hyderabad",
+    "restaurants near me Hyderabad",
+    "WhatsApp food ordering",
+    "order food without an app",
+  ],
+  openGraph: {
+    type: "website",
+    url: "/dine",
+    siteName: "NOKVO Dine",
+    title: TITLE,
+    description: DESCRIPTION,
+    locale: "en_IN",
+  },
+  twitter: { card: "summary_large_image", title: TITLE, description: DESCRIPTION },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: { index: true, follow: true, "max-image-preview": "large", "max-snippet": -1, "max-video-preview": -1 },
+  },
 };
 
 /**
