@@ -759,6 +759,8 @@ refusing preflight, not a flag day).
 | 2026-09-08 | **One row per message, not per status.** `sent`, `delivered` and `read` all carry the same pricing block; `provider_message_id` is UNIQUE, so the failing insert IS the deduplication. Without it every number on the page is tripled. |
 | 2026-09-08 | **A later status never overwrites a category already recorded.** Meta does not send `pricing` on every status, so counts would drain into `unknown` with nothing looking broken. The fill-in runs one way only. |
 | 2026-09-08 | **The platform number's messages are kept with a null tenant, not dropped.** Sign-in codes are `authentication` — the priciest category — and NOKVO's own spend is the line nobody else watches. `whatsapp_message_usage` is therefore an ORPHAN table, not a cascade: a departing restaurant does not un-send what Meta already billed for. |
+| 2026-09-08 | **The Search Console token is served from the page, not held as a secret.** Its whole job is to be public in the `<head>` where Google reads it; it grants no access and proves only domain ownership, so it sits beside `SITE_ORIGIN` in `lib/site.ts` rather than in Key Vault. Declared once at the ROOT layout and inherited — Next merges metadata down the segment chain, and neither public layout overrides `verification`. |
+| 2026-09-08 | **Either form Search Console hands out is accepted.** The same token is offered bare (for the meta tag) and prefixed `google-site-verification=` (for the DNS TXT record); the prefixed one pasted into a meta tag verifies nothing and fails silently, so the prefix is stripped in code rather than left as a trap. |
 
 ---
 
@@ -12445,3 +12447,91 @@ The light-mode run returns a contrast WARN on two slots, which obligates visible
 labels or a table view rather than a legend swatch. The tab ships both: each
 category tile carries its swatch, name and number, and the per-restaurant table
 below is fully readable with no colour at all.
+
+
+---
+
+## 95. Nothing could find the site, and the markup was never the reason (2026-09-08)
+
+Searching for "NOKVO Dine" returned nothing pointing at `dine.nokvo.org`.
+[§93](#93-both-public-pages-were-invisible-2026-09-08) had just shipped the SEO
+infrastructure, so the instinct was that something in it was wrong. Nothing in
+it was.
+
+### What the live site was already serving, checked rather than assumed
+
+| Surface | State |
+|---|---|
+| `https://dine.nokvo.org/robots.txt` | 200, `Allow: /`, correct disallows, correct `Sitemap:` line |
+| `https://dine.nokvo.org/sitemap.xml` | 200, both URLs, right host |
+| `/` and `/dine` | `<meta name="robots" content="index, follow">`, correct canonical, full OG/Twitter, 2 JSON-LD blocks each |
+| `X-Robots-Tag` | absent — nothing blocking at the header either |
+
+There is no `noindex` anywhere and no crawler is refused. §93's work is intact.
+
+### ⚠️ The site had simply never been discovered
+
+Google finds a page two ways: a link from something it already crawls, or a
+sitemap submitted through Search Console. `dine.nokvo.org` had **neither**.
+
+* `robots.txt` and `sitemap.xml` went live **the same day** — their own
+  docstrings record that both were 404s until then. The public pages themselves
+  were four days old.
+* No Search Console property existed, so nothing had ever been submitted.
+* **`https://nokvo.org/` returns HTTP 404** — the apex brand domain has no
+  homepage, and `www.nokvo.org` does not complete a connection at all despite
+  DNS pointing at Azure Static Web Apps. So the one site that would naturally
+  link to the subdomain is dead, there is no inbound link anywhere, and there is
+  no domain authority to inherit. That estate is another product's Azure
+  production (§14's `rg-nokvo-prod`) and was **not** touched.
+
+Confirmed empirically: `site:dine.nokvo.org` returns zero pages.
+
+The lesson is worth keeping because the instinct was wrong in a specific way.
+Perfect technical SEO on a domain nothing links to and nobody has submitted is
+a locked building with excellent signage. **Discovery and markup are separate
+problems, and only one of them was solved.**
+
+### The verification tag, and why it is not a secret
+
+`GOOGLE_SITE_VERIFICATION` lives in `lib/site.ts` beside `SITE_ORIGIN`, with the
+same env-with-a-production-default shape.
+
+⚠️ **It is deliberately public and must stay that way.** Its entire function is
+to be served in the `<head>` where Google can fetch it — a token hidden in Key
+Vault verifies nothing. It grants no access and proves only that one Google
+account owns one domain, which is why it is not treated as a credential.
+
+⚠️ **Declared once, at the root layout.** Next merges metadata field by field
+down the segment chain, and neither `app/dine/layout.tsx` nor
+`app/(kitchens)/layout.tsx` declares `verification`, so both public pages
+inherit the tag. A copy in each would be the same drift `lib/site.ts:ORG`
+already exists to prevent.
+
+⚠️ **Both forms Search Console offers are accepted.** It hands out the same
+token twice — bare for the meta tag, prefixed `google-site-verification=` for
+the DNS TXT record — and which one reaches a clipboard is chance. The prefixed
+form pasted into a meta tag verifies nothing and fails **silently**, so the
+prefix is stripped in code rather than left as a trap for whoever rotates it.
+
+Guarded rather than passed straight through: `??` catches an unset variable but
+not one set to the empty string, and `verification: { google: "" }` renders an
+empty tag that reads as a broken claim rather than no claim.
+
+⚠️ **The tag proves nothing until it is deployed.** Google fetches the live
+page; a token that exists only in this repository fails verification, and a
+failed check has to be retried from the Search Console side.
+
+Proved rather than assumed: a production build was run and the rendered
+`.next/server/app/index.html` and `dine.html` both carry
+`<meta name="google-site-verification" content="…"/>` with the prefix stripped,
+alongside the unchanged `robots` and `canonical` tags.
+
+### What is still outstanding
+
+* **Submit the sitemap and request indexing** in Search Console, once deployed.
+  A four-day-old subdomain with no backlinks takes days to weeks to appear even
+  after submission; the branded exact-match query is what will work first.
+* **Bing Webmaster Tools**, which is also what several answer engines read.
+* **`nokvo.org` returning 404** is the largest remaining SEO problem and is not
+  this repository's to fix.

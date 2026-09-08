@@ -29,6 +29,31 @@ export function absolute(path: string): string {
 }
 
 /**
+ * Google Search Console's proof that we own this property.
+ *
+ * ⚠️ THIS IS NOT A SECRET AND MUST NOT BE TREATED AS ONE. Its entire job is to
+ * be served publicly in the `<head>` where Google can read it — a token hidden
+ * in a secret store verifies nothing. It grants no access: it proves ownership
+ * of a domain to one Google account and does nothing else, which is why it
+ * lives beside `SITE_ORIGIN` rather than in Key Vault.
+ *
+ * Env-driven with a production default, the same shape `SITE_ORIGIN` uses
+ * above, so a preview deployment can carry its own or none at all.
+ *
+ * ⚠️ ACCEPTS EITHER FORM SEARCH CONSOLE OFFERS. It hands out the same token
+ * twice — bare, for the `<meta>` tag, and prefixed `google-site-verification=`
+ * for the DNS TXT record — and which one lands on a clipboard is chance. The
+ * prefixed form pasted into a meta tag verifies nothing and fails silently, so
+ * it is stripped here rather than left as a trap for whoever rotates it.
+ */
+export const GOOGLE_SITE_VERIFICATION = (
+  process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION ??
+  "google-site-verification=yFjtTc3WuR8EYmuHXyR-BJa-jOQ1ivk-EA757X0X4tY"
+)
+  .trim()
+  .replace(/^google-site-verification=/, "");
+
+/**
  * The legal entity behind the product, in one place because it is asserted in
  * three: the landing page footer, the `Organization` JSON-LD, and the
  * `publisher` of both pages. README §92-era lesson — a fact repeated in three
