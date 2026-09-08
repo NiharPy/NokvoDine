@@ -23,6 +23,13 @@ the root it fails twice over: no such python, and no such module.
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows status
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows repair
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows repair 1
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 --yes
+
+⚠️ `publish` IS THE ONLY IRREVERSIBLE COMMAND HERE, and without `--yes` it only
+prints what it would do. A published flow "cannot be deleted or updated
+afterwards" in Meta's own words. `status` shows DRAFT vs PUBLISHED, which is the
+distinction that matters and the one a stored flow id does not tell you.
 
 ⚠️ `repair` IS THE SAME CALL THE RECONCILER MAKES, not a second implementation.
 Idempotent by construction — each `_provision_*` returns immediately when its id
@@ -47,6 +54,8 @@ from app.core.crypto import decrypt_json
 from app.core.db import SessionLocal
 from app.models import WhatsAppAccount
 
+log = logging.getLogger("nokvo.onboarding.flows")
+
 
 def _usage() -> int:
     print(__doc__)
@@ -63,11 +72,66 @@ def _token_state(account: WhatsAppAccount) -> str:
     """
     if not account.credentials_encrypted:
         return "none stored"
+
+    # ⚠️ AN UNSET KEY HERE IS NOT A CORRUPT TOKEN THERE, and reporting them the
+    # same way sent this investigation down a dead end once already.
+    # `scripts/with-db.sh` sets DATABASE_URL and nothing else, so running this
+    # against production from a laptop reads the LOCAL `whatsapp_credentials_key`
+    # — usually unset — and every healthy row then reads as UNREADABLE. The
+    # database is production's; the key is not.
+    from app.core import crypto
+
+    if not crypto.configured():
+        return "cannot tell — no whatsapp_credentials_key in THIS environment"
     try:
         creds = decrypt_json(account.credentials_encrypted)
     except Exception:  # noqa: BLE001
-        return "UNREADABLE"
+        return "UNREADABLE — key mismatch (rotated or wrong key)"
     return "present" if creds.get("access_token") else "MISSING access_token"
+
+
+async def _meta_status(account) -> dict[str, str]:
+    """What Meta says about each stored flow id, or {} when it cannot be asked.
+
+    ⚠️ A STORED ID IS NOT A USABLE FLOW, AND THAT IS THE WHOLE REASON THIS
+    EXISTS. README §2's first trap is the same shape: registering a callback URL
+    and the WABA actually delivering to it are separate facts, and the second is
+    the one that silently is not true. Here it is `cart_flow_id is not None`
+    versus `status == "PUBLISHED"`. A DRAFT flow reaches only people holding a
+    role on the app, so it renders for whoever built it and for nobody else —
+    and every counter in §68 stays silent, because the id IS set.
+    """
+    from app.core import crypto
+
+    if not crypto.configured():
+        return {}
+    try:
+        token = decrypt_json(account.credentials_encrypted).get("access_token")
+    except Exception:  # noqa: BLE001
+        return {}
+    if not token:
+        return {}
+
+    import httpx
+
+    from app.channels.meta import GRAPH_VERSION
+
+    out: dict[str, str] = {}
+    async with httpx.AsyncClient(timeout=15.0) as http:
+        for attr in ("cart_flow_id", "customize_flow_id", "tracking_flow_id"):
+            flow_id = getattr(account, attr, None)
+            if not flow_id:
+                continue
+            try:
+                r = await http.get(
+                    f"https://graph.facebook.com/{GRAPH_VERSION}/{flow_id}",
+                    params={"fields": "status"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                out[attr] = (r.json() or {}).get("status") or f"HTTP {r.status_code}"
+            except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
+                out[attr] = f"unreachable ({type(exc).__name__})"
+    return out
 
 
 async def _status() -> int:
@@ -85,6 +149,7 @@ async def _status() -> int:
             print(f"restaurant {a.restaurant_id}  ({a.provider.value}, {a.status.value})")
             # One label width for all five, so a real flow id and a NULL line
             # up — a column that shifts per row is one nobody scans.
+            live = await _meta_status(a)
             for label, value in (
                 ("waba_id", a.waba_id),
                 ("access_token", _token_state(a)),
@@ -92,7 +157,20 @@ async def _status() -> int:
                 ("customize_flow_id", a.customize_flow_id),
                 ("tracking_flow_id", a.tracking_flow_id),
             ):
-                print(f"  {label:<18}{value or 'NULL'}")
+                suffix = ""
+                if label in live:
+                    state = live[label]
+                    # ⚠️ DRAFT IS THE FAILURE THAT LOOKS LIKE SUCCESS. Flagged
+                    # rather than merely printed, because "the id is set" is
+                    # exactly what makes it invisible everywhere else.
+                    mark = "  ⚠️ never reaches a diner" if state == "DRAFT" else ""
+                    suffix = f"  [{state}]{mark}"
+                print(f"  {label:<18}{value or 'NULL'}{suffix}")
+            if not live and a.cart_flow_id:
+                print(
+                    "  (flow status not checked — no readable token in this "
+                    "environment; run from the droplet to see DRAFT vs PUBLISHED)"
+                )
             # The tracker is the only flow with a data-exchange endpoint, so it
             # can be null while the other two are fine — a different fault with
             # the same symptom. See README §68.
@@ -155,12 +233,92 @@ async def _repair(restaurant_id: int | None) -> int:
         return 1 if failed else 0
 
 
+async def _publish(restaurant_id: int, *, confirmed: bool) -> int:
+    """Move this tenant's DRAFT flows to PUBLISHED.
+
+    ⚠️ ONE WAY, AND THE ONLY IRREVERSIBLE COMMAND IN THIS FILE. Meta's own
+    words are that a published flow "cannot be deleted or updated afterwards",
+    which is why `ensure_order_flow` deliberately does not publish and why this
+    is a separate, typed-out act rather than something the reconciler does on a
+    tick. A flow published from a broken JSON is permanent.
+
+    ⚠️ IT IS ALSO THE STEP THAT WAS MISSING ENTIRELY. `publish_flow` existed on
+    the Meta provider and had **no caller anywhere in the application** — so
+    every tenant's flows sat in DRAFT, which renders for whoever holds a role on
+    the app and for no diner at all. Nothing detected it: the ids were set, so
+    §68's `not_provisioned` counter stayed silent, and the symptom was
+    indistinguishable from "the bot just does not use flows".
+    """
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
+    )
+
+    from app.core import crypto
+    from app.onboarding.meta import MetaOnboardingProvider
+
+    if not crypto.configured():
+        print(
+            "refused: whatsapp_credentials_key is unset here, so the tenant "
+            "token cannot be read. Run this where the key is configured."
+        )
+        return 1
+
+    async with SessionLocal() as db:
+        account = (
+            await db.execute(
+                select(WhatsAppAccount).where(
+                    WhatsAppAccount.restaurant_id == restaurant_id
+                )
+            )
+        ).scalar_one_or_none()
+        if account is None:
+            print(f"no whatsapp_accounts row for restaurant {restaurant_id}")
+            return 1
+
+        live = await _meta_status(account)
+        drafts = {k: v for k, v in live.items() if v == "DRAFT"}
+        if not drafts:
+            print(f"restaurant {restaurant_id}: nothing in DRAFT — nothing to do")
+            return 0
+
+        print(f"restaurant {restaurant_id} would publish, PERMANENTLY:")
+        for attr in drafts:
+            print(f"  {attr:<18}{getattr(account, attr)}")
+        if not confirmed:
+            print("\nre-run with --yes to publish. This cannot be undone.")
+            return 2
+
+        token = decrypt_json(account.credentials_encrypted).get("access_token")
+        meta = MetaOnboardingProvider()
+        failed = False
+        for attr in drafts:
+            flow_id = getattr(account, attr)
+            try:
+                ok = await meta.publish_flow(flow_id, token)
+            except Exception:  # noqa: BLE001 — one flow must not lose the rest
+                log.exception("publishing %s (%s) failed", attr, flow_id)
+                ok = False
+            print(f"  {attr}: {'PUBLISHED' if ok else 'FAILED'}")
+            failed = failed or not ok
+        return 1 if failed else 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         return _usage()
     command = argv[1]
     if command == "status":
         return asyncio.run(_status())
+    if command == "publish":
+        if len(argv) < 3:
+            print("publish needs a restaurant id: ... flows publish 1")
+            return 2
+        try:
+            target = int(argv[2])
+        except ValueError:
+            print(f"not a restaurant id: {argv[2]!r}")
+            return 2
+        return asyncio.run(_publish(target, confirmed="--yes" in argv))
     if command == "repair":
         target = None
         if len(argv) > 2:

@@ -12605,7 +12605,7 @@ endpoint/keypair for the tracker.
 
 ---
 
-## 97. The flow repair that declined to start, and said nothing (2026-09-09)
+## 97. Every flow was a DRAFT, and every instrument said fine (2026-09-09)
 
 Reported as "whatsapp flow isnt working when its supposed to" — the same
 sentence as [§68](#68-the-bot-stopped-using-whatsapp-flows-2026-09-02), seven
@@ -12697,9 +12697,109 @@ WABA that cannot hold flows does not become a rate limit, and one person typing
 one command is not that. It exits non-zero while a flow is still missing, so it
 is usable in a check rather than only by eye.
 
+### ⚠️ And then the actual cause turned out to be none of the above
+
+Everything above is a real gap and stays. It was not the bug.
+
+`app.onboarding.flows status` against production returned **all three flow ids
+set**:
+
+    restaurant 1  (meta_cloud, live)
+      waba_id           4399441257052944
+      cart_flow_id      1426173412812830
+      customize_flow_id 1376573964626580
+      tracking_flow_id  1536258854490942
+
+So provisioning had worked, `repair_flows` had nothing to repair, and
+`_flow_skipped("cart", "not_provisioned")` could never have fired. Asking Meta
+what those ids actually were:
+
+    1426173412812830  NOKVO Dine order      status: DRAFT
+    1376573964626580  NOKVO Dine customize  status: DRAFT
+    1536258854490942  NOKVO Dine tracking   status: DRAFT
+
+**`MetaOnboardingProvider.publish_flow` existed and had no caller anywhere in
+the application.** The only reference to it was a sentence in
+`ensure_order_flow`'s own docstring explaining that publishing is separate and
+deliberate — which it is, and which is right, and which nothing then did.
+
+A DRAFT flow, in that method's own words, *"reaches only people holding a role
+on the app"*. So every flow NOKVO has ever provisioned rendered for whoever
+built it and for **no diner at all**.
+
+⚠️ **THIS IS README §2's FIRST TRAP, EXACTLY.** Registering a callback URL and
+the WABA actually delivering to it are separate facts, and the second is the one
+that silently is not true. Here it is `cart_flow_id is not None` versus
+`status == "PUBLISHED"`. §68 built a counter for a null id and an alert for a
+null id; a DRAFT id is not null, so every instrument stayed green while nothing
+worked. **The presence of an identifier is not evidence that the thing it names
+is usable, and this codebase has now learned that twice.**
+
+`app.onboarding.flows status` now reports Meta's live status beside each stored
+id and flags `DRAFT` as "never reaches a diner". `flows publish <id>` is the
+deliberate step that did not exist — printing what it would do and refusing
+without `--yes`, because a published flow cannot be deleted or updated
+afterwards and one published from broken JSON is permanent.
+
+### ⚠️ The tool told its first lie within a minute of existing
+
+The first production run reported `access_token UNREADABLE` on a healthy row.
+`scripts/with-db.sh` sets `DATABASE_URL` **and nothing else**, so a laptop run
+reads the LOCAL `whatsapp_credentials_key` — unset, since there is no
+`backend/.env.dev` — against production's ciphertext. The database was
+production's; the key was not.
+
+That sent the diagnosis toward a key rotation for several minutes. It now
+distinguishes "no key in THIS environment" from "key mismatch", because a
+diagnostic that reports a false fault is worse than one that reports nothing:
+the first is acted on.
+
+### ⚠️ The tracker was one command from being permanently broken
+
+Before publishing, Meta was asked what it thought of the three flows. All three
+returned `validation_errors: []` — and the tracker returned this:
+
+    endpoint_uri: https://shindig-vigorous-aside.ngrok-free.dev/api/webhooks/flows/…
+
+**That is §92's dead tunnel, on a FIFTH field, and it is the one that would have
+become unfixable.** §92 traced the same hostname through four places and wrote
+the fourth off: *"`backend/.env:84` carries it a fourth time as
+`PUBLIC_BASE_URL` — local-only and harmless, but the same string."*
+
+It was not harmless. `PUBLIC_BASE_URL` is precisely what `_tracking_endpoint()`
+reads, so a local-only value **escaped into a Meta-side object** at provisioning
+time and sat there. Publishing would have frozen a tracker pointing at a host
+that answers 404, permanently, on the one flow that has an endpoint at all.
+
+The lesson §92 drew was that a tunnel URL entered in the Meta dashboard
+displaces a value nobody wrote down. This extends it: a tunnel URL in a **local
+env file** does the same thing, one provisioning call later, and lands somewhere
+irreversible. `backend/.env` now holds an empty `PUBLIC_BASE_URL` with the
+reasoning inline — unset means `_tracking_endpoint()` returns None and the
+tracker is skipped, which is the correct failure.
+
+### What was done
+
+| Flow | Before | After |
+|---|---|---|
+| `NOKVO Dine order` | DRAFT | **PUBLISHED** |
+| `NOKVO Dine customize` | DRAFT | **PUBLISHED** |
+| `NOKVO Dine tracking` | DRAFT, pointed at a dead tunnel | DRAFT, repointed to `https://dine.nokvo.org/…` |
+
+The callback token in the flow's URL was checked against Key Vault first and
+matched, so only the host was wrong. `dine.nokvo.org/api/webhooks/flows/…`
+answers 405 to a GET, which is the route existing and refusing the wrong verb.
+
+The tracker is deliberately still a draft: its endpoint has been corrected but
+never exercised end to end, and it is the only one of the three that can be
+wrong in a way publishing makes permanent.
+
 ### Still outstanding
 
-The runtime cause is **not yet known** — it needs one of those two commands run
-from an address on the allow-list. What has changed is that the answer now takes
-one command instead of an hour and a guess, and that the branch which was
-previously silent will name itself the next time.
+* **Publish the tracker**, once a real order has proved the endpoint answers.
+* **Rotate `DELIVERY_CALLBACK_TOKEN`.** It is the whole authentication for the
+  flows and courier webhooks, and it was read out of a flow URL during this
+  investigation.
+* **Check production's own `PUBLIC_BASE_URL`.** The droplet's value was never
+  read here; if it still carries the tunnel, the next provisioning call rebuilds
+  this bug.
