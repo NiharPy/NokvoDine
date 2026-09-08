@@ -25,7 +25,7 @@ dependency plus a test that walks the assembled app.
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -41,7 +41,10 @@ from app.core.config import settings
 from app.core.db import as_utc, get_session
 from app.identity.google import is_org_address
 from app.models import (
+    BILLED_CATEGORIES,
     AdminAuditEvent,
+    MessageCategory,
+    MessageUsage,
     Order,
     Restaurant,
     RestaurantDocument,
@@ -582,6 +585,216 @@ async def audit(
         )
         for r in rows
     ]
+
+
+# ------------------------------------------------------- the message tracker
+
+
+#: What the tab offers, and the cap. 90 days rather than "all time" because the
+#: table has one row per outbound message and an unbounded default is the kind
+#: of query that is fine for a year and then is not.
+MAX_DAYS = 90
+
+
+class CategoryTotal(BaseModel):
+    """One of Meta's four categories, counted."""
+
+    category: str
+    messages: int
+    #: ⚠️ NOT DERIVABLE FROM `messages`, AND THAT IS THE POINT. Service
+    #: conversations are free and free entry points exist, so "sent" and "paid
+    #: for" are different numbers — a tab showing only the first cannot be
+    #: reconciled against an invoice. See `app/models/message_usage.py`.
+    billable: int
+    failed: int
+
+
+class DailyTotal(BaseModel):
+    """One day, split four ways. The shape a stacked bar wants."""
+
+    day: date
+    service: int = 0
+    marketing: int = 0
+    utility: int = 0
+    authentication: int = 0
+    unknown: int = 0
+
+
+class TenantMessages(BaseModel):
+    """One restaurant's split, or NOKVO's own.
+
+    `restaurant_id` is null for messages sent from the platform number, which
+    belongs to no tenant by definition (`app/channels/routing.py`). Those are
+    real messages on a real invoice — mostly sign-in codes — so they get a row
+    rather than being dropped.
+    """
+
+    restaurant_id: int | None = None
+    name: str
+    slug: str | None = None
+    service: int = 0
+    marketing: int = 0
+    utility: int = 0
+    authentication: int = 0
+    unknown: int = 0
+    total: int = 0
+    billable: int = 0
+
+
+class MessagesOut(BaseModel):
+    days: int
+    since: datetime
+    #: Every message counted here, across every tenant.
+    total: int
+    billable: int
+    totals: list[CategoryTotal]
+    daily: list[DailyTotal]
+    by_restaurant: list[TenantMessages]
+    #: ⚠️ SURFACED RATHER THAN SWALLOWED. Messages whose status carried no
+    #: `pricing` block from the provider. A number that climbs here means the
+    #: tracker is going blind — see `MessageCategory.unknown`.
+    unclassified: int
+
+
+def _bucket(category) -> str:
+    """Which column a stored category counts into.
+
+    ⚠️ FALLS BACK TO `unknown` RATHER THAN RAISING. The column is a plain
+    VARCHAR with no CHECK behind it (see the migration), so a value written by
+    anything other than `category_of` — a hand-fixed row, a future category
+    restored from a backup — would otherwise `setattr` a field that does not
+    exist and 500 this page. This is the panel somebody opens during an
+    incident; it must not be the second thing broken.
+    """
+    value = category.value if isinstance(category, MessageCategory) else str(category)
+    return value if value in DailyTotal.model_fields else MessageCategory.unknown.value
+
+
+@router.get("/messages", response_model=MessagesOut)
+async def messages(db: SessionDep, days: int = 30) -> MessagesOut:
+    """WhatsApp messages by Meta's own category, across every restaurant.
+
+    ⚠️ THIS COUNTS WHAT META SAYS IT BILLED US FOR, not what we think we sent.
+    `app/models/message_usage.py` sets out why those are different claims and
+    why only the first one is worth putting on a page.
+
+    ⚠️ THREE AGGREGATES IN SQL, NOT ONE SCAN IN PYTHON — the same rule
+    `tenants` above states. This is a whole-platform table with one row per
+    outbound message; pulling it into the process to count it in a loop would
+    work in testing and fall over at exactly the volume that makes the page
+    worth having.
+    """
+    days = max(1, min(days, MAX_DAYS))
+    since = datetime.now(UTC) - timedelta(days=days)
+
+    # ------------------------------------------------------------ by category
+    totals: dict[str, CategoryTotal] = {
+        c.value: CategoryTotal(category=c.value, messages=0, billable=0, failed=0)
+        for c in MessageCategory
+    }
+    for category, count, billable, failed in await db.execute(
+        select(
+            MessageUsage.category,
+            func.count(MessageUsage.id),
+            func.count(MessageUsage.id).filter(MessageUsage.billable.is_(True)),
+            func.count(MessageUsage.id).filter(MessageUsage.status == "failed"),
+        )
+        .where(MessageUsage.occurred_at >= since)
+        .group_by(MessageUsage.category)
+    ):
+        # ⚠️ ADDED, NOT ASSIGNED. `_bucket` can fold two stored values into one
+        # column — anything it does not recognise becomes `unknown` — so a
+        # straight assignment would silently keep whichever group SQL returned
+        # last and drop the other.
+        into = totals[_bucket(category)]
+        into.messages += int(count)
+        into.billable += int(billable)
+        into.failed += int(failed)
+
+    # ---------------------------------------------------------------- by day
+    #
+    # `func.date` rather than `date_trunc`: this has to answer identically on
+    # Postgres in production and on SQLite under test, and the suite is the only
+    # thing that ever proves the query is right.
+    #
+    # ⚠️ THE DAY BOUNDARY IS UTC, DELIBERATELY. `occurred_at` is Meta's own
+    # timestamp and Meta bills on UTC days, so a tally cut at midnight IST would
+    # never line up with an invoice — which is the one thing this page exists to
+    # be checked against. The console renders each `day` in the reader's own
+    # timezone, which is a label, not a boundary.
+    daily: dict[date, DailyTotal] = {}
+    for day_value, category, count in await db.execute(
+        select(
+            func.date(MessageUsage.occurred_at).label("day"),
+            MessageUsage.category,
+            func.count(MessageUsage.id),
+        )
+        .where(MessageUsage.occurred_at >= since)
+        .group_by("day", MessageUsage.category)
+    ):
+        day = day_value if isinstance(day_value, date) else date.fromisoformat(
+            str(day_value)[:10]
+        )
+        row = daily.setdefault(day, DailyTotal(day=day))
+        key = _bucket(category)
+        setattr(row, key, getattr(row, key) + int(count))
+
+    # --------------------------------------------------------- by restaurant
+    names = {
+        r.id: r
+        for r in (await db.execute(select(Restaurant))).scalars().all()
+    }
+    by_restaurant: dict[int | None, TenantMessages] = {}
+    for restaurant_id, category, count, billable in await db.execute(
+        select(
+            MessageUsage.restaurant_id,
+            MessageUsage.category,
+            func.count(MessageUsage.id),
+            func.count(MessageUsage.id).filter(MessageUsage.billable.is_(True)),
+        )
+        .where(MessageUsage.occurred_at >= since)
+        .group_by(MessageUsage.restaurant_id, MessageUsage.category)
+    ):
+        restaurant = names.get(restaurant_id)
+        row = by_restaurant.setdefault(
+            restaurant_id,
+            TenantMessages(
+                restaurant_id=restaurant_id,
+                # A deleted restaurant leaves its rows behind with a null link
+                # (ON DELETE SET NULL), so "NOKVO" is not the only reason for a
+                # null and the label must not claim it is.
+                # A null id is NOKVO's own number. The numbered fallback is
+                # unreachable while the foreign key holds — a deleted
+                # restaurant nulls the link rather than leaving it dangling —
+                # and is here so a row can never be dropped from a total for
+                # want of a name.
+                name=restaurant.name if restaurant else (
+                    "NOKVO platform number" if restaurant_id is None else
+                    f"Restaurant #{restaurant_id}"
+                ),
+                slug=restaurant.slug if restaurant else None,
+            ),
+        )
+        key = _bucket(category)
+        setattr(row, key, getattr(row, key) + int(count))
+        row.total += int(count)
+        row.billable += int(billable)
+
+    ordered = [totals[c.value] for c in BILLED_CATEGORIES]
+    unclassified = totals[MessageCategory.unknown.value].messages
+
+    return MessagesOut(
+        days=days,
+        since=since,
+        total=sum(t.messages for t in totals.values()),
+        billable=sum(t.billable for t in totals.values()),
+        totals=ordered,
+        daily=[daily[d] for d in sorted(daily)],
+        by_restaurant=sorted(
+            by_restaurant.values(), key=lambda r: r.total, reverse=True
+        ),
+        unclassified=unclassified,
+    )
 
 
 @router.get("/plans")

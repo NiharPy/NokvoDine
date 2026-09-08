@@ -752,6 +752,13 @@ refusing preflight, not a flag day).
 | 2026-08-28 | **`reconnecting` is its own status, not `suspended`.** They need opposite responses: `suspended` means Meta stopped the account and a human must look; this means wait. Collapsing them would queue a restaurant whose owner merely bought a new phone for manual review. |
 | 2026-08-28 | **Pausing sends needed no new check.** `reconnecting` is simply absent from `ACTIVE`, so `can_send` is False and `registry.build_channel` returns a `NullChannel`. The status vocabulary was already the right mechanism. |
 | 2026-08-28 | **`RECONNECTED` only promotes an account we ourselves paused.** Restoring a suspended or retired account on the strength of one webhook would be inventing a recovery. |
+| 2026-09-08 | **A message's billing category comes from Meta's status webhook, never from the send path.** The category that gets billed turns on the category a template was APPROVED under, whether the 24-hour window was open on arrival, and whether a free entry point applied — none of which the sender holds. A locally-derived tally agrees with the invoice until the month it does not, and disagrees silently. See [§94](#94-the-message-type-tracker-and-the-webhook-nobody-was-listening-to-2026-09-08). |
+| 2026-09-08 | **`POST /gupshup/{token}` was never running `handle_statuses`.** Only the Meta route added the task, and `ChannelProvider` defaults to `gupshup` — so on the provider every real restaurant is on, no delivery status was read at all. The 2026-08-27 currency incident's exact failure mode, still live on the other path. |
+| 2026-09-08 | **Sent and billable are two columns, because they stopped agreeing.** Service conversations became free on 2025-11-01 and free entry points always were, so a count alone cannot be reconciled against a WhatsApp invoice — which is the only reason the tab exists. |
+| 2026-09-08 | **A status with no `pricing` block is `unknown` and shown as "unclassified".** Dropping it under-reports invisibly; guessing is confidently wrong. A climbing unclassified count is how anyone notices a provider stopped passing pricing through. |
+| 2026-09-08 | **One row per message, not per status.** `sent`, `delivered` and `read` all carry the same pricing block; `provider_message_id` is UNIQUE, so the failing insert IS the deduplication. Without it every number on the page is tripled. |
+| 2026-09-08 | **A later status never overwrites a category already recorded.** Meta does not send `pricing` on every status, so counts would drain into `unknown` with nothing looking broken. The fill-in runs one way only. |
+| 2026-09-08 | **The platform number's messages are kept with a null tenant, not dropped.** Sign-in codes are `authentication` — the priciest category — and NOKVO's own spend is the line nobody else watches. `whatsapp_message_usage` is therefore an ORPHAN table, not a cascade: a departing restaurant does not un-send what Meta already billed for. |
 
 ---
 
@@ -12314,3 +12321,127 @@ Which matters here because the disallowed prefixes are `/r/`, `/t/`, `/h/` and
 `/h/` carried `robots: {index:false}`; the other three had nothing at all, so
 until this file existed a shared tracking link was one crawl away from a search
 index.
+
+---
+
+## 94. The message-type tracker, and the webhook nobody was listening to (2026-09-08)
+
+`/ultra` gains a fifth tab, **Messages**: every WhatsApp message NOKVO sends,
+split into Meta's four billing categories — **service**, **marketing**,
+**utility**, **authentication** — across every restaurant, for the last 7, 30 or
+90 days.
+
+Until now nothing in the system knew how much WhatsApp was costing, or which
+kind of message was costing it. Orders, deliveries, model spend and wallet
+balances all had a page; the channel the entire product runs on had none.
+
+### ⚠️ The category is Meta's verdict, not our intention
+
+The obvious implementation is to classify at send time. `payloads.py` knows
+perfectly well that `authentication_template` is authentication and that a
+free-form `text()` is a service message, and a counter incremented in
+`gate.RecordingChannel` would have been half a day's work.
+
+It would also have been wrong in the way that costs money quietly. The category
+that gets **billed** turns on facts the send path does not hold:
+
+* which category the template was **APPROVED** under, which is not always the
+  one it was submitted under;
+* whether the 24-hour customer service window was actually open when the
+  message landed — the send path knows when it *queued*;
+* whether the message qualified for a free entry point.
+
+A locally-derived tally would agree with the invoice right up until the month it
+mattered, and it would disagree silently.
+
+So the source is `pricing.category` on the **delivery-status webhook**, which is
+the same discipline the 2026-08-27 currency incident forced on
+`record_status` ([§13](#13-decision-log)): a 200
+from Graph means "queued", and the provider is the only party that knows
+anything more. `app/models/message_usage.py` holds the table,
+`app/messaging/usage.py` the write, `handle_statuses` the call.
+
+### ⚠️ The Gupshup route was never running `handle_statuses` at all
+
+Found while wiring this up, and it is the more serious half of the change.
+
+This module's opening claim is that "Gupshup's v3 subscription delivers Meta's
+native envelope, so past the authentication check there is nothing
+provider-specific left to do" — which is why `iter_statuses` needs no second
+implementation. But only `POST /meta` ever added the task. `POST /gupshup/{token}`
+added `handle_inbound` and stopped.
+
+`ChannelProvider` **defaults to `gupshup`**. So on the provider every real
+restaurant is on, nothing read a delivery status: a sign-in code that failed on
+a restaurant's own number looked exactly like one that arrived. That is
+precisely the 2026-08-27 incident `handle_statuses` was written to end, still
+live on the other path, for eleven days.
+
+One line fixes it, and the tracker would have reported zero for every tenant
+without it.
+
+### Sent and billable are two numbers, and both are shown
+
+Service conversations became free on 2025-11-01 and free entry points have
+always been free, so `billable` is its own column rather than something inferred
+from `category`. A tile showing only a count would answer the wrong question for
+the category that is usually the largest, and the tab would not be
+reconcilable against an invoice — which is the only reason to build it.
+
+### Three things the table refuses to do
+
+**It does not count statuses.** `sent`, `delivered` and `read` all arrive for
+one message carrying the same pricing block. `provider_message_id` is UNIQUE, so
+the insert failing IS the deduplication — the same mechanism `processed_messages`
+uses inbound and `notifications.event_key` uses outbound. Without it every
+number on the page is tripled.
+
+**It does not guess.** A status with no `pricing` block is recorded as
+`unknown` and surfaced on the page as **unclassified**, never folded into a
+category and never dropped. Dropping it makes the tracker under-report
+invisibly; guessing makes it confidently wrong. A climbing unclassified count is
+how somebody notices a provider has stopped passing pricing through.
+
+**It does not overwrite a category it already has.** Meta does not send
+`pricing` on every status, so a later `read` with no pricing block must not
+demote a classified message — counts would drain into `unknown` with nothing
+looking broken. The fill-in runs one way only: `unknown` learning its real
+category later is an improvement.
+
+### NOKVO's own spend gets a row
+
+A message from the platform number resolves to no tenant by definition
+(`routing.resolve_tenant`), and sign-in codes are `authentication` — the
+priciest category. Those rows are kept with a null `restaurant_id` and shown as
+**NOKVO platform number**, because it is the one line nobody else is watching.
+
+`whatsapp_message_usage` is therefore in `_ORPHANS`, not `_CASCADES`: same
+argument as `llm_calls`. A restaurant leaving does not un-send the messages Meta
+already charged for, and cascading them would let a delete quietly rewrite a
+WhatsApp invoice. The row holds a category, a recipient number and a price band
+— no message content.
+
+### The day boundary is UTC on purpose
+
+`occurred_at` is **Meta's** timestamp off the status, not our clock: a webhook
+retried across midnight would otherwise land the message on the wrong day. And
+the daily chart groups on UTC days because that is what Meta bills on — a tally
+cut at midnight IST would never line up with the invoice it exists to be checked
+against. The console renders each day in the reader's timezone, which is a
+label, not a boundary.
+
+### Four categories, four validated hues
+
+`components/charts/tokens.ts` already documents that the categorical palette
+stops at four slots — a fifth puts yellow beside orange and fails the all-pairs
+separation floor. Four categories is an exact fit, so the tab reuses the
+existing palette unchanged, re-validated in both modes (light: worst adjacent
+CVD ΔE 9.1; dark: 8.4 — both PASS).
+
+`unknown` is deliberately **not** given a fifth hue. It is drawn in neutral grey
+because it is the absence of a category rather than another one.
+
+The light-mode run returns a contrast WARN on two slots, which obligates visible
+labels or a table view rather than a legend swatch. The tab ships both: each
+category tile carries its swatch, name and number, and the per-restaurant table
+below is fully readable with no colour at all.

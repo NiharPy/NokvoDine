@@ -5,6 +5,7 @@ import { useState } from "react";
 import { PageHeader } from "@/components/PageHeader";
 import AuditTable from "@/components/ultra/AuditTable";
 import LeadTable from "@/components/ultra/LeadTable";
+import MessageTracker from "@/components/ultra/MessageTracker";
 import StaffTable from "@/components/ultra/StaffTable";
 import TenantTable from "@/components/ultra/TenantTable";
 import { useAuth } from "@/components/AuthContext";
@@ -28,9 +29,9 @@ import { isUltraAdmin } from "@/lib/api";
  */
 export default function UltraPage() {
   const { user } = useAuth();
-  const [tab, setTab] = useState<"staff" | "tenants" | "leads" | "audit">(
-    "staff",
-  );
+  const [tab, setTab] = useState<
+    "staff" | "tenants" | "messages" | "leads" | "audit"
+  >("staff");
 
   if (!isUltraAdmin(user.role)) {
     return (
@@ -47,6 +48,10 @@ export default function UltraPage() {
   const tabs = [
     { key: "staff" as const, label: "Staff" },
     { key: "tenants" as const, label: "Restaurants" },
+    // ⚠️ WHAT META BILLED US FOR, NOT WHAT WE THINK WE SENT — see
+    // `components/ultra/MessageTracker.tsx`. It reads across every tenant,
+    // which is the same reason "Restaurants" and "Activity" live here.
+    { key: "messages" as const, label: "Messages" },
     { key: "leads" as const, label: "Leads" },
     { key: "audit" as const, label: "Activity" },
   ];
@@ -76,6 +81,7 @@ export default function UltraPage() {
 
       {tab === "staff" && <StaffTable />}
       {tab === "tenants" && <TenantTable />}
+      {tab === "messages" && <MessageTracker />}
       {tab === "leads" && <LeadTable />}
       {tab === "audit" && <AuditTable />}
     </>

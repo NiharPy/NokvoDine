@@ -665,6 +665,13 @@ _ORPHANS: tuple[str, ...] = (
     # `llm_calls` holds no message content and no diner identity, so there is
     # nothing in it that a departing restaurant has a claim to erase.
     "llm_calls",
+    # ⚠️ SAME ARGUMENT AS `llm_calls`, AND FOR THE SAME MONTH'S BILL. A
+    # restaurant leaving does not un-send the marketing and utility messages
+    # Meta already charged us for, and cascading them would let a delete
+    # quietly rewrite a WhatsApp invoice. It holds no message CONTENT — a
+    # category, a recipient's number and a price band — see
+    # `app/models/message_usage.py`.
+    "whatsapp_message_usage",
 )
 
 

@@ -140,6 +140,10 @@ _TABLES = [
         "notifications",
         "outbox_events",
         "processed_messages",
+        # ⚠️ SET NULL rather than cascade, like `notifications` above — a
+        # deleted restaurant does not un-send its messages, and the invoice
+        # still has them. `/api/ultra/messages` reads it.
+        "whatsapp_message_usage",
         "preference_signals",
         # The join-the-network form's table. No foreign key to anything — a
         # lead exists before a restaurant does — so it is here purely because

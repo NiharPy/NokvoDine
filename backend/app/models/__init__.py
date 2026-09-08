@@ -28,6 +28,12 @@ from app.models.menu_import import (
     MenuImport,
     MenuImportItem,
 )
+from app.models.message_usage import (
+    BILLED_CATEGORIES,
+    MessageCategory,
+    MessageUsage,
+    category_of,
+)
 from app.models.messaging import (
     BotSentMessage,
     DinerSession,
@@ -117,6 +123,7 @@ from app.models.whatsapp import (
 
 __all__ = [
     "ACTIVE",
+    "BILLED_CATEGORIES",
     "AdminAuditEvent",
     "BY_CODE",
     "BotSentMessage",
@@ -174,7 +181,10 @@ __all__ = [
     "MenuItemTasteEdge",
     "MenuOption",
     "MenuOptionGroup",
+    "category_of",
+    "MessageCategory",
     "MessageStatus",
+    "MessageUsage",
     "MFACredential",
     "MIN_TOPUP_PAISE",
     "MONTHLY_PAISE",

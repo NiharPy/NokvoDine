@@ -45,6 +45,7 @@ async def test_a_superadmin_is_refused_everywhere(superadmin):
         ("get", "/api/ultra/staff"),
         ("get", "/api/ultra/restaurants"),
         ("get", "/api/ultra/audit"),
+        ("get", "/api/ultra/messages"),
         ("post", "/api/ultra/staff"),
         ("post", "/api/ultra/staff/1/disable"),
     ):
@@ -461,3 +462,154 @@ async def test_the_audit_view_shows_other_staffs_actions(
 
     assert any(r["action"] == "staff.created" for r in rows)
     assert rows[0]["actor_name"] == "boss"
+
+
+# ------------------------------------------------------- the message tracker
+
+
+async def _usage(db, restaurant_id, category, *, billable=True, days_ago=0, n=1,
+                 status="delivered", tag=""):
+    """`n` outbound messages of one category, `days_ago` days back."""
+    from app.models import MessageUsage, category_of
+
+    for i in range(n):
+        db.add(
+            MessageUsage(
+                provider_message_id=f"wamid.{tag}{category}{days_ago}{i}",
+                restaurant_id=restaurant_id,
+                phone_number_id="pnid-1",
+                category=category_of(category),
+                billable=billable,
+                status=status,
+                occurred_at=datetime.now(UTC) - timedelta(days=days_ago, minutes=1),
+            )
+        )
+    await db.commit()
+
+
+async def test_the_tracker_splits_messages_four_ways(ultra, client, db, restaurant):
+    """The taxonomy the tab is built on, straight through the endpoint."""
+    await _usage(db, restaurant.id, "service", n=5)
+    await _usage(db, restaurant.id, "marketing", n=3)
+    await _usage(db, restaurant.id, "utility", n=2)
+    await _usage(db, restaurant.id, "authentication", n=1)
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    assert [t["category"] for t in body["totals"]] == [
+        "service", "marketing", "utility", "authentication",
+    ]
+    assert [t["messages"] for t in body["totals"]] == [5, 3, 2, 1]
+    assert body["total"] == 11
+
+
+async def test_billable_is_counted_apart_from_sent(ultra, client, db, restaurant):
+    """⚠️ A FREE SERVICE MESSAGE IS STILL A SERVICE MESSAGE.
+
+    The two numbers are what makes the tab reconcilable against an invoice.
+    """
+    await _usage(db, restaurant.id, "service", billable=False, n=4)
+    await _usage(db, restaurant.id, "utility", billable=True, n=2)
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    assert body["total"] == 6
+    assert body["billable"] == 2
+    service = next(t for t in body["totals"] if t["category"] == "service")
+    assert (service["messages"], service["billable"]) == (4, 0)
+
+
+async def test_the_window_excludes_older_messages(ultra, client, db, restaurant):
+    await _usage(db, restaurant.id, "utility", n=2, days_ago=1, tag="in")
+    await _usage(db, restaurant.id, "utility", n=9, days_ago=40, tag="out")
+
+    body = (await client.get("/api/ultra/messages?days=7")).json()
+
+    assert body["days"] == 7
+    assert body["total"] == 2
+
+
+async def test_the_window_is_capped(ultra, client, db):
+    """One row per outbound message platform-wide — `days=99999` is not a query."""
+    body = (await client.get("/api/ultra/messages?days=100000")).json()
+
+    assert body["days"] == 90
+
+
+async def test_it_reads_across_every_tenant(ultra, client, db, restaurant):
+    """⚠️ THE CROSS-TENANT READ IS THE REASON THIS SITS IN /ultra AT ALL."""
+    from app.models import Restaurant
+
+    other = Restaurant(slug="rival", name="Rival Dosa")
+    db.add(other)
+    await db.commit()
+    await db.refresh(other)
+
+    await _usage(db, restaurant.id, "marketing", n=2, tag="a")
+    await _usage(db, other.id, "marketing", n=7, tag="b")
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    rows = {r["name"]: r for r in body["by_restaurant"]}
+    assert rows["Rival Dosa"]["marketing"] == 7
+    assert rows["Victim Biryani House"]["marketing"] == 2
+    # Busiest first — the page is opened to find who is spending.
+    assert body["by_restaurant"][0]["name"] == "Rival Dosa"
+
+
+async def test_the_platform_numbers_own_spend_gets_a_row(ultra, client, db):
+    """⚠️ SIGN-IN CODES BELONG TO NO TENANT AND ARE STILL BILLED."""
+    await _usage(db, None, "authentication", n=3)
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    (row,) = body["by_restaurant"]
+    assert row["restaurant_id"] is None
+    assert row["name"] == "NOKVO platform number"
+    assert row["authentication"] == 3
+
+
+async def test_unclassified_messages_are_surfaced_not_hidden(
+    ultra, client, db, restaurant
+):
+    """A climbing number here means the tracker is going blind."""
+    await _usage(db, restaurant.id, None, n=2)
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    assert body["unclassified"] == 2
+    assert body["total"] == 2
+
+
+async def test_the_daily_series_groups_by_day(ultra, client, db, restaurant):
+    await _usage(db, restaurant.id, "utility", n=2, days_ago=0, tag="t")
+    await _usage(db, restaurant.id, "marketing", n=1, days_ago=0, tag="t")
+    await _usage(db, restaurant.id, "service", n=4, days_ago=2, tag="t")
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    assert len(body["daily"]) == 2
+    # Oldest first: a chart reads left to right.
+    assert body["daily"][0]["service"] == 4
+    assert body["daily"][-1]["utility"] == 2
+    assert body["daily"][-1]["marketing"] == 1
+
+
+async def test_failures_are_counted_per_category(ultra, client, db, restaurant):
+    await _usage(db, restaurant.id, "marketing", n=3, status="delivered", tag="ok")
+    await _usage(db, restaurant.id, "marketing", n=2, status="failed", tag="no")
+
+    body = (await client.get("/api/ultra/messages")).json()
+
+    marketing = next(t for t in body["totals"] if t["category"] == "marketing")
+    assert (marketing["messages"], marketing["failed"]) == (5, 2)
+
+
+async def test_an_empty_tracker_answers_cleanly(ultra, client):
+    """A new deployment has no messages, and the tab must still draw."""
+    body = (await client.get("/api/ultra/messages")).json()
+
+    assert body["total"] == 0
+    assert body["daily"] == []
+    assert body["by_restaurant"] == []
+    assert [t["messages"] for t in body["totals"]] == [0, 0, 0, 0]

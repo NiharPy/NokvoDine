@@ -35,6 +35,8 @@ from app.models.messaging import (  # noqa: E402
 )
 from app.models.menu import MenuCategory, MenuItem  # noqa: E402,F401
 from app.models.notification import Notification  # noqa: E402,F401
+from app.models.message_usage import MessageUsage  # noqa: E402,F401
+from app.models.login_code import LoginCode  # noqa: E402,F401
 from app.models.address import DinerAddress  # noqa: E402,F401
 from app.models.order import Order, OrderItem  # noqa: E402,F401
 from app.models.restaurant import Restaurant  # noqa: E402
@@ -79,6 +81,13 @@ _TABLES = [
         "diner_addresses",
         "orders",
         "order_items",
+        # The message-type tracker's ledger, written by
+        # `app/messaging/usage.py` on every delivery status.
+        "whatsapp_message_usage",
+        # `handle_statuses` asks whether each status belongs to a sign-in code
+        # before it does anything else, so the table is a dependency of the
+        # handler rather than only of its own tests.
+        "login_codes",
     )
 ]
 

@@ -53,7 +53,7 @@ from app.catalog.intake import (
 )
 from app.channels import payloads, registry, routing
 from app.identity.whatsapp import WhatsAppLogin
-from app.messaging import gate
+from app.messaging import gate, usage
 from app.onboarding.service import OnboardingService
 from app.chat import navigation, render
 from app import platform_bot
@@ -504,11 +504,21 @@ async def handle_statuses(payload: dict) -> None:
     """
     async with SessionLocal() as db:
         login = WhatsAppLogin(db)
-        for _phone_number_id, status in routing.iter_statuses(payload):
+        for phone_number_id, status in routing.iter_statuses(payload):
             message_id = status.get("id") or ""
             state = status.get("status") or ""
             if not message_id:
                 continue
+
+            # ⚠️ BEFORE THE LOGIN-CODE BRANCH BELOW, WHICH `continue`s. Sign-in
+            # codes are the `authentication` category — the most expensive of
+            # the four — so recording after that branch would leave exactly the
+            # messages worth counting out of the count. See
+            # `app/messaging/usage.py`.
+            try:
+                await usage.record(db, phone_number_id, status)
+            except Exception:  # noqa: BLE001 - a tally must not cost a status
+                log.exception("failed to record usage for %s", message_id)
 
             # Meta's own words, kept verbatim. They are addressed to whoever
             # has to fix it — "your WhatsApp Business account currency is not
@@ -1219,6 +1229,15 @@ async def gupshup_inbound(
 
     payload = _parse(await request.body())
     background.add_task(handle_inbound, payload, ChannelProvider.gupshup)
+    # ⚠️ ADDED WITH THE MESSAGE-TYPE TRACKER, AND ITS ABSENCE WAS A REAL HOLE.
+    # Gupshup's v3 subscription delivers Meta's native envelope — that is this
+    # module's opening claim and the reason `iter_statuses` needs no second
+    # implementation — but only the Meta route ever ran the handler. So on the
+    # provider that `ChannelProvider` DEFAULTS to, nothing read a delivery
+    # status at all: a sign-in code that failed on a restaurant's own number
+    # looked identical to one that arrived, which is precisely the 2026-08-27
+    # incident `handle_statuses` was written for, still live on the other path.
+    background.add_task(handle_statuses, payload)
     return PlainTextResponse("EVENT_RECEIVED")
 
 

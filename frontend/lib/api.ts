@@ -2006,6 +2006,64 @@ export type Tenant = {
   orders_30d: number;
 };
 
+/** Meta's four billing categories, in the order the console shows them. */
+export const MESSAGE_CATEGORIES = [
+  "service",
+  "marketing",
+  "utility",
+  "authentication",
+] as const;
+
+export type MessageCategory = (typeof MESSAGE_CATEGORIES)[number];
+
+export type CategoryTotal = {
+  category: MessageCategory;
+  messages: number;
+  /** ⚠️ NOT DERIVABLE FROM `messages`. Service conversations are free and free
+   *  entry points exist, so "sent" and "paid for" are different numbers — which
+   *  is what makes the tab reconcilable against a WhatsApp invoice. */
+  billable: number;
+  failed: number;
+};
+
+export type DailyTotal = {
+  day: string;
+  service: number;
+  marketing: number;
+  utility: number;
+  authentication: number;
+  unknown: number;
+};
+
+export type TenantMessages = {
+  /** Null for the platform number, which belongs to no tenant by definition —
+   *  mostly sign-in codes, and NOKVO's own spend. */
+  restaurant_id: number | null;
+  name: string;
+  slug: string | null;
+  service: number;
+  marketing: number;
+  utility: number;
+  authentication: number;
+  unknown: number;
+  total: number;
+  billable: number;
+};
+
+export type MessageUsage = {
+  days: number;
+  since: string;
+  total: number;
+  billable: number;
+  totals: CategoryTotal[];
+  daily: DailyTotal[];
+  by_restaurant: TenantMessages[];
+  /** Messages whose delivery status carried no pricing block. A number that
+   *  climbs here means the tracker is going blind, so it is shown rather
+   *  than folded into a total. */
+  unclassified: number;
+};
+
 export type AuditRow = {
   id: number;
   actor_name: string;
@@ -2074,6 +2132,9 @@ export const ultraTenants = () => request<Tenant[]>("/api/ultra/restaurants");
 
 export const ultraAudit = (limit = 100) =>
   request<AuditRow[]>(`/api/ultra/audit?limit=${limit}`);
+
+export const ultraMessages = (days = 30) =>
+  request<MessageUsage>(`/api/ultra/messages?days=${days}`);
 
 export const adminLeads = (options: {
   status?: LeadStatus;
