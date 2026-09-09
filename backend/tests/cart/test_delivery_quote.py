@@ -499,3 +499,60 @@ async def test_a_negative_override_is_floored_at_zero(db, restaurant, menu):
     )
 
     assert totals.delivery_paise == 0
+
+
+# ============ the last thing read before money moves ============
+
+
+async def test_the_dearer_quote_names_what_they_will_actually_pay(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ THE BUTTON UNDER THIS MESSAGE SAYS "Place order".
+
+    It named a delivery delta — "₹94, not the ₹39 shown, ₹55 more" — and never
+    the payable total. The recomputed total appeared only AFTER the order
+    existed, in the confirmation. A final confirmation that does not state the
+    amount being confirmed is not one.
+    """
+    await _located(db, restaurant)
+    await _courier(db, restaurant, monkeypatch, fee_paise=9900)
+    address = await _home(db, restaurant)
+    await _checkout(db, restaurant, menu)
+
+    replies = await _use(db, restaurant, address)
+
+    body = str(replies)
+    assert "not the" in body, "it still names both delivery figures"
+    assert "in total" in body, "and now the payable total"
+    assert not (await db.execute(select(Order))).scalars().all(), "nothing ordered"
+
+
+async def test_the_named_total_is_the_one_that_gets_charged(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ A NUMBER SHOWN AND A NUMBER BILLED THAT DIFFER IS WORSE THAN NO
+    NUMBER. The confirmation recomputes through `calculate_totals`, the only
+    place these numbers are produced — so it must equal what the order lands
+    on when they tap through."""
+    import re
+
+    await _located(db, restaurant)
+    await _courier(db, restaurant, monkeypatch, fee_paise=9900)
+    address = await _home(db, restaurant)
+    await _checkout(db, restaurant, menu)
+
+    replies = await _use(db, restaurant, address)
+    shown = re.search(r"That makes it ₹([\d,]+(?:\.\d+)?) in total", str(replies))
+    assert shown, f"no total in {replies}"
+
+    await navigation.AddressNavigation(db).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_FEE_OK}"
+    )
+    order = await _order(db)
+
+    # Compared in paise, not in formatted rupees — "442.50" and "442.5" are the
+    # same money and a string test would fail on the zero.
+    shown_paise = round(float(shown.group(1).replace(",", "")) * 100)
+    assert shown_paise == order.total_paise, (
+        f"showed {shown_paise} paise but charged {order.total_paise}"
+    )

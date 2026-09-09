@@ -13505,3 +13505,39 @@ precisely the question being asked. It is now the first test.
 before a place is geocoded — which is every row on a deployment with no Places
 key. That is the same rule `Places.configured` has now forced in four separate
 places today: **an ungeocoded address is normal, not broken.**
+
+
+---
+
+## 105. The last thing read before money moves did not name the money (2026-09-10)
+
+Most of part F arrived with `app/chat/checkout.py`: one expiring confirmation
+over a verified snapshot, fingerprinted so a cart or address that changes
+underneath forces a fresh one. What the plan flagged separately was still true.
+
+`render.confirm_higher_delivery` is what a diner sees when the courier quotes
+more than the cart showed. Its own docstring is proud of naming both figures and
+the difference — *"₹39 as shown, ₹94 to your address — ₹55 more"* — and it is
+right that this beats "delivery is now ₹94".
+
+⚠️ **But the button underneath it says "Place order".** This is the last thing
+read before money moves, and it named a delivery delta rather than the amount
+being agreed to. The recomputed total appeared for the first time AFTER the
+order existed, in the confirmation message. **A final confirmation that does not
+state the amount being confirmed is not one.**
+
+It now says "That makes it ₹442.50 in total."
+
+⚠️ **RECOMPUTED, NOT ARITHMETIC AT THE RENDER LAYER.** `calculate_totals` is
+"the only place these numbers are produced", and a total assembled anywhere else
+is a second definition of the bill — which is the §5 invariant this codebase
+checks on the order row rather than trusting. The caller hands the quote in as
+`delivery_paise_override` and shows what comes back.
+
+`total_paise` is optional so a caller that genuinely cannot recompute gets the
+old sentence rather than a wrong number. Every caller in this application can.
+
+The test that matters is not that a total appears but that it is **the same
+total that gets charged**: it reads the figure out of the message, taps through,
+and compares it to `orders.total_paise` in paise — because "442.50" and "442.5"
+are the same money and a string comparison fails on the zero.

@@ -576,7 +576,10 @@ def too_far_to_deliver(restaurant, distance_km: float) -> dict:
     )
 
 
-def confirm_higher_delivery(shown_paise: int, quoted_paise: int, minutes: int = 0) -> dict:
+def confirm_higher_delivery(
+    shown_paise: int, quoted_paise: int, minutes: int = 0,
+    *, total_paise: int | None = None,
+) -> dict:
     """Delivery costs more than the cart said. Asked once, then placed.
 
     ⚠️ ONLY WHEN IT WENT UP. A quote that comes back LOWER is applied silently,
@@ -588,13 +591,30 @@ def confirm_higher_delivery(shown_paise: int, quoted_paise: int, minutes: int = 
     NAMES BOTH NUMBERS AND THE DIFFERENCE, the way `too_far_to_deliver` names
     both distances. "Delivery is now ₹94" invites a question; "₹39 as shown,
     ₹94 to your address — ₹55 more" is a fact somebody can act on.
+
+    ⚠️ AND NAMES THE NEW TOTAL, WHICH IT USED NOT TO. The button under this
+    message says "Place order", so this is the last thing a diner reads before
+    money moves — and it named a delivery delta rather than what they would
+    pay. The recomputed total only appeared AFTER the order existed, in the
+    confirmation. A final confirmation that does not state the amount being
+    confirmed is not one.
+
+    `total_paise` is optional so a caller that genuinely cannot recompute still
+    gets the old sentence rather than a wrong number — but every caller in this
+    application can, because `CartService.calculate_totals` takes the quote as
+    an override.
     """
     difference = max(0, quoted_paise - shown_paise)
     eta = f"\n\nAbout {minutes} minutes to you." if minutes else ""
+    payable = (
+        f"\n\nThat makes it {rupees(total_paise)} in total."
+        if total_paise is not None
+        else ""
+    )
     return payloads.buttons(
         "",
         f"Delivery to that address is {rupees(quoted_paise)}, not the "
-        f"{rupees(shown_paise)} shown — {rupees(difference)} more.{eta}\n\n"
+        f"{rupees(shown_paise)} shown — {rupees(difference)} more.{payable}{eta}\n\n"
         "Nothing has been ordered yet.",
         [
             {"id": f"{ADDR}:{ADDR_FEE_OK}", "title": "Place order"},

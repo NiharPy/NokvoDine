@@ -599,10 +599,17 @@ class CartNavigation:
         session.stage = ADDRESS_STAGE
         await self._db.commit()
 
+        # ⚠️ RECOMPUTED, NOT ARITHMETIC AT THE RENDER LAYER.
+        # `calculate_totals` is "the only place these numbers are produced", and
+        # a total assembled anywhere else is a second definition of the bill.
+        repriced = await self._carts.calculate_totals(
+            cart, restaurant.id, delivery_paise_override=quote.fee_paise
+        )
         return _Priced(
             ask=[
                 render.confirm_higher_delivery(
-                    totals.delivery_paise, quote.fee_paise, quote.minutes
+                    totals.delivery_paise, quote.fee_paise, quote.minutes,
+                    total_paise=repriced.total_paise,
                 )
             ]
         )
