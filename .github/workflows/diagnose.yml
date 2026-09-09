@@ -1,0 +1,71 @@
+# Run a READ-ONLY diagnostic against production, from the droplet itself.
+#
+# ⚠️ THIS EXISTS BECAUSE THE PERSON ASKING CANNOT REACH THE DATA. Production
+# Postgres admits a short list of IPs and SSH admits one; a laptop on a mobile
+# network is handed a new address every few minutes — it moved twice inside one
+# incident on 2026-09-09, once mid-command. Chasing it grows the allow-list
+# forever and still loses the race, and widening it to a /24 would hand 256
+# addresses access to the production database.
+#
+# The runner IS the droplet, and the droplet is permanently trusted. Same
+# argument `deploy.yml` already makes for doing the env-file migration here
+# rather than handing commands to a human on a laptop.
+#
+# ⚠️ THE TASK IS A CLOSED CHOICE, NEVER A FREE-FORM COMMAND. Anyone who can
+# dispatch a workflow can run this; a `run: ${{ inputs.command }}` would be a
+# production shell for exactly that audience. Every task below is read-only —
+# no commit, no write, no Graph call. Anything that FIXES something belongs in
+# its own workflow with its own approval.
+name: Diagnose
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to look at
+        required: true
+        default: bot
+        type: choice
+        options:
+          - bot            # why is the bot not answering
+          - flows-status   # per-tenant flow ids and their live status
+          - flows-keys     # per-tenant Flow encryption key, as Meta sees it
+
+permissions:
+  contents: read
+
+concurrency:
+  # Read-only, but there is no reason to run two at once against one droplet.
+  group: diagnose-production
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    runs-on: [self-hosted, production]
+    environment: production
+
+    steps:
+      - name: Run it in the api container
+        # ⚠️ INSIDE THE RUNNING CONTAINER, not against a checkout. It already
+        # holds the environment, the dependencies and the database credentials,
+        # and nothing here should be assembling a second copy of those.
+        #
+        # ⚠️ NO `--env-file` GYMNASTICS AND NO SECRET ECHOED. The compose file
+        # and /opt/nokvo/.env.prod are the same ones the deploy uses.
+        env:
+          COMPOSE: docker compose --env-file /opt/nokvo/.env.prod -f docker-compose.prod.yml
+        working-directory: /opt/nokvo/app
+        run: |
+          set -euo pipefail
+          case "${{ inputs.task }}" in
+            bot)          CMD="python -m app.diagnose bot" ;;
+            flows-status) CMD="python -m app.onboarding.flows status" ;;
+            flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
+            *) echo "unknown task"; exit 2 ;;
+          esac
+          echo "::group::${{ inputs.task }}"
+          # `|| true` on purpose: these commands exit non-zero when they FIND
+          # something, which is the normal case for a diagnostic and must not
+          # read as the workflow failing to run.
+          $COMPOSE exec -T api $CMD || true
+          echo "::endgroup::"
