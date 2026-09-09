@@ -509,6 +509,10 @@ class OnboardingService:
             if not getattr(account, attr, None)
         ]
         if not missing:
+            # ⚠️ NOT A RETURN ANY MORE. "Nothing is missing" is exactly the
+            # state a tenant with a stale tracker endpoint is in, and returning
+            # here made that unreachable — §68's early-return bug, third time.
+            await self._repair_endpoint_only(account)
             return []
 
         try:
@@ -558,6 +562,10 @@ class OnboardingService:
                     "restaurant %s: %s flow repair failed",
                     account.restaurant_id, name,
                 )
+
+        # ⚠️ RUNS WHETHER OR NOT ANYTHING WAS MISSING. A stale endpoint is
+        # invisible to the `missing` list by construction — the flow id is set.
+        await self._repair_tracking_endpoint(account, meta, token)
 
         after = (
             account.cart_flow_id,
@@ -659,6 +667,60 @@ class OnboardingService:
         log.info(
             "restaurant %s: customize flow %s ready",
             account.restaurant_id, account.customize_flow_id,
+        )
+
+
+    async def _repair_endpoint_only(self, account) -> None:
+        """The endpoint check for an account with nothing else to fix."""
+        from app.core import crypto
+
+        try:
+            token = crypto.decrypt_json(account.credentials_encrypted).get(
+                "access_token"
+            )
+        except Exception:  # noqa: BLE001
+            return
+        if not (token and account.waba_id):
+            return
+        await self._repair_tracking_endpoint(account, self._meta(), token)
+
+    async def _repair_tracking_endpoint(self, account, meta, token: str) -> None:
+        """Point an EXISTING tracker at this tenant's own endpoint.
+
+        ⚠️ THE CASE `repair_flows` STRUCTURALLY COULD NOT SEE. It provisions
+        what is MISSING, and a tracker whose id is set is not missing — so a
+        flow registered against a stale URL stayed registered against it
+        forever. Two of those have now happened to the same flow: a dead ngrok
+        tunnel, and then the shared `DELIVERY_CALLBACK_TOKEN` path that stopped
+        resolving when endpoints became per tenant.
+
+        Reads Meta's registered value rather than assuming; a no-op when it
+        already matches, so this is safe on every tick.
+        """
+        want = _tracking_endpoint(account)
+        if not (account.tracking_flow_id and want):
+            return
+        try:
+            have = await meta.flow_endpoint_of(account.tracking_flow_id, token)
+        except Exception as exc:  # noqa: BLE001 — a probe must not fail a repair
+            log.warning(
+                "restaurant %s: could not read the tracker's endpoint (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+        if have == want:
+            return
+        try:
+            await meta.set_flow_endpoint(account.tracking_flow_id, token, want)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "restaurant %s: tracker endpoint not repointed (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+        log.warning(
+            "restaurant %s: tracker endpoint repointed from %s to this tenant's own",
+            account.restaurant_id, have,
         )
 
     async def _provision_flow_key(self, account, meta, token: str) -> None:

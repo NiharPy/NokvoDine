@@ -556,6 +556,34 @@ class MetaOnboardingProvider:
         result = await self._request("POST", f"{flow_id}/publish", token=token)
         return bool(result.get("success"))
 
+    async def set_flow_endpoint(
+        self, flow_id: str, token: str, endpoint_uri: str
+    ) -> bool:
+        """Repoint an EXISTING flow's data-exchange endpoint.
+
+        ⚠️ `ensure_order_flow` PASSES `endpoint_uri` ONLY WHEN IT CREATES, so an
+        existing flow's endpoint was frozen at whatever it was born with. That
+        is how a tracker came to point at a dead ngrok tunnel for weeks, and
+        then at a shared token that stopped resolving the moment endpoints
+        became per tenant — a flow that exists, validates and cannot be
+        answered.
+
+        Safe on a DRAFT. A published flow's JSON cannot be updated; whether its
+        endpoint can is untested here, which is one more reason to get this
+        right before publishing.
+        """
+        result = await self._request(
+            "POST", flow_id, token=token, data={"endpoint_uri": endpoint_uri}
+        )
+        return bool(result.get("success"))
+
+    async def flow_endpoint_of(self, flow_id: str, token: str) -> str | None:
+        """The endpoint Meta currently has registered for this flow."""
+        result = await self._request(
+            "GET", flow_id, token=token, params={"fields": "endpoint_uri"}
+        )
+        return result.get("endpoint_uri")
+
     async def set_business_encryption(
         self, phone_number_id: str, token: str, public_pem: str
     ) -> bool:

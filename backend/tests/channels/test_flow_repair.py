@@ -31,6 +31,16 @@ class FakeMeta:
         self.validation_errors = validation_errors or []
         self.calls: list[str] = []
         self.keys: list[tuple[str, str]] = []
+        self.repointed: list[tuple[str, str]] = []
+        self.registered_endpoint: str | None = None
+
+    async def flow_endpoint_of(self, flow_id, token):
+        return self.registered_endpoint
+
+    async def set_flow_endpoint(self, flow_id, token, endpoint_uri):
+        self.registered_endpoint = endpoint_uri
+        self.repointed.append((flow_id, endpoint_uri))
+        return True
 
     async def set_business_encryption(self, phone_number_id, token, public_pem):
         self.keys.append((phone_number_id, public_pem))
@@ -614,3 +624,59 @@ async def test_an_envelope_with_no_flows_field_does_nothing(caplog):
         )
 
     assert caplog.text == ""
+
+
+# ------------------------------------------- the endpoint nothing could repair
+
+
+async def test_a_tracker_pointing_somewhere_stale_is_repointed(
+    db, restaurant, make_account
+):
+    """⚠️ THE CASE `repair_flows` STRUCTURALLY COULD NOT SEE, AND IT HAS NOW
+    BITTEN THE SAME FLOW TWICE.
+
+    `ensure_order_flow` passes `endpoint_uri` only when it CREATES, and the
+    repair provisions only what is MISSING — a tracker whose id is set is not
+    missing. So a flow registered against a dead ngrok tunnel, and later
+    against the shared callback token that stopped resolving once endpoints
+    became per tenant, stayed registered against it forever.
+    """
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.tracking_flow_id = "tracker-1"
+    account.flow_endpoint_token = "this-tenants-token"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_id = "a"
+    account.customize_flow_id = "b"
+    await db.commit()
+
+    meta = FakeMeta()
+    meta.registered_endpoint = "https://dead-tunnel.ngrok-free.dev/api/webhooks/flows/shared"
+
+    fixed = await _service(db, meta).repair_flows(account)
+
+    assert fixed == [], "nothing was missing — and it still got repaired"
+    assert meta.repointed, "the stale endpoint was corrected"
+    _, new_uri = meta.repointed[0]
+    assert "this-tenants-token" in new_uri
+
+
+async def test_a_tracker_already_pointing_correctly_is_left_alone(
+    db, restaurant, make_account
+):
+    """Safe on every tick: it reads Meta's value rather than assuming."""
+    from app.onboarding.service import _tracking_endpoint
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.tracking_flow_id = "tracker-1"
+    account.flow_endpoint_token = "tok"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_id = "a"
+    account.customize_flow_id = "b"
+    await db.commit()
+
+    meta = FakeMeta()
+    meta.registered_endpoint = _tracking_endpoint(account)
+
+    await _service(db, meta).repair_flows(account)
+
+    assert meta.repointed == [], "no needless write to Meta"

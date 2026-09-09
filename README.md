@@ -12797,6 +12797,28 @@ The tracker is deliberately still a draft: its endpoint has been corrected but
 never exercised end to end, and it is the only one of the three that can be
 wrong in a way publishing makes permanent.
 
+### ⚠️ And the endpoint nothing could repair — the same bug, third time
+
+Deployed at 10:31 IST. The reconciler picked restaurant 1 up unprompted and the
+key went from `" "` / `MISMATCH` to a real PEM with `signature_status: VALID`,
+which is the marker column and the widened query both working. The tracker was
+still unopenable.
+
+`ensure_order_flow` passes `endpoint_uri` **only when it creates a flow**, and
+`repair_flows` provisions only what is MISSING — a tracker whose id is set is
+not missing. So an existing flow's endpoint was frozen at whatever it was born
+with, and nothing anywhere could change it. That has now bitten the same flow
+twice: first a dead ngrok tunnel (§97), then the shared
+`DELIVERY_CALLBACK_TOKEN` path, which stopped resolving the moment endpoints
+became per tenant. The key was right and the address was wrong.
+
+`_repair_tracking_endpoint` reads Meta's registered value and repoints when it
+differs — and it runs **whether or not anything was missing**, because "nothing
+is missing" is precisely the state a stale endpoint lives in. That early return
+is now the third time this codebase has had to learn that `if not missing:
+return` skips the case the repair exists for; §68 was the first, the key upload
+was the second.
+
 ### Still outstanding
 
 * **Publish the tracker**, once a real order has proved the endpoint answers.
