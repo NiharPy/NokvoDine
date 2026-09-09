@@ -191,21 +191,30 @@ class OnboardingReconciler:
                     select(WhatsAppAccount)
                     .where(
                         WhatsAppAccount.status.in_(ACTIVE),
-                        or_(
-                            WhatsAppAccount.cart_flow_id.is_(None),
-                            WhatsAppAccount.customize_flow_id.is_(None),
-                            WhatsAppAccount.tracking_flow_id.is_(None),
-                            # ⚠️ WITHOUT THESE TWO THE REPAIR NEVER SEES THE
-                            # ACCOUNTS THAT NEED IT MOST. Every production
-                            # tenant already holds all three flow ids and none
-                            # of them had a Flow encryption key — so the three
-                            # clauses above matched nothing while every tracker
-                            # was undecryptable. The private key itself lives in
-                            # `credentials_encrypted` and no WHERE clause can
-                            # read it, which is why the marker columns exist.
-                            WhatsAppAccount.flow_endpoint_token.is_(None),
-                            WhatsAppAccount.flow_key_uploaded_at.is_(None),
-                        ),
+                        # ⚠️ EVERY LIVE ACCOUNT, NOT ONLY THE ONES MISSING
+                        # SOMETHING — AND THIS IS THE THIRD TIME THIS CODEBASE
+                        # HAS HAD TO LEARN IT.
+                        #
+                        # §68's repair sat behind "nothing is mid-onboarding".
+                        # The Flow-key repair sat behind "no flow id is null".
+                        # This one sat behind "some column is null" — and the
+                        # moment a tenant was fully populated it was never
+                        # selected again, so `_repair_tracking_endpoint` never
+                        # ran for the only account in production. Found by
+                        # checking Meta rather than by reading the code.
+                        #
+                        # The distinction that matters: a null column is state
+                        # WE own, and can be repaired once. A registered
+                        # `endpoint_uri` is state META owns — it drifts when
+                        # `PUBLIC_BASE_URL` changes, when somebody edits the
+                        # dashboard, or when a flow is re-provisioned. External
+                        # state cannot be reconciled by a one-shot check; it has
+                        # to be re-read.
+                        #
+                        # The cost is one Graph GET per live tenant per
+                        # REPAIR_INTERVAL, which is an hour. `repair_flows`
+                        # returns early from everything else when nothing is
+                        # missing.
                         # ⚠️ THE BACKOFF IS IN SQL, NOT PYTHON, matching the
                         # poll above. SQLite hands back naive datetimes and
                         # `cutoff` is aware, so comparing in Python raises

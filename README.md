@@ -13189,3 +13189,30 @@ the modules were still being saved. **Recorded as unreproduced rather than
 fixed** — if it returns, it is order-dependent global state and the suspects are
 `routing`/`registry` caches, which `tests/cart` does not clear the way
 `tests/channels` does.
+
+
+### ⚠️ Postscript: the endpoint repair could not see the account either
+
+Verified against Meta after `7c45dc1` deployed: the tracker was **still**
+pointing at the shared callback token, hours after §98's repair shipped.
+
+`_repair_tracking_endpoint` was correct. The query that decides which accounts
+reach `repair_flows` was not — it selected only accounts with a null column, and
+the moment the key upload populated the last one, the single production tenant
+stopped matching and was never looked at again.
+
+**That is the third time in this codebase, and the second time in one day.**
+§68's repair sat behind "nothing is mid-onboarding". The key repair sat behind
+"no flow id is null". This one sat behind "some column is null" — and the fix
+for the previous instance created it.
+
+The distinction that was missing: **a null column is state WE own and can be
+repaired once; a registered `endpoint_uri` is state META owns and drifts on its
+own** — when `PUBLIC_BASE_URL` changes, when somebody edits the dashboard, when
+a flow is re-provisioned. External state cannot be reconciled by a one-shot
+check, so the selection is now every ACTIVE account due by `polled_at`. The cost
+is one Graph GET per live tenant per hour.
+
+It was found by asking Meta what the endpoint actually was, not by reading the
+code — which is the same lesson §98 drew about stored ids, arriving again from
+the other side.

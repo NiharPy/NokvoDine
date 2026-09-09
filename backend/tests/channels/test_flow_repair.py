@@ -680,3 +680,42 @@ async def test_a_tracker_already_pointing_correctly_is_left_alone(
     await _service(db, meta).repair_flows(account)
 
     assert meta.repointed == [], "no needless write to Meta"
+
+
+async def test_the_reconciler_revisits_an_account_with_nothing_missing(
+    db, sessions, restaurant, make_account, monkeypatch
+):
+    """⚠️ THE BUG THAT SHIPPED, AND THE THIRD OF ITS KIND.
+
+    The repair selected only accounts with a null column. A tenant whose flow
+    ids, endpoint token and key were all populated stopped matching, so
+    `_repair_tracking_endpoint` never ran for the one account in production —
+    its tracker kept pointing at a dead URL for hours after the fix deployed.
+    Found by asking Meta, not by reading the code.
+
+    A null column is state WE own and can be repaired once. A registered
+    `endpoint_uri` is state META owns and drifts on its own, so it has to be
+    re-read on a schedule.
+    """
+    from app.onboarding import reconciler as mod
+    from app.onboarding.reconciler import OnboardingReconciler
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.cart_flow_id = "a"
+    account.customize_flow_id = "b"
+    account.tracking_flow_id = "tracker-1"
+    account.flow_endpoint_token = "this-tenants-token"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    await db.commit()
+
+    meta = FakeMeta()
+    meta.registered_endpoint = "https://stale.example/api/webhooks/flows/shared"
+    monkeypatch.setattr(
+        mod.OnboardingService, "_meta", lambda self: meta, raising=False
+    )
+
+    await OnboardingReconciler(sessions, provider=None).drain_once()
+
+    assert meta.repointed, "a fully-populated account is still revisited"
+    _, uri = meta.repointed[0]
+    assert "this-tenants-token" in uri
