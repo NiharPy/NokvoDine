@@ -170,6 +170,18 @@ FLOW_SKIPS = _counter(
     ("flow", "reason"),
 )
 
+#: ⚠️ ORDERS FORGOTTEN BECAUSE THE DINER WENT SILENT — the only measurement of
+#: how much the 15-minute window actually costs. `had_cart="true"` is a diner
+#: who lost assembled food; `"false"` is one who lost only a half-answered
+#: prompt. If the first climbs, the window is too short and
+#: `ORDERING_IDLE_RESET_MINUTES` is the dial — which is why that is a setting
+#: and not a constant. See `app/chat/idle.py`.
+IDLE_RESETS = _counter(
+    "nokvo_idle_resets_total",
+    "In-progress orders forgotten after diner silence.",
+    ("had_cart",),
+)
+
 #: Live tenants missing a flow id, set by the reconciler's repair pass. A
 #: non-zero value that does not fall is a WABA that cannot hold flows at all.
 FLOWS_MISSING = _gauge(

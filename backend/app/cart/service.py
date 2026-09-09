@@ -395,6 +395,48 @@ class CartService:
         cart.status = CartStatus.ordered
         await self._db.commit()
 
+    async def mark_abandoned(
+        self, restaurant_id: int, diner_wa_id: str
+    ) -> list[tuple[int, str]]:
+        """Close a cart the diner walked away from, freeing the active slot.
+
+        Returns `(quantity, dish name)` for each line dropped, so the diner can
+        be TOLD what was forgotten. A cart that silently empties itself between
+        two messages is indistinguishable from a bug, and the diner is the one
+        person who cannot check.
+
+        Not a delete, for `mark_ordered`'s reason and one more: an abandoned
+        cart with its lines intact is the only record of what somebody nearly
+        bought, which is the first thing worth knowing about a drop-off.
+        """
+        cart = await self.get_cart(restaurant_id, diner_wa_id)
+        if cart is None:
+            return []
+        lines = list(cart.items)
+        dropped: list[tuple[int, str]] = []
+        if lines:
+            # One query rather than `await db.get` per line. The names are
+            # needed only for a sentence, so a dish deleted mid-cart drops out
+            # of the description instead of raising — the cart is closing
+            # either way.
+            names = dict(
+                (
+                    await self._db.execute(
+                        select(MenuItem.id, MenuItem.name).where(
+                            MenuItem.id.in_([line.menu_item_id for line in lines])
+                        )
+                    )
+                ).all()
+            )
+            dropped = [
+                (line.quantity, names[line.menu_item_id])
+                for line in lines
+                if line.menu_item_id in names
+            ]
+        cart.status = CartStatus.abandoned
+        await self._finish()
+        return dropped
+
     async def _refresh_cart(self, cart_id: int) -> None:
         """Reload a cart's lines after a mutation.
 

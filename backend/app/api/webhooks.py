@@ -40,6 +40,7 @@ import json
 import logging
 import re
 import secrets
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse
@@ -56,7 +57,7 @@ from app.channels import payloads, registry, routing
 from app.identity.whatsapp import WhatsAppLogin
 from app.messaging import gate, usage
 from app.onboarding.service import OnboardingService
-from app.chat import navigation, render
+from app.chat import idle, navigation, render
 from app import platform_bot
 from app.channels.base import SendError
 from app.cart.idempotency import IdempotencyGuard
@@ -933,6 +934,32 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # classifier runs.
             if provider_message_id:
                 await channel.mark_read(provider_message_id)
+
+            # ---- the diner walked away and came back
+            #
+            # BEFORE EVERY BRANCH BELOW, because all of them read conversation
+            # state that may be days old. `await_address` is the one that bites:
+            # it makes the next message an address no matter what it says or
+            # when it arrives. See `app/chat/idle.py`.
+            #
+            # Under the gate, not above it: while the bot is switched off or the
+            # owner is answering by hand, the clock is not the diner's to run and
+            # nothing here should be forgetting their cart.
+            session = await navigation._session(db, restaurant_id, diner_wa_id)
+            forgotten = await idle.reset_if_idle(
+                db, session, restaurant_id, diner_wa_id, message
+            )
+            # Stamped for EVERY message, including ones the branches below drop.
+            # The column means "the diner spoke", and a message we chose not to
+            # answer is still the diner speaking — treating it as silence would
+            # start abandoning carts over our own handling decisions.
+            session.last_diner_message_at = datetime.now(UTC)
+            await db.commit()
+            if forgotten:
+                # Sent before the message is processed, so the diner reads why
+                # their cart is empty first and the reply to what they actually
+                # said second.
+                await _reply(channel, diner_wa_id, forgotten)
 
             # ---- a cart the diner assembled in the catalog
             #

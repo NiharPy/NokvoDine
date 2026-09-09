@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     # sends can never be edited once it is.
     ordering_flow_v2_enabled: bool = False
     ordering_batch_enabled: bool = False
+    # Minutes of diner silence after which an in-progress order is forgotten
+    # and the next message starts fresh — see `app/chat/idle.py`. A setting
+    # rather than a constant because it is a judgement about diners, not about
+    # correctness, and tuning it must not need a deploy. 0 disables the reset.
+    ordering_idle_reset_minutes: int = 15
     ordering_pilot_restaurant_ids: list[int] = []
     inbound_queue_enabled: bool = False
     voice_ordering_enabled: bool = False

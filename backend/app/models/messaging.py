@@ -186,6 +186,26 @@ class DinerSession(Base):
     # and there is nothing else a pause needs to remember.
     bot_paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    # When this diner last said anything to us, whether or not we answered.
+    #
+    # Read by `app/chat/idle.py` to decide that an order has been ABANDONED
+    # rather than paused, so the next message after a long silence starts a
+    # fresh order instead of resuming one the diner has mentally left behind.
+    #
+    # ⚠️ NOT `updated_at`, THE OBVIOUS SHORTCUT. That column moves on any write
+    # to the row — including `bot_paused_until`, which is set by the OWNER
+    # typing, not the diner. Using it would mean an owner answering by hand
+    # keeps the diner's stale cart alive forever, which is the exact case this
+    # feature exists to end. A column that means one thing beats a column that
+    # happens to correlate.
+    #
+    # Nullable for every session that predates it; a null reads as "no evidence
+    # of a recent message", and `app/chat/idle.py` deliberately treats that as
+    # NOT idle — see its docstring on why the unknown case must not reset.
+    last_diner_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now
     )
