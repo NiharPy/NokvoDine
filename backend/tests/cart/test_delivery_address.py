@@ -519,3 +519,119 @@ async def test_an_ungeocoded_saved_address_still_orders_with_no_places_key(
     await navigation.AddressNavigation(db).use_saved(restaurant, DINER, address)
 
     assert placed, "the order still goes through"
+
+
+# ============ one place, however it was spelled ============
+
+
+async def test_two_spellings_of_one_place_are_one_row(db, restaurant, monkeypatch):
+    """⚠️ THE PICKER SHOWED THE SAME PLACE TWICE.
+
+    Dedup was `raw` alone, so "Sai Residency Rd 5" and "sai residency, road no
+    5" became two rows — two identical-looking choices, and the diner picking
+    the older one gets the flat number they later corrected. `google_place_id`
+    is Google's answer to "is this the same place", which is the question.
+    """
+    from types import SimpleNamespace
+
+    book = AddressBook(db)
+    resolved = SimpleNamespace(
+        place_id="ChIJ-same-place", formatted_address="Sai Residency, Road No 5",
+        latitude=17.4, longitude=78.4, area=None, city=None, state=None, pincode=None,
+    )
+
+    first = await book.remember(
+        restaurant.id, DINER, "Sai Residency Rd 5", resolved=resolved, house_number="4",
+    )
+    await db.commit()
+    second = await book.remember(
+        restaurant.id, DINER, "sai residency, road no 5", resolved=resolved,
+        landmark="near the park",
+    )
+    await db.commit()
+
+    assert second.id == first.id, "the same place is one row"
+    saved = await book.saved(restaurant.id, DINER)
+    assert len(saved) == 1
+    assert saved[0].house_number == "4", "the earlier detail survived"
+    assert saved[0].landmark == "near the park", "and the later one was merged in"
+
+
+async def test_different_places_stay_different_rows(db, restaurant):
+    """The control: dedup must not collapse two genuinely different addresses."""
+    from types import SimpleNamespace
+
+    book = AddressBook(db)
+
+    def place(pid):
+        return SimpleNamespace(
+            place_id=pid, formatted_address=pid, latitude=17.4, longitude=78.4,
+            area=None, city=None, state=None, pincode=None,
+        )
+
+    await book.remember(restaurant.id, DINER, "Home street", resolved=place("p-home"))
+    await db.commit()
+    await book.remember(restaurant.id, DINER, "Office road", resolved=place("p-office"))
+    await db.commit()
+
+    assert len(await book.saved(restaurant.id, DINER)) == 2
+
+
+# ============ "home", and only when it can only mean one thing ============
+
+
+async def test_home_resolves_when_there_is_exactly_one_address(
+    db, restaurant, monkeypatch
+):
+    """⚠️ `normalise(a.label)` CAN NEVER MATCH IT. Nothing in this application
+    writes `label`, so that arm is dead on every row. "home" resolves against
+    the address book instead — but only when the book holds one address."""
+    from app.chat import navigation
+    from app.models.address import DinerAddress
+
+    db.add(DinerAddress(
+        restaurant_id=restaurant.id, diner_wa_id=DINER, raw=HOME,
+        latitude=17.4, longitude=78.4,
+    ))
+    await db.commit()
+
+    used = []
+
+    async def use_saved(self, restaurant_, wa_id, address):
+        used.append(address.raw)
+        return []
+
+    monkeypatch.setattr(navigation.AddressNavigation, "use_saved", use_saved)
+    await navigation.AddressNavigation(db).typed(restaurant, DINER, "home")
+
+    assert used == [HOME]
+
+
+async def test_home_is_not_guessed_when_there_are_two_addresses(
+    db, restaurant, monkeypatch
+):
+    """⚠️ A DINER WITH A HOME AND AN OFFICE WHO TYPES "home" AND IS SENT THE
+    OFFICE has been given a wrong answer confidently, which is worse than being
+    asked. It stays unresolved on purpose."""
+    from app.chat import navigation
+    from app.models.address import DinerAddress
+
+    for raw in (HOME, "Office, HITEC City"):
+        db.add(DinerAddress(
+            restaurant_id=restaurant.id, diner_wa_id=DINER, raw=raw,
+            latitude=17.4, longitude=78.4,
+        ))
+    await db.commit()
+
+    async def use_saved(self, *args, **kwargs):
+        pytest.fail("must not guess which one they meant")
+
+    async def suggest(self, restaurant_, typed, **kwargs):
+        return []
+
+    monkeypatch.setattr(navigation.AddressNavigation, "use_saved", use_saved)
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    replies = await navigation.AddressNavigation(db).typed(restaurant, DINER, "home")
+
+    assert replies, "they are asked rather than sent somewhere"

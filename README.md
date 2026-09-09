@@ -13458,3 +13458,50 @@ what they are about to make permanent.
 non-zero when it FINDS something, which is its normal case. A repair exits
 non-zero when something is STILL missing after it ran, which is a failure worth
 seeing red.
+
+
+---
+
+## 104. Address reuse: one place, one row, and a word that did nothing (2026-09-09)
+
+Most of part E arrived with the merged work — saved addresses are offered
+immediately, "same address" resolves to the most recent, and §99 stopped "my
+address" hiding the address book and stopped a failed lookup discarding the flat
+number. Two things were left.
+
+### ⚠️ "Home" could never have worked
+
+`AddressNavigation.typed` matches a typed word against
+`normalise(a.raw)`, `normalise(a.line)` and `normalise(a.label)`. **Nothing in
+this application writes `label`.** It is null on every row, so that third arm is
+dead — and "Home" is exactly the word a diner reaches for. The test passed
+because its fixture sets the label by hand, which is how a dead branch looks
+alive.
+
+The plan predicted this in as many words: *"`label` is never written today, so
+nothing is called 'Home' — that column needs populating first or the feature has
+nothing to match on."*
+
+Rather than invent a labelling UI, "home" now resolves against the address book
+— **only when the book holds exactly one address**, where it cannot mean
+anything else. With two, it stays unresolved on purpose: a diner with a home and
+an office who types "home" and is sent the office has been given a wrong answer
+confidently, which is worse than being asked.
+
+⚠️ `normalise` survives a null label (`str(raw or "")`), so the dead arm was
+never a crash. Worth checking before reporting one.
+
+### ⚠️ Two spellings of one place were two rows
+
+Dedup compared `raw` alone, over the five most recent rows. So "Sai Residency Rd
+5" and "sai residency, road no 5" became two entries — two identical-looking
+choices in the picker, and a diner picking the older one gets the flat number
+they later corrected.
+
+`google_place_id` is Google's own answer to "is this the same place", which is
+precisely the question being asked. It is now the first test.
+
+⚠️ **`raw` stays as the second test**, because it is the only one that works
+before a place is geocoded — which is every row on a deployment with no Places
+key. That is the same rule `Places.configured` has now forced in four separate
+places today: **an ungeocoded address is normal, not broken.**

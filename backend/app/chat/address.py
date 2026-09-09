@@ -197,8 +197,20 @@ class AddressBook:
         wanted = normalise(cleaned)
 
         if persist:
+            # ⚠️ THE SAME PLACE, HOWEVER IT WAS SPELLED. Dedup was `raw` alone,
+            # so "Sai Residency Rd 5" and "sai residency, road no 5" became two
+            # rows — two identical-looking choices in the picker, and the diner
+            # picking the older one gets the flat number they later corrected.
+            # `google_place_id` is Google's answer to "is this the same place",
+            # and it is exactly the question being asked here.
+            #
+            # `raw` stays as the second test, because it is the only one that
+            # works before a place is geocoded — which is every row on a
+            # deployment with no Places key, per `Places.configured`.
+            place_id = getattr(resolved, "place_id", None)
             for existing in await self.saved(restaurant_id, diner_wa_id):
-                if normalise(existing.raw) != wanted:
+                same_place = bool(place_id) and existing.google_place_id == place_id
+                if not same_place and normalise(existing.raw) != wanted:
                     continue
                 # The same street, a corrected flat number. Update rather than
                 # duplicate: dedup is on `raw` because that is what the diner

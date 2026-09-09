@@ -1336,6 +1336,19 @@ class AddressNavigation:
         }]
         if query in {"same address", "same as last time", "deliver here"}:
             matches = saved[:1]
+        # ⚠️ "HOME" RESOLVES ONLY WHEN THERE IS NOTHING ELSE IT COULD MEAN.
+        #
+        # `normalise(a.label)` above can never match it: nothing in this
+        # application writes `label`, so it is null on every row and the arm is
+        # dead. Rather than leave a word the diner will reasonably use doing
+        # nothing, it resolves against the address book — but only when the book
+        # holds exactly ONE address, where "home" cannot mean anything else.
+        #
+        # With two saved addresses it stays unresolved on purpose. A diner with
+        # a home and an office who types "home" and is sent the office has been
+        # given a wrong answer confidently, which is worse than being asked.
+        elif query in {"home", "my home", "house", "my place"} and len(saved) == 1:
+            matches = saved[:1]
         if len(matches) == 1:
             return await self.use_saved(restaurant, diner_wa_id, matches[0])
         if len(matches) > 1:
