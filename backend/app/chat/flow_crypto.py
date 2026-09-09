@@ -49,7 +49,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.core.config import settings
 
 log = logging.getLogger("nokvo.chat.flow_crypto")
 
@@ -87,18 +86,6 @@ class Request:
     #: Kept so the response can be sealed under the same key.
     aes_key: bytes
     iv: bytes
-
-
-def configured() -> bool:
-    """Whether the PROCESS-WIDE key is set. Kept for the platform number only.
-
-    ⚠️ NO LONGER THE QUESTION THE FLOW ENDPOINT ASKS. Meta registers the public
-    key against a PHONE NUMBER, and NOKVO sends a tracker from each
-    restaurant's own number — so "is this deployment configured" was always the
-    wrong question and answering it hid the real one for weeks: every tenant's
-    number had no key at all. `app/api/flows.py` now asks per account.
-    """
-    return bool(settings.flow_private_key)
 
 
 def _private_key(private_pem: str, passphrase: str | None = None):

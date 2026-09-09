@@ -481,6 +481,13 @@ class Settings(BaseSettings):
     # so swapping this first makes every in-flight request undecryptable —
     # which surfaces as a 421 and a flow that will not open, with nothing in
     # the logs naming the cause. README §2's trap, in a new place.
+    # ⚠️ NO LONGER READ BY ANYTHING, AND KEPT ONLY SO A DEPLOYMENT THAT STILL
+    # SETS IT DOES NOT FAIL VALIDATION. The Flow keypair is per tenant now —
+    # Meta registers the public key against a PHONE NUMBER and this platform
+    # has one per restaurant, so a single process-wide key could only ever
+    # serve one of them and served the one no tracker is sent from. The live
+    # key lives in `whatsapp_accounts.credentials_encrypted`; see README §98.
+    # Setting these changes nothing.
     flow_private_key: str = ""
     flow_private_key_passphrase: str = ""
 
