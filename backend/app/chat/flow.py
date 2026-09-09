@@ -380,16 +380,28 @@ def _address_screen() -> dict:
     }
 
 
-def flow_json() -> dict:
+def flow_json(*, review_first: bool = False) -> dict:
     """The Flow definition. Static — the same JSON serves every restaurant.
 
     Only the DATA differs per diner, and that travels in the send payload, so
     this is uploaded once per WABA rather than rebuilt per cart.
     """
-    return {
+    result = {
         "version": FLOW_VERSION,
         "screens": [_cart_screen(), _address_screen()],
     }
+    if review_first:
+        def rename(node):
+            if isinstance(node, dict):
+                if node.get("type") == "Footer" and node.get("label") == "Place order":
+                    node["label"] = "Review order"
+                for value in node.values():
+                    rename(value)
+            elif isinstance(node, list):
+                for value in node:
+                    rename(value)
+        rename(result)
+    return result
 
 
 def screen_data(

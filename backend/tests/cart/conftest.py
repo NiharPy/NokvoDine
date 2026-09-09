@@ -54,6 +54,7 @@ _TABLES = [
         "carts",
         "cart_items",
         "processed_messages",
+        "inbound_messages",
         "bot_sent_messages",
         "diner_sessions",
         "diner_addresses",

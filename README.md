@@ -12967,3 +12967,225 @@ asserted which number a key was uploaded to. That is the gap, precisely.
   check. One is wrong and it has never been exercised.
 * **Rehearse the tracker while it is still a DRAFT** — a draft renders for
   anyone holding a role on the app — and only then publish.
+
+
+---
+
+## 99. The address gate was eating the diner's order (2026-09-09)
+
+Measured first. Three traces put a normal order at **9 diner actions** on the
+Flow path, 16 for two dishes where one has options — against a target of 5–6.
+
+⚠️ **The Flow path is the SLOWER one**, by three actions. It buys a quantities
+screen and a terms tick and still cannot skip the address confirmation, because
+the cart Flow is static and has no endpoint. Worth knowing before optimising
+the wrong surface.
+
+But the traces turned up something that is not a UX problem at all.
+
+### ⚠️ "also add two naans" was sent to Google Places as an address
+
+While a diner is being asked where to deliver, every typed message goes to
+`AddressNavigation.typed`, whose only test is `looks_like_an_address` — and
+that is **length alone**, ten characters. Its own docstring defends the
+looseness: *"Anything cleverer — requiring a digit, requiring a comma —
+refuses real addresses."* Right for addresses, and it made every mid-checkout
+food request an address.
+
+"also add two naans" is eighteen characters. It was geocoded, matched nothing,
+and came back as *"I couldn't find that address on the map."* **The naans were
+never added and the message was gone.**
+
+`extract.looks_like_cart_operation` now guards the gate, keying on the
+**operation verb** `_OPERATION_WORDS` already defines. Deliberately not on a
+number word: `_NUMBERS` contains "one" and "a", which appear in real addresses
+("One Horizon Center"), and keying on those would send genuine addresses to the
+cart pipeline — the same bug pointing the other way. An address has no verb.
+
+The asymmetry decides the trade: **a false positive costs a clarifying
+question; a false negative costs the diner their order.**
+
+### ⚠️ FORGET ME did not work mid-checkout
+
+`consent.py` promises *"Reply FORGET ME any time to erase it"*, and the check's
+own comment claimed it was *"checked first"*. It was not — it sat **below** the
+address gate. So while `stage == await_address`, "forget me" (nine characters,
+under `MIN_ADDRESS`) came back as *"that doesn't look like an address"*, and
+"forget my data" was sent to Google.
+
+A DPDP promise that holds only when the diner is not mid-order is not a
+promise. It is checked above the gate now, which is where the comment always
+said it was.
+
+### ⚠️ A failed lookup silently turned "save my address" back ON
+
+`from_text` cleared `pending_flow` on an empty result, and the retry returns
+through `typed()`, which called `from_text` with `house=None, landmark=None,
+save=True`. So one failed Google lookup threw away the flat number and the
+landmark the diner had just typed into the Flow — and flipped **"Save this
+address for next time"** back on for somebody who had deliberately unticked it.
+
+`address_retry` now carries all three across the retry. **A convenience may
+fail open; a consent may not** — the same rule `flow.py:read_address` already
+applies in the other direction, where `save` fails open and `taste` fails
+closed.
+
+### ⚠️ "my address" was the phrase that hid the address book
+
+`_ADDRESS_VIEW` mixed two opposite requests. Every phrase in it routed to
+`_send_address(new_address=True)`, which sets `saved = []` — so the one thing a
+diner says when they want to **reuse** what they gave you last time was exactly
+what made them type it again.
+
+Split into `_ADDRESS_SHOW` and `_ADDRESS_NEW`. Both still reach the address
+surface; only the second suppresses what is saved.
+
+### A late add returns to the address, not the cart
+
+`Effect.mutated` unconditionally reopened the cart Flow, which overwrites
+`stage` and `pending_flow`. A diner who added a naan while being asked for
+their address was sent back to the beginning of checkout. It now reopens
+ADDRESS with the new total, saved addresses one tap away.
+
+### `pending_flow` is a namespace, not a slot
+
+It held one form at a time and four things wrote it: the cart Flow's token, the
+customize Flow's token, the button-picker's answers, and Google's address
+candidates. Each stamped over whatever was there, with no check and no log — so
+typing an address, getting "which one is yours?", then tapping a dish with
+options destroyed the candidate list, and the diner retyped the whole address.
+`webhooks.py` already routed the ORDER TRACKER around this slot for exactly
+that reason; nothing else was protected.
+
+One key per kind now, and the key IS the kind — the `"kind"` field that
+disambiguated is redundant. Every clear is scoped: a cart submission no longer
+throws away an address list the diner is still looking at.
+
+⚠️ **`_slots()` reads the pre-namespace shape too.** A diner mid-form when this
+deploys holds `{"kind": …}` at the top level; without that their open Flow would
+submit into "unrecognised token" and land at the cart summary. Same courtesy
+`render.ADDR_RAW` is kept for.
+
+⚠️ **A test caught the one mapping that was wrong.** `_send_address` offers the
+CART Flow opened at its ADDRESS screen, so a refused send strands a *cart*
+token, not an address one. Dropping the address slot there would have left a
+live token for a form the diner never received.
+
+### ⚠️ Saved addresses skipped the verification rule — and the obvious fix was worse
+
+README §75 requires a Google-verified pick to place an order. It was enforced
+only where an address is FIRST typed: `addr:use:<id>` and the Flow's `saved_id`
+both went straight to `place()`, and `too_far` answers "deliver it" when
+coordinates are missing — correctly, since a missing input must not become a
+refusal. So every row saved before §75 kept ordering to an unchecked address.
+
+**The first fix refused them, and `test_an_ungeocoded_address_takes_the_flat_fee`
+rejected it immediately.** That test says what the plan had missed: an
+ungeocoded row is the NORMAL state on a deployment with no Places key — §75's
+own "Not done" says production is exactly that. Re-verifying there sends every
+saved address into `suggest()`, gets `[]` back, and answers "I couldn't find
+that address on the map" forever. A missing dependency would have become a
+restaurant that cannot take orders.
+
+So it re-verifies **only when Places is configured**, and places without a
+radius check when it is not. Both halves are pinned.
+
+### The photo, and two things paid for and thrown away
+
+**The duplicate photo** was `if not selection` — inferring "no customization
+step" from an empty selection. `{}` is exactly what `default_selection(groups)`
+returns when no option carries `is_default`, and what `read_response(...)`
+returns when every group is optional and nothing was ticked. Both diners HAD
+seen the card, whose `header_image` is the photo. `card_shown` is now told
+rather than inferred.
+
+**`_send_address` computed a throwaway `_checkout()` on every checkout** — and
+`_checkout` is not a read: it loads the address book, sets `ADDRESS_STAGE` and
+commits. On the path that actually sends the Flow the result was discarded and
+`CartFlow.offer` overwrote the stage a moment later. Two commits and a wasted
+prompt, per checkout. Computed lazily now.
+
+**Every greeting cost two model calls, one of them binned.** `_rich_reply`
+renders `greeting` and `menu_lookup` as lists and `continue`s, dropping
+`outcome.reply` — after the composer had already run, on top of the router's
+~1.9s. `MessageIn.rich_surface` lets the caller say it will render, so the
+spend is skipped. The diner API sets nothing and still gets its sentence.
+
+### Still outstanding
+
+* **105 inbound messages were `ignored` in 24 hours** while `bot_enabled` was
+  off, with nothing telling the diner and nothing alerting anyone. That is how
+  a switch stayed off for 70 minutes during service.
+* The action counts are unchanged — 9 / 16 / 7 against a target of 5–6. This
+  pass bought correctness, not brevity; §B onwards is where the number moves.
+
+
+---
+
+## 100. Reviewing the ordering work, and two rules it broke (2026-09-09)
+
+The efficient-ordering, batch, checkout, menu-picker, voice and durable-inbox
+modules were written in parallel with §99's bug fixes and reviewed before
+merging. The work is sound: everything is flag-gated **off** by default and
+pilot-scoped, `deepgram_language` is typed `Literal["multi", "te"]` (which is
+the real Nova-3 constraint, not a guess), the batch extractor emits words only
+and leaves ids to `resolver.py`, and `menu_picker` is a NEW Flow with its own
+`menu_flow_id` rather than an edit to a published one.
+
+`app/chat/voice.py` is careful where it matters: the media id is regex-bounded,
+the download host is allow-listed to `.fbsbx.com`/`.fbcdn.net`, redirects are
+refused on both fetches, size is capped while streaming rather than trusting
+`content-length`, and an over-long transcript is REFUSED rather than truncated
+— closing the silent 4,000-character cut §99 recorded.
+
+Two things were wrong, and both were rules this repository had already written
+down.
+
+### ⚠️ `.replace(tzinfo=UTC)` on a value from Postgres, for the fourth time
+
+`InboxWorker.drain_once` compared `row.available_at.replace(tzinfo=UTC)` against
+`now`. asyncpg returns AWARE datetimes and `.replace` **relabels** rather than
+converts, so the comparison is only correct while the session timezone happens
+to be UTC.
+
+`app/core/db.py:as_utc` exists for precisely this and says so: *"`market.py` hit
+it… `mfa.in_grace` hit it… `TermsAcceptance.live` hit it. Three fixes in three
+places is how a fourth gets written, so it is one function now."* This was the
+fourth. It uses `as_utc` now.
+
+### ⚠️ Fast checkout refused every order on a deployment with no Places key
+
+`checkout.review` returned `address_not_verified()` for any address without
+coordinates. With a Google key that is right — README §75 requires a verified
+pick. **Without one, no address is ever geocoded**, so every fast checkout would
+have answered "I couldn't find that address on the map" and the restaurant could
+take no orders at all.
+
+`Places.configured` states the rule being broken, in its own docstring: *"An
+unconfigured deployment must behave EXACTLY like one where Google found nothing
+— the verbatim address, no coordinates, no radius check — rather than like one
+that is broken. That is what makes this feature safe to ship before the key
+exists."* And §75's own "Not done" records that production still has no key.
+
+Now conditional on `AddressResolver.configured`, matching the guard §99 put on
+`AddressNavigation.use_saved` an hour earlier — the same trap, found twice on
+two paths in one day, both times caught by
+`test_an_ungeocoded_address_takes_the_flat_fee` or its reasoning.
+
+**The pattern worth keeping: every ordering path that consults a geocode needs
+to answer "and if there is no key?", and the answer is always "place it".**
+
+### The action-count test, and one failure that would not reproduce
+
+`test_saved_address_journey_with_late_add_takes_five_actions` asserts the whole
+five-action journey including the replay guard — the test that makes the target
+falsifiable rather than aspirational.
+
+It failed once, in the first full run after these files appeared on disk, and
+then passed in five consecutive full runs and in every subset. There is no
+order-randomising plugin, and the confirmation TTL is three minutes, so neither
+explains it. The most likely cause is pytest importing a file mid-write while
+the modules were still being saved. **Recorded as unreproduced rather than
+fixed** — if it returns, it is order-dependent global state and the suspects are
+`routing`/`registry` caches, which `tests/cart` does not clear the way
+`tests/channels` does.

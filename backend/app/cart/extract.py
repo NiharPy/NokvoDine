@@ -79,6 +79,31 @@ def looks_like_clear(message: str) -> bool:
     return bool(_CLEAR.search(message or ""))
 
 
+def looks_like_cart_operation(text: str | None) -> bool:
+    """Whether this reads as a request to change the cart.
+
+    ⚠️ IT EXISTS TO STOP AN ORDER BEING GEOCODED. While a diner is being asked
+    for their address, `app/api/webhooks.py` routes every typed message to
+    `AddressNavigation.typed`, whose only test is
+    `chat/address.py:looks_like_an_address` — which is **length alone**, ten
+    characters. "also add two naans" is eighteen, so it was sent to Google
+    Places as an address, matched nothing, and came back as "I couldn't find
+    that address on the map." The food was never added and the diner was told
+    their order was an unfindable street.
+
+    ⚠️ AN OPERATION WORD, NEVER A NUMBER WORD. `_NUMBERS` contains "one" and
+    "a", which appear in real addresses ("One Horizon Center") — keying on
+    those would send genuine addresses to the cart pipeline, which is the same
+    bug pointing the other way. A verb is the signal: an address does not ask
+    for anything.
+
+    Reuses `_OPERATION_WORDS` rather than restating it, so a phrase added for
+    extraction is understood here too. `\b` matters — it is why "address"
+    does not match "add".
+    """
+    return bool(text) and _OPERATION_WORDS.search(text.casefold()) is not None
+
+
 def extract_quantity(message: str) -> int | None:
     """The count the diner asked for, or None if they did not say one.
 

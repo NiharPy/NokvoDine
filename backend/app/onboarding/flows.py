@@ -120,7 +120,7 @@ async def _meta_status(account) -> dict[str, str]:
 
     out: dict[str, str] = {}
     async with httpx.AsyncClient(timeout=15.0) as http:
-        for attr in ("cart_flow_id", "customize_flow_id", "tracking_flow_id"):
+        for attr in ("cart_flow_id", "customize_flow_id", "tracking_flow_id", "menu_flow_id"):
             flow_id = getattr(account, attr, None)
             if not flow_id:
                 continue
@@ -156,6 +156,7 @@ async def _status() -> int:
                 ("waba_id", a.waba_id),
                 ("access_token", _token_state(a)),
                 ("cart_flow_id", a.cart_flow_id),
+                ("menu_flow_id", a.menu_flow_id),
                 ("customize_flow_id", a.customize_flow_id),
                 ("tracking_flow_id", a.tracking_flow_id),
             ):
@@ -365,10 +366,52 @@ async def _keys(restaurant_id: int | None) -> int:
         return 1 if bad else 0
 
 
+async def _prepare_ordering(restaurant_id: int) -> int:
+    """Create versioned drafts. Publication remains an explicit separate action."""
+    from app.chat import flow, menu_picker
+    from app.chat.checkout import enabled
+    from app.onboarding.meta import MetaOnboardingProvider
+
+    if not enabled(restaurant_id):
+        print("Enable fast checkout for this pilot restaurant before changing Flow IDs.")
+        return 1
+    async with SessionLocal() as db:
+        account = (await db.execute(select(WhatsAppAccount).where(
+            WhatsAppAccount.restaurant_id == restaurant_id))).scalar_one_or_none()
+        if account is None:
+            return 1
+        token = decrypt_json(account.credentials_encrypted).get("access_token")
+        if not token or not account.waba_id:
+            print("A Meta WABA and access token are required.")
+            return 1
+        provider = MetaOnboardingProvider()
+        prepared = {}
+        for attr, name, definition in (
+            ("cart_flow_id", "NOKVO Dine order review v2", flow.flow_json(review_first=True)),
+            ("menu_flow_id", menu_picker.NAME, menu_picker.flow_json()),
+        ):
+            result = await provider.ensure_order_flow(account.waba_id, token, name, definition)
+            if result.get("validation_errors") or not result.get("id"):
+                print(f"{attr}: validation failed; no local IDs changed")
+                return 1
+            prepared[attr] = result["id"]
+        for attr, identifier in prepared.items():
+            print(f"{attr}: {getattr(account, attr) or 'unset'} -> {identifier}")
+            setattr(account, attr, identifier)
+        await db.commit()
+        print("Prepared. Check status, then use the separate publish command.")
+        return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         return _usage()
     command = argv[1]
+    if command == "prepare-ordering":
+        if len(argv) != 3 or not argv[2].isdigit():
+            print("Usage: python -m app.onboarding.flows prepare-ordering RESTAURANT_ID")
+            return 2
+        return asyncio.run(_prepare_ordering(int(argv[2])))
     if command == "status":
         return asyncio.run(_status())
     if command == "keys":

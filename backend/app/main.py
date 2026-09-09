@@ -90,6 +90,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         print(str(exc), file=sys.stderr, flush=True)
         raise
     log.info("running as '%s'", environment)
+    from app.messaging.inbox import InboxWorker
+    inbox = InboxWorker(SessionLocal)
+    app.state.inbox = inbox
+    await inbox.start()
 
     # ⚠️ AFTER the deployment check and DELIBERATELY NON-FATAL. A Test-mode
     # Razorpay plan id in production misbills one monthly charge, which is
@@ -258,6 +262,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await inbox.stop()
         await pidge_wallet_monitor.stop()
         await wallet_warner.stop()
         await rider_notifier.stop()

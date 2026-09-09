@@ -1,0 +1,253 @@
+"""Short ordering journeys keep the same cart, ownership and pricing guards."""
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import select
+
+from app.api import webhooks
+from app.cart import batch
+from app.cart.commands import CartAdd
+from app.cart.errors import CartError
+from app.cart.pipeline import Effect
+from app.cart.service import CartService
+from app.chat import checkout, menu_picker, navigation
+from app.core.config import settings
+from app.models.address import DinerAddress
+from app.models.cart import CartItem
+from app.models.order import Order
+from app.models.whatsapp import ChannelProvider
+from tests.cart.conftest import DINER
+from tests.cart.test_customize_flow import _group
+from tests.cart.test_flow_dispatch import chat, send  # noqa: F401
+from tests.cart.test_pipeline import decision
+from app.router.taxonomy import Intent
+
+
+@pytest.fixture(autouse=True)
+def pilot(monkeypatch):
+    monkeypatch.setattr(settings, "ordering_fast_checkout", True)
+    monkeypatch.setattr(settings, "ordering_batch_enabled", True)
+    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
+
+
+async def home(db, restaurant):
+    address = DinerAddress(restaurant_id=restaurant.id, diner_wa_id=DINER,
+        raw="Flat 4, Test Building, Hyderabad", label="Home", latitude=17.4, longitude=78.4,
+        house_number="4", landmark="Near the park")
+    db.add(address)
+    restaurant.flat_delivery_fee = True
+    await db.commit()
+    return address
+
+
+def confirmation(replies):
+    return replies[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+
+
+async def test_saved_address_journey_with_late_add_takes_five_actions(chat, db, restaurant, menu):
+    chat.account.menu_flow_id = "menu-flow"
+    await home(db, restaurant)
+    # 1: Open the quantity picker.
+    await send("Add items", button="more:last", wamid="journey1")
+    params = chat.recorder.sent[-1]["interactive"]["action"]["parameters"]
+    session = await navigation._session(db, restaurant.id, DINER)
+    stored = navigation._slot(session, menu_picker.SLOT)
+    slot = next(k for k, v in stored["slots"].items() if v == menu["butter_naan"].id)
+    response = {"flow_token": params["flow_token"], slot: "4"}
+    from app.messaging.inbox import envelope
+    # 2: Select several items/quantities in one form submission.
+    await webhooks.handle_inbound(envelope("flow-phone", {
+        "id": "journey2", "from": DINER, "type": "interactive", "interactive": {
+            "type": "nfm_reply", "nfm_reply": {"response_json": json.dumps(response)}
+        }}), ChannelProvider.gupshup)
+    # 3: Checkout reuses Home and shows final fees without an address question.
+    await send("Checkout", button="checkout", wamid="journey3")
+    old = confirmation(chat.recorder.sent[-1:])
+    assert "Deliver to" in str(chat.recorder.sent[-1])
+    assert not (await db.execute(select(Order))).scalars().all()
+    # 4: Add a late item from an earlier menu, retaining the address.
+    await send("Coke", button="item:coke", wamid="journey4")
+    current = confirmation(chat.recorder.sent[-1:])
+    assert current != old
+    assert "Near the park" in str(chat.recorder.sent[-1])
+    # 5: A single final confirmation places the current cart.
+    await send("Confirm", button=current, wamid="journey5")
+    order = (await db.execute(select(Order))).scalar_one()
+    assert "Test Building" in order.delivery_address_text
+    assert "with the kitchen" in str(chat.recorder.sent[-1])
+    await send("Confirm", button=current, wamid="journey6-replay")
+    assert len((await db.execute(select(Order))).scalars().all()) == 1
+
+
+async def test_changed_cart_requires_new_confirmation(db, restaurant, menu):
+    address = await home(db, restaurant)
+    carts = CartService(db)
+    await carts.add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    replies = await checkout.review(db, restaurant, DINER, address)
+    token = confirmation(replies).split(":")[-1]
+    await carts.add_item(restaurant.id, DINER, menu["coke"].id)
+    refreshed = await checkout.confirm(db, restaurant, DINER, token)
+    assert confirmation(refreshed) != confirmation(replies)
+    assert not (await db.execute(select(Order))).scalars().all()
+
+
+async def test_expired_quote_is_reviewed_not_placed(db, restaurant, menu):
+    address = await home(db, restaurant)
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    replies = await checkout.review(db, restaurant, DINER, address)
+    session = await navigation._session(db, restaurant.id, DINER)
+    pending = navigation._slot(session, checkout.SLOT)
+    navigation._put_slot(session, checkout.SLOT, {**pending,
+        "expires_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()})
+    await db.commit()
+    await checkout.confirm(db, restaurant, DINER, confirmation(replies).split(":")[-1])
+    assert not (await db.execute(select(Order))).scalars().all()
+
+
+@pytest.mark.parametrize("typed", ["Home", "same address", "Flat 4, Test Building, Hyderabad"])
+async def test_verified_address_aliases_skip_google(db, restaurant, menu, monkeypatch, typed):
+    await home(db, restaurant)
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("verified saved address must not be geocoded again")
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", forbidden)
+    replies = await navigation.AddressNavigation(db).typed(restaurant, DINER, typed)
+    assert confirmation(replies).startswith("addr:confirm:")
+
+
+async def test_unverified_address_never_bypasses_verification_in_pilot(db, restaurant, menu):
+    address = await home(db, restaurant)
+    address.latitude = address.longitude = None
+    await db.commit()
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    replies = await navigation.AddressNavigation(db).use_saved(restaurant, DINER, address)
+    assert "verified" in str(replies) or "map" in str(replies)
+    assert not (await db.execute(select(Order))).scalars().all()
+
+
+async def test_batch_rolls_back_earlier_add_when_last_item_fails(db, restaurant, menu):
+    carts = CartService(db)
+    await carts.add_item(restaurant.id, DINER, menu["coke"].id, 99)
+    with pytest.raises(CartError):
+        await carts.add_items_atomic(restaurant.id, DINER, [
+            CartAdd(menu_item_id=menu["butter_naan"].id, quantity=2),
+            CartAdd(menu_item_id=menu["coke"].id, quantity=1),
+        ])
+    lines = (await db.execute(select(CartItem))).scalars().all()
+    assert len(lines) == 1 and lines[0].quantity == 99
+
+
+async def test_ambiguous_batch_keeps_other_items_until_clarified(db, restaurant, menu, monkeypatch):
+    async def extracted(*args):
+        return batch.BatchRequest(items=[batch.ItemRequest(item_reference="biryani", quantity=2),
+                                        batch.ItemRequest(item_reference="Butter Naan", quantity=3)])
+    monkeypatch.setattr(batch, "extract", extracted)
+    outcome = await batch.handle(db, decision(Intent.multi_item_order), "two biryani and three naan", restaurant.id, DINER)
+    assert outcome.effect is Effect.needs_clarification
+    assert not (await db.execute(select(CartItem))).scalars().all()
+    outcome = await batch.clarify(db, restaurant.id, DINER, "Chicken Biryani")
+    assert outcome.effect is Effect.mutated
+    lines = (await db.execute(select(CartItem))).scalars().all()
+    assert sorted(line.quantity for line in lines) == [2, 3]
+
+
+async def test_batch_options_preserve_quantities_and_other_items(db, restaurant, menu, monkeypatch):
+    item = menu["chicken_biryani"]
+    group = await _group(db, restaurant, item, "Size", min_select=1,
+                         options=(("Regular", 0), ("Large", 6000)))
+    async def extracted(*args):
+        return batch.BatchRequest(items=[batch.ItemRequest(item_reference=item.name, quantity=2),
+                                        batch.ItemRequest(item_reference="Butter Naan", quantity=3)])
+    monkeypatch.setattr(batch, "extract", extracted)
+    outcome = await batch.handle(db, decision(Intent.multi_item_order), "order", restaurant.id, DINER)
+    outcome.needs_options_quantity = outcome.command.quantity
+    await navigation.CustomizeFlow(db).from_outcome(SimpleNamespace(customize_flow_id="custom"), restaurant, DINER, outcome)
+    session = await navigation._session(db, restaurant.id, DINER)
+    stored = navigation._slot(session, navigation.CUSTOMIZE_SLOT)
+    assert stored["quantity"] == 2
+    assert not (await db.execute(select(CartItem))).scalars().all()
+    await navigation.CustomizeFlow(db).submitted(restaurant, DINER, {"r1": str(group.options[1].id)}, stored)
+    lines = (await db.execute(select(CartItem))).scalars().all()
+    assert sorted(line.quantity for line in lines) == [2, 3]
+    assert next(line for line in lines if line.menu_item_id == item.id).options_paise == 6000
+
+
+@pytest.mark.parametrize("extra", [{"menu_item_id": 1}, {"price": 1}, {"quantity": True}, {"quantity": 100}])
+def test_model_cannot_supply_ids_prices_or_invalid_quantity(extra):
+    with pytest.raises(ValidationError):
+        batch.ItemRequest.model_validate({"item_reference": "Coke", "quantity": 1, **extra})
+
+
+def test_versioned_order_flow_and_menu_payload_shape():
+    from app.chat.flow import flow_json
+    assert '"label": "Review order"' in json.dumps(flow_json(review_first=True))
+    definition = menu_picker.flow_json()
+    assert len(definition["screens"]) == 1
+    form = definition["screens"][0]["layout"]["children"][0]
+    assert len(form["init-values"]) == menu_picker.SIZE
+    assert form["children"][-1]["on-click-action"]["name"] == "complete"
+
+
+async def test_fast_checkout_still_works_without_a_places_key(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ A MISSING KEY MUST NOT BECOME A RESTAURANT THAT CANNOT TAKE ORDERS.
+
+    `checkout.review` refused any address with no coordinates. `Places.configured`
+    states the opposite rule outright: "An unconfigured deployment must behave
+    EXACTLY like one where Google found nothing … rather than like one that is
+    broken. That is what makes this feature safe to ship before the key exists."
+
+    With no key NO address is ever geocoded, so the refusal turned every fast
+    checkout into "I couldn't find that address on the map".
+    """
+    from app.chat import checkout as checkout_mod
+    from app.chat.address import AddressResolver
+    from app.models.address import DinerAddress
+
+    monkeypatch.setattr(
+        AddressResolver, "configured", property(lambda self: False)
+    )
+    ungeocoded = DinerAddress(
+        restaurant_id=restaurant.id, diner_wa_id=DINER,
+        raw="Flat 4, Test Building, Hyderabad",
+    )
+    db.add(ungeocoded)
+    restaurant.flat_delivery_fee = True
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 8)
+    await db.commit()
+
+    replies = await checkout_mod.review(db, restaurant, DINER, ungeocoded)
+
+    assert "short of the minimum" not in str(replies), "the cart clears the minimum"
+    assert "couldn't find that address" not in str(replies), (
+        "no key must not mean no orders"
+    )
+
+
+async def test_fast_checkout_still_demands_a_geocode_when_there_is_a_key(
+    db, restaurant, menu, monkeypatch
+):
+    """The control: with a key, README §75's rule stands."""
+    from app.chat import checkout as checkout_mod
+    from app.chat.address import AddressResolver
+    from app.models.address import DinerAddress
+
+    monkeypatch.setattr(
+        AddressResolver, "configured", property(lambda self: True)
+    )
+    ungeocoded = DinerAddress(
+        restaurant_id=restaurant.id, diner_wa_id=DINER, raw="Somewhere unverified",
+    )
+    db.add(ungeocoded)
+    restaurant.flat_delivery_fee = True
+    # Over the minimum, or the cart check answers first and proves nothing.
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 8)
+    await db.commit()
+
+    replies = await checkout_mod.review(db, restaurant, DINER, ungeocoded)
+
+    assert "couldn't find that address" in str(replies)

@@ -387,7 +387,10 @@ async def _flow_cart(db, restaurant, menu):
     await navigation.CartFlow(db).offer(account, restaurant, DINER)
 
     session = await navigation._session(db, restaurant.id, DINER)  # noqa: SLF001
-    return session.pending_flow["flow_token"]
+    # The cart Flow has its own key on `pending_flow` now — see the
+    # namespace comment in `navigation.py`. A customize form or an address
+    # list can be open beside it without either destroying the other.
+    return navigation._slot(session, navigation.CART_SLOT)["flow_token"]
 
 
 async def test_a_typed_address_in_the_flow_with_no_google_key_asks_to_retype(

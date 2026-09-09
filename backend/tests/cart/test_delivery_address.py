@@ -376,3 +376,146 @@ async def test_deleting_an_address_does_not_rewrite_a_past_order(
 
     await db.refresh(order)
     assert order.delivery_address_text == HOME
+
+
+# ============ what a failed Google lookup used to cost ============
+
+
+async def test_a_failed_lookup_keeps_the_flat_number_and_the_save_choice(
+    db, restaurant, monkeypatch
+):
+    """⚠️ ONE FAILED LOOKUP SILENTLY UNTICKED THE DINER'S CHOICE — the wrong way.
+
+    `from_text` cleared `pending_flow` on an empty result, and the retry comes
+    back through `typed()`, which called `from_text` with `house=None,
+    landmark=None, save=True`. So the flat number typed into the Flow was
+    thrown away, and "Save this address for next time" — deliberately unticked
+    — came back ON.
+
+    A convenience may fail open. A consent may not.
+    """
+    from app.chat import navigation
+
+    calls: list[dict] = []
+
+    async def suggest(self, restaurant_, typed, **kwargs):
+        calls.append({"typed": typed})
+        return []
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+    nav = navigation.AddressNavigation(db)
+
+    # First attempt, from the Flow: a flat number, a landmark, save UNTICKED.
+    await nav.from_text(
+        restaurant, DINER, "somewhere google cannot find",
+        house="402", landmark="near the temple", save=False,
+    )
+
+    # The diner retypes. This is the path that used to reset everything.
+    seen: list[dict] = []
+
+    async def from_text(self, restaurant_, wa_id, typed, **kwargs):
+        seen.append(kwargs)
+        return []
+
+    monkeypatch.setattr(navigation.AddressNavigation, "from_text", from_text)
+    await nav.typed(restaurant, DINER, "Flat 402, Sai Residency, Road No 5")
+
+    assert seen, "the retry went through from_text"
+    carried = seen[0]
+    assert carried["house"] == "402", "the flat number survived"
+    assert carried["landmark"] == "near the temple", "the landmark survived"
+    assert carried["save"] is False, "⚠️ the consent choice was NOT flipped back on"
+
+
+async def test_a_first_attempt_still_defaults_save_on(db, restaurant, monkeypatch):
+    """The control: with nothing carried, the Flow's own default applies."""
+    from app.chat import navigation
+
+    seen: list[dict] = []
+
+    async def from_text(self, restaurant_, wa_id, typed, **kwargs):
+        seen.append(kwargs)
+        return []
+
+    monkeypatch.setattr(navigation.AddressNavigation, "from_text", from_text)
+    await navigation.AddressNavigation(db).typed(
+        restaurant, DINER, "Flat 402, Sai Residency, Road No 5"
+    )
+
+    assert seen[0]["save"] is True
+    assert seen[0]["house"] is None
+
+
+# ============ saved addresses and the verification rule ============
+
+
+async def test_an_ungeocoded_saved_address_is_verified_before_ordering(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ README §75 REQUIRES A VERIFIED PICK, AND SAVED ROWS NEVER OBEYED IT.
+
+    Verification was enforced only where an address is FIRST typed.
+    `addr:use:<id>` went straight to `place()`, and `too_far` answers "deliver
+    it" when coordinates are missing — so every row saved before the rule kept
+    ordering to an address nobody had checked, outside any radius.
+    """
+    from app.chat import navigation
+    from app.chat.places import Suggestion
+
+    monkeypatch.setattr(
+        navigation.AddressResolver, "configured", property(lambda self: True)
+    )
+    asked: list[str] = []
+
+    async def suggest(self, restaurant_, typed, **kwargs):
+        asked.append(typed)
+        return [Suggestion(place_id="p1", title="Home", subtitle="Road 5")]
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    address = await AddressBook(db).remember(restaurant.id, DINER, HOME)
+    assert address.latitude is None, "the row predates geocoding"
+
+    replies = await navigation.AddressNavigation(db).use_saved(
+        restaurant, DINER, address
+    )
+
+    assert asked == [HOME], "it went to Google before it could order"
+    assert replies, "the diner is asked to confirm, not refused"
+
+
+async def test_an_ungeocoded_saved_address_still_orders_with_no_places_key(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ THE HALF THAT MATTERS MORE, AND THE FIRST FIX GOT IT WRONG.
+
+    An ungeocoded row is the NORMAL state on a deployment with no Places key —
+    README §75's "Not done" says production is exactly that. Verifying there
+    sends every saved address into `suggest()`, gets `[]`, and answers "I
+    couldn't find that address on the map" forever. A missing dependency must
+    never become a restaurant that cannot take orders.
+    """
+    from app.chat import navigation
+
+    monkeypatch.setattr(
+        navigation.AddressResolver, "configured", property(lambda self: False)
+    )
+
+    async def suggest(self, restaurant_, typed, **kwargs):
+        pytest.fail("must not call Google when there is no key")
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    placed: list = []
+
+    async def place(self, restaurant_, wa_id, address, **kwargs):
+        placed.append(address)
+        return []
+
+    monkeypatch.setattr(navigation.CartNavigation, "place", place)
+
+    address = await AddressBook(db).remember(restaurant.id, DINER, HOME)
+    await navigation.AddressNavigation(db).use_saved(restaurant, DINER, address)
+
+    assert placed, "the order still goes through"

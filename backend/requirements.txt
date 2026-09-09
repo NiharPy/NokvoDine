@@ -30,6 +30,7 @@ h11==0.16.0
 httpcore==1.0.9
 httptools==0.8.0
 httpx==0.28.1
+mutagen==1.47.0
 idna==3.18
 iniconfig==2.3.0
 isodate==0.7.2

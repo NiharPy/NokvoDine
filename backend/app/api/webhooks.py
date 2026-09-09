@@ -60,6 +60,7 @@ from app.chat import navigation, render
 from app import platform_bot
 from app.channels.base import SendError
 from app.cart.idempotency import IdempotencyGuard
+from app.cart.extract import looks_like_cart_operation
 from app.cart.options import groups_for
 from app.cart.pipeline import Effect
 from app.core.config import settings
@@ -183,7 +184,7 @@ async def _send_cart(db, channel, restaurant, diner_wa_id: str) -> None:
 
     session = await navigation._session(db, restaurant.id, diner_wa_id)
     session.stage = "new"
-    session.pending_flow = None
+    navigation._drop_slot(session, navigation.CART_SLOT)  # noqa: SLF001
     await db.commit()
     buttons = await navigation.CartNavigation(db).summary(restaurant.id, diner_wa_id)
     await _send_all(channel, render.addressed(buttons, diner_wa_id))
@@ -193,12 +194,24 @@ async def _send_address(
     db, channel, restaurant, diner_wa_id: str, *, new_address: bool = False,
 ) -> None:
     from app.chat import flow as flowmod
+    from app.chat.checkout import start
+
+    ready = await start(db, restaurant, diner_wa_id, new_address=new_address)
+    if ready is not None:
+        await _send_all(channel, render.addressed(ready, diner_wa_id))
+        return
 
     nav = navigation.CartNavigation(db)
     lines, totals = await nav._view(restaurant.id, diner_wa_id)
-    fallback = await nav._checkout(restaurant, diner_wa_id)
+
+    # ⚠️ COMPUTED ONLY WHERE IT IS USED. This ran unconditionally, and
+    # `_checkout` is not a read: it loads the address book, sets
+    # `stage = ADDRESS_STAGE` and COMMITS. On the path that actually sends the
+    # Flow the result was thrown away and `CartFlow.offer` overwrote the stage
+    # a moment later — two commits and a discarded prompt on every checkout.
     if not lines or not totals.meets_minimum:
-        await _send_all(channel, render.addressed(fallback, diner_wa_id))
+        refusal = await nav._checkout(restaurant, diner_wa_id)  # noqa: SLF001
+        await _send_all(channel, render.addressed(refusal, diner_wa_id))
         return
     account = (
         await db.execute(select(WhatsAppAccount).where(
@@ -218,10 +231,19 @@ async def _send_address(
             log.exception("could not send address flow; falling back to chat")
     session = await navigation._session(db, restaurant.id, diner_wa_id)
     session.stage = navigation.ADDRESS_STAGE
-    session.pending_flow = None
+    # ⚠️ THE CART SLOT, NOT THE ADDRESS ONE. `_send_address` offers the CART
+    # Flow opened at its ADDRESS screen, so the token that just became
+    # undeliverable is the cart's. Dropping the address slot here would leave
+    # a live token for a form the diner never received.
+    navigation._drop_slot(session, navigation.CART_SLOT)  # noqa: SLF001
     await db.commit()
-    if new_address:
-        fallback = [render.ask_for_address([])]
+    # The Flow could not be delivered, so the chat prompt is built now — this
+    # is the one path that needs it.
+    fallback = (
+        [render.ask_for_address([])]
+        if new_address
+        else await nav._checkout(restaurant, diner_wa_id)  # noqa: SLF001
+    )
     await _send_all(channel, render.addressed(fallback, diner_wa_id))
 
 
@@ -299,16 +321,24 @@ async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
         return feedback
 
     session = await navigation._session(db, restaurant.id, diner_wa_id)  # noqa: SLF001
-    stored = session.pending_flow or {}
+    # ⚠️ THE SLOT NAME IS THE KIND NOW. Each form has its own key on
+    # `pending_flow`, so a customize token and a cart token coexist instead of
+    # one overwriting the other — see the namespace comment in `navigation.py`.
+    stored = navigation._slot(session, navigation.CUSTOMIZE_SLOT)  # noqa: SLF001
 
-    if stored.get("kind") == navigation.CUSTOMIZE_KIND:
-        if submission.get("flow_token") != stored.get("flow_token"):
-            log.warning("customize submission with an unrecognised token")
-            return await navigation.menu(db, restaurant)
+    from app.chat import menu_picker
+    menu_stored = navigation._slot(session, menu_picker.SLOT)
+    if menu_stored and submission.get("flow_token") == menu_stored.get("flow_token"):
+        navigation._drop_slot(session, menu_picker.SLOT)
+        await db.commit()
+        return await menu_picker.submitted(db, restaurant, diner_wa_id, submission, menu_stored)
+
+    if stored and submission.get("flow_token") == stored.get("flow_token"):
         # Single-use, cleared before the dish is added so a redelivery cannot
-        # add it twice.
+        # add it twice. Only the customize slot — an address list open beside
+        # it survives.
         session.stage = "new"
-        session.pending_flow = None
+        navigation._drop_slot(session, navigation.CUSTOMIZE_SLOT)  # noqa: SLF001
         await db.commit()
         return await navigation.CustomizeFlow(db).submitted(
             restaurant, diner_wa_id, submission, stored
@@ -458,7 +488,8 @@ async def _send_customization(
     )
 
     try:
-        await _send_all(channel, addressed)
+        for reply in addressed:
+            await channel.send(reply)
     except SendError as exc:
         if not is_flow:
             raise
@@ -468,10 +499,33 @@ async def _send_customization(
         groups = await groups_for(db, item.id)
         if not groups:
             return
+        session = await navigation._session(db, restaurant.id, diner_wa_id)
+        pending = navigation._slot(session, navigation.CUSTOMIZE_SLOT)
         fallback = await navigation.CustomizeFlow(db)._start_picking(  # noqa: SLF001
-            restaurant, diner_wa_id, item, groups
+            restaurant, diner_wa_id, item, groups, quantity=int(pending.get("quantity", 1))
         )
         await _send_all(channel, render.addressed(fallback, diner_wa_id))
+
+
+async def _send_navigation(db, channel, restaurant, diner, replies):
+    if not replies or replies[0].get("interactive", {}).get("type") != "flow":
+        await _send_all(channel, render.addressed(replies, diner))
+        return
+    session = await navigation._session(db, restaurant.id, diner)
+    token = replies[0]["interactive"]["action"]["parameters"]["flow_token"]
+    custom = navigation._slot(session, navigation.CUSTOMIZE_SLOT)
+    if custom.get("flow_token") == token:
+        item = await db.get(MenuItem, custom["item_id"])
+        await _send_customization(db, channel, restaurant, diner, replies, item)
+        return
+    try:
+        for reply in render.addressed(replies, diner):
+            await channel.send(reply)
+    except SendError:
+        from app.chat.menu_picker import SLOT
+        navigation._drop_slot(session, SLOT)
+        await db.commit()
+        await _send_all(channel, render.addressed(await navigation.menu(db, restaurant), diner))
 
 
 async def _cart_view(db, restaurant, diner_wa_id: str) -> list[dict]:
@@ -889,7 +943,7 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     replies = await _flow_submission(
                         db, restaurant, diner_wa_id, submission
                     )
-                    await _send_all(channel, render.addressed(replies, diner_wa_id))
+                    await _send_navigation(db, channel, restaurant, diner_wa_id, replies)
                 except Exception:  # noqa: BLE001 — the ack has gone
                     log.exception("flow submission failed")
                     await _reply(channel, diner_wa_id, PIPELINE_DOWN_REPLY)
@@ -923,11 +977,24 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     provider_message_id, restaurant_id, diner_wa_id
                 ):
                     continue
-                replies = await navigation.MenuNavigation(db).handle(
-                    restaurant, diner_wa_id, tapped
-                )
+                nav = navigation.MenuNavigation(db)
+                item = None
+                if tapped.startswith(f"{render.ITEM}:"):
+                    item = await nav._owned(restaurant.id, tapped.split(":", 1)[1])
+                from app.cart.options import groups_for
+                if item is not None and item.available and await groups_for(db, item.id):
+                    account = (await db.execute(select(WhatsAppAccount).where(
+                        WhatsAppAccount.restaurant_id == restaurant.id
+                    ))).scalar_one_or_none()
+                    replies = await navigation.CustomizeFlow(db).offer(
+                        account, restaurant, diner_wa_id, item.slug
+                    )
+                    await _send_customization(db, channel, restaurant, diner_wa_id, replies, item)
+                    replies = None
+                else:
+                    replies = await nav.handle(restaurant, diner_wa_id, tapped)
                 if replies is not None:
-                    await _send_all(channel, render.addressed(replies, diner_wa_id))
+                    await _send_navigation(db, channel, restaurant, diner_wa_id, replies)
                 if provider_message_id:
                     await IdempotencyGuard(db).complete(
                         provider_message_id, MessageStatus.processed
@@ -1072,41 +1139,22 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 else:
                     await _send_address(
                         db, channel, restaurant, diner_wa_id,
-                        new_address=navigation.looks_like_address_view(typed),
+                        # Only an explicit "new address" hides the saved ones.
+                        new_address=navigation.wants_new_address(typed),
                     )
                 if provider_message_id:
                     await IdempotencyGuard(db).complete(provider_message_id)
                 continue
 
-            # ---- a typed delivery address
-            #
-            # BEFORE `looks_like_cart_view` AND BEFORE THE ROUTER. An address is
-            # not language the classifier has an intent for — "Flat 402, Sai
-            # Residency, Road No 5" scores as `unknown` and comes back as prose
-            # about the menu. The stage is only set while a diner has actually
-            # been asked, so this cannot swallow an ordinary message.
-            if typed and await navigation.awaiting_address(
-                db, restaurant_id, diner_wa_id
-            ):
-                if provider_message_id and not await IdempotencyGuard(db).claim(
-                    provider_message_id, restaurant_id, diner_wa_id
-                ):
-                    continue
-                replies = await navigation.AddressNavigation(db).typed(
-                    restaurant, diner_wa_id, typed
-                )
-                await _send_all(channel, render.addressed(replies, diner_wa_id))
-                if provider_message_id:
-                    await IdempotencyGuard(db).complete(
-                        provider_message_id, MessageStatus.processed
-                    )
-                    await db.commit()
-                continue
-
-            # ⚠️ BEFORE THE PIPELINE, AND BEFORE IDEMPOTENCY DEDUPES IT AWAY.
+            # ⚠️ ABOVE THE ADDRESS GATE, AND IT USED TO SIT BELOW IT.
             # `consent.py` promises "Reply FORGET ME any time to erase it", and
             # a promise like that cannot depend on a classifier having a good
-            # day. It is checked first, like the cart shortcut below it.
+            # day — nor on the diner not being mid-checkout. While
+            # `stage == await_address` the gate below consumed every typed
+            # message: "forget me" is nine characters, under `MIN_ADDRESS`, so
+            # it came back as "that doesn't look like an address", and
+            # "forget my data" was sent to Google Places. The comment here
+            # already said it was "checked first". It was not.
             if navigation.looks_like_forget_me(typed):
                 if provider_message_id and not await IdempotencyGuard(db).claim(
                     provider_message_id, restaurant_id, diner_wa_id
@@ -1136,6 +1184,54 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     await db.commit()
                 continue
 
+            # ---- a typed delivery address
+            #
+            # BEFORE `looks_like_cart_view` AND BEFORE THE ROUTER. An address is
+            # not language the classifier has an intent for — "Flat 402, Sai
+            # Residency, Road No 5" scores as `unknown` and comes back as prose
+            # about the menu. The stage is only set while a diner has actually
+            # been asked, so this cannot swallow an ordinary message.
+            # ⚠️ CAPTURED ONCE, AND READ AGAIN AFTER THE PIPELINE. A diner who
+            # adds a dish while being asked for their address must come back to
+            # the address, not be dropped at the cart — see the `mutated` branch.
+            awaiting_address = bool(typed) and await navigation.awaiting_address(
+                db, restaurant_id, diner_wa_id
+            )
+
+            # ⚠️ AND A CART OPERATION IS NOT AN ADDRESS. `AddressNavigation.typed`
+            # accepts anything over ten characters, so "also add two naans" was
+            # sent to Google Places, matched nothing, and came back as "I
+            # couldn't find that address on the map" — the food silently
+            # dropped. `looks_like_cart_operation` keys on a VERB, which an
+            # address does not have. A false positive here costs a clarifying
+            # question; a false negative costs the diner their order.
+            food_reference = False
+            if awaiting_address and not looks_like_cart_operation(typed):
+                from app.cart.commands import CartOperation
+                from app.cart.extract import propose
+                from app.cart.resolver import ReferentResolver
+                proposal = propose(typed, CartOperation.add)
+                resolution = await ReferentResolver(db).resolve(
+                    proposal, restaurant_id, diner_wa_id, None
+                )
+                food_reference = resolution.ok
+            if awaiting_address and not looks_like_cart_operation(typed) and not food_reference:
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                replies = await navigation.AddressNavigation(db).typed(
+                    restaurant, diner_wa_id, typed
+                )
+                await _send_all(channel, render.addressed(replies, diner_wa_id))
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+
             text = typed
             if not text:
                 log.info(
@@ -1155,6 +1251,9 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                         diner_wa_id=diner_wa_id,
                         message=text[:4000],
                         provider_message_id=provider_message_id or None,
+                        # This path renders navigation intents as lists and
+                        # drops the prose — so do not pay for it.
+                        rich_surface=True,
                     ),
                     db,
                     engine,
@@ -1181,7 +1280,19 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 getattr(outcome, "effect", None) is Effect.mutated
                 and getattr(outcome, "intent", "") != "simple_cancellation_request"
             ):
-                await _send_cart(db, channel, restaurant, diner_wa_id)
+                if awaiting_address:
+                    # ⚠️ BACK TO THE ADDRESS, NOT TO THE CART. They were mid
+                    # checkout; reopening the cart flow would overwrite `stage`
+                    # and `pending_flow` and make them start the address again
+                    # because they added a naan. Reopening ADDRESS shows the new
+                    # total and keeps their saved addresses one tap away.
+                    await _send_address(db, channel, restaurant, diner_wa_id)
+                else:
+                    from app.chat.checkout import resume
+                    replies = await resume(db, restaurant, diner_wa_id)
+                    if replies is None:
+                        replies = [await navigation.addition_summary(db, restaurant, diner_wa_id)]
+                    await _send_all(channel, render.addressed(replies, diner_wa_id))
                 continue
 
             # ---- render, rather than narrate
@@ -1205,17 +1316,16 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                         await db.get(MenuItem, outcome.needs_options_item_id),
                     )
                 else:
-                    await _send_all(channel, render.addressed(rich, diner_wa_id))
+                    await _send_navigation(db, channel, restaurant, diner_wa_id, rich)
                 continue
 
             if outcome.reply:
                 await _reply(channel, diner_wa_id, outcome.reply)
 
 
-# Intents whose honest answer is something to tap. Everything else keeps the
-# composer's prose — a question about allergens wants a sentence, not a list.
-GREETING = "greeting"
-MENU_LOOKUP = "menu_lookup"
+# Re-exported from `app/api/diner.py`, which is where the decision to spend a
+# composer call is made. One list, two readers.
+from app.api.diner import GREETING, MENU_LOOKUP  # noqa: E402
 
 
 async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] | None:
@@ -1245,6 +1355,11 @@ async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] |
                 account, restaurant, diner_wa_id, outcome
             )
 
+        if intent in (GREETING, MENU_LOOKUP):
+            from app.chat.menu_picker import offer
+            offered = await offer(db, restaurant, diner_wa_id)
+            if offered is not None:
+                return offered
         if intent == GREETING:
             return await navigation.welcome(db, restaurant)
         if intent == MENU_LOOKUP:
@@ -1364,7 +1479,7 @@ async def meta_inbound(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "bad signature")
 
     payload = _parse(raw)
-    background.add_task(handle_inbound, payload, ChannelProvider.meta_cloud)
+    await _queue_or_background(payload, ChannelProvider.meta_cloud, background)
     # Separate tasks: each envelope carries one KIND of thing, and a failure in
     # one must not cost the others. Each walks the payload and finds nothing
     # when it is not theirs, which is the normal case for three of the four.
@@ -1401,7 +1516,7 @@ async def gupshup_inbound(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "bad token")
 
     payload = _parse(await request.body())
-    background.add_task(handle_inbound, payload, ChannelProvider.gupshup)
+    await _queue_or_background(payload, ChannelProvider.gupshup, background)
     # ⚠️ ADDED WITH THE MESSAGE-TYPE TRACKER, AND ITS ABSENCE WAS A REAL HOLE.
     # Gupshup's v3 subscription delivers Meta's native envelope — that is this
     # module's opening claim and the reason `iter_statuses` needs no second
@@ -1413,6 +1528,19 @@ async def gupshup_inbound(
     background.add_task(handle_statuses, payload)
     background.add_task(handle_flow_events, payload)
     return PlainTextResponse("EVENT_RECEIVED")
+
+
+async def _queue_or_background(payload, provider, background):
+    if settings.inbound_queue_enabled:
+        from app.messaging.inbox import enqueue
+        try:
+            async with SessionLocal() as db:
+                await enqueue(db, payload, provider)
+        except Exception as exc:
+            log.exception("inbound persistence failed; requesting provider retry")
+            raise HTTPException(503, "Could not persist inbound message") from exc
+    else:
+        background.add_task(handle_inbound, payload, provider)
 
 
 def _parse(raw: bytes) -> dict:

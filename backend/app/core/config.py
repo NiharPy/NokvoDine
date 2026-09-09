@@ -46,6 +46,19 @@ class Settings(BaseSettings):
     #   postgresql+asyncpg://user:pass@localhost/nokvo
     database_url: str = "sqlite+aiosqlite:///./nokvo.db"
 
+    # Pilot switches; published WhatsApp Flows are managed separately.
+    ordering_fast_checkout: bool = False
+    ordering_batch_enabled: bool = False
+    ordering_pilot_restaurant_ids: list[int] = []
+    inbound_queue_enabled: bool = False
+    voice_ordering_enabled: bool = False
+    deepgram_api_key: str = ""
+    deepgram_language: Literal["multi", "te"] = "multi"
+    voice_max_bytes: int = 5 * 1024 * 1024
+    voice_max_seconds: int = 120
+    voice_min_confidence: float = 0.75
+    voice_gupshup_enabled: bool = False
+
     # Signs the session cookie. Generated per-process when unset, which means
     # every restart invalidates existing sessions — fine in dev, must be set
     # from the environment anywhere else.

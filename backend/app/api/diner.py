@@ -93,6 +93,9 @@ class MessageIn(BaseModel):
     restaurant_slug: str = Field(min_length=1, max_length=64)
     diner_wa_id: str = Field(min_length=1, max_length=32)
     message: str = Field(min_length=1, max_length=4000)
+    #: Whether the caller renders navigation intents itself. WhatsApp does;
+    #: the diner API does not. See `TAPPABLE_INTENTS`.
+    rich_surface: bool = False
     # WhatsApp's `messages[].id`. Optional so a caller without one — a console
     # test, a replay — can still drive the pipeline; when absent no dedupe is
     # possible and the caller is trusted not to retry.
@@ -149,6 +152,9 @@ class MessageOut(BaseModel):
     composed_by: str | None = None
     candidates: list[str] = Field(default_factory=list)
     cart: CartOut | None = None
+    needs_options_item_id: int | None = None
+    needs_options_quantity: int = 1
+    inferred: dict[str, str] = Field(default_factory=dict)
 
 
 async def _restaurant(db: AsyncSession, slug: str) -> Restaurant:
@@ -193,6 +199,20 @@ async def _cart_out(db: AsyncSession, restaurant_id: int, diner_wa_id: str) -> C
         ]
 
     return CartOut(items=lines, totals=TotalsOut(**totals.__dict__))
+
+
+#: ⚠️ INTENTS WHOSE ANSWER IS A THING TO TAP, AND WHOSE PROSE IS THROWN AWAY.
+#:
+#: `app/api/webhooks.py:_rich_reply` renders these as lists and photos and then
+#: `continue`s — dropping `outcome.reply` on the floor. The composer had already
+#: been paid for. Every greeting and every "show me the menu" on WhatsApp cost a
+#: SECOND model call, on top of the router's, for a sentence nobody read.
+#:
+#: Named here rather than in `webhooks.py` because this is where the decision to
+#: spend is made; `webhooks.py` imports them back so there is one list.
+GREETING = "greeting"
+MENU_LOOKUP = "menu_lookup"
+TAPPABLE_INTENTS = frozenset({GREETING, MENU_LOOKUP})
 
 
 @router.post("/message", response_model=MessageOut, dependencies=[AgentAuth])
@@ -287,7 +307,14 @@ async def handle_message(
     #
     # Same rule the cart layer already follows for confirmations: answers are
     # worth generating, decisions are not.
-    if outcome.effect is Effect.no_mutation and outcome.message is None:
+    # ⚠️ NOT WHEN THE CALLER IS GOING TO RENDER IT INSTEAD. See
+    # `TAPPABLE_INTENTS` — the WhatsApp path answers these with a list and
+    # discards the prose, so composing it is money and ~1.9s spent on nothing.
+    # The diner API has no rich surface and still wants the sentence, which is
+    # why the caller says rather than this guessing.
+    wasted = body.rich_surface and decision.intent.value in TAPPABLE_INTENTS
+
+    if outcome.effect is Effect.no_mutation and outcome.message is None and not wasted:
         answer = await ReplyComposer(db).compose(
             decision, body.message, restaurant.id, body.diner_wa_id
         )
@@ -302,6 +329,9 @@ async def handle_message(
         reply=reply,
         composed_by=composed_by,
         candidates=outcome.candidates,
+        needs_options_item_id=outcome.needs_options_item_id,
+        needs_options_quantity=getattr(outcome.command, "quantity", 1),
+        inferred=outcome.inferred,
         cart=await _cart_out(db, restaurant.id, body.diner_wa_id),
     )
 

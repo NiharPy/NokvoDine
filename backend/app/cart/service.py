@@ -98,8 +98,15 @@ class CartService:
     transactions.
     """
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, *, autocommit: bool = True) -> None:
         self._db = db
+        self._autocommit = autocommit
+
+    async def _finish(self) -> None:
+        if self._autocommit:
+            await self._db.commit()
+        else:
+            await self._db.flush()
 
     # ------------------------------------------------------------- read paths
     async def get_cart(
@@ -126,15 +133,17 @@ class CartService:
             return cart
 
         cart = Cart(restaurant_id=restaurant_id, diner_wa_id=diner_wa_id)
+        savepoint = await self._db.begin_nested()
         self._db.add(cart)
         try:
-            await self._db.commit()
+            await savepoint.commit()
         except IntegrityError:
             # Lost the race against a concurrent delivery. The other one's cart
             # is as good as ours, so take it — this is why the partial unique
             # index exists rather than a check-then-insert.
-            await self._db.rollback()
+            await savepoint.rollback()
             return await self.get_cart(restaurant_id, diner_wa_id)
+        await self._finish()
         await self._db.refresh(cart)
         return cart
 
@@ -271,7 +280,7 @@ class CartService:
                     CartItem.cart_id == cart.id,
                     CartItem.menu_item_id == menu_item_id,
                     CartItem.variant_key == key,
-                )
+                ).with_for_update()
             )
         ).scalar_one_or_none()
 
@@ -285,7 +294,7 @@ class CartService:
             existing.unit_price_paise = item.price_paise
             existing.options_paise = priced.options_paise
             existing.options = priced.snapshot
-            await self._db.commit()
+            await self._finish()
             await self._db.refresh(existing)
             await self._refresh_cart(cart.id)
             return existing
@@ -308,7 +317,6 @@ class CartService:
         self._db.add(line)
         try:
             await savepoint.commit()
-            await self._db.commit()
         except IntegrityError:
             # A concurrent delivery inserted the same line first. Fold into it
             # instead of failing the diner's request.
@@ -321,9 +329,21 @@ class CartService:
                 customizations,
                 require_complete=require_complete,
             )
+        await self._finish()
         await self._db.refresh(line)
         await self._refresh_cart(cart.id)
         return line
+
+    async def add_items_atomic(self, restaurant_id: int, diner_wa_id: str, commands) -> None:
+        """One validated batch, including variant merges, or no changes."""
+        service = CartService(self._db, autocommit=False)
+        async with self._db.begin_nested():
+            for command in commands:
+                await service.add_item(
+                    restaurant_id, diner_wa_id, command.menu_item_id,
+                    command.quantity, command.customizations,
+                )
+        await self._finish()
 
     async def update_item_quantity(
         self, restaurant_id: int, diner_wa_id: str, cart_item_id: int, quantity: int

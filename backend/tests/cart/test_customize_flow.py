@@ -336,7 +336,8 @@ async def test_a_dish_with_no_questions_is_added_directly(db, restaurant, menu):
     )
 
     assert (await db.execute(select(CartItem))).scalars().all()
-    assert "Added" in str(replies)
+    assert "Your order" in str(replies)
+    assert "Add items" in str(replies)
 
 
 # -------------------------------------------------------------- the flow
@@ -356,9 +357,10 @@ async def test_tapping_choose_options_sends_the_flow(db, restaurant, menu):
     # The token is minted per send and stored — it is the only thing tying a
     # submission back to the dish it was rendered for.
     session = await navigation._session(db, restaurant.id, DINER)  # noqa: SLF001
-    assert session.pending_flow["kind"] == navigation.CUSTOMIZE_KIND
-    assert session.pending_flow["flow_token"] == params["flow_token"]
-    assert session.pending_flow["item_id"] == item.id
+    stored = navigation._slot(session, navigation.CUSTOMIZE_SLOT)
+    assert stored, "the customize form has its own slot"
+    assert stored["flow_token"] == params["flow_token"]
+    assert stored["item_id"] == item.id
 
 
 async def test_a_submission_prices_and_adds_the_dish(db, restaurant, menu):
@@ -371,7 +373,9 @@ async def test_a_submission_prices_and_adds_the_dish(db, restaurant, menu):
         _Account(), restaurant, DINER, f"{render.OPT}:{render.OPT_GO}:{item.slug}"
     )
     session = await navigation._session(db, restaurant.id, DINER)  # noqa: SLF001
-    stored = dict(session.pending_flow)
+    # `submitted()` takes the CUSTOMIZE slot's contents, not the whole
+    # namespace — each form has its own key now.
+    stored = navigation._slot(session, navigation.CUSTOMIZE_SLOT)
 
     await navigation.CustomizeFlow(db).submitted(
         restaurant,
@@ -398,7 +402,9 @@ async def test_a_submission_naming_another_dishes_option_is_refused(
         _Account(), restaurant, DINER, f"{render.OPT}:{render.OPT_GO}:{mine.slug}"
     )
     session = await navigation._session(db, restaurant.id, DINER)  # noqa: SLF001
-    stored = dict(session.pending_flow)
+    # `submitted()` takes the CUSTOMIZE slot's contents, not the whole
+    # namespace — each form has its own key now.
+    stored = navigation._slot(session, navigation.CUSTOMIZE_SLOT)
 
     replies = await navigation.CustomizeFlow(db).submitted(
         restaurant, DINER, {"r1": str(theirs.options[0].id)}, stored
@@ -523,3 +529,38 @@ async def test_more_groups_than_slots_uses_buttons(db, restaurant, menu):
     )
 
     assert replies[0]["interactive"]["type"] in ("button", "list")
+
+
+async def test_the_photo_is_not_sent_twice_when_nothing_was_ticked(
+    db, restaurant, menu
+):
+    """⚠️ THE DINER SAW THE PICTURE ON THE CUSTOMIZATION CARD ALREADY.
+
+    `_add` skipped the photo "when there was no customization step", but it
+    inferred that from `selection` being empty — and `{}` is exactly what an
+    all-optional dish produces when the diner ticks nothing. They had seen the
+    card, whose `header_image` IS the photo, and got it again.
+    """
+    item = menu["chicken_biryani"]
+    await _group(
+        db, restaurant, item, "Extras", min_select=0,
+        options=(("Raita", 2000),),
+    )
+
+    replies = await navigation.MenuNavigation(db)._add(  # noqa: SLF001
+        restaurant, DINER, item, {}, card_shown=True
+    )
+
+    images = [r for r in replies if r.get("type") == "image"]
+    assert images == [], "the card already carried it"
+
+
+async def test_a_plain_tap_still_gets_the_photo(db, restaurant, menu):
+    """The control: a dish with no options was never shown a card."""
+    item = menu["chicken_biryani"]
+
+    replies = await navigation.MenuNavigation(db)._add(  # noqa: SLF001
+        restaurant, DINER, item
+    )
+
+    assert any(r.get("type") == "image" for r in replies) or not item.image_url

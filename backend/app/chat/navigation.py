@@ -88,10 +88,26 @@ class MenuNavigation:
         action, args = render.parse(reply_id)
 
         if action == render.MORE:
+            from app.chat.menu_picker import offer
+            session = await _session(self._db, restaurant.id, diner_wa_id)
+            picker_page = _slot(session, "menu").get("page", 0)
+            if len(args) == 2 and args[0] == "page" and args[1].isdigit():
+                picker_page = int(args[1])
+            offered = await offer(self._db, restaurant, diner_wa_id, picker_page)
+            if offered is not None:
+                return offered
+            if args == ["last"]:
+                session = await _session(self._db, restaurant.id, diner_wa_id)
+                slug = _slot(session, "menu").get("category")
+                if slug:
+                    return await self._category(restaurant, slug)
             page = int(args[0]) if args and args[0].isdigit() else 0
             return await menu(self._db, restaurant, page)
 
         if action == render.CATEGORY and args:
+            session = await _session(self._db, restaurant.id, diner_wa_id)
+            _put_slot(session, "menu", {"category": args[0]})
+            await self._db.commit()
             return await self._category(restaurant, args[0])
 
         if action == render.ITEM and args:
@@ -166,6 +182,9 @@ class MenuNavigation:
         diner_wa_id: str,
         item: MenuItem,
         selection: dict | None = None,
+        *,
+        card_shown: bool = False,
+        quantity: int = 1,
     ) -> list[dict]:
         """Add one of this dish, with whatever was chosen.
 
@@ -176,7 +195,7 @@ class MenuNavigation:
         """
         try:
             await self._carts.add_item(
-                restaurant.id, diner_wa_id, item.id, 1, selection or None
+                restaurant.id, diner_wa_id, item.id, quantity, selection or None
             )
         except InvalidOptions as exc:
             # Names the group. "That isn't available" would be useless on a dish
@@ -188,24 +207,33 @@ class MenuNavigation:
 
         cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
         totals = await self._carts.calculate_totals(cart, restaurant.id)
-        label = item.name
-
-        confirmation = payloads.buttons(
-            "",
-            f"Added *{label}* — {rupees(item.price_paise)}\n\n"
-            f"Cart total so far: {rupees(totals.total_paise)}\n\nAnything else?",
-            [
-                {"id": f"{render.MORE}:0", "title": "See menu"},
-                {"id": render.CART, "title": "🛒 Review order"},
-                {"id": render.CHECKOUT, "title": "Place order"},
-            ],
-        )
+        from app.chat.checkout import resume
+        resumed = await resume(self._db, restaurant, diner_wa_id)
+        if resumed is not None:
+            return resumed
+        confirmation = await addition_summary(self._db, restaurant, diner_wa_id)
 
         # The photo goes out AHEAD of the confirmation when there was no
         # customization step, because that card already carried it.
-        if not selection and item.image_url:
-            return render.dish_card(item) + [confirmation]
+        #
+        # ⚠️ `card_shown` IS TOLD, NOT INFERRED FROM `selection`. This read
+        # `if not selection`, and `{}` is exactly what two customization paths
+        # produce: `default_selection(groups)` when no option carries
+        # `is_default`, and `read_response(...)` when every group is optional
+        # and the diner picked nothing. Both diners HAD seen the card — the
+        # photo is its `header_image` — so they got the picture twice.
         return [confirmation]
+
+
+async def addition_summary(db, restaurant, diner_wa_id: str) -> dict:
+    lines, totals = await CartNavigation(db)._view(restaurant.id, diner_wa_id)
+    summary = render.cart_summary(lines, totals)
+    buttons = summary.get("interactive", {}).get("action", {}).get("buttons", [])
+    for button in buttons:
+        reply = button.get("reply", {})
+        if reply.get("id") == f"{render.MORE}:0":
+            reply.update(id=f"{render.MORE}:last", title="Add items")
+    return summary
 
 
 #: How long a quoted delivery fee is held while the diner decides. Couriers
@@ -621,13 +649,26 @@ _CART_VIEW = frozenset({
     "cart dikhao", "mera cart dikhao", "cart chupinchu",
 })
 
-_ADDRESS_VIEW = frozenset({
-    "address", "my address", "delivery address", "add address", "add my address",
-    "add delivery address", "add a delivery address", "add a new address",
-    "new address", "change address", "change my address", "edit address",
-    "update address", "update my address", "change delivery address",
+# ⚠️ TWO INTENTS, AND THEY WERE ONE SET. Every phrase here routed to
+# `_send_address(new_address=True)`, which sets `saved = []` — so "my address",
+# the one thing a diner says when they want to REUSE what they gave you last
+# time, was the phrase that hid their address book and made them type it again.
+#
+# "Show me" and "give me a new one" are opposite requests and now answer
+# differently. Both still reach the address surface; only the second suppresses
+# what is saved.
+_ADDRESS_SHOW = frozenset({
+    "address", "my address", "delivery address", "my delivery address",
+    "saved address", "saved addresses", "my addresses",
+})
+_ADDRESS_NEW = frozenset({
+    "add address", "add my address", "add delivery address",
+    "add a delivery address", "add a new address", "new address",
+    "change address", "change my address", "edit address", "update address",
+    "update my address", "change delivery address",
     "change my delivery address", "add my delivery address",
 })
+_ADDRESS_VIEW = _ADDRESS_SHOW | _ADDRESS_NEW
 _CHECKOUT_VIEW = frozenset({
     "checkout", "check out", "proceed to checkout", "place order",
     "place my order", "confirm order", "confirm my order",
@@ -684,6 +725,14 @@ def looks_like_address_view(text: str | None) -> bool:
     return _navigation_text(text) in _ADDRESS_VIEW
 
 
+def wants_new_address(text: str | None) -> bool:
+    """Whether they asked for a NEW address rather than to see the saved ones.
+
+    Only this suppresses the address book. See `_ADDRESS_SHOW` above.
+    """
+    return _navigation_text(text) in _ADDRESS_NEW
+
+
 def looks_like_checkout(text: str | None) -> bool:
     return _navigation_text(text) in _CHECKOUT_VIEW
 
@@ -711,6 +760,58 @@ from app.models.messaging import DinerSession  # noqa: E402
 # submit. The column is free-form by design, and this is exactly the kind of
 # short-lived conversational state it was built for — a separate table for one
 # in-flight form would be a table that has to be cleaned up.
+# ⚠️ `pending_flow` IS A NAMESPACE NOW, NOT A SINGLE VALUE.
+#
+# It held one form at a time, and four different things wrote it: the cart
+# Flow's token, the customize Flow's token, the button-picker's answers, and
+# Google's address candidates. Each stamped over whatever was there, with no
+# check and no log — so a diner who typed an address, got "which one is
+# yours?", then tapped a dish with options lost the candidate list, and came
+# back to `_picked`'s "no pending" branch to retype the whole address.
+# `app/api/webhooks.py` already routed the ORDER TRACKER around this slot for
+# exactly that reason; nothing else was protected.
+#
+# One key per kind. Writing one no longer destroys another, and the key IS the
+# kind — the `"kind"` field that used to disambiguate is redundant.
+CART_SLOT = "cart"
+CUSTOMIZE_SLOT = "customize"
+ADDRESS_SLOT = "address"
+RETRY_SLOT = "address_retry"
+
+
+def _slots(session) -> dict:
+    """Every pending form, keyed by kind.
+
+    ⚠️ READS THE PRE-NAMESPACE SHAPE TOO. A diner mid-form when this deploys
+    holds `{"kind": …, "flow_token": …}` at the top level; without this their
+    open Flow would submit into "unrecognised token" and dump them at the cart
+    summary. Same courtesy `render.ADDR_RAW` is kept for.
+    """
+    raw = session.pending_flow or {}
+    if not isinstance(raw, dict):
+        return {}
+    if "kind" in raw:
+        legacy = CART_SLOT if raw.get("kind") == CART_KIND else CUSTOMIZE_SLOT
+        return {legacy: raw}
+    return dict(raw)
+
+
+def _slot(session, name: str) -> dict:
+    value = _slots(session).get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def _put_slot(session, name: str, value: dict) -> None:
+    session.pending_flow = {**_slots(session), name: value}
+
+
+def _drop_slot(session, name: str) -> None:
+    """Clear ONE form. The others are somebody else's and still open."""
+    remaining = _slots(session)
+    remaining.pop(name, None)
+    session.pending_flow = remaining or None
+
+
 FLOW_STAGE = "cart_flow"
 
 
@@ -756,6 +857,13 @@ def _expired(raw) -> bool:
 
 
 async def _session(db: AsyncSession, restaurant_id: int, diner_wa_id: str):
+    # Autoflush is disabled. Reuse an unflushed session created earlier in
+    # this message rather than scheduling a second insert for the same diner.
+    for pending in db.new:
+        if isinstance(pending, DinerSession) and (
+            pending.restaurant_id == restaurant_id and pending.diner_wa_id == diner_wa_id
+        ):
+            return pending
     found = (
         await db.execute(
             select(DinerSession).where(
@@ -853,11 +961,10 @@ class CartFlow:
         # `kind` is what tells two flows apart on the way back in — one
         # `nfm_reply` handler now serves the cart flow and the customize
         # flow, and the submission itself carries no hint of which.
-        session.pending_flow = {
-            "kind": CART_KIND,
+        _put_slot(session, CART_SLOT, {
             "flow_token": token,
             "slots": built["slots"],
-        }
+        })
         await self._db.commit()
 
         return payloads.flow(
@@ -928,7 +1035,7 @@ class CartFlow:
     ) -> list[dict]:
         """A completed form. Apply the quantities, then place the order."""
         session = await _session(self._db, restaurant.id, diner_wa_id)
-        stored = session.pending_flow or {}
+        stored = _slot(session, CART_SLOT)
 
         token = response.get("flow_token")
         if not stored or token != stored.get("flow_token"):
@@ -954,9 +1061,11 @@ class CartFlow:
                 log.info("flow line refused: %s", exc)
 
         # The token is single-use. Clearing it is what stops the same submission
-        # being applied twice if WhatsApp redelivers it.
+        # being applied twice if WhatsApp redelivers it. ONLY the cart's slot:
+        # a customize form or an address list open beside it is not ours to
+        # throw away.
         session.stage = "new"
-        session.pending_flow = None
+        _drop_slot(session, CART_SLOT)
         await self._db.commit()
 
         lines, _ = await self._nav._view(restaurant.id, diner_wa_id)  # noqa: SLF001
@@ -1012,7 +1121,11 @@ class CartFlow:
                 restaurant.id, diner_wa_id, answer["saved_id"]
             )
             if address is not None:
-                return await self._nav.place(restaurant, diner_wa_id, address)
+                # Same guard as the `addr:use:` tap — a saved row with no
+                # coordinates is verified before it can order.
+                return await AddressNavigation(self._db).use_saved(
+                    restaurant, diner_wa_id, address
+                )
 
         # They set quantities but gave us nowhere to send it — the field was
         # empty, or the saved row they picked has since been deleted. Ask in the
@@ -1042,6 +1155,10 @@ class AddressNavigation:
         action, args = render.parse(reply_id)
         if action != render.ADDR or not args:
             return None
+
+        if args[0] == "confirm" and len(args) == 2:
+            from app.chat.checkout import confirm
+            return await confirm(self._db, restaurant, diner_wa_id, args[1])
 
         if args[0] == render.ADDR_NEW:
             session = await _session(self._db, restaurant.id, diner_wa_id)
@@ -1079,9 +1196,63 @@ class AddressNavigation:
                 saved = await self._book.saved(restaurant.id, diner_wa_id)
                 return [render.ask_for_address(saved)]
 
-            return await self._cart.place(restaurant, diner_wa_id, address)
+            return await self.use_saved(restaurant, diner_wa_id, address)
 
         return None
+
+    async def use_saved(
+        self, restaurant: Restaurant, diner_wa_id: str, address
+    ) -> list[dict]:
+        """Deliver to a saved address — geocoding it first if it never was.
+
+        ⚠️ README §75 SAYS A GOOGLE-VERIFIED PICK IS REQUIRED TO PLACE AN ORDER,
+        AND SAVED ADDRESSES NEVER HONOURED IT. Verification was enforced only
+        where an address is FIRST typed; `addr:use:<id>` and the Flow's
+        `saved_id` both went straight to `place()`. `too_far` then answers
+        "deliver it" when coordinates are missing — correctly, since a missing
+        input must not become a refusal — so every row saved before §75 has
+        been ordering to an unchecked address ever since, outside any radius.
+
+        ⚠️ RE-VERIFIED, NOT REFUSED. Refusing would strand a diner whose only
+        saved address predates the rule, with no way to use it and no
+        explanation. Sending it through Google once upgrades the row in place
+        and it is verified forever after — the cost is one lookup, paid by the
+        few rows that need it.
+        """
+        if address.latitude is not None and address.longitude is not None:
+            return await self._review_or_place(restaurant, diner_wa_id, address)
+
+        # ⚠️ AND IF THERE IS NO PLACES KEY, PLACE IT ANYWAY. An ungeocoded row
+        # is the NORMAL state on a deployment with no key — README §75's "Not
+        # done" says production is exactly that — and re-verifying there sends
+        # every saved address into `suggest()`, gets `[]` back, and answers
+        # "I couldn't find that address on the map" forever. That would turn a
+        # missing dependency into a restaurant that cannot take orders, which
+        # is the failure `too_far` refuses to cause from the other direction:
+        # a missing input must never become a refusal.
+        if not self._resolver.configured:
+            log.info(
+                "saved address %s has no coordinates and Places is unconfigured; "
+                "placing without a radius check",
+                address.id,
+            )
+            from app.chat.checkout import enabled
+            if enabled(restaurant.id):
+                return [render.address_not_verified()]
+            return await self._cart.place(restaurant, diner_wa_id, address)
+
+        log.info(
+            "saved address %s has no coordinates; verifying before placing",
+            address.id,
+        )
+        return await self.from_text(
+            restaurant,
+            diner_wa_id,
+            address.raw,
+            house=address.house_number,
+            landmark=address.landmark,
+            save=True,
+        )
 
     async def _accept_fee(
         self, restaurant: Restaurant, diner_wa_id: str
@@ -1157,9 +1328,40 @@ class AddressNavigation:
         told off, and the stage is left in place so the next message is still
         read as an address.
         """
+        from app.chat.address import normalise
+        saved = await self._book.saved(restaurant.id, diner_wa_id)
+        query = normalise(text)
+        matches = [a for a in saved if query in {
+            normalise(a.raw), normalise(a.line), normalise(a.label)
+        }]
+        if query in {"same address", "same as last time", "deliver here"}:
+            matches = saved[:1]
+        if len(matches) == 1:
+            return await self.use_saved(restaurant, diner_wa_id, matches[0])
+        if len(matches) > 1:
+            return [render.ask_for_address(matches)]
         if not looks_like_an_address(text):
             return [render.address_not_understood()]
-        return await self.from_text(restaurant, diner_wa_id, text)
+
+        # ⚠️ CARRY BACK WHAT THE LAST ATTEMPT ALREADY COLLECTED. The flat
+        # number, landmark and save choice were typed into the Flow; a failed
+        # Google lookup must not cost them, and re-asking for them in chat is a
+        # round trip the diner did not earn. `from_text`'s own defaults —
+        # `house=None, landmark=None, save=True` — are what silently discarded
+        # the first two and re-enabled the third.
+        retry: dict = {}
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        if isinstance(session.pending_flow, dict):
+            retry = session.pending_flow.get("address_retry") or {}
+
+        return await self.from_text(
+            restaurant,
+            diner_wa_id,
+            text,
+            house=retry.get("house") or None,
+            landmark=retry.get("landmark") or None,
+            save=bool(retry.get("save", True)),
+        )
 
     async def from_text(
         self,
@@ -1199,7 +1401,19 @@ class AddressNavigation:
             ADDRESS_VERIFICATION_RETRIES.labels(reason=reason).inc()
             session = await _session(self._db, restaurant.id, diner_wa_id)
             session.stage = ADDRESS_STAGE
-            session.pending_flow = None
+            # ⚠️ THE FLAT NUMBER, THE LANDMARK AND THE SAVE CHOICE SURVIVE THE
+            # RETRY. This cleared `pending_flow` outright, and the retry comes
+            # back through `AddressNavigation.typed`, which calls `from_text`
+            # with `house=None, landmark=None, save=True`. So one failed Google
+            # lookup silently threw away the flat number the diner had just
+            # typed into the Flow — and, worse, turned "Save this address for
+            # next time" back ON for somebody who had deliberately unticked it.
+            # A convenience may fail open; a consent may not.
+            _put_slot(session, RETRY_SLOT, {
+                "house": house,
+                "landmark": landmark,
+                "save": save,
+            })
             await self._db.commit()
             return [render.address_not_verified()]
 
@@ -1208,16 +1422,14 @@ class AddressNavigation:
         # session this search opened — see `app/chat/places.py`.
         session = await _session(self._db, restaurant.id, diner_wa_id)
         session.stage = ADDRESS_STAGE
-        session.pending_flow = {
-            "address": {
-                "typed": typed,
-                "house": house,
-                "landmark": landmark,
-                "save": save,
-                "session_token": token,
-                "candidates": [s.place_id for s in suggestions],
-            }
-        }
+        _put_slot(session, ADDRESS_SLOT, {
+            "typed": typed,
+            "house": house,
+            "landmark": landmark,
+            "save": save,
+            "session_token": token,
+            "candidates": [s.place_id for s in suggestions],
+        })
         await self._db.commit()
         return [render.confirm_address(typed, suggestions)]
 
@@ -1238,13 +1450,17 @@ class AddressNavigation:
         same as `from_text`'s empty-suggestions case.
         """
         session = await _session(self._db, restaurant.id, diner_wa_id)
-        pending = (session.pending_flow or {}).get("address") or {}
+        pending = _slot(session, ADDRESS_SLOT)
         if not pending:
             # Expired, replayed, or from a list we no longer remember sending.
             saved = await self._book.saved(restaurant.id, diner_wa_id)
             return [render.ask_for_address(saved)]
 
-        session.pending_flow = None
+        # Cleared before the order is placed, so a double-tap on the list
+        # cannot produce two orders — and the retry hints go with it, since
+        # this attempt succeeded.
+        _drop_slot(session, ADDRESS_SLOT)
+        _drop_slot(session, RETRY_SLOT)
         await self._db.commit()
 
         typed = pending.get("typed") or ""
@@ -1280,6 +1496,12 @@ class AddressNavigation:
             ADDRESS_VERIFICATION_RETRIES.labels(reason="no_match").inc()
             return [render.address_not_verified()]
 
+        return await self._review_or_place(restaurant, diner_wa_id, address)
+
+    async def _review_or_place(self, restaurant, diner_wa_id, address):
+        from app.chat.checkout import enabled, review
+        if enabled(restaurant.id):
+            return await review(self._db, restaurant, diner_wa_id, address)
         return await self._cart.place(restaurant, diner_wa_id, address)
 
 
@@ -1350,6 +1572,8 @@ class CustomizeFlow:
         diner_wa_id: str,
         slug: str,
         inferred: dict | None = None,
+        *,
+        quantity: int = 1,
     ) -> list[dict]:
         """The flow message, or the button picker when a flow is not possible.
 
@@ -1370,19 +1594,20 @@ class CustomizeFlow:
             # The button path cannot pre-tick anything — a reply button is a
             # question, not a form — so an inference is simply not offered
             # there. The diner answers each group as usual.
-            return await self._start_picking(restaurant, diner_wa_id, item, groups)
+            return await self._start_picking(restaurant, diner_wa_id, item, groups, quantity=quantity)
 
         built = customizemod.screen_data(item, groups, inferred)
         token = _secrets.token_urlsafe(24)
 
         session = await _session(self._db, restaurant.id, diner_wa_id)
         session.stage = FLOW_STAGE
-        session.pending_flow = {
-            "kind": CUSTOMIZE_KIND,
+        _put_slot(session, CUSTOMIZE_SLOT, {
             "flow_token": token,
             "slots": built["slots"],
             "item_id": item.id,
-        }
+            "quantity": quantity,
+            "batch_index": _slot(session, "batch").get("awaiting_options"),
+        })
         await self._db.commit()
 
         return [
@@ -1409,8 +1634,14 @@ class CustomizeFlow:
         selection = customizemod.read_response(
             response, {k: int(v) for k, v in (stored.get("slots") or {}).items()}
         )
+        if stored.get("batch_index") is not None:
+            from app.cart.batch import options_answered
+            replies = await options_answered(self._db, restaurant, diner_wa_id, stored, selection)
+            if replies is not None:
+                return replies
         return await self._nav._add(  # noqa: SLF001
-            restaurant, diner_wa_id, item, selection
+            restaurant, diner_wa_id, item, selection, card_shown=True,
+            quantity=int(stored.get("quantity", 1)),
         )
 
     # ------------------------------------------------------ the button path
@@ -1429,19 +1660,22 @@ class CustomizeFlow:
             return await menu(self._db, restaurant)
         groups = await groups_for(self._db, item.id)
         return await self._nav._add(  # noqa: SLF001
-            restaurant, diner_wa_id, item, default_selection(groups)
+            restaurant, diner_wa_id, item, default_selection(groups),
+            card_shown=True,
         )
 
     async def _start_picking(
-        self, restaurant: Restaurant, diner_wa_id: str, item, groups: list
+        self, restaurant: Restaurant, diner_wa_id: str, item, groups: list,
+        *, quantity: int = 1,
     ) -> list[dict]:
         session = await _session(self._db, restaurant.id, diner_wa_id)
         session.stage = PICKING_STAGE
-        session.pending_flow = {
-            "kind": CUSTOMIZE_KIND,
+        _put_slot(session, CUSTOMIZE_SLOT, {
             "item_id": item.id,
             "answers": {},
-        }
+            "quantity": quantity,
+            "batch_index": _slot(session, "batch").get("awaiting_options"),
+        })
         await self._db.commit()
         return [render.option_picker(item, groups[0])]
 
@@ -1455,7 +1689,7 @@ class CustomizeFlow:
         may ask more than one question.
         """
         session = await _session(self._db, restaurant.id, diner_wa_id)
-        pending = session.pending_flow or {}
+        pending = _slot(session, CUSTOMIZE_SLOT)
         item = await self._db.get(MenuItem, int(pending.get("item_id") or 0))
         if item is None or item.restaurant_id != restaurant.id:
             return await menu(self._db, restaurant)
@@ -1466,7 +1700,7 @@ class CustomizeFlow:
         groups = await groups_for(self._db, item.id)
         remaining = [g for g in groups if str(g.id) not in answers]
         if remaining:
-            session.pending_flow = {**pending, "answers": answers}
+            _put_slot(session, CUSTOMIZE_SLOT, {**pending, "answers": answers})
             await self._db.commit()
             return [render.option_picker(item, remaining[0])]
 
@@ -1474,9 +1708,17 @@ class CustomizeFlow:
         # add the dish twice — the same rule `CartFlow.submitted` follows with
         # its token.
         session.stage = "new"
-        session.pending_flow = None
+        _drop_slot(session, CUSTOMIZE_SLOT)
         await self._db.commit()
-        return await self._nav._add(restaurant, diner_wa_id, item, answers)  # noqa: SLF001
+        if pending.get("batch_index") is not None:
+            from app.cart.batch import options_answered
+            replies = await options_answered(self._db, restaurant, diner_wa_id, pending, answers)
+            if replies is not None:
+                return replies
+        return await self._nav._add(  # noqa: SLF001
+            restaurant, diner_wa_id, item, answers, card_shown=True,
+            quantity=int(pending.get("quantity", 1)),
+        )
 
     async def from_outcome(
         self, account, restaurant: Restaurant, diner_wa_id: str, outcome
@@ -1493,13 +1735,7 @@ class CustomizeFlow:
         if item is None or item.restaurant_id != restaurant.id:
             return await menu(self._db, restaurant)
 
-        groups = await groups_for(self._db, item.id)
-        if outcome.inferred:
-            # They already said what they wanted. Opening the form beats asking
-            # a question they have answered.
-            return await self.offer(
-                account, restaurant, diner_wa_id, item.slug, outcome.inferred
-            )
-        return render.offer_customization(
-            item, groups, can_skip=not any(g.required for g in groups)
+        return await self.offer(
+            account, restaurant, diner_wa_id, item.slug, outcome.inferred,
+            quantity=getattr(outcome, "needs_options_quantity", 1),
         )

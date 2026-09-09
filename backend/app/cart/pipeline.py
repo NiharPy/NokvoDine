@@ -121,6 +121,17 @@ class CartPipeline:
         """Apply one classified message. Returns what happened and why."""
         intent = decision.intent
 
+        from app.cart import batch
+        if batch.enabled(restaurant_id):
+            if intent is Intent.multi_item_order:
+                return await batch.handle(self._db, decision, message, restaurant_id, diner_wa_id)
+            if intent in (Intent.simple_cart_add, Intent.unknown):
+                resumed = await batch.clarify(self._db, restaurant_id, diner_wa_id, message)
+                if resumed is not None:
+                    return resumed
+            if intent is Intent.simple_cart_add:
+                return await batch.handle(self._db, decision, message, restaurant_id, diner_wa_id)
+
         operation = operation_for(intent)
         cart = None
         corrected_from: Intent | None = None

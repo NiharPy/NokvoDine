@@ -232,6 +232,7 @@ class WhatsAppAccount(Base):
     # The published (or draft) cart Flow for this tenant. Per-account because a
     # Flow belongs to a WABA, and each restaurant owns its own.
     cart_flow_id: Mapped[str | None] = mapped_column(String(64))
+    menu_flow_id: Mapped[str | None] = mapped_column(String(64))
 
     # The Flow that asks a dish's customization questions. A SECOND FLOW rather
     # than a screen on the cart one: the order flow is published and Meta says a

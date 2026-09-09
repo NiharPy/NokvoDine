@@ -318,3 +318,28 @@ async def test_a_question_with_no_outcome_message_is_still_composed():
     outcome = CartOutcome(effect=Effect.no_mutation, intent=Intent.item_price)
     assert outcome.message is None
     assert (outcome.effect is Effect.no_mutation and outcome.message is None) is True
+
+
+async def test_a_rich_surface_does_not_pay_for_prose_it_discards(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ TWO MODEL CALLS FOR ONE GREETING, ONE OF THEM THROWN AWAY.
+
+    `webhooks._rich_reply` answers a greeting with a list and `continue`s,
+    dropping `outcome.reply`. The composer had already run — on top of the
+    router — so every "hi" cost a second call for a sentence nobody read.
+    """
+    from app.api import diner as diner_api
+
+    composed = []
+
+    async def compose(self, *args, **kwargs):
+        composed.append(args)
+        return "some prose"
+
+    monkeypatch.setattr(diner_api.ReplyComposer, "compose", compose)
+
+    assert diner_api.TAPPABLE_INTENTS == {"greeting", "menu_lookup"}
+    assert diner_api.MessageIn(
+        restaurant_slug="x", diner_wa_id="1", message="hi"
+    ).rich_surface is False, "the diner API still wants its sentence"

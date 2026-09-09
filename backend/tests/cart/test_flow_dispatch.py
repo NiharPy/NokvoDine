@@ -148,7 +148,7 @@ async def test_empty_cart_does_not_open_checkout(chat):
 
 
 @pytest.mark.parametrize("effect", [Effect.needs_clarification, Effect.mutated])
-async def test_cart_result_preserves_questions_and_uses_flow_for_changes(
+async def test_cart_result_preserves_questions_and_shows_summary_for_changes(
     chat, filled_cart, monkeypatch, effect,
 ):
     async def pipeline(*args):
@@ -161,7 +161,8 @@ async def test_cart_result_preserves_questions_and_uses_flow_for_changes(
     await send("make it two")
     (reply,) = chat.recorder.sent
     if effect is Effect.mutated:
-        assert reply["interactive"]["type"] == "flow"
+        assert reply["interactive"]["type"] == "button"
+        assert "Add items" in str(reply)
     else:
         assert reply["text"]["body"] == "Which item did you mean?"
 
@@ -254,3 +255,217 @@ def test_navigation_shortcuts_do_not_swallow_content(text):
     assert not navigation.looks_like_cart_view(text)
     assert not navigation.looks_like_address_view(text)
     assert not navigation.looks_like_checkout(text)
+
+
+# ============ the intent the address gate used to eat ============
+#
+# ⚠️ EVERY TEST HERE PINS A WAY THE DINER'S OWN WORDS WERE DESTROYED. The gate
+# routes each typed message to `AddressNavigation.typed` while the diner is
+# being asked where to deliver, and its only test was
+# `looks_like_an_address` — length alone, ten characters.
+
+
+async def _await_address(db, restaurant_id):
+    """Put the diner where the gate is armed."""
+    session = DinerSession(
+        restaurant_id=restaurant_id,
+        diner_wa_id=DINER,
+        stage=navigation.ADDRESS_STAGE,
+    )
+    db.add(session)
+    await db.commit()
+    return session
+
+
+async def test_adding_food_mid_checkout_is_not_sent_to_google(
+    chat, db, monkeypatch, filled_cart
+):
+    """⚠️ "also add two naans" IS EIGHTEEN CHARACTERS.
+
+    It passed `looks_like_an_address`, went to Google Places as an address,
+    matched nothing, and the diner was told "I couldn't find that address on
+    the map." The naans were never added and the message was gone.
+    """
+    await _await_address(db, chat.account.restaurant_id)
+
+    geocoded: list[str] = []
+
+    async def suggest(self, restaurant, typed, **kwargs):
+        geocoded.append(typed)
+        return []
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    reached = []
+
+    async def pipeline(body, *args, **kwargs):
+        reached.append(body.message)
+        return SimpleNamespace(
+            duplicate=False, intent="add_item", effect=Effect.mutated,
+            reply=None, needs_options_item_id=None, cart=None,
+        )
+
+    monkeypatch.setattr(webhooks, "handle_message", pipeline)
+
+    await send("also add two naans", wamid="wamid.LATEADD")
+
+    assert geocoded == [], "the food request must never reach Google"
+    assert reached == ["also add two naans"], "it reaches the cart pipeline"
+
+
+async def test_a_real_address_still_reaches_the_address_handler(
+    chat, db, monkeypatch
+):
+    """⚠️ THE CONTROL. Guarding against the bug must not break the feature —
+    an address has no verb, which is exactly what the predicate keys on."""
+    await _await_address(db, chat.account.restaurant_id)
+
+    geocoded: list[str] = []
+
+    async def suggest(self, restaurant, typed, **kwargs):
+        geocoded.append(typed)
+        return []
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    await send("Flat 402, Sai Residency, Road No 5", wamid="wamid.REALADDR")
+
+    assert geocoded == ["Flat 402, Sai Residency, Road No 5"]
+
+
+async def test_a_late_add_returns_to_the_address_not_the_cart(
+    chat, db, monkeypatch, filled_cart
+):
+    """They were mid-checkout. Reopening the cart flow would overwrite `stage`
+    and make them enter their address again because they added a naan."""
+    await _await_address(db, chat.account.restaurant_id)
+
+    async def pipeline(body, *args, **kwargs):
+        return SimpleNamespace(
+            duplicate=False, intent="add_item", effect=Effect.mutated,
+            reply=None, needs_options_item_id=None, cart=None,
+        )
+
+    monkeypatch.setattr(webhooks, "handle_message", pipeline)
+
+    await send("add one more naan", wamid="wamid.LATEADD2")
+
+    sent = chat.recorder.sent
+    assert sent, "the diner is answered"
+    body = str(sent[-1])
+    assert "address" in body.lower() or "deliver" in body.lower(), (
+        "they are returned to the address step, not dropped at the cart"
+    )
+
+
+async def test_forget_me_works_mid_checkout(chat, db, monkeypatch):
+    """⚠️ A COMPLIANCE PROMISE, NOT A CONVENIENCE. `consent.py` says "Reply
+    FORGET ME any time"; the check sat BELOW the address gate, so mid-checkout
+    "forget me" (nine characters) came back as "that doesn't look like an
+    address" and "forget my data" was sent to Google."""
+    await _await_address(db, chat.account.restaurant_id)
+
+    erased: list[str] = []
+
+    async def forget(db_, wa_id):
+        erased.append(wa_id)
+        return 3
+
+    from app.taste import consent as taste_consent
+
+    monkeypatch.setattr(taste_consent, "forget", forget)
+
+    async def suggest(self, restaurant, typed, **kwargs):
+        pytest.fail(f"FORGET ME must never be geocoded, got {typed!r}")
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    await send("forget me", wamid="wamid.FORGET1")
+
+    assert erased == [DINER]
+
+
+async def test_my_address_shows_the_address_book(chat, db):
+    """⚠️ THE PHRASE THAT HID THE THING IT ASKED FOR. "my address" routed to
+    `new_address=True`, which sets `saved = []` — so the one thing a diner says
+    to REUSE an address was what made them type it again."""
+    assert navigation.looks_like_address_view("my address")
+    assert not navigation.wants_new_address("my address")
+    assert navigation.wants_new_address("change my address")
+
+
+# ============ one slot per form, not one slot ============
+
+
+async def test_a_customize_form_does_not_eat_a_pending_address(
+    chat, db, restaurant, menu, monkeypatch
+):
+    """⚠️ THE DINER RETYPED THEIR WHOLE ADDRESS FOR THIS.
+
+    `pending_flow` held one form at a time. Type an address → get Google's
+    "which one is yours?" list → tap a dish with options → the candidate list
+    was gone, and tapping a suggestion afterwards hit `_picked`'s "no pending"
+    branch and returned them to the address question with everything they had
+    typed discarded.
+    """
+    from app.chat.places import Suggestion
+
+    async def suggest(self, restaurant_, typed, **kwargs):
+        return [Suggestion(place_id="place-1", title="Sai Residency", subtitle="Road No 5")]
+
+    monkeypatch.setattr(navigation.AddressResolver, "suggest", suggest)
+
+    # 1. An address is typed and Google answers with candidates.
+    await navigation.AddressNavigation(db).from_text(
+        restaurant, DINER, "Sai Residency Road No 5", house="402", save=False,
+    )
+    session = await navigation._session(db, restaurant.id, DINER)
+    assert navigation._slot(session, navigation.ADDRESS_SLOT)["candidates"]
+
+    # 2. The diner now taps a dish that asks a question.
+    item = menu["chicken_biryani"]
+    session = await navigation._session(db, restaurant.id, DINER)
+    navigation._put_slot(session, navigation.CUSTOMIZE_SLOT, {"item_id": item.id})
+    await db.commit()
+
+    # 3. The address candidates must still be there.
+    session = await navigation._session(db, restaurant.id, DINER)
+    address = navigation._slot(session, navigation.ADDRESS_SLOT)
+    assert address.get("candidates") == ["place-1"], "the address survived"
+    assert address.get("house") == "402"
+    assert address.get("save") is False
+    assert navigation._slot(session, navigation.CUSTOMIZE_SLOT)["item_id"] == item.id
+
+
+async def test_clearing_one_form_leaves_the_others(chat, db, restaurant):
+    """Each clear is scoped. A cart submission must not throw away an address
+    list the diner is still looking at."""
+    session = await navigation._session(db, restaurant.id, DINER)
+    navigation._put_slot(session, navigation.CART_SLOT, {"flow_token": "t1"})
+    navigation._put_slot(session, navigation.ADDRESS_SLOT, {"candidates": ["p"]})
+    await db.commit()
+
+    navigation._drop_slot(session, navigation.CART_SLOT)
+    await db.commit()
+
+    assert navigation._slot(session, navigation.CART_SLOT) == {}
+    assert navigation._slot(session, navigation.ADDRESS_SLOT) == {"candidates": ["p"]}
+
+
+async def test_a_form_open_across_the_deploy_still_submits(chat, db, restaurant):
+    """⚠️ A DINER MID-FORM WHEN THIS SHIPS holds the pre-namespace shape.
+
+    Without the legacy read their open Flow would submit into "unrecognised
+    token" and dump them at the cart summary — the same courtesy
+    `render.ADDR_RAW` is kept for.
+    """
+    session = await navigation._session(db, restaurant.id, DINER)
+    session.pending_flow = {
+        "kind": navigation.CART_KIND, "flow_token": "old-token", "slots": {"q1": 3},
+    }
+    await db.commit()
+
+    stored = navigation._slot(session, navigation.CART_SLOT)
+
+    assert stored["flow_token"] == "old-token", "the pre-deploy token still reads"
+    assert stored["slots"] == {"q1": 3}

@@ -1,0 +1,177 @@
+import io
+import wave
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from app.api import webhooks
+from app.cart.idempotency import IdempotencyGuard
+from app.chat import voice
+from app.core import crypto
+from app.core.config import settings
+from app.messaging.inbox import InboxWorker, enqueue, envelope
+from app.models.inbound import InboundMessage
+from app.models.whatsapp import ChannelProvider
+from tests.cart.conftest import DINER
+from tests.cart.test_flow_dispatch import chat  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def configured(monkeypatch):
+    monkeypatch.setattr(settings, "whatsapp_credentials_key", crypto.generate_key())
+    monkeypatch.setattr(settings, "voice_ordering_enabled", True)
+    monkeypatch.setattr(settings, "inbound_queue_enabled", True)
+    monkeypatch.setattr(settings, "deepgram_api_key", "test-deepgram")
+    crypto.reset_cache()
+    yield
+    crypto.reset_cache()
+
+
+def recording(seconds=1):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(8000)
+        audio.writeframes(b"\0\0" * int(8000 * seconds))
+    return buffer.getvalue()
+
+
+def message(identifier, *, audio=False):
+    return {"id": identifier, "from": DINER, "type": "audio" if audio else "text",
+            "audio": {"id": "123", "mime_type": "audio/ogg"},
+            "text": {"body": "add a coke"}}
+
+
+def test_audio_duration_checked_before_billable_request(monkeypatch):
+    monkeypatch.setattr(settings, "voice_max_seconds", 1)
+    assert voice.validate_audio(recording(0.5)) == 0.5
+    with pytest.raises(voice.VoiceError, match="too_long"):
+        voice.validate_audio(recording(2))
+    with pytest.raises(voice.VoiceError, match="invalid_audio"):
+        voice.validate_audio(b"not audio")
+
+
+async def test_nova_multilingual_binary_request_and_confidence(monkeypatch):
+    audio = recording()
+    calls = []
+    def transport(request):
+        calls.append(request)
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(200, json={"url": "https://lookaside.fbsbx.com/media", "file_size": len(audio)})
+        if request.url.host == "lookaside.fbsbx.com":
+            return httpx.Response(200, content=audio)
+        assert request.url.host == "api.deepgram.com"
+        assert request.url.params["model"] == "nova-3"
+        assert request.url.params["language"] == "multi"
+        assert request.url.params.get_list("keyterm") == ["Chicken 65", "Butter Naan"]
+        assert request.headers["Authorization"] == "Token test-deepgram"
+        assert request.content == audio
+        return httpx.Response(200, json={"results": {"channels": [{"alternatives": [
+            {"transcript": "two butter naan", "confidence": 0.98}
+        ]}]}})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(voice.httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(transport), **kwargs))
+    account = SimpleNamespace(provider=ChannelProvider.meta_cloud, phone_number_id="phone",
+                             credentials_encrypted=crypto.encrypt_json({"access_token": "meta-token"}))
+    assert await voice.transcribe(account, "123", ["Chicken 65", "Butter Naan"]) == "two butter naan"
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("url", ["http://lookaside.fbsbx.com/a", "https://127.0.0.1/a", "https://fbsbx.com.evil.test/a"])
+async def test_media_url_cannot_probe_internal_hosts(url):
+    account = SimpleNamespace(provider=ChannelProvider.meta_cloud, phone_number_id="phone",
+        credentials_encrypted=crypto.encrypt_json({"access_token": "secret"}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"url": url}))) as client:
+        with pytest.raises(voice.VoiceError, match="untrusted_media_url"):
+            await voice.download(account, "123", client)
+
+
+async def test_inbox_encrypted_deduplicated_and_erased_after_processing(chat, sessions, db, monkeypatch):
+    payload = envelope("flow-phone", message("queued1"))
+    assert await enqueue(db, payload, ChannelProvider.gupshup) == 1
+    assert await enqueue(db, payload, ChannelProvider.gupshup) == 0
+    row = (await db.execute(select(InboundMessage))).scalar_one()
+    assert "add a coke" not in row.payload_encrypted
+    seen = []
+    async def handle(payload, provider):
+        seen.extend(webhooks.routing.iter_messages(payload))
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+    await InboxWorker(sessions).drain_once()
+    await db.refresh(row)
+    assert len(seen) == 1
+    assert row.status == "done" and not row.payload_encrypted
+
+
+async def test_audio_retry_blocks_later_text_in_same_conversation(chat, sessions, db, monkeypatch):
+    for identifier, audio in [("voice1", True), ("text2", False)]:
+        await enqueue(db, envelope("flow-phone", message(identifier, audio=audio)), ChannelProvider.gupshup)
+    calls, seen = [], []
+    async def transcribe(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise voice.VoiceError("provider_unavailable", retryable=True)
+        return "two butter naan"
+    async def handle(payload, provider):
+        seen.append(next(webhooks.routing.iter_messages(payload))[2])
+    monkeypatch.setattr(voice, "transcribe", transcribe)
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+    worker = InboxWorker(sessions)
+    await worker.drain_once()
+    assert not seen
+    first = (await db.execute(select(InboundMessage).order_by(InboundMessage.id))).scalars().first()
+    first.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await db.commit()
+    await worker.drain_once()
+    await worker.drain_once()
+    assert [m["id"] for m in seen] == ["voice1", "text2"]
+    assert seen[0]["text"]["body"] == "two butter naan"
+
+
+async def test_prepared_transcript_survives_retry_without_second_stt(chat, sessions, db, monkeypatch):
+    await enqueue(db, envelope("flow-phone", message("retry", audio=True)), ChannelProvider.gupshup)
+    stt_calls, handler_calls = [], []
+    async def transcribe(*args):
+        stt_calls.append(1)
+        return "two butter naan"
+    async def handle(*args):
+        handler_calls.append(1)
+        if len(handler_calls) == 1:
+            raise RuntimeError("before claim")
+    monkeypatch.setattr(voice, "transcribe", transcribe)
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+    worker = InboxWorker(sessions)
+    await worker.drain_once()
+    first = (await db.execute(select(InboundMessage))).scalar_one()
+    first.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await db.commit()
+    await worker.drain_once()
+    assert len(stt_calls) == 1 and len(handler_calls) == 2
+
+
+async def test_unknown_mutation_outcome_is_not_replayed(chat, sessions, db, monkeypatch):
+    await enqueue(db, envelope("flow-phone", message("unknown")), ChannelProvider.gupshup)
+    await IdempotencyGuard(db).claim("unknown", chat.account.restaurant_id, DINER)
+    async def forbidden(*args):
+        pytest.fail("must not replay an unknown mutation")
+    monkeypatch.setattr(webhooks, "handle_inbound", forbidden)
+    await InboxWorker(sessions).drain_once()
+    row = (await db.execute(select(InboundMessage))).scalar_one()
+    assert row.status == "needs_review"
+
+
+async def test_unclear_audio_asks_for_repeat_without_pipeline(chat, sessions, db, monkeypatch):
+    await enqueue(db, envelope("flow-phone", message("unclear", audio=True)), ChannelProvider.gupshup)
+    async def transcribe(*args):
+        raise voice.VoiceError("unclear_audio")
+    async def forbidden(*args):
+        pytest.fail("unclear audio must not reach cart processing")
+    monkeypatch.setattr(voice, "transcribe", transcribe)
+    monkeypatch.setattr(webhooks, "handle_inbound", forbidden)
+    await InboxWorker(sessions).drain_once()
+    assert "Nothing was added" in str(chat.recorder.sent)
+    row = (await db.execute(select(InboundMessage))).scalar_one()
+    assert row.status == "done"
