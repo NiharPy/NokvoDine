@@ -13385,10 +13385,48 @@ strings, no `data-source` bound to an empty array behind a visible component,
 `terms` required and `save` not — and **no `If`, no comparison condition**,
 which is the construct §44 refused and this file must keep refusing.
 
-### Not done
+### Wired, and still inert
 
-The flow is defined, its callback is implemented and routed, and its structure
-is pinned. **Provisioning, sending and the terminal submission are not built** —
-`cart_flow_v2_id` has no column, nothing mints the token yet, and nothing places
-an order from the CONFIRM screen. It is inert until those land, which is the
-right state to leave a flow that can never be edited once published.
+`cart_flow_v2_id` is provisioned beside the other three — created as a DRAFT,
+never published here, its `validation_errors` read back before the id is stored.
+It has its own entry in the repair's `missing` list, so a tenant that already
+has everything else still gets it; that is the mistake §98's postscript records,
+not repeated.
+
+`_send_address` now tries **v2 → the published static flow → the button cart**.
+Each rung works without the one above it, which is the whole point: the static
+flow renders when this application does not.
+
+The terminal submission routes on `flow_v2_token` before anything else, because
+that column is the only identifier a callback carries.
+
+⚠️ **`ORDERING_FLOW_V2_ENABLED` defaults off, and nothing publishes the flow.**
+Until somebody runs `flows publish` deliberately, the flow is a DRAFT — which
+renders for anyone holding a role on the app and for no diner at all. That is
+the rehearsal, and it is the only one available before a decision that cannot be
+reversed.
+
+### What the callback is allowed to trust
+
+⚠️ **A pick we never offered is refused.** The chosen `place_id` arrives from
+the diner's client, so an id we did not send is a claim rather than a choice —
+and adopting it would spend a Google Details call on somebody else's place. The
+chat list is safe by accident, because it indexes into the candidates it stored;
+this path has to check, and does.
+
+⚠️ **`terms` absent is refused,** not assumed. It is `required` in the JSON, so
+a submission without it is a client that did not honour the contract, and a
+consent fails closed.
+
+⚠️ **The token is cleared before anything is placed** — the same rule
+`CartFlow.submitted` follows, and what stops a redelivered submission ordering
+twice.
+
+With no Places key the typed address is used as written, matching
+`Places.configured`'s rule for the third time today.
+
+### Still not done
+
+Nobody has opened this flow on a real handset. It is provisioned as a DRAFT and
+sent only when the flag is on, so nothing reaches a diner yet — and it must not
+be published until it has been opened, submitted and seen to place an order.

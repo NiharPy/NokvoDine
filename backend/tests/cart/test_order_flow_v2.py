@@ -171,3 +171,151 @@ def test_terms_is_required_and_save_is_not(screens):
 
     assert by_name["terms"]["required"] is True
     assert by_name["save"]["required"] is False
+
+
+# ============ the ladder, and what the callback is allowed to trust ============
+
+
+@pytest.fixture(autouse=True)
+def v2_on(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_flow_v2_enabled", True)
+    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
+
+
+async def _account(db, restaurant, **kwargs):
+    from app.models.whatsapp import ChannelProvider, ConnectionStatus, WhatsAppAccount
+
+    row = WhatsAppAccount(
+        restaurant_id=restaurant.id, provider=ChannelProvider.meta_cloud,
+        status=ConnectionStatus.live, phone_number_id="pn-v2",
+        cart_flow_id="static-flow", **kwargs,
+    )
+    row.restaurant = restaurant
+    db.add(row)
+    await db.commit()
+    return row
+
+
+async def test_no_v2_id_means_no_v2_offer(db, restaurant, menu):
+    """⚠️ THE FIRST RUNG OF THE LADDER. A tenant without the flow provisioned
+    must fall through to the published static one, not be refused."""
+    from app.cart.service import CartService
+    from tests.cart.conftest import DINER
+
+    account = await _account(db, restaurant)
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 8)
+    await db.commit()
+
+    assert await v2.offer(db, account, restaurant, DINER) is None
+
+
+async def test_the_flag_off_means_no_v2_offer(db, restaurant, menu, monkeypatch):
+    from app.cart.service import CartService
+    from app.core.config import settings
+    from tests.cart.conftest import DINER
+
+    monkeypatch.setattr(settings, "ordering_flow_v2_enabled", False)
+    account = await _account(db, restaurant, cart_flow_v2_id="v2-flow")
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 8)
+    await db.commit()
+
+    assert await v2.offer(db, account, restaurant, DINER) is None
+
+
+async def test_offering_records_the_token_where_the_callback_can_find_it(
+    db, restaurant, menu
+):
+    """⚠️ THE CALLBACK NAMES NO DINER. Without this column the endpoint has
+    nothing to resolve, and the form's Continue button answers nobody."""
+    from app.cart.service import CartService
+    from app.chat.navigation import _session
+    from tests.cart.conftest import DINER
+
+    account = await _account(db, restaurant, cart_flow_v2_id="v2-flow")
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 8)
+    await db.commit()
+
+    offered = await v2.offer(db, account, restaurant, DINER)
+
+    assert offered is not None
+    token = offered["interactive"]["action"]["parameters"]["flow_token"]
+    session = await _session(db, restaurant.id, DINER)
+    assert session.flow_v2_token == token
+
+
+async def test_an_empty_cart_is_not_offered_a_checkout_form(db, restaurant):
+    from tests.cart.conftest import DINER
+
+    account = await _account(db, restaurant, cart_flow_v2_id="v2-flow")
+
+    assert await v2.offer(db, account, restaurant, DINER) is None
+
+
+async def test_a_pick_we_never_offered_is_refused(db, restaurant, menu, monkeypatch):
+    """⚠️ THE PICK ARRIVES FROM THE DINER'S CLIENT. An id we never sent is a
+    claim, not a choice — and adopting it would spend a Google Details call on
+    somebody else's place. The chat list is safe by indexing into the
+    candidates it stored; this path has to check.
+    """
+    from app.chat import navigation
+    from app.chat.navigation import _put_slot, _session
+    from tests.cart.conftest import DINER
+
+    adopted = []
+
+    async def adopt(self, *args, **kwargs):
+        adopted.append(args)
+        return None
+
+    monkeypatch.setattr(navigation.AddressResolver, "adopt", adopt)
+
+    session = await _session(db, restaurant.id, DINER)
+    session.flow_v2_token = "tok"
+    _put_slot(session, v2.SLOT, {
+        "flow_token": "tok", "typed": "somewhere", "terms": True,
+        "candidates": ["place-we-offered"], "session_token": "s",
+    })
+    await db.commit()
+
+    await v2.submitted(
+        db, restaurant, DINER, {"pick": "place-we-never-offered"}, session
+    )
+
+    assert adopted == [], "an unoffered place id is never adopted"
+
+
+async def test_the_token_is_cleared_before_anything_is_placed(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ WHAT STOPS A REDELIVERED SUBMISSION ORDERING TWICE — the same rule
+    `CartFlow.submitted` follows with its own token."""
+    from app.chat.navigation import _put_slot, _session
+    from tests.cart.conftest import DINER
+
+    session = await _session(db, restaurant.id, DINER)
+    session.flow_v2_token = "tok"
+    _put_slot(session, v2.SLOT, {"flow_token": "tok", "terms": True})
+    await db.commit()
+
+    await v2.submitted(db, restaurant, DINER, {}, session)
+
+    assert session.flow_v2_token is None
+    assert v2.SLOT not in (session.pending_flow or {})
+
+
+async def test_a_submission_without_terms_is_refused(db, restaurant):
+    """`terms` is `required` in the JSON, so an absent one is a client that did
+    not honour it. A consent fails closed."""
+    from app.chat.navigation import _put_slot, _session
+    from tests.cart.conftest import DINER
+
+    session = await _session(db, restaurant.id, DINER)
+    session.flow_v2_token = "tok"
+    _put_slot(session, v2.SLOT, {"flow_token": "tok", "typed": "x", "terms": False})
+    await db.commit()
+
+    replies = await v2.submitted(db, restaurant, DINER, {}, session)
+
+    assert replies, "the diner is answered rather than silently ordered for"

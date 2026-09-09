@@ -104,7 +104,7 @@ async def test_a_live_account_missing_every_flow_is_repaired(
     meta = FakeMeta()
     fixed = await _service(db, meta).repair_flows(account)
 
-    assert set(fixed) == {"cart", "customize", "tracking", "key"}
+    assert set(fixed) == {"cart", "customize", "tracking", "key", "checkout_v2"}
     assert account.cart_flow_id is not None
     assert account.customize_flow_id is not None
     assert account.tracking_flow_id is not None
@@ -126,9 +126,11 @@ async def test_repair_only_touches_what_is_missing(
 
     # "key" too: the account has flows but has never had an encryption key,
     # which is exactly the production state this feature was written for.
-    assert set(fixed) == {"tracking", "key"}
+    assert set(fixed) == {"tracking", "key", "checkout_v2"}
     assert account.cart_flow_id == "already-here", "must not be repointed"
-    assert len(meta.calls) == 1
+    assert meta.calls == ["NOKVO Dine tracking", "NOKVO Dine order v2"], (
+        "only the two that were missing"
+    )
 
 
 async def test_an_account_with_everything_makes_no_api_call(
@@ -139,6 +141,7 @@ async def test_an_account_with_everything_makes_no_api_call(
     account.customize_flow_id = "b"
     account.tracking_flow_id = "c"
     account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_v2_id = "d"
     await db.commit()
 
     meta = FakeMeta()
@@ -647,6 +650,7 @@ async def test_a_tracker_pointing_somewhere_stale_is_repointed(
     account.flow_key_uploaded_at = datetime.now(UTC)
     account.cart_flow_id = "a"
     account.customize_flow_id = "b"
+    account.cart_flow_v2_id = "d"
     await db.commit()
 
     meta = FakeMeta()
@@ -672,6 +676,7 @@ async def test_a_tracker_already_pointing_correctly_is_left_alone(
     account.flow_key_uploaded_at = datetime.now(UTC)
     account.cart_flow_id = "a"
     account.customize_flow_id = "b"
+    account.cart_flow_v2_id = "d"
     await db.commit()
 
     meta = FakeMeta()
@@ -706,6 +711,7 @@ async def test_the_reconciler_revisits_an_account_with_nothing_missing(
     account.tracking_flow_id = "tracker-1"
     account.flow_endpoint_token = "this-tenants-token"
     account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_v2_id = "d"
     await db.commit()
 
     meta = FakeMeta()

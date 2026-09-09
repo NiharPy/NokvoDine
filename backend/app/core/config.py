@@ -48,6 +48,9 @@ class Settings(BaseSettings):
 
     # Pilot switches; published WhatsApp Flows are managed separately.
     ordering_fast_checkout: bool = False
+    # README §103. Off by default and never auto-published: the flow it
+    # sends can never be edited once it is.
+    ordering_flow_v2_enabled: bool = False
     ordering_batch_enabled: bool = False
     ordering_pilot_restaurant_ids: list[int] = []
     inbound_queue_enabled: bool = False

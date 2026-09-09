@@ -245,6 +245,19 @@ class WhatsAppAccount(Base):
     # is: `CustomizeFlow.offer` checks it and falls back to reply buttons.
     customize_flow_id: Mapped[str | None] = mapped_column(String(64))
 
+    #: The endpoint-backed checkout flow — README §103.
+    #:
+    #: ⚠️ A SECOND ID RATHER THAN REPOINTING `cart_flow_id`, AND THAT IS THE
+    #: FALLBACK. The static flow above is published and needs no endpoint, so
+    #: it renders even when this application is down. Making checkout — the one
+    #: surface a restaurant cannot trade without — depend on our own uptime is a
+    #: regression, and §98 is the proof it is not hypothetical: the tracker was
+    #: undecryptable for months unnoticed, because a tracker is secondary.
+    #:
+    #: The ladder is v2 → static flow → button cart. Null is the honest
+    #: representation of "not provisioned", exactly as its siblings are.
+    cart_flow_v2_id: Mapped[str | None] = mapped_column(String(64))
+
     #: ⚠️ THIS TENANT'S OWN FLOW ENDPOINT PATH, AND IT IS WHAT PICKS THE KEY.
     #:
     #: A Flow data-exchange request carries `{encrypted_flow_data,

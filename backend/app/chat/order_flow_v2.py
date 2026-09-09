@@ -34,7 +34,11 @@ available.
 
 from __future__ import annotations
 
+import logging
+
 from app.core.money import rupees
+
+log = logging.getLogger("nokvo.chat.order_flow_v2")
 
 NAME = "NOKVO Dine order v2"
 SLOT = "order_v2"
@@ -334,3 +338,139 @@ async def exchange(db, account, session, request) -> dict:
         heading=heading, resolved=resolved,
         total_line=total_line, candidates=candidates,
     )}
+
+
+# ------------------------------------------------------------- send and place
+
+
+def enabled(restaurant_id: int) -> bool:
+    from app.core.config import settings
+
+    return settings.ordering_flow_v2_enabled and (
+        not settings.ordering_pilot_restaurant_ids
+        or restaurant_id in settings.ordering_pilot_restaurant_ids
+    )
+
+
+async def offer(db, account, restaurant, diner: str):
+    """The checkout form, or None when this is not the right surface.
+
+    ⚠️ RETURNS None RATHER THAN RAISING, exactly as `CartFlow.offer` does, and
+    for the same reason: every one of these is a reason to use the SURFACE
+    BELOW rather than an error. The ladder is v2 → the published static flow →
+    the button cart, and each rung works without the one above it.
+    """
+    from app.chat.navigation import CartNavigation, _session
+    from app.legal import policy_link
+    from app.chat.address import AddressBook
+    from app.channels import payloads
+    import secrets as _secrets
+
+    if not enabled(restaurant.id) or not getattr(account, "cart_flow_v2_id", None):
+        return None
+
+    lines, totals = await CartNavigation(db)._view(restaurant.id, diner)  # noqa: SLF001
+    if not lines or not totals.meets_minimum:
+        return None
+
+    saved = await AddressBook(db).saved(restaurant.id, diner)
+
+    # ⚠️ RECORDED ON A COLUMN, NOT ONLY IN `pending_flow`. The callback names no
+    # diner, so this token is the only way back to this session — see
+    # `DinerSession.flow_v2_token`.
+    token = _secrets.token_urlsafe(24)
+    session = await _session(db, restaurant.id, diner)
+    session.flow_v2_token = token
+    await db.commit()
+
+    return payloads.flow(
+        "",
+        flow_id=account.cart_flow_v2_id,
+        flow_token=token,
+        cta="Checkout",
+        body=f"{restaurant.name} — confirm your order",
+        screen=ADDRESS,
+        data=address_data(totals, saved, policy_link()),
+        live=True,
+        draft=False,
+    )
+
+
+async def submitted(db, restaurant, diner: str, response: dict, session) -> list[dict]:
+    """The CONFIRM screen's `complete`. Places the order.
+
+    ⚠️ THE TOKEN IS CLEARED BEFORE ANYTHING IS PLACED, which is what stops a
+    redelivered submission ordering twice — the same rule `CartFlow.submitted`
+    follows, and the reason its clear happens before the mutation rather than
+    after.
+    """
+    from app.chat.address import AddressBook
+    from app.chat.navigation import AddressNavigation, CartNavigation, _slot, _drop_slot
+    from app.chat import render
+
+    pending = _slot(session, SLOT)
+    session.flow_v2_token = None
+    _drop_slot(session, SLOT)
+    await db.commit()
+
+    if not pending:
+        # Replayed, or from a form we no longer remember sending.
+        log.warning("checkout v2 submission with no pending state")
+        return await CartNavigation(db).summary(restaurant.id, diner)
+
+    if not pending.get("terms"):
+        # `terms` is `required` in the JSON, so this is a client that did not
+        # honour it. Refused rather than assumed — a consent fails closed.
+        return [render.address_not_understood()]
+
+    nav = AddressNavigation(db)
+
+    if pending.get("saved_id"):
+        address = await AddressBook(db).get(
+            restaurant.id, diner, int(pending["saved_id"])
+        )
+        if address is not None:
+            return await nav.use_saved(restaurant, diner, address)
+
+    picked = str(response.get("pick") or "").strip()
+    typed = str(pending.get("typed") or "")
+
+    # ⚠️ THE PICK MUST BE ONE WE OFFERED. It arrives from the diner's client,
+    # so an id we never sent is a claim, not a choice — and `adopt` would spend
+    # a Google Details call on it. The same rule the chat list follows by
+    # indexing into `candidates` rather than trusting a payload.
+    if picked and picked != EMPTY and picked in (pending.get("candidates") or []):
+        address = await nav._resolver.adopt(  # noqa: SLF001
+            restaurant.id, diner, picked,
+            typed=typed,
+            session_token=pending.get("session_token") or "",
+            house_number=pending.get("house"),
+            landmark=pending.get("landmark"),
+            persist=bool(pending.get("save", True)),
+        )
+        if address is not None:
+            return await nav._review_or_place(restaurant, diner, address)  # noqa: SLF001
+        return [render.address_not_verified()]
+
+    if not pending.get("candidates") and typed and not nav._resolver.configured:  # noqa: SLF001
+        # No Places key: the address is used as written, exactly as
+        # `Places.configured` requires — "behave EXACTLY like one where Google
+        # found nothing … rather than like one that is broken".
+        from app.chat.address import AddressBook as _Book
+
+        address = await _Book(db).remember(
+            restaurant.id, diner, typed,
+            house_number=pending.get("house"),
+            landmark=pending.get("landmark"),
+            persist=bool(pending.get("save", True)),
+        )
+        return await nav._review_or_place(restaurant, diner, address)  # noqa: SLF001
+
+    # No usable pick: fall back to the chat path, which can ask again. Nothing
+    # has been ordered and the cart is intact.
+    return await nav.from_text(
+        restaurant, diner, typed,
+        house=pending.get("house"),
+        landmark=pending.get("landmark"),
+        save=bool(pending.get("save", True)),
+    ) if typed else await CartNavigation(db)._checkout(restaurant, diner)  # noqa: SLF001

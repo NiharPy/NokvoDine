@@ -448,6 +448,7 @@ class OnboardingService:
         await self._provision_order_flow(account, meta, token)
         await self._provision_customize_flow(account, meta, token)
         await self._provision_tracking_flow(account, meta, token)
+        await self._provision_order_flow_v2(account, meta, token)
         await self._transition(
             account,
             ConnectionStatus.live,
@@ -505,6 +506,9 @@ class OnboardingService:
                 # mistake §68 made when the repair sat behind an early return
                 # for "nothing is mid-onboarding".
                 ("key", "flow_key_uploaded_at"),
+                # Its own entry, so a tenant that has everything else still
+                # gets it — the mistake §98's postscript records.
+                ("checkout_v2", "cart_flow_v2_id"),
             )
             if not getattr(account, attr, None)
         ]
@@ -543,6 +547,7 @@ class OnboardingService:
             account.customize_flow_id,
             account.tracking_flow_id,
             account.flow_key_uploaded_at,
+            account.cart_flow_v2_id,
         )
         # ⚠️ THE KEY BEFORE THE TRACKER, whatever order `missing` was built in.
         # A tracker registered against an endpoint whose number holds no key is
@@ -555,6 +560,8 @@ class OnboardingService:
                     await self._provision_order_flow(account, meta, token)
                 elif name == "customize":
                     await self._provision_customize_flow(account, meta, token)
+                elif name == "checkout_v2":
+                    await self._provision_order_flow_v2(account, meta, token)
                 else:
                     await self._provision_tracking_flow(account, meta, token)
             except Exception:  # noqa: BLE001
@@ -572,11 +579,12 @@ class OnboardingService:
             account.customize_flow_id,
             account.tracking_flow_id,
             account.flow_key_uploaded_at,
+            account.cart_flow_v2_id,
         )
         fixed = [
             name
             for name, was, now in zip(
-                ("cart", "customize", "tracking", "key"),
+                ("cart", "customize", "tracking", "key", "checkout_v2"),
                 before, after, strict=True
             )
             if not was and now
@@ -787,6 +795,62 @@ class OnboardingService:
         log.info(
             "restaurant %s: flow key registered on %s",
             account.restaurant_id, account.phone_number_id,
+        )
+
+    async def _provision_order_flow_v2(self, account, meta, token: str) -> None:
+        """The endpoint-backed checkout flow. Same contract as its siblings.
+
+        ⚠️ CREATED AS A DRAFT AND NEVER PUBLISHED HERE, like every other flow —
+        `ensure_order_flow` does not publish and `publish_flow` has one caller,
+        the operator CLI. That matters more for this one than for any of them:
+        it is the surface a restaurant cannot trade without, and a published
+        flow can never be updated.
+
+        A null `cart_flow_v2_id` means checkout falls back to the published
+        static flow, which is the state every tenant is in until somebody
+        deliberately publishes this. Nothing here may fail an onboarding.
+        """
+        from app.chat import order_flow_v2 as v2
+
+        if account.cart_flow_v2_id:
+            return
+        endpoint = _tracking_endpoint(account)
+        if endpoint is None:
+            # Same precondition as the tracker: a data-exchange flow without a
+            # registered endpoint opens to an error on somebody's phone.
+            log.info(
+                "restaurant %s: checkout v2 skipped — no endpoint configured",
+                account.restaurant_id,
+            )
+            return
+
+        try:
+            result = await meta.ensure_order_flow(
+                account.waba_id, token, v2.NAME, v2.flow_json(),
+                endpoint_uri=endpoint,
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: checkout v2 not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        # READ THE WRITE BACK. Meta answers 200 and puts the problem in the
+        # body, so a broken layout is a success response and a flow that never
+        # renders — and this one can never be edited after publishing.
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: checkout v2 %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.cart_flow_v2_id = result.get("id") or None
+        log.info(
+            "restaurant %s: checkout v2 %s ready (DRAFT)",
+            account.restaurant_id, account.cart_flow_v2_id,
         )
 
     async def _provision_tracking_flow(self, account, meta, token: str) -> None:

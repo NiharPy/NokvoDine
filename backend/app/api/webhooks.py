@@ -218,6 +218,22 @@ async def _send_address(
             WhatsAppAccount.restaurant_id == restaurant.id,
         ))
     ).scalar_one_or_none()
+
+    # ⚠️ v2 FIRST, THE PUBLISHED STATIC FLOW BELOW IT. v2 verifies the address
+    # inside the form and needs our endpoint to do it; the static one renders
+    # even when this application is down. Checkout must not inherit our uptime,
+    # so the newer surface is tried and the older one is kept — README §103.
+    if account is not None:
+        from app.chat import order_flow_v2
+
+        try:
+            v2_offer = await order_flow_v2.offer(db, account, restaurant, diner_wa_id)
+            if v2_offer is not None:
+                await channel.send(render.addressed([v2_offer], diner_wa_id)[0])
+                return
+        except Exception:  # noqa: BLE001 — fall to the surface below
+            log.exception("could not send checkout v2; falling back")
+
     if account is not None:
         try:
             offered = await navigation.CartFlow(db).offer(
@@ -324,6 +340,15 @@ async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
     # ⚠️ THE SLOT NAME IS THE KIND NOW. Each form has its own key on
     # `pending_flow`, so a customize token and a cart token coexist instead of
     # one overwriting the other — see the namespace comment in `navigation.py`.
+    # ⚠️ CHECKED BEFORE THE OTHERS, because its token is the one identifier a
+    # callback carries and it is recorded on a column for exactly that reason.
+    if session.flow_v2_token and submission.get("flow_token") == session.flow_v2_token:
+        from app.chat import order_flow_v2
+
+        return await order_flow_v2.submitted(
+            db, restaurant, diner_wa_id, submission, session
+        )
+
     stored = navigation._slot(session, navigation.CUSTOMIZE_SLOT)  # noqa: SLF001
 
     from app.chat import menu_picker
