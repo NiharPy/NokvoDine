@@ -25,6 +25,8 @@ the root it fails twice over: no such python, and no such module.
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows repair 1
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 --yes
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows keys
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows keys 1
 
 ⚠️ `publish` IS THE ONLY IRREVERSIBLE COMMAND HERE, and without `--yes` it only
 prints what it would do. A published flow "cannot be deleted or updated
@@ -303,12 +305,81 @@ async def _publish(restaurant_id: int, *, confirmed: bool) -> int:
         return 1 if failed else 0
 
 
+
+async def _keys(restaurant_id: int | None) -> int:
+    """What Meta holds as each tenant's Flow encryption key.
+
+    ⚠️ `signature_status` IS THE WHOLE ANSWER, and nothing read it for months.
+    A tracker cannot be opened by a diner unless the number it is sent from
+    holds a matching public key; `MISMATCH` or a blank key means every tracker
+    on that number fails to decrypt while the flow id, the endpoint and the
+    account all look perfectly healthy.
+
+    Replaces `python -m app.flow_keys show`, which could only ever ask about
+    `PLATFORM_PHONE_NUMBER_ID` — the one number no tracker is sent from.
+    """
+    from app.core import crypto
+    from app.onboarding.meta import MetaOnboardingProvider
+
+    if not crypto.configured():
+        print(
+            "refused: whatsapp_credentials_key is unset here, so tenant tokens "
+            "cannot be read. Run where the key is configured."
+        )
+        return 1
+
+    async with SessionLocal() as db:
+        query = select(WhatsAppAccount).order_by(WhatsAppAccount.id)
+        if restaurant_id is not None:
+            query = query.where(WhatsAppAccount.restaurant_id == restaurant_id)
+        rows = (await db.execute(query)).scalars().all()
+        if not rows:
+            print("no matching whatsapp_accounts row")
+            return 1
+
+        meta = MetaOnboardingProvider()
+        bad = False
+        for a in rows:
+            bundle = decrypt_json(a.credentials_encrypted)
+            token = bundle.get("access_token")
+            held: dict = {}
+            if token and a.phone_number_id:
+                try:
+                    held = await meta.business_encryption(a.phone_number_id, token)
+                except Exception as exc:  # noqa: BLE001
+                    held = {"error": f"{type(exc).__name__}"}
+            status_text = (
+                held.get("business_public_key_signature_status")
+                or held.get("error")
+                or "unknown"
+            )
+            print(f"restaurant {a.restaurant_id}  (number {a.phone_number_id})")
+            print(f"  private key stored  {'yes' if bundle.get('flow_private_key') else 'NO'}")
+            print(f"  uploaded at         {a.flow_key_uploaded_at or 'NEVER'}")
+            print(f"  endpoint token      {'set' if a.flow_endpoint_token else 'NOT SET'}")
+            print(f"  Meta says           {status_text}")
+            if status_text != "VALID":
+                print("  ⚠️ the tracker cannot be decrypted on this number")
+                bad = True
+            print()
+        return 1 if bad else 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         return _usage()
     command = argv[1]
     if command == "status":
         return asyncio.run(_status())
+    if command == "keys":
+        target = None
+        if len(argv) > 2:
+            try:
+                target = int(argv[2])
+            except ValueError:
+                print(f"not a restaurant id: {argv[2]!r}")
+                return 2
+        return asyncio.run(_keys(target))
     if command == "publish":
         if len(argv) < 3:
             print("publish needs a restaurant id: ... flows publish 1")

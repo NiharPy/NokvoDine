@@ -59,19 +59,25 @@ CUSTOMIZE_FLOW_NAME = "NOKVO Dine customize"
 TRACKING_FLOW_NAME = "NOKVO Dine tracking"
 
 
-def _tracking_endpoint() -> str | None:
-    """Where Meta calls when a diner opens the tracker.
+def _tracking_endpoint(account: WhatsAppAccount) -> str | None:
+    """Where Meta calls when a diner opens THIS TENANT's tracker.
 
-    Returns None when either half is unconfigured, which makes provisioning
-    skip the tracker rather than register a URI that 503s. One base URL and one
-    path token, both of which the courier callback already needs.
+    ⚠️ PER ACCOUNT, AND IT USED TO BE ONE URL FOR EVERYONE. Every restaurant's
+    flow pointed at `/api/webhooks/flows/{DELIVERY_CALLBACK_TOKEN}` — one
+    platform-wide secret — so an arriving request named no tenant, and a
+    request that names no tenant cannot have its private key chosen. Meta says
+    the same thing from the other side: Solution Partners should "use a
+    dedicated endpoint and an encryption key pair for each WABA".
+
+    Returns None when the base url or the account's token is missing, which
+    makes provisioning skip the tracker rather than register a URI that 503s.
     """
     from app.core.config import settings
 
     base = (settings.public_base_url or "").rstrip("/")
-    if not base or not settings.delivery_callback_token:
+    if not base or not account.flow_endpoint_token:
         return None
-    return f"{base}/api/webhooks/flows/{settings.delivery_callback_token}"
+    return f"{base}/api/webhooks/flows/{account.flow_endpoint_token}"
 
 
 def _repair_blocked(reason: str, restaurant_id: int | None) -> None:
@@ -435,6 +441,10 @@ class OnboardingService:
 
         account.last_error = None
         account.went_live_at = _now()
+        # ⚠️ THE KEY FIRST. The tracker is registered against an endpoint that
+        # cannot answer until the number holds a public key — see
+        # `_provision_flow_key`.
+        await self._provision_flow_key(account, meta, token)
         await self._provision_order_flow(account, meta, token)
         await self._provision_customize_flow(account, meta, token)
         await self._provision_tracking_flow(account, meta, token)
@@ -476,12 +486,25 @@ class OnboardingService:
         and one WABA that cannot hold flows must not stop the next tenant being
         repaired.
         """
+        # ⚠️ THE ENDPOINT TOKEN IS MINTED HERE, NOT PROVISIONED. It needs no
+        # network call and nothing can refuse it, so an account without one is
+        # simply given one — and `_tracking_endpoint` returns None until it
+        # has, which would otherwise skip the tracker forever.
+        if not account.flow_endpoint_token:
+            account.flow_endpoint_token = secrets.token_urlsafe(24)
+
         missing = [
             name
             for name, attr in (
                 ("cart", "cart_flow_id"),
                 ("customize", "customize_flow_id"),
                 ("tracking", "tracking_flow_id"),
+                # ⚠️ WITHOUT THIS ENTRY THE REPAIR IS UNREACHABLE FOR EVERY
+                # ACCOUNT THAT ALREADY HAS ITS FLOWS — which is all of them in
+                # production, and precisely the ones missing a key. The same
+                # mistake §68 made when the repair sat behind an early return
+                # for "nothing is mid-onboarding".
+                ("key", "flow_key_uploaded_at"),
             )
             if not getattr(account, attr, None)
         ]
@@ -515,10 +538,16 @@ class OnboardingService:
             account.cart_flow_id,
             account.customize_flow_id,
             account.tracking_flow_id,
+            account.flow_key_uploaded_at,
         )
-        for name in missing:
+        # ⚠️ THE KEY BEFORE THE TRACKER, whatever order `missing` was built in.
+        # A tracker registered against an endpoint whose number holds no key is
+        # a flow that exists and cannot be opened.
+        for name in sorted(missing, key=lambda n: 0 if n == "key" else 1):
             try:
-                if name == "cart":
+                if name == "key":
+                    await self._provision_flow_key(account, meta, token)
+                elif name == "cart":
                     await self._provision_order_flow(account, meta, token)
                 elif name == "customize":
                     await self._provision_customize_flow(account, meta, token)
@@ -534,11 +563,13 @@ class OnboardingService:
             account.cart_flow_id,
             account.customize_flow_id,
             account.tracking_flow_id,
+            account.flow_key_uploaded_at,
         )
         fixed = [
             name
             for name, was, now in zip(
-                ("cart", "customize", "tracking"), before, after, strict=True
+                ("cart", "customize", "tracking", "key"),
+                before, after, strict=True
             )
             if not was and now
         ]
@@ -630,6 +661,72 @@ class OnboardingService:
             account.restaurant_id, account.customize_flow_id,
         )
 
+    async def _provision_flow_key(self, account, meta, token: str) -> None:
+        """Give this NUMBER a Flow keypair, and Meta the public half.
+
+        ⚠️ MUST RUN BEFORE `_provision_tracking_flow`. Meta encrypts with
+        whatever key the number holds at the moment a diner opens the flow, so
+        registering the flow first leaves a window where it exists and cannot
+        be read. Cheap to get right, invisible to get wrong.
+
+        ⚠️ THE PRIVATE HALF GOES IN `credentials_encrypted`, the Fernet bundle
+        that already holds the access token — the column's own docstring
+        invites it ("one opaque column rather than one per secret"). The cost
+        is honest and worth stating: `whatsapp_credentials_key` rotation now
+        takes the flow endpoint down with it, because an unreadable bundle is
+        an undecryptable flow.
+
+        Idempotent: returns immediately when the account already has a key AND
+        Meta agrees the signature is valid.
+        """
+        from app.chat import flow_crypto
+        from app.core import crypto
+
+        if not account.phone_number_id:
+            return
+
+        try:
+            bundle = crypto.decrypt_json(account.credentials_encrypted)
+        except Exception:  # noqa: BLE001
+            _repair_blocked("credentials_unreadable", account.restaurant_id)
+            return
+
+        if bundle.get("flow_private_key"):
+            # ⚠️ THE READ-BACK, NOT THE COLUMN. A stored key proves we generated
+            # one; only Meta can say whether the number still holds the matching
+            # public half — and it does NOT, after a number is re-registered.
+            # That is the state that produced `MISMATCH` in production.
+            try:
+                held = await meta.business_encryption(account.phone_number_id, token)
+            except Exception:  # noqa: BLE001 — a probe must not fail onboarding
+                held = {}
+            if (held.get("business_public_key_signature_status") or "") == "VALID":
+                return
+
+        private, public = flow_crypto.generate_keys()
+        try:
+            await meta.set_business_encryption(
+                account.phone_number_id, token, public
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: flow public key not uploaded (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        # ⚠️ STORED ONLY AFTER META ACCEPTED IT. Storing first and uploading
+        # second would leave a private key with no counterpart registered
+        # anywhere — indistinguishable from a working account until a diner
+        # opens the tracker.
+        bundle["flow_private_key"] = private
+        account.credentials_encrypted = crypto.encrypt_json(bundle)
+        account.flow_key_uploaded_at = _now()
+        log.info(
+            "restaurant %s: flow key registered on %s",
+            account.restaurant_id, account.phone_number_id,
+        )
+
     async def _provision_tracking_flow(self, account, meta, token: str) -> None:
         """The diner's order tracker. Same contract as the two above.
 
@@ -640,7 +737,7 @@ class OnboardingService:
         """
         from app.chat import tracking_flow as trackingmod
 
-        if _tracking_endpoint() is None:
+        if _tracking_endpoint(account) is None:
             log.warning(
                 "restaurant %s: tracking flow skipped — PUBLIC_BASE_URL or "
                 "DELIVERY_CALLBACK_TOKEN is unset, and a data-exchange flow "
@@ -661,7 +758,7 @@ class OnboardingService:
                 # `PUBLIC_BASE_URL` or `DELIVERY_CALLBACK_TOKEN` therefore fails
                 # provisioning loudly rather than creating a flow that opens to
                 # an error on somebody's phone.
-                endpoint_uri=_tracking_endpoint(),
+                endpoint_uri=_tracking_endpoint(account),
             )
         except Exception as exc:  # noqa: BLE001 — never fails an onboarding
             log.warning(
@@ -1021,6 +1118,20 @@ class OnboardingService:
             return
 
         account.last_error = None
+
+        # ⚠️ RE-REGISTRATION INVALIDATES THE FLOW KEY, AND META SAYS SO: public
+        # keys must be re-uploaded if the number is re-registered. Coexistence
+        # reonboarding — a new phone, a reinstalled app — is exactly that, so
+        # the key this account holds is now attached to nothing.
+        #
+        # The marker is CLEARED rather than the key re-uploaded here. This runs
+        # inside a webhook handler with no retry behind it; clearing makes the
+        # hourly `repair_flows` pick the account up and do it on a path that
+        # already handles a Meta failure without losing the tenant. The tracker
+        # is silently broken until then, which is the honest cost — but it is
+        # bounded, and the alternative was permanent.
+        account.flow_key_uploaded_at = None
+
         await self._transition(
             account,
             ConnectionStatus.live,

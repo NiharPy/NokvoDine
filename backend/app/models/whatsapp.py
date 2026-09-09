@@ -136,6 +136,11 @@ class WhatsAppAccount(Base):
         # leak README §7 calls the failure that ends a Tech Provider
         # relationship.
         UniqueConstraint("phone_number_id", name="uq_whatsapp_account_phone_number_id"),
+        # The flow endpoint resolves a tenant from this on every request, and
+        # two accounts sharing one would make that resolution a coin flip —
+        # the cross-tenant leak `routing.py` calls the failure that ends a Tech
+        # Provider relationship, in a second place.
+        UniqueConstraint("flow_endpoint_token", name="uq_whatsapp_flow_endpoint_token"),
         Index("ix_whatsapp_accounts_status", "status"),
         Index("ix_whatsapp_accounts_provider_app", "provider_app_id"),
     )
@@ -238,6 +243,40 @@ class WhatsAppAccount(Base):
     # Null is the honest representation of "no flow", exactly as `cart_flow_id`
     # is: `CustomizeFlow.offer` checks it and falls back to reply buttons.
     customize_flow_id: Mapped[str | None] = mapped_column(String(64))
+
+    #: ⚠️ THIS TENANT'S OWN FLOW ENDPOINT PATH, AND IT IS WHAT PICKS THE KEY.
+    #:
+    #: A Flow data-exchange request carries `{encrypted_flow_data,
+    #: encrypted_aes_key, initial_vector}` and NOTHING ELSE — no phone number,
+    #: no WABA, and `flow_token` only after decryption, which is the thing that
+    #: cannot happen until a key has been chosen. So the URL is the only place
+    #: tenant identity can live, which is why Meta tells Solution Partners to
+    #: "use a dedicated endpoint and an encryption key pair for each WABA".
+    #:
+    #: A column rather than a value in `credentials_encrypted`, unlike the
+    #: private key beside it: this is LOOKED UP on every request, and a lookup
+    #: cannot read an encrypted blob. Unguessable and minted per account — the
+    #: same discipline as the `/r/` `/t/` `/h/` token URLs in README §70, where
+    #: holding the link is the whole of the authentication.
+    flow_endpoint_token: Mapped[str | None] = mapped_column(String(64))
+
+    #: When Meta last accepted this number's Flow public key.
+    #:
+    #: ⚠️ A COLUMN BECAUSE THE REPAIR PASS HAS TO FIND THESE IN SQL. The
+    #: private half lives inside `credentials_encrypted`, which no WHERE clause
+    #: can read — so without this marker, a tenant holding all three flow ids
+    #: and no key would never be selected by `OnboardingReconciler`, which
+    #: looks for null flow ids and nothing else. That is exactly the shape of
+    #: the bug this whole feature exists to fix: the repair could not see the
+    #: thing that needed repairing.
+    #:
+    #: Two facts, two columns, same reasoning as `subscribed_at` versus
+    #: `subscription_verified_at` above — this records that we uploaded, never
+    #: that Meta still holds it. A re-registered number silently invalidates
+    #: the key, so `_provision_flow_key` reads the signature status back.
+    flow_key_uploaded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
 
     #: The third flow: the diner's order tracker, with a feedback form on its
     #: second screen. Provisioned and published exactly as the two above.

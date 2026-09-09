@@ -70,20 +70,50 @@ async def flow_endpoint(
     path_token: str, request: Request, db: SessionDep
 ) -> Response:
     """One call from an open Flow on somebody's phone."""
-    import secrets as _secrets
+    from sqlalchemy import select
 
-    if not settings.delivery_callback_token:
-        log.error("delivery_callback_token unset; refusing flow endpoint")
-        return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
-    if not _secrets.compare_digest(path_token, settings.delivery_callback_token):
-        log.warning("rejected flow request: bad path token")
+    from app.core import crypto
+    from app.models import WhatsAppAccount
+
+    # ⚠️ THE PATH TOKEN IS THE TENANT, AND IT IS THE ONLY THING THAT CAN BE.
+    # Meta's request body is `{encrypted_flow_data, encrypted_aes_key,
+    # initial_vector}` and nothing else — no phone number, no WABA, and
+    # `flow_token` only after decryption, which is what we cannot do until a key
+    # has been chosen. It used to compare against one platform-wide
+    # `delivery_callback_token` shared by every restaurant, which is why a
+    # per-tenant key was impossible and every tracker used a key that was never
+    # registered on the sending number.
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.flow_endpoint_token == path_token
+            )
+        )
+    ).scalar_one_or_none()
+    if account is None:
+        # Indistinguishable from a wrong token on purpose: this endpoint is
+        # reachable by anyone, and telling a stranger which tokens exist is the
+        # only thing a 404 would add.
+        log.warning("rejected flow request: unknown path token")
         return Response(status_code=status.HTTP_403_FORBIDDEN)
 
-    if not flow_crypto.configured():
+    try:
+        private_pem = crypto.decrypt_json(
+            account.credentials_encrypted
+        ).get("flow_private_key") or ""
+    except Exception:  # noqa: BLE001
+        private_pem = ""
+
+    if not private_pem:
         # ⚠️ 500 RATHER THAN A CHEERFUL PING RESPONSE. A health check that
-        # passes on a deployment which cannot decrypt anything tells Meta the
-        # endpoint is live and lets a flow be published against it.
-        log.error("FLOW_PRIVATE_KEY unset; the flow endpoint cannot answer")
+        # passes for a tenant whose number holds no key tells Meta the endpoint
+        # is live and lets a flow be published against it — which is exactly
+        # how three DRAFT flows came to be provisioned against an endpoint that
+        # could never have answered one.
+        log.error(
+            "restaurant %s has no flow private key; the endpoint cannot answer",
+            account.restaurant_id,
+        )
         return Response(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     try:
@@ -92,7 +122,9 @@ async def flow_endpoint(
         return Response(status_code=status.HTTP_400_BAD_REQUEST)
 
     try:
-        decrypted = flow_crypto.decrypt(body if isinstance(body, dict) else {})
+        decrypted = flow_crypto.decrypt(
+            body if isinstance(body, dict) else {}, private_pem
+        )
     except flow_crypto.FlowCryptoError as exc:
         # 421 is Meta's own "your public key is stale" signal: the client
         # re-fetches the key and retries, which is exactly the recovery a
@@ -113,6 +145,26 @@ async def flow_endpoint(
         return _sealed({"data": {"status": "active"}}, decrypted)
 
     from app.chat import tracking_flow
+
+    # ⚠️ THE TOKEN MUST BELONG TO THE TENANT WHOSE ENDPOINT IT ARRIVED ON.
+    # `flow_token` resolves to an order by hash lookup and carries its own
+    # `restaurant_id`; without this check a token minted for one restaurant
+    # replays against another's endpoint and reads that order back. Every other
+    # inbound path in this codebase resolves a tenant and refuses to cross it —
+    # see `app/channels/routing.py` and `app/core/tenancy.py`.
+    if decrypted.flow_token:
+        from app.self_delivery import tracking
+
+        try:
+            order = await tracking.resolve(db, decrypted.flow_token)
+        except Exception:  # noqa: BLE001 — an unresolvable token is handled below
+            order = None
+        if order is not None and order.restaurant_id != account.restaurant_id:
+            log.error(
+                "flow token for restaurant %s arrived on restaurant %s's endpoint",
+                order.restaurant_id, account.restaurant_id,
+            )
+            return Response(status_code=status.HTTP_403_FORBIDDEN)
 
     payload = await tracking_flow.exchange(db, decrypted)
     return _sealed(payload, decrypted)

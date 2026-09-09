@@ -156,3 +156,28 @@ async def test_a_malformed_envelope_does_not_raise(db, account):
 
     await db.refresh(account)
     assert account.status is ConnectionStatus.live
+
+
+async def test_reconnecting_marks_the_flow_key_for_re_upload(db, account):
+    """⚠️ META INVALIDATES THE FLOW KEY WHEN A NUMBER RE-REGISTERS, and
+    Coexistence reonboarding is a re-registration. The key the account holds is
+    attached to nothing afterwards, so the tracker would open to a decryption
+    error forever with every other signal healthy — the exact shape of the
+    original bug.
+
+    The marker is cleared rather than the key re-uploaded inline: this runs in
+    a webhook handler with no retry behind it, and `repair_flows` already
+    handles a Meta failure without losing the tenant.
+    """
+    from datetime import UTC, datetime
+
+    from app.onboarding.service import OnboardingService
+
+    account.status = ConnectionStatus.reconnecting
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    await db.commit()
+
+    await OnboardingService(db, provider=None).reconnected(account, actor="test")
+
+    assert account.status is ConnectionStatus.live
+    assert account.flow_key_uploaded_at is None, "the repair must revisit it"

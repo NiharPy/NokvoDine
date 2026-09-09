@@ -154,8 +154,10 @@ def qr_ascii(uri: str) -> str:
     """The URI as a terminal-drawable QR code.
 
     ⚠️ ASCII RATHER THAN AN IMAGE FILE, because the secret must not touch disk.
-    `app/flow_keys.py` makes the same choice for the same reason: a key written
-    to a file beside the repository reaches a backup, a laptop and eventually a
+    The Flow keypair makes the same choice for the same reason — see
+    `app/onboarding/service.py:_provision_flow_key`, whose private half goes
+    straight into the encrypted credentials bundle: a key written to a file
+    beside the repository reaches a backup, a laptop and eventually a
     screenshot.
     """
     import io

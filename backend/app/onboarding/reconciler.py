@@ -195,6 +195,16 @@ class OnboardingReconciler:
                             WhatsAppAccount.cart_flow_id.is_(None),
                             WhatsAppAccount.customize_flow_id.is_(None),
                             WhatsAppAccount.tracking_flow_id.is_(None),
+                            # ⚠️ WITHOUT THESE TWO THE REPAIR NEVER SEES THE
+                            # ACCOUNTS THAT NEED IT MOST. Every production
+                            # tenant already holds all three flow ids and none
+                            # of them had a Flow encryption key — so the three
+                            # clauses above matched nothing while every tracker
+                            # was undecryptable. The private key itself lives in
+                            # `credentials_encrypted` and no WHERE clause can
+                            # read it, which is why the marker columns exist.
+                            WhatsAppAccount.flow_endpoint_token.is_(None),
+                            WhatsAppAccount.flow_key_uploaded_at.is_(None),
                         ),
                         # ⚠️ THE BACKOFF IS IN SQL, NOT PYTHON, matching the
                         # poll above. SQLite hands back naive datetimes and
@@ -219,6 +229,8 @@ class OnboardingReconciler:
             ("cart", WhatsAppAccount.cart_flow_id),
             ("customize", WhatsAppAccount.customize_flow_id),
             ("tracking", WhatsAppAccount.tracking_flow_id),
+            # Counted as a flow because it fails like one: no key, no tracker.
+            ("key", WhatsAppAccount.flow_key_uploaded_at),
         ):
             outstanding = await db.scalar(
                 select(func.count())

@@ -90,23 +90,35 @@ class Request:
 
 
 def configured() -> bool:
+    """Whether the PROCESS-WIDE key is set. Kept for the platform number only.
+
+    ⚠️ NO LONGER THE QUESTION THE FLOW ENDPOINT ASKS. Meta registers the public
+    key against a PHONE NUMBER, and NOKVO sends a tracker from each
+    restaurant's own number — so "is this deployment configured" was always the
+    wrong question and answering it hid the real one for weeks: every tenant's
+    number had no key at all. `app/api/flows.py` now asks per account.
+    """
     return bool(settings.flow_private_key)
 
 
-def _private_key():
-    if not settings.flow_private_key:
-        raise NotConfigured("FLOW_PRIVATE_KEY is unset")
+def _private_key(private_pem: str, passphrase: str | None = None):
+    """Load one PEM. THE KEY IS AN ARGUMENT, NOT A SETTING.
+
+    ⚠️ THIS SIGNATURE IS THE WHOLE FIX. It used to read
+    `settings.flow_private_key`, which is one key for one process — and Meta's
+    encryption is keyed to the phone number a flow is sent FROM, of which this
+    platform has one per restaurant. A global key can only ever serve one of
+    them, and it served the one nobody sends a tracker from.
+    """
+    if not private_pem:
+        raise NotConfigured("no flow private key for this account")
     try:
         return serialization.load_pem_private_key(
-            settings.flow_private_key.encode(),
-            password=(
-                settings.flow_private_key_passphrase.encode()
-                if settings.flow_private_key_passphrase
-                else None
-            ),
+            private_pem.encode(),
+            password=passphrase.encode() if passphrase else None,
         )
     except Exception as exc:  # noqa: BLE001 — a bad key is a config error
-        raise NotConfigured(f"FLOW_PRIVATE_KEY could not be loaded: {exc}") from exc
+        raise NotConfigured(f"flow private key could not be loaded: {exc}") from exc
 
 
 def generate_keys(passphrase: str | None = None) -> tuple[str, str]:
@@ -138,8 +150,8 @@ def generate_keys(passphrase: str | None = None) -> tuple[str, str]:
     return private, public
 
 
-def decrypt(body: dict) -> Request:
-    """Open one request from Meta.
+def decrypt(body: dict, private_pem: str, passphrase: str | None = None) -> Request:
+    """Open one request from Meta, using THIS ACCOUNT's private key.
 
     Raises `FlowCryptoError` on anything malformed. The caller answers 421 to a
     decryption failure — Meta's own signal to refresh the public key — and 4xx
@@ -154,7 +166,7 @@ def decrypt(body: dict) -> Request:
         raise FlowCryptoError(f"malformed flow request: {exc}") from exc
 
     try:
-        aes_key = _private_key().decrypt(
+        aes_key = _private_key(private_pem, passphrase).decrypt(
             encrypted_key,
             padding.OAEP(
                 mgf=padding.MGF1(algorithm=hashes.SHA256()),

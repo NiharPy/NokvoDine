@@ -14,6 +14,8 @@ Meta call that actually failed, and nothing connected the two.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from app.models.whatsapp import ConnectionStatus
@@ -28,6 +30,18 @@ class FakeMeta:
         self.fail = fail
         self.validation_errors = validation_errors or []
         self.calls: list[str] = []
+        self.keys: list[tuple[str, str]] = []
+
+    async def set_business_encryption(self, phone_number_id, token, public_pem):
+        self.keys.append((phone_number_id, public_pem))
+        return True
+
+    async def business_encryption(self, phone_number_id, token):
+        # No key held until one is uploaded — the production starting state.
+        if not self.keys:
+            return {"business_public_key": " ",
+                    "business_public_key_signature_status": "MISMATCH"}
+        return {"business_public_key_signature_status": "VALID"}
 
     async def ensure_order_flow(
         self, waba_id, token, name, flow_json, endpoint_uri=None
@@ -80,7 +94,7 @@ async def test_a_live_account_missing_every_flow_is_repaired(
     meta = FakeMeta()
     fixed = await _service(db, meta).repair_flows(account)
 
-    assert set(fixed) == {"cart", "customize", "tracking"}
+    assert set(fixed) == {"cart", "customize", "tracking", "key"}
     assert account.cart_flow_id is not None
     assert account.customize_flow_id is not None
     assert account.tracking_flow_id is not None
@@ -100,7 +114,9 @@ async def test_repair_only_touches_what_is_missing(
     meta = FakeMeta()
     fixed = await _service(db, meta).repair_flows(account)
 
-    assert fixed == ["tracking"]
+    # "key" too: the account has flows but has never had an encryption key,
+    # which is exactly the production state this feature was written for.
+    assert set(fixed) == {"tracking", "key"}
     assert account.cart_flow_id == "already-here", "must not be repointed"
     assert len(meta.calls) == 1
 
@@ -112,12 +128,14 @@ async def test_an_account_with_everything_makes_no_api_call(
     account.cart_flow_id = "a"
     account.customize_flow_id = "b"
     account.tracking_flow_id = "c"
+    account.flow_key_uploaded_at = datetime.now(UTC)
     await db.commit()
 
     meta = FakeMeta()
 
     assert await _service(db, meta).repair_flows(account) == []
     assert meta.calls == []
+    assert meta.keys == []
 
 
 async def test_a_meta_failure_leaves_the_account_usable(
@@ -130,7 +148,9 @@ async def test_a_meta_failure_leaves_the_account_usable(
 
     fixed = await _service(db, FakeMeta(fail=True)).repair_flows(account)
 
-    assert fixed == []
+    # The key still lands — it is a different Meta call, and a WABA that cannot
+    # hold flows can still hold a key. Nothing else is stored.
+    assert set(fixed) == {"key"}
     assert account.cart_flow_id is None
     assert account.status is ConnectionStatus.live
 
@@ -147,7 +167,7 @@ async def test_a_validation_error_does_not_store_the_id(
     meta = FakeMeta(validation_errors=[{"error": "INVALID_PROPERTY"}])
     fixed = await _service(db, meta).repair_flows(account)
 
-    assert fixed == []
+    assert set(fixed) == {"key"}, "the key is unaffected by a flow's layout"
     assert account.cart_flow_id is None
 
 
@@ -221,12 +241,15 @@ async def test_a_missing_endpoint_skips_only_the_tracker(
     """
     from app.core.config import settings
 
-    monkeypatch.setattr(settings, "delivery_callback_token", "")
+    # ⚠️ `PUBLIC_BASE_URL`, NOT THE CALLBACK TOKEN. The token is per account and
+    # minted by the repair itself now, so it can no longer be the thing that is
+    # missing — the base url is what remains deployment-wide.
+    monkeypatch.setattr(settings, "public_base_url", "")
     account = await make_account(restaurant, status=ConnectionStatus.live)
 
     fixed = await _service(db, FakeMeta()).repair_flows(account)
 
-    assert set(fixed) == {"cart", "customize"}
+    assert set(fixed) == {"cart", "customize", "key"}
     assert account.tracking_flow_id is None
 
 
@@ -397,3 +420,197 @@ async def test_a_healthy_account_is_never_counted_as_blocked(
         + _blocked("credentials_unreadable")
     )
     assert after == before
+
+
+# ------------------------------------------- the key that no number ever held
+
+
+async def test_the_repair_registers_a_key_on_the_TENANT_number(
+    db, restaurant, make_account
+):
+    """⚠️ THE BUG THIS WHOLE FEATURE EXISTS FOR.
+
+    `app/flow_keys.py` uploaded to `settings.platform_phone_number_id`,
+    hardcoded. Meta encrypts a Flow's payload with the key registered on the
+    number the flow is SENT from — the restaurant's — so every tracker ever
+    provisioned was undecryptable, on a number holding `" "` and `MISMATCH`.
+    """
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    meta = FakeMeta()
+
+    await _service(db, meta).repair_flows(account)
+
+    assert meta.keys, "a key was uploaded"
+    number, pem = meta.keys[0]
+    assert number == account.phone_number_id, "the TENANT's number, not the platform's"
+    assert pem.startswith("-----BEGIN PUBLIC KEY-----")
+    assert account.flow_key_uploaded_at is not None
+
+
+async def test_the_private_half_is_stored_encrypted_and_never_returned(
+    db, restaurant, make_account
+):
+    """The half that must not travel. It goes in the Fernet bundle beside the
+    access token; only the public half is ever handed to Meta."""
+    from app.core import crypto
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    meta = FakeMeta()
+
+    await _service(db, meta).repair_flows(account)
+
+    bundle = crypto.decrypt_json(account.credentials_encrypted)
+    assert bundle["flow_private_key"].startswith("-----BEGIN PRIVATE KEY-----")
+    assert bundle["access_token"], "the existing bundle survives"
+    _, uploaded = meta.keys[0]
+    assert "PRIVATE" not in uploaded, "only the public half leaves"
+
+
+async def test_each_tenant_gets_its_own_key_and_endpoint(
+    db, restaurant, other_restaurant, make_account
+):
+    """⚠️ ONE KEY FOR EVERYBODY WAS THE OLD SHAPE, and it is what made a
+    per-tenant endpoint impossible. Two restaurants must share neither."""
+    from app.core import crypto
+
+    a = await make_account(restaurant, status=ConnectionStatus.live)
+    b = await make_account(other_restaurant, status=ConnectionStatus.live)
+
+    await _service(db, FakeMeta()).repair_flows(a)
+    await _service(db, FakeMeta()).repair_flows(b)
+
+    assert a.flow_endpoint_token and b.flow_endpoint_token
+    assert a.flow_endpoint_token != b.flow_endpoint_token
+    key_a = crypto.decrypt_json(a.credentials_encrypted)["flow_private_key"]
+    key_b = crypto.decrypt_json(b.credentials_encrypted)["flow_private_key"]
+    assert key_a != key_b
+
+
+async def test_an_account_holding_a_valid_key_is_not_reissued_one(
+    db, restaurant, make_account
+):
+    """⚠️ REISSUING WOULD BREAK EVERY FLOW MID-CONVERSATION. Meta encrypts with
+    whatever key it last accepted, so replacing one that is already VALID makes
+    in-flight requests undecryptable — the rotation trap `flow_keys.py`'s
+    docstring warned about, now enforced rather than described."""
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    meta = FakeMeta()
+    await _service(db, meta).repair_flows(account)
+    first = meta.keys[0]
+
+    await _service(db, meta).repair_flows(account)
+
+    assert meta.keys == [first], "no second upload"
+
+
+async def test_the_tracker_endpoint_is_this_tenants_own(
+    db, restaurant, make_account
+):
+    """Every restaurant pointed at one shared URL before this. A request
+    arriving there named no tenant, which is why no per-tenant key was
+    possible."""
+    from app.onboarding.service import _tracking_endpoint
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    await _service(db, FakeMeta()).repair_flows(account)
+
+    endpoint = _tracking_endpoint(account)
+    assert account.flow_endpoint_token in endpoint
+
+
+# ---------------------------------------- the alerts Meta was already sending
+
+
+def _flows_envelope(value: dict) -> dict:
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "waba-1", "changes": [{"field": "flows", "value": value}]}],
+    }
+
+
+async def test_a_flow_alert_is_recorded_and_logged_loudly(caplog):
+    """⚠️ THE FIELD THAT WAS NOT SUBSCRIBED. `public-key-missing` and the
+    signature-verification failure are reported here and nowhere else we own —
+    so for months Meta was announcing the broken tracker to an app that had not
+    asked to hear it."""
+    import logging
+
+    from app.api import webhooks
+    from app.core.observability import FLOW_ALERTS
+
+    def count(event: str) -> float:
+        return FLOW_ALERTS.labels(event=event)._value.get()  # noqa: SLF001
+
+    before = count("ENDPOINT_ERROR_RATE")
+    with caplog.at_level(logging.ERROR):
+        await webhooks.handle_flow_events(
+            _flows_envelope(
+                {
+                    "event": "ENDPOINT_ERROR_RATE",
+                    "flow_id": "1536258854490942",
+                    "message": "public-key-signature-verification",
+                    "error_rate": 1.0,
+                }
+            )
+        )
+
+    assert count("ENDPOINT_ERROR_RATE") == before + 1
+    assert "public-key-signature-verification" in caplog.text
+
+
+async def test_an_unrecognised_shape_still_reaches_a_human(caplog):
+    """⚠️ THE `ECHO_KEY` LESSON, APPLIED BEFORE IT COSTS ANYTHING.
+
+    Meta does not publish this payload's schema; the field names come from a
+    third-party client. A handler that reached for keys that are not there
+    would find nothing and say nothing — indistinguishable from "no alerts".
+    The whole value is logged, so a wrong guess costs a scruffy line rather
+    than another silent month.
+    """
+    import logging
+
+    from app.api import webhooks
+
+    with caplog.at_level(logging.ERROR):
+        await webhooks.handle_flow_events(
+            _flows_envelope({"something_meta_renamed": "public-key-missing"})
+        )
+
+    assert "public-key-missing" in caplog.text, "the payload survived the guess"
+
+
+async def test_a_status_change_is_news_rather_than_an_alarm(caplog):
+    """A DRAFT going PUBLISHED is not a fault, and logging it at ERROR would
+    train whoever reads these to ignore them."""
+    import logging
+
+    from app.api import webhooks
+
+    with caplog.at_level(logging.INFO):
+        await webhooks.handle_flow_events(
+            _flows_envelope(
+                {
+                    "event": "FLOW_STATUS_CHANGE",
+                    "flow_id": "1426173412812830",
+                    "old_status": "DRAFT",
+                    "new_status": "PUBLISHED",
+                }
+            )
+        )
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert "PUBLISHED" in caplog.text
+
+
+async def test_an_envelope_with_no_flows_field_does_nothing(caplog):
+    """This task runs on EVERY webhook, and almost none of them are its own."""
+    import logging
+
+    from app.api import webhooks
+
+    with caplog.at_level(logging.INFO):
+        await webhooks.handle_flow_events(
+            {"entry": [{"changes": [{"field": "messages", "value": {}}]}]}
+        )
+
+    assert caplog.text == ""

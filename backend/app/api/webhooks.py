@@ -581,6 +581,57 @@ async def handle_account_updates(payload: dict) -> None:
                     log.exception("failed to apply %s for WABA %s", event, waba_id)
 
 
+async def handle_flow_events(payload: dict) -> None:
+    """Meta's alerts about our own Flows. Runs after the 200.
+
+    ⚠️ THIS FIELD WAS NOT SUBSCRIBED FOR MONTHS, AND ITS ABSENCE IS WHY EVERY
+    TRACKER WAS BROKEN IN SILENCE. `flows` is where Meta reports
+    `public-key-missing` and `public-key-signature-verification` — the exact
+    failure README §98 describes, announced by the platform the whole time to
+    an app that had not asked to hear it.
+
+    ⚠️ THE WHOLE `value` IS LOGGED VERBATIM, NOT JUST THE FIELDS NAMED BELOW.
+    Meta's published reference does not document this payload, so the field
+    names here come from a third-party client library — evidence, not proof.
+    `app/channels/routing.py:ECHO_KEY` records what happens when a handler
+    reaches for a key that is not there: it finds nothing, says nothing, and
+    reads as "no events" rather than "wrong shape". Dumping the payload means a
+    guess that is wrong costs a scruffy log line instead of another silent
+    month.
+
+    Never raises. Meta has its acknowledgement already.
+    """
+    from app.core.observability import FLOW_ALERTS
+
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            if change.get("field") != "flows":
+                continue
+            value = change.get("value") or {}
+            if not isinstance(value, dict):
+                log.warning("flows webhook carried a non-object value: %r", value)
+                continue
+
+            event = str(value.get("event") or "UNKNOWN")
+            FLOW_ALERTS.labels(event=event).inc()
+
+            # A status change is news; everything else on this field is a
+            # problem being reported, so it is louder.
+            if event == "FLOW_STATUS_CHANGE":
+                log.info(
+                    "flow %s: %s -> %s (%s)",
+                    value.get("flow_id"),
+                    value.get("old_status"),
+                    value.get("new_status"),
+                    value.get("message"),
+                )
+            else:
+                log.error(
+                    "flow alert %s on %s: %s | full payload: %s",
+                    event, value.get("flow_id"), value.get("message"), value,
+                )
+
+
 async def handle_statuses(payload: dict) -> None:
     """Delivery statuses for messages WE sent. Runs after the 200 has gone out.
 
@@ -1319,6 +1370,8 @@ async def meta_inbound(
     # when it is not theirs, which is the normal case for three of the four.
     background.add_task(handle_statuses, payload)
     background.add_task(handle_account_updates, payload)
+    # The field that reports a broken Flow encryption key — README §98.
+    background.add_task(handle_flow_events, payload)
     # Meta-only: `message_echoes` / `smb_message_echoes` are not a Gupshup
     # concept, so `gupshup_inbound` below does not add this task.
     background.add_task(handle_echoes, payload)
@@ -1358,6 +1411,7 @@ async def gupshup_inbound(
     # looked identical to one that arrived, which is precisely the 2026-08-27
     # incident `handle_statuses` was written for, still live on the other path.
     background.add_task(handle_statuses, payload)
+    background.add_task(handle_flow_events, payload)
     return PlainTextResponse("EVENT_RECEIVED")
 
 

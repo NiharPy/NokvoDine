@@ -187,6 +187,16 @@ FLOWS_MISSING = _gauge(
 #:
 #: A sustained non-zero value here means the row itself is wrong, not Meta:
 #: no repair request was ever put on the wire.
+#: ⚠️ META'S OWN ALERTS ABOUT OUR FLOWS, which the app was not subscribed to
+#: until 2026-09-09. `ENDPOINT_ERROR_RATE` and `CLIENT_ERROR_RATE` are how a
+#: broken encryption key announces itself; a tracker that cannot be decrypted
+#: shows up here and nowhere else we own.
+FLOW_ALERTS = _counter(
+    "nokvo_flow_alerts_total",
+    "Flow alerts received from Meta, by event.",
+    ("event",),
+)
+
 FLOW_REPAIR_BLOCKED = _counter(
     "nokvo_flow_repair_blocked_total",
     "Times the flow repair pass could not start, by reason.",

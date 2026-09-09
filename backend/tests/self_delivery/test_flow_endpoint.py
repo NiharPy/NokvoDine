@@ -40,11 +40,45 @@ def keys():
 
 
 @pytest.fixture(autouse=True)
-def _configured(monkeypatch, keys):
+def _crypto_key(monkeypatch):
+    """The Fernet key that opens `credentials_encrypted`, where the flow key lives."""
+    from app.core import crypto
+
+    monkeypatch.setattr(settings, "whatsapp_credentials_key", crypto.generate_key())
+    crypto.reset_cache()
+    yield
+    crypto.reset_cache()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def account(db, restaurant, keys, _crypto_key):
+    """⚠️ THE KEY IS THE TENANT'S NOW, NOT THE PROCESS'S.
+
+    This fixture used to be three `monkeypatch.setattr` calls on `settings`,
+    which is exactly the shape of the bug: one key for one deployment, when
+    Meta registers a key per PHONE NUMBER and this platform has one per
+    restaurant. The endpoint resolves the account from the path token and opens
+    the request with that account's own key.
+    """
+    from app.core import crypto
+    from app.models.whatsapp import ChannelProvider, ConnectionStatus, WhatsAppAccount
+
     private, _ = keys
-    monkeypatch.setattr(settings, "flow_private_key", private)
-    monkeypatch.setattr(settings, "flow_private_key_passphrase", "")
-    monkeypatch.setattr(settings, "delivery_callback_token", TOKEN)
+    row = WhatsAppAccount(
+        restaurant_id=restaurant.id,
+        provider=ChannelProvider.meta_cloud,
+        status=ConnectionStatus.live,
+        phone_number_id="1272600789272160",
+        waba_id="4399441257052944",
+        flow_endpoint_token=TOKEN,
+        credentials_encrypted=crypto.encrypt_json(
+            {"access_token": "tenant-token", "flow_private_key": private}
+        ),
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return row
 
 
 def _request(payload: dict, keys, *, aes: bytes | None = None, iv: bytes | None = None):
@@ -99,7 +133,7 @@ async def client(db):
 def test_a_request_round_trips(keys):
     body, aes, iv = _request({"version": "3.0", "action": "ping"}, keys)
 
-    decrypted = flow_crypto.decrypt(body)
+    decrypted = flow_crypto.decrypt(body, keys[0])
 
     assert decrypted.action == "ping"
     assert decrypted.aes_key == aes
@@ -112,7 +146,7 @@ def test_the_reply_is_sealed_under_a_flipped_iv(keys):
     to open it — with no error anywhere on our side. A key must never encrypt
     twice under one nonce."""
     body, aes, iv = _request({"version": "3.0", "action": "ping"}, keys)
-    decrypted = flow_crypto.decrypt(body)
+    decrypted = flow_crypto.decrypt(body, keys[0])
 
     sealed = flow_crypto.encrypt({"data": {"status": "active"}}, decrypted)
 
@@ -127,25 +161,25 @@ def test_a_payload_shorter_than_its_tag_is_refused(keys):
     body["encrypted_flow_data"] = base64.b64encode(b"short").decode()
 
     with pytest.raises(flow_crypto.FlowCryptoError):
-        flow_crypto.decrypt(body)
+        flow_crypto.decrypt(body, keys[0])
 
 
-def test_a_key_we_do_not_hold_is_refused(keys, monkeypatch):
+def test_a_key_we_do_not_hold_is_refused(keys):
+    """⚠️ NOW ALSO THE CROSS-TENANT CASE. Two restaurants hold two keys, and
+    one must never open the other's request — which before this change was not
+    a case that could exist, because there was one key for everybody."""
     other_private, _ = flow_crypto.generate_keys()
     body, _, _ = _request({"action": "ping"}, keys)
-    monkeypatch.setattr(settings, "flow_private_key", other_private)
 
     with pytest.raises(flow_crypto.FlowCryptoError):
-        flow_crypto.decrypt(body)
+        flow_crypto.decrypt(body, other_private)
 
 
-def test_an_unset_key_refuses_rather_than_degrading(keys, monkeypatch):
+def test_an_absent_key_refuses_rather_than_degrading(keys):
     body, _, _ = _request({"action": "ping"}, keys)
-    monkeypatch.setattr(settings, "flow_private_key", "")
 
-    assert flow_crypto.configured() is False
     with pytest.raises(flow_crypto.NotConfigured):
-        flow_crypto.decrypt(body)
+        flow_crypto.decrypt(body, "")
 
 
 # ------------------------------------------------------------------ the route
@@ -163,13 +197,18 @@ async def test_the_health_check_answers_active(client, keys):
     assert _open(response.text, aes, iv) == {"data": {"status": "active"}}
 
 
-async def test_an_unconfigured_deployment_fails_its_health_check(
-    client, keys, monkeypatch
+async def test_a_tenant_without_a_key_fails_its_health_check(
+    client, keys, account, db
 ):
     """⚠️ A CHEERFUL PING FROM A DEPLOYMENT THAT CANNOT DECRYPT ANYTHING tells
     Meta the endpoint is live and lets a flow be published against it."""
+    from app.core import crypto
+
     body, _, _ = _request({"action": "ping"}, keys)
-    monkeypatch.setattr(settings, "flow_private_key", "")
+    # The tenant exists and its endpoint token resolves — it simply has no key,
+    # which is the exact state every production account was in.
+    account.credentials_encrypted = crypto.encrypt_json({"access_token": "t"})
+    await db.commit()
 
     response = await client.post(f"/api/webhooks/flows/{TOKEN}", json=body)
 
@@ -185,14 +224,24 @@ async def test_a_bad_path_token_is_refused(client, keys):
 
 
 async def test_an_undecryptable_request_asks_meta_to_refresh_the_key(
-    client, keys, monkeypatch
+    client, keys, account, db
 ):
     """⚠️ 421 IS META'S OWN "YOUR PUBLIC KEY IS STALE" SIGNAL — the client
     re-fetches and retries, which is exactly the recovery a half-finished
-    rotation needs. Any other code makes it give up."""
+    rotation needs. Any other code makes it give up.
+
+    Now driven by the ACCOUNT holding a different key than the one Meta
+    encrypted with — which is what a re-registered number actually produces,
+    and the state that reads as `MISMATCH` on the number.
+    """
+    from app.core import crypto
+
     body, _, _ = _request({"action": "ping"}, keys)
     other_private, _ = flow_crypto.generate_keys()
-    monkeypatch.setattr(settings, "flow_private_key", other_private)
+    account.credentials_encrypted = crypto.encrypt_json(
+        {"access_token": "t", "flow_private_key": other_private}
+    )
+    await db.commit()
 
     response = await client.post(f"/api/webhooks/flows/{TOKEN}", json=body)
 
@@ -240,3 +289,85 @@ async def test_opening_it_returns_the_order_as_it_stands(
     assert answer["screen"] == "TRACK"
     assert "out for delivery" in answer["data"]["status"]
     assert order.code in answer["data"]["heading"]
+
+
+# --------------------------------------------------------------- the tenancy
+
+
+async def test_another_tenants_flow_token_is_refused(
+    client, keys, account, db, restaurant, make_order
+):
+    """⚠️ THE LEAK THE PER-TENANT ENDPOINT MAKES POSSIBLE, AND MUST NOT ALLOW.
+
+    Every restaurant now has its own endpoint URL. A `flow_token` minted for
+    one restaurant's order, replayed against another's endpoint, would
+    otherwise be resolved and answered — reading one tenant's order status out
+    of another tenant's URL. `app/channels/routing.py` calls a cross-tenant
+    leak "the failure that ends a Tech Provider relationship"; this is the same
+    boundary on the flows path.
+
+    Note the request is perfectly well-formed and decrypts cleanly. Only the
+    ownership check stands between it and an answer.
+    """
+    from app.core import crypto
+    from app.models.restaurant import Restaurant
+    from app.models.whatsapp import ChannelProvider, ConnectionStatus, WhatsAppAccount
+    from app.self_delivery import tracking
+
+    order = await make_order()
+    token = tracking.mint_link(order)
+    await db.commit()
+
+    # A second restaurant, with its own endpoint and its own key.
+    rival = Restaurant(slug="rival", name="Rival Dosa")
+    db.add(rival)
+    await db.flush()
+    private, _ = flow_crypto.generate_keys()
+    db.add(
+        WhatsAppAccount(
+            restaurant_id=rival.id,
+            provider=ChannelProvider.meta_cloud,
+            status=ConnectionStatus.live,
+            phone_number_id="999",
+            waba_id="888",
+            flow_endpoint_token="rival-endpoint-token",
+            credentials_encrypted=crypto.encrypt_json(
+                {"access_token": "t", "flow_private_key": private}
+            ),
+        )
+    )
+    await db.commit()
+
+    # Encrypted under the RIVAL's own public key, so decryption succeeds and
+    # only the ownership check can refuse it.
+    body, _, _ = _request(
+        {"version": "3.0", "action": "data_exchange", "flow_token": token},
+        (private, _public_of(private)),
+    )
+
+    response = await client.post(
+        "/api/webhooks/flows/rival-endpoint-token", json=body
+    )
+
+    assert response.status_code == 403
+
+    # ⚠️ THE CONTROL. The identical request on the token's OWN endpoint is
+    # answered — otherwise the 403 above could be any of a dozen things and
+    # this test would pass while proving nothing.
+    body, aes, iv = _request(
+        {"version": "3.0", "action": "data_exchange", "flow_token": token}, keys
+    )
+    ok = await client.post(f"/api/webhooks/flows/{TOKEN}", json=body)
+
+    assert ok.status_code == 200
+    assert "screen" in _open(ok.text, aes, iv)
+
+
+def _public_of(private_pem: str) -> str:
+    from cryptography.hazmat.primitives import serialization
+
+    key = serialization.load_pem_private_key(private_pem.encode(), password=None)
+    return key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()

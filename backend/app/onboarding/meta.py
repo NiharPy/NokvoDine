@@ -556,6 +556,43 @@ class MetaOnboardingProvider:
         result = await self._request("POST", f"{flow_id}/publish", token=token)
         return bool(result.get("success"))
 
+    async def set_business_encryption(
+        self, phone_number_id: str, token: str, public_pem: str
+    ) -> bool:
+        """Register this NUMBER's Flow public key with Meta.
+
+        ⚠️ PER PHONE NUMBER, WHICH IS THE WHOLE POINT. Meta encrypts a Flow's
+        data-exchange payload with whatever public key is registered against
+        the number the flow was SENT from. `app/flow_keys.py` only ever
+        addressed `settings.platform_phone_number_id`, so every restaurant's
+        number held nothing and every tracker was undecryptable from the day it
+        was provisioned — see README.
+
+        Form-encoded, not JSON: this endpoint takes `business_public_key` as a
+        parameter, and a PEM survives it with its newlines intact.
+        """
+        result = await self._request(
+            "POST",
+            f"{phone_number_id}/whatsapp_business_encryption",
+            token=token,
+            data={"business_public_key": public_pem},
+        )
+        return bool(result.get("success"))
+
+    async def business_encryption(self, phone_number_id: str, token: str) -> dict:
+        """What Meta currently holds for this number.
+
+        ⚠️ THE READ-BACK IS THE EVIDENCE, and its absence is how this shipped.
+        `signature_status` is `VALID` or `MISMATCH`, and a MISMATCH renders a
+        flow unopenable while every other signal looks healthy. Same rule as
+        README §2's subscription read-back: calling the setter is not proof.
+        """
+        result = await self._request(
+            "GET", f"{phone_number_id}/whatsapp_business_encryption", token=token
+        )
+        rows = result.get("data") or [{}]
+        return rows[0] if rows else {}
+
     # ------------------------------------------------------ 2. register number
     async def register_phone(self, phone_number_id: str, token: str, pin: str) -> bool:
         """Register the business phone number for Cloud API sending.

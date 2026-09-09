@@ -7148,9 +7148,12 @@ give up.
 public key FIRST, then swap `FLOW_PRIVATE_KEY`. Meta encrypts with whatever it
 last accepted, so swapping the private half first makes every in-flight request
 undecryptable — a 421 and a flow that will not open, with nothing naming the
-cause. `python -m app.flow_keys` generates, uploads and reads back; it writes no
-file, because a private key on disk beside the repository reaches a backup, a
-laptop and eventually a screenshot.
+cause. **Superseded by [§98](#98-every-tracker-was-encrypted-to-a-key-no-number-held-2026-09-09):**
+the key is per tenant now, `python -m app.onboarding.flows keys` reads the
+signature status back per number, and rotation is `repair_flows`' job rather
+than an operator's. The private half still never touches disk — it goes into
+the encrypted credentials bundle — because a key on disk beside the repository
+reaches a backup, a laptop and eventually a screenshot.
 
 ### What still gets sent, and why it is not an oversight
 
@@ -12803,3 +12806,142 @@ wrong in a way publishing makes permanent.
 * **Check production's own `PUBLIC_BASE_URL`.** The droplet's value was never
   read here; if it still carries the tunnel, the next provisioning call rebuilds
   this bug.
+
+
+---
+
+## 98. Every tracker was encrypted to a key no number held (2026-09-09)
+
+[§97](#97-every-flow-was-a-draft-and-every-instrument-said-fine-2026-09-09)
+published the cart and customize Flows and left the tracker a DRAFT, on the
+grounds that its endpoint had never been exercised. That caution paid.
+
+The tracker could never have worked, for any restaurant, since the day it was
+written.
+
+### The fault
+
+Flows with a data-exchange endpoint encrypt their payloads. Meta registers the
+business public key **against a phone number**, and encrypts with whatever key
+the sending number holds. `app/flow_keys.py` uploaded to
+`settings.platform_phone_number_id` — hardcoded, all three references. The
+tracker is sent from the *restaurant's* number.
+
+    platform   1342343178954784   a real PEM
+    tenant     1272600789272160   business_public_key: " "   MISMATCH
+
+`grep whatsapp_business_encryption` across the tree hit `flow_keys.py`, one
+config comment and one docstring. **No code path anywhere posted a key to a
+tenant's number.** Every tracker ever provisioned was undecryptable.
+
+### ⚠️ Why a per-tenant key forced a per-tenant endpoint
+
+A Flow data-exchange request is `{encrypted_flow_data, encrypted_aes_key,
+initial_vector}` and nothing else. No phone number, no WABA, no flow id —
+`flow_token` appears only *after* decryption, which is the thing that cannot
+happen until a key has been chosen. And `ping` carries no `flow_token` at all.
+
+So there is no way to attribute a request to a tenant from its body, and every
+restaurant pointed at one shared URL built from a single platform-wide
+`DELIVERY_CALLBACK_TOKEN`. **The URL is the only place tenant identity can
+live.** Meta says the same thing from the other side, for exactly this shape of
+business: *"Since Solution Partners manage multiple businesses, use a dedicated
+endpoint and an encryption key pair for each WABA."*
+
+Hence `whatsapp_accounts.flow_endpoint_token` — unguessable, minted per
+account, resolved on every request. The same discipline as §70's token URLs,
+where holding the link is the whole of the authentication.
+
+### ⚠️ The repair could not see the thing that needed repairing
+
+`repair_flows` computes what is missing from **null flow ids**, and returns
+early when none are. Every production tenant already holds all three ids. So a
+key-upload hooked into provisioning would never have fired for a single
+existing restaurant — the same shape as §68's bug, where the repair sat behind
+an early return for "nothing is mid-onboarding" and was unreachable in the only
+situation it existed for.
+
+The private key lives in `credentials_encrypted`, which no `WHERE` clause can
+read. Hence `flow_key_uploaded_at`: a marker column purely so the reconciler
+can *select* the accounts that need one. Two facts, two columns — the same
+reasoning as `subscribed_at` versus `subscription_verified_at`.
+
+### What the key state actually is
+
+⚠️ **The stored key is not evidence.** `_provision_flow_key` reads
+`business_public_key_signature_status` back from Meta before deciding it has
+nothing to do, because a re-registered number silently invalidates the key
+while the row still holds one. That is `MISMATCH`, and it is what production
+was showing.
+
+⚠️ **Coexistence reonboarding is a re-registration.** `reconnected()` now
+clears `flow_key_uploaded_at` so the hourly repair re-uploads. Cleared rather
+than uploaded inline: that path is a webhook handler with no retry behind it,
+while `repair_flows` already survives a Meta failure without losing the tenant.
+The tracker is broken until the next tick, which is bounded — the alternative
+was permanent.
+
+⚠️ **The private half is stored only after Meta accepts the public half.**
+Storing first would leave a key with no counterpart registered anywhere, which
+is indistinguishable from a working account until a diner opens the tracker.
+
+⚠️ **A valid key is never reissued.** Meta encrypts with whatever it last
+accepted, so replacing a `VALID` key makes every in-flight request
+undecryptable — the rotation trap `flow_keys.py`'s docstring described and
+nothing enforced. `test_an_account_holding_a_valid_key_is_not_reissued_one`
+enforces it now.
+
+### The cost this buys, stated honestly
+
+The private key lives in the Fernet bundle, so **`whatsapp_credentials_key`
+rotation now takes the flow endpoint down with it** — an unreadable bundle is
+an undecryptable flow. That is the price of not adding a second secret store,
+and the column's own docstring invited it ("one opaque column rather than one
+per secret").
+
+### The tenancy boundary the change created
+
+A per-tenant endpoint means a `flow_token` minted for one restaurant can be
+replayed against another's URL. `app/api/flows.py` resolves the order from the
+token and refuses when its `restaurant_id` differs from the account whose
+endpoint it arrived on. `test_another_tenants_flow_token_is_refused` pins it,
+**with a positive control** — the identical request on the token's own endpoint
+must be answered, or the 403 proves nothing.
+
+### ⚠️ Subscribing was half the job
+
+`flows` was added to the `whatsapp_business_account` subscription on
+2026-09-09, beside the five fields already there. **Nothing read it.** A
+subscribed field with no handler is the same silence with a longer setup, so
+`handle_flow_events` was added in the same sitting — `ENDPOINT_ERROR_RATE`,
+`CLIENT_ERROR_RATE`, `ENDPOINT_AVAILABILITY` and friends at ERROR, a status
+change at INFO, counted as `nokvo_flow_alerts_total{event}`.
+
+⚠️ **THE WHOLE `value` IS LOGGED, NOT ONLY THE FIELDS THE HANDLER NAMES.** Meta
+publishes no schema for this payload; the field names came from a third-party
+client library — evidence, not proof. `routing.py:ECHO_KEY` records what a
+wrong guess costs: `smb_message_echoes` delivers its array under
+`message_echoes`, so a handler reading `value[field]` found nothing, said
+nothing, and read as "no echoes" rather than "wrong shape". Dumping the payload
+makes a wrong guess cost a scruffy log line instead of another silent month,
+and `test_an_unrecognised_shape_still_reaches_a_human` pins it.
+
+The task is registered on the Gupshup route too. Whether Gupshup forwards this
+field is unknown and untested; the handler finds nothing when it is absent,
+which costs nothing and is one less thing to remember at cutover.
+
+### `app/flow_keys.py` is deleted
+
+It could only ever address the platform number. Leaving it would leave two ways
+to do this, one of which is wrong. `python -m app.onboarding.flows keys`
+replaces it and reads the signature status back per tenant — the check whose
+absence let this ship. **Nothing tested `flow_keys.py` at all**, and no test
+asserted which number a key was uploaded to. That is the gap, precisely.
+
+### Still outstanding
+
+* **Verify how Meta sends `ping`.** The route decrypts before checking
+  `action == "ping"`; Meta's endpoint guide describes an unencrypted health
+  check. One is wrong and it has never been exercised.
+* **Rehearse the tracker while it is still a DRAFT** — a draft renders for
+  anyone holding a role on the app — and only then publish.
