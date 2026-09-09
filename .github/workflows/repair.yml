@@ -1,0 +1,69 @@
+# Run a repair against production, on demand, from the droplet itself.
+#
+# ⚠️ SEPARATE FROM `diagnose.yml` ON PURPOSE. That workflow states that every
+# task in it is read-only and that "anything that FIXES something belongs in its
+# own workflow with its own approval". Adding a mutating task there would have
+# made its own contract untrue, and the contract is what makes it safe to hand
+# to anyone who can dispatch a workflow.
+#
+# ⚠️ WHAT THIS DOES IS BRING A SCHEDULED THING FORWARD, NOTHING MORE. Everything
+# here is what `OnboardingReconciler` already does on its own every hour — the
+# same idempotent `repair_flows`, provisioning what a tenant is missing and
+# leaving what it has. Running it by hand costs an hour of waiting, not a
+# different outcome.
+#
+# ⚠️ IT DOES NOT PUBLISH, AND MUST NOT LEARN TO. Publishing a Flow is
+# irreversible — Meta cannot delete or update a published flow — so it stays in
+# `app.onboarding.flows publish`, behind an explicit `--yes`, typed by a person
+# who has read what they are about to make permanent.
+name: Repair
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to repair
+        required: true
+        default: flows
+        type: choice
+        options:
+          - flows          # provision any Flow, endpoint token or key a live tenant is missing
+      restaurant_id:
+        description: Restaurant id, or blank for every live tenant
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # One at a time. The reconciler holds an advisory lock per tenant, so a second
+  # run would mostly no-op — but two people watching different logs for the same
+  # repair is its own kind of confusion.
+  group: repair-production
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    runs-on: [self-hosted, production]
+    # Same gate the deploy uses, so this inherits whatever approval that has.
+    environment: production
+
+    steps:
+      - name: Run it in the api container
+        env:
+          COMPOSE: docker compose --env-file /opt/nokvo/.env.prod -f docker-compose.prod.yml
+        working-directory: /opt/nokvo/app
+        run: |
+          set -euo pipefail
+          case "${{ inputs.task }}" in
+            flows) CMD="python -m app.onboarding.flows repair ${{ inputs.restaurant_id }}" ;;
+            *) echo "unknown task"; exit 2 ;;
+          esac
+          echo "::group::${{ inputs.task }}"
+          # ⚠️ THE EXIT CODE IS KEPT, unlike `diagnose.yml`'s. A diagnostic exits
+          # non-zero when it FINDS something, which is its normal case; a repair
+          # exits non-zero when something is STILL missing after it ran, which is
+          # a failure worth seeing red.
+          $COMPOSE exec -T api $CMD
+          echo "::endgroup::"

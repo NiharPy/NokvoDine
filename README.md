@@ -13430,3 +13430,31 @@ With no Places key the typed address is used as written, matching
 Nobody has opened this flow on a real handset. It is provisioned as a DRAFT and
 sent only when the flag is on, so nothing reaches a diner yet — and it must not
 be published until it has been opened, submitted and seen to place an order.
+
+
+### A repair you can ask for, rather than wait an hour for
+
+`REPAIR_INTERVAL` is deliberately an hour — §68 set it there because a WABA that
+genuinely cannot hold flows would otherwise be retried against Meta every twenty
+seconds, turning a repair into a rate limit. That reasoning still holds for the
+loop. It is the wrong wait when somebody is standing there having just deployed
+a new flow.
+
+`.github/workflows/repair.yml` brings it forward. It runs the same idempotent
+`repair_flows` the reconciler runs, on the droplet's own runner, so it needs no
+database firewall change and no SSH.
+
+⚠️ **A SEPARATE WORKFLOW FROM `diagnose.yml`, NOT A TASK IN IT.** That file
+states that every task in it is read-only and that "anything that FIXES
+something belongs in its own workflow with its own approval". Adding a mutating
+task there would have made its own contract untrue — and the contract is what
+makes it safe to hand to anyone who can dispatch a workflow.
+
+⚠️ **IT DOES NOT PUBLISH AND MUST NOT LEARN TO.** Publishing is irreversible, so
+it stays in the CLI behind an explicit `--yes`, typed by a person who has read
+what they are about to make permanent.
+
+⚠️ **The exit code is kept**, unlike the diagnostic's. A diagnostic exits
+non-zero when it FINDS something, which is its normal case. A repair exits
+non-zero when something is STILL missing after it ran, which is a failure worth
+seeing red.
