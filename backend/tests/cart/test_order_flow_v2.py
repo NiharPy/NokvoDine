@@ -1,0 +1,173 @@
+"""The checkout Flow that verifies an address while the diner is looking at it.
+
+⚠️ EVERY TEST HERE IS A SUBSTITUTE FOR AN UPLOAD. Flow JSON can only be
+validated by handing it to Meta, and a flow that is PUBLISHED can never be
+updated — Meta's own words. So a mistake in this file is permanent, and the
+cheapest place to catch it is here, without a network.
+
+The static flow (`app/chat/flow.py`) asserts the OPPOSITE of some of this on
+purpose: it must never gain an endpoint. This one must have exactly one.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from app.chat import order_flow_v2 as v2
+
+_REF = re.compile(r"\$\{(data|form)\.([A-Za-z0-9_]+)\}")
+
+
+def _strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
+
+
+@pytest.fixture
+def json_flow():
+    return v2.flow_json()
+
+
+@pytest.fixture
+def screens(json_flow):
+    return {screen["id"]: screen for screen in json_flow["screens"]}
+
+
+def test_it_declares_exactly_one_endpoint_contract(json_flow):
+    """⚠️ THE ONE THING THAT MAKES THIS FLOW DIFFERENT FROM EVERY OTHER.
+
+    `data_api_version` is what turns `data_exchange` from a validation error
+    into a call to `app/api/flows.py`. Without it the Continue button fails on
+    the diner's phone with nothing on our side to see.
+    """
+    assert json_flow["data_api_version"] == v2.DATA_API_VERSION
+    text = " ".join(_strings(json_flow))
+    assert "data_exchange" in text
+
+
+def test_the_address_screen_is_not_terminal_and_confirm_is(screens, json_flow):
+    """A terminal first screen could be completed before an address exists."""
+    terminal = [s["id"] for s in json_flow["screens"] if s.get("terminal")]
+
+    assert terminal == [v2.CONFIRM]
+    assert [s["id"] for s in json_flow["screens"]] == [v2.ADDRESS, v2.CONFIRM]
+
+
+def test_the_routing_model_covers_every_screen_that_is_navigated_to(json_flow):
+    """Meta validates navigation against `routing_model`, so a screen reachable
+    in the layout but absent here fails at UPLOAD rather than on a phone."""
+    declared = json_flow["routing_model"]
+
+    assert set(declared) == {v2.ADDRESS, v2.CONFIRM}
+    assert declared[v2.ADDRESS] == [v2.CONFIRM]
+    assert declared[v2.CONFIRM] == [], "nothing follows the terminal screen"
+
+
+def test_every_data_reference_resolves_on_its_own_screen(screens):
+    """`INVALID_SCREEN_DYNAMIC_DATA`, caught without a network — the single
+    most likely mistake in a file this shape, and invisible until upload."""
+    for screen_id, screen in screens.items():
+        declared = set(screen.get("data") or {})
+        for text in _strings(screen):
+            for kind, name in _REF.findall(text):
+                if kind == "data":
+                    assert name in declared, (
+                        f"{screen_id} references ${{data.{name}}} "
+                        f"which its data model does not declare"
+                    )
+
+
+def test_every_form_reference_names_a_component_on_that_screen(screens):
+    """A `${form.x}` in a footer payload with no component `x` submits nothing,
+    silently — the diner taps Continue and the endpoint sees an empty field."""
+    for screen_id, screen in screens.items():
+        names = {
+            node.get("name")
+            for node in _components(screen)
+            if isinstance(node, dict) and node.get("name")
+        }
+        for text in _strings(screen):
+            for kind, name in _REF.findall(text):
+                if kind == "form":
+                    assert name in names, (
+                        f"{screen_id} submits ${{form.{name}}} with no such component"
+                    )
+
+
+def _components(node):
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _components(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _components(value)
+
+
+def test_no_If_and_no_comparison_condition(json_flow):
+    """⚠️ THE CONSTRUCT §44 REFUSED, AND THE REASON STILL HOLDS.
+
+    Meta's error catalogue says a condition's operand must be a boolean and
+    gives no example of a comparison inside one. Every conditional here is
+    `visible` bound to a plain boolean from `data`, which Meta has already
+    accepted on this account. An unproven construct is a deployment that fails
+    at the last step — and after publishing, permanently.
+    """
+    types = {node.get("type") for node in _components(json_flow) if isinstance(node, dict)}
+
+    assert "If" not in types
+    for node in _components(json_flow):
+        if isinstance(node, dict) and "visible" in node:
+            assert _REF.fullmatch(node["visible"]), (
+                f"{node.get('name')}'s `visible` is not a plain data reference: "
+                f"{node['visible']!r}"
+            )
+
+
+def test_no_empty_strings_anywhere(json_flow):
+    """Invalid since Flow JSON 6.0, and `EMPTY` is the placeholder for it."""
+    for text in _strings(json_flow):
+        assert text != "", "an empty string is rejected at upload"
+
+
+def test_a_data_source_is_never_empty_behind_a_visible_component():
+    """⚠️ THE SAME CLASS OF UPLOAD FAILURE AS AN EMPTY STRING.
+
+    A diner with nothing saved would otherwise be sent a visible radio bound to
+    `[]`, so the builders substitute one placeholder row and set the boolean
+    that hides it.
+    """
+    from types import SimpleNamespace
+
+    totals = SimpleNamespace(total_paise=42000, service_paise=750)
+    data = v2.address_data(totals, [], "https://example/legal")
+
+    assert data["saved"], "never an empty array"
+    assert data["has_saved"] is False, "and hidden when it is only a placeholder"
+
+    confirmed = v2.confirm_data(
+        heading="h", resolved="r", total_line="t", candidates=[],
+    )
+    assert confirmed["candidates"]
+    assert confirmed["has_candidates"] is False
+
+
+def test_terms_is_required_and_save_is_not(screens):
+    """Fail closed for a consent, open for a convenience — the split
+    `flow.read_address` already makes."""
+    by_name = {
+        node.get("name"): node
+        for node in _components(screens[v2.ADDRESS])
+        if isinstance(node, dict) and node.get("name")
+    }
+
+    assert by_name["terms"]["required"] is True
+    assert by_name["save"]["required"] is False

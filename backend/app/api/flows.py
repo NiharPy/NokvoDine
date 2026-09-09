@@ -36,9 +36,11 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import flow_crypto
+from app.chat import navigation
 from app.core.config import settings
 from app.core.db import get_session
 
@@ -165,6 +167,39 @@ async def flow_endpoint(
                 order.restaurant_id, account.restaurant_id,
             )
             return Response(status_code=status.HTTP_403_FORBIDDEN)
+
+    # ⚠️ TWO ENDPOINT-BACKED FLOWS NOW, AND THE REQUEST NAMES NEITHER.
+    #
+    # This dispatched unconditionally to the tracker, which was right while the
+    # tracker was "THE ONE FLOW IN THIS PRODUCT WITH A `data_api_version`".
+    # Checkout v2 is the second. The decrypted body carries `flow_token` and
+    # nothing else identifying, so the token is what tells them apart — and the
+    # tracker's token is an ORDER's tracking token while v2's is minted per
+    # send and parked on the session.
+    #
+    # Checked in this order because the tracker's lookup is a hash comparison
+    # against an order and cannot be confused with a session slot, whereas the
+    # reverse could be.
+    from app.chat import order_flow_v2
+    from app.models.messaging import DinerSession
+
+    # ⚠️ SCOPED BY RESTAURANT AS WELL AS TOKEN. The token arrives from outside;
+    # matching on it alone would let one tenant's endpoint answer for a session
+    # minted by another, which is the boundary the check above exists to hold.
+    checkout_session = None
+    if decrypted.flow_token:
+        checkout_session = (
+            await db.execute(
+                select(DinerSession).where(
+                    DinerSession.restaurant_id == account.restaurant_id,
+                    DinerSession.flow_v2_token == decrypted.flow_token,
+                )
+            )
+        ).scalar_one_or_none()
+
+    if checkout_session is not None:
+        payload = await order_flow_v2.exchange(db, account, checkout_session, decrypted)
+        return _sealed(payload, decrypted)
 
     payload = await tracking_flow.exchange(db, decrypted)
     return _sealed(payload, decrypted)

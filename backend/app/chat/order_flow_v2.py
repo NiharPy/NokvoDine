@@ -1,0 +1,336 @@
+"""Checkout in one form: the address is verified while the diner is looking at it.
+
+⚠️ THIS REVERSES §44's ARCHITECTURE, AND ONLY BECAUSE ITS PREMISE EXPIRED.
+
+`app/chat/flow.py` says it plainly: *"STATIC, NOT DATA-EXCHANGE, AND THAT IS THE
+WHOLE ARCHITECTURE … an address cannot be checked against a map while the diner
+is looking at it. Both of those want an endpoint, and both are worth less than
+the entire encryption stack they would cost."*
+
+That was correct arithmetic against the price at the time. The price has since
+been paid for a different reason: the order tracker needed a data-exchange
+endpoint, so per-tenant keys, per-tenant endpoints, provisioning, repair and
+rotation-on-reconnect all exist and are verified working. The stack is no longer
+a cost this feature has to justify — it is already deployed.
+
+What it buys is the round trip §44 accepted. Today a first-time diner types
+their address INTO the form, the form closes, Google's "which one is yours?"
+list arrives as a separate chat message, and they tap. Three turns for one
+answer. Here the candidates come back on the next screen of the same form.
+
+⚠️ THE STATIC FLOW STAYS, AND IS THE FALLBACK. §44's flow is published and
+works with no endpoint at all — which means checkout still renders when this
+application is down. Making the critical surface depend on our own uptime is a
+real regression, and today's tracker is the proof it is not hypothetical: it was
+undecryptable for months and nobody noticed, because a tracker is secondary.
+Checkout is not. So `cart_flow_id` remains, this is `cart_flow_v2_id`, and the
+fallback ladder is v2 → static flow → button cart.
+
+⚠️ AND IT IS NEVER AUTO-PUBLISHED. Meta cannot update a published flow, so a
+mistake here is permanent. It is provisioned as a DRAFT, which renders for
+anyone holding a role on the app — that is the rehearsal, and it is the only one
+available.
+"""
+
+from __future__ import annotations
+
+from app.core.money import rupees
+
+NAME = "NOKVO Dine order v2"
+SLOT = "order_v2"
+
+FLOW_VERSION = "7.0"
+DATA_API_VERSION = "3.0"
+
+ADDRESS = "ADDRESS"
+CONFIRM = "CONFIRM"
+
+#: Saved addresses travel in the send, same as §44. Five is the picker's cap.
+MAX_SAVED = 5
+#: Google rarely returns more than this and a radio of ten is unreadable.
+MAX_CANDIDATES = 5
+
+EMPTY = "-"
+
+
+def _address_screen() -> dict:
+    """Where it goes. Submits to the ENDPOINT rather than completing."""
+    return {
+        "id": ADDRESS,
+        "title": "Delivery address",
+        "data": {
+            "heading": {"type": "string", "__example__": "Where should we send it?"},
+            "total_line": {"type": "string", "__example__": "Total ₹420"},
+            "saved": {
+                "type": "array",
+                "items": {"type": "object", "properties": {
+                    "id": {"type": "string"}, "title": {"type": "string"},
+                    "description": {"type": "string"},
+                }},
+                "__example__": [{"id": "1", "title": "Home", "description": "Flat 4"}],
+            },
+            "has_saved": {"type": "boolean", "__example__": True},
+            "policy_url": {"type": "string", "__example__": "https://example/legal"},
+        },
+        "layout": {"type": "SingleColumnLayout", "children": [{
+            "type": "Form",
+            "name": "address_form",
+            "children": [
+                {"type": "TextHeading", "text": "${data.heading}"},
+                {"type": "TextBody", "text": "${data.total_line}"},
+                # ⚠️ `visible` BOUND TO A PLAIN BOOLEAN, never an `If` with a
+                # comparison. §44 records that Meta's error catalogue demands a
+                # boolean operand and gives no example of a comparison inside
+                # one, and that this JSON can only be validated by uploading
+                # it. An unproven construct is a deployment that fails at the
+                # last step — and after publishing, permanently.
+                {"type": "RadioButtonsGroup", "name": "choice",
+                 "label": "Deliver to", "required": False,
+                 "visible": "${data.has_saved}",
+                 "data-source": "${data.saved}"},
+                {"type": "TextInput", "name": "new_address",
+                 "label": "Or a new address", "required": False},
+                {"type": "TextInput", "name": "house",
+                 "label": "Flat / house number", "required": False},
+                {"type": "TextInput", "name": "landmark",
+                 "label": "Landmark", "required": False},
+                {"type": "EmbeddedLink", "text": "Terms and Privacy Policy",
+                 "on-click-action": {"name": "open_url",
+                                     "url": "${data.policy_url}"}},
+                {"type": "OptIn", "name": "terms", "required": True,
+                 "label": "I accept the Terms and Privacy Policy"},
+                {"type": "OptIn", "name": "save", "required": False,
+                 "label": "Save this address for next time"},
+                # ⚠️ `data_exchange`, NOT `complete`. This is the whole feature:
+                # the answer comes back onto the NEXT SCREEN instead of into the
+                # chat, so the diner never leaves the form to confirm an
+                # address they already typed.
+                {"type": "Footer", "label": "Continue",
+                 "on-click-action": {"name": "data_exchange", "payload": {
+                     "step": "address",
+                     "choice": "${form.choice}",
+                     "new_address": "${form.new_address}",
+                     "house": "${form.house}",
+                     "landmark": "${form.landmark}",
+                     "terms": "${form.terms}",
+                     "save": "${form.save}",
+                 }}},
+            ],
+        }]},
+    }
+
+
+def _confirm_screen() -> dict:
+    """What Google made of it, and the payable total. Terminal."""
+    return {
+        "id": CONFIRM,
+        "title": "Confirm",
+        "terminal": True,
+        "success": True,
+        "data": {
+            "heading": {"type": "string", "__example__": "Which one is yours?"},
+            "total_line": {"type": "string", "__example__": "Total ₹420"},
+            "candidates": {
+                "type": "array",
+                "items": {"type": "object", "properties": {
+                    "id": {"type": "string"}, "title": {"type": "string"},
+                    "description": {"type": "string"},
+                }},
+                "__example__": [{"id": "p1", "title": "Sai Residency",
+                                 "description": "Road No 5"}],
+            },
+            "has_candidates": {"type": "boolean", "__example__": True},
+            "resolved": {"type": "string", "__example__": "Flat 4, Sai Residency"},
+        },
+        "layout": {"type": "SingleColumnLayout", "children": [{
+            "type": "Form",
+            "name": "confirm_form",
+            "children": [
+                {"type": "TextHeading", "text": "${data.heading}"},
+                {"type": "TextBody", "text": "${data.resolved}"},
+                {"type": "RadioButtonsGroup", "name": "pick",
+                 "label": "Confirm the address", "required": False,
+                 "visible": "${data.has_candidates}",
+                 "data-source": "${data.candidates}"},
+                {"type": "TextBody", "text": "${data.total_line}"},
+                # `complete` — the order is placed by the normal `nfm_reply`
+                # path, which already carries every duplicate-order guard.
+                {"type": "Footer", "label": "Place order",
+                 "on-click-action": {"name": "complete", "payload": {
+                     "step": "confirm", "pick": "${form.pick}",
+                 }}},
+            ],
+        }]},
+    }
+
+
+def flow_json() -> dict:
+    return {
+        "version": FLOW_VERSION,
+        # Declaring this is what turns `data_exchange` from a validation error
+        # into a call to `app/api/flows.py`.
+        "data_api_version": DATA_API_VERSION,
+        # Meta validates navigation against this, so a screen reachable in the
+        # layout but absent here fails at UPLOAD rather than on a phone.
+        "routing_model": {ADDRESS: [CONFIRM], CONFIRM: []},
+        "screens": [_address_screen(), _confirm_screen()],
+    }
+
+
+def address_data(totals, saved, policy_url: str) -> dict:
+    """What the first screen is sent with. Saved addresses travel in the send."""
+    rows = [
+        {"id": str(a.id), "title": (a.label or a.raw)[:30], "description": a.line[:80]}
+        for a in saved[:MAX_SAVED]
+    ]
+    return {
+        "heading": "Where should we send it?",
+        "total_line": (
+            f"Total {rupees(totals.total_paise)}, including tax, delivery and "
+            f"the {rupees(totals.service_paise)} service fee."
+        ),
+        # ⚠️ NEVER AN EMPTY ARRAY WITH `has_saved` TRUE. §44 records that an
+        # empty string is invalid since Flow JSON 6.0; an empty data-source
+        # behind a visible component is the same class of upload failure.
+        "saved": rows or [{"id": EMPTY, "title": EMPTY, "description": EMPTY}],
+        "has_saved": bool(rows),
+        "policy_url": policy_url,
+    }
+
+
+def confirm_data(*, heading: str, resolved: str, total_line: str, candidates) -> dict:
+    rows = [
+        {"id": c.place_id, "title": c.title[:30], "description": c.subtitle[:80]}
+        for c in (candidates or [])[:MAX_CANDIDATES]
+    ]
+    return {
+        "heading": heading,
+        "resolved": resolved,
+        "total_line": total_line,
+        "candidates": rows or [{"id": EMPTY, "title": EMPTY, "description": EMPTY}],
+        "has_candidates": bool(rows),
+    }
+
+
+# --------------------------------------------------------------- the callback
+
+
+async def exchange(db, account, session, request) -> dict:
+    """One call from the open form. Returns the screen to show next.
+
+    ⚠️ IT MUTATES NOTHING. A diner is looking at a spinner while this runs, and
+    the only thing it is allowed to do is answer. The cart is untouched, no
+    order exists, and nothing is written except the candidate list this screen
+    will need back on submission — the same rule `tracking_flow.exchange`
+    follows for the same reason.
+
+    ⚠️ NO COURIER QUOTE HERE, DELIBERATELY. §44's objection to an endpoint was
+    partly that "the address is resolved after submission, where nobody is
+    watching a spinner". Geocoding is one fast call and worth the wait;
+    a courier quote is a second network hop against live supply and is not.
+    Pricing stays where `app/chat/checkout.py` already does it.
+    """
+    from app.chat.address import AddressBook, AddressResolver
+    from app.chat.navigation import _put_slot
+    from app.cart.service import CartService
+
+    # ⚠️ THE DINER COMES FROM THE RESOLVED SESSION, NEVER FROM THE REQUEST. A
+    # decrypted callback names no diner at all — see `flow_crypto.Request` — so
+    # `app/api/flows.py` looks the session up by token, scoped to this tenant,
+    # and hands it here already proven to belong to this restaurant.
+    diner = session.diner_wa_id
+    restaurant = account.restaurant
+
+    carts = CartService(db)
+    cart = await carts.get_cart(account.restaurant_id, diner)
+    totals = await carts.calculate_totals(cart, account.restaurant_id)
+    total_line = (
+        f"Total {rupees(totals.total_paise)}, including tax, delivery and "
+        f"the {rupees(totals.service_paise)} service fee."
+    )
+
+    data = request.data or {}
+    typed = str(data.get("new_address") or "").strip()
+    choice = str(data.get("choice") or "").strip()
+    house = str(data.get("house") or "").strip() or None
+    landmark = str(data.get("landmark") or "").strip() or None
+    # ⚠️ `save` FAILS OPEN, `terms` FAILS CLOSED — the split `flow.read_address`
+    # already makes: fail open for a convenience, fail closed for a consent.
+    save = bool(data.get("save", True))
+
+    book = AddressBook(db)
+
+    # ⚠️ TYPED TEXT WINS OVER THE RADIO, same as §44's `read_address`. The radio
+    # keeps its pre-selected value because nothing unselected it, so treating a
+    # selection as authoritative would silently ignore what they just wrote.
+    if not typed and choice and choice != EMPTY:
+        try:
+            saved_id = int(choice)
+        except ValueError:
+            saved_id = 0
+        address = await book.get(account.restaurant_id, diner, saved_id)
+        if address is not None:
+            _put_slot(session, SLOT, {
+                "flow_token": request.flow_token,
+                "saved_id": address.id,
+                "terms": bool(data.get("terms")),
+            })
+            await db.commit()
+            return {"screen": CONFIRM, "data": confirm_data(
+                heading="Ready to order",
+                resolved=address.line,
+                total_line=total_line,
+                candidates=[],
+            )}
+
+    if not typed:
+        return {"screen": CONFIRM, "data": confirm_data(
+            heading="I still need an address",
+            resolved="Go back and type where it should go.",
+            total_line=total_line,
+            candidates=[],
+        )}
+
+    resolver = AddressResolver(db)
+    candidates = []
+    if resolver.configured:
+        import secrets as _secrets
+
+        token = _secrets.token_urlsafe(16)
+        try:
+            candidates = await resolver.suggest(
+                restaurant, typed, session_token=token
+            )
+        except Exception:  # noqa: BLE001 — a spinner must not hang on Google
+            candidates = []
+    else:
+        token = ""
+
+    _put_slot(session, SLOT, {
+        "flow_token": request.flow_token,
+        "typed": typed,
+        "house": house,
+        "landmark": landmark,
+        "save": save,
+        "terms": bool(data.get("terms")),
+        "session_token": token,
+        "candidates": [c.place_id for c in candidates],
+    })
+    await db.commit()
+
+    if candidates:
+        heading, resolved = "Which one is yours?", typed
+    elif resolver.configured:
+        # ⚠️ NOT A DEAD END INSIDE A FORM. There is nowhere to "ask again" from
+        # here, so the diner is told plainly and the submission falls back to
+        # the chat path, which can ask.
+        heading, resolved = "I couldn't find that on the map", typed
+    else:
+        # No key: behave exactly like "Google found nothing", per
+        # `Places.configured`. The address is used as written.
+        heading, resolved = "Ready to order", typed
+
+    return {"screen": CONFIRM, "data": confirm_data(
+        heading=heading, resolved=resolved,
+        total_line=total_line, candidates=candidates,
+    )}

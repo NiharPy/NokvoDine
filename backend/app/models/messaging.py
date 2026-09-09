@@ -154,6 +154,23 @@ class DinerSession(Base):
     # column-not-table reasoning as `pending_flow` above: one exchange.
     pending_quote: Mapped[dict | None] = mapped_column(JSONColumn)
 
+    # ⚠️ THE ONLY THING A FLOW CALLBACK CAN BE IDENTIFIED BY.
+    #
+    # A decrypted data-exchange request carries `{action, screen, data,
+    # flow_token}` and nothing else — no diner, no restaurant. The order
+    # tracker gets away with this because its `flow_token` IS the order's
+    # tracking token, resolvable by the hash lookup the tracking page already
+    # uses. Checkout v2 has no such natural key, so the token it mints is
+    # recorded here and looked up.
+    #
+    # A COLUMN, NOT A KEY IN `pending_flow`. The lookup is by token across
+    # diners, and no `WHERE` clause can reach inside that JSON blob portably —
+    # the same reason `whatsapp_accounts.flow_endpoint_token` is a column.
+    #
+    # Indexed and nullable: set when a v2 form is sent, cleared when it is
+    # answered, null for every diner who is not mid-checkout.
+    flow_v2_token: Mapped[str | None] = mapped_column(String(64), index=True)
+
     # ⚠️ WHILE SET AND IN THE FUTURE, THE BOT DOES NOT ANSWER THIS DINER.
     #
     # Set when the owner is seen replying by hand on a Coexistence number (an

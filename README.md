@@ -13321,3 +13321,74 @@ multi-item message resolved to nothing and came back as "I couldn't tell which
 item you meant". The expansion is real now, but it lives in `batch.py` and only
 when `ordering_batch_enabled` is on for that tenant — with the flag off, the
 mapping still yields a single add. The comment says so.
+
+
+---
+
+## 103. Checkout gets an endpoint, because §44's premise expired (2026-09-09)
+
+§44 refused a data-exchange endpoint for the cart in as many words:
+
+> STATIC, NOT DATA-EXCHANGE, AND THAT IS THE WHOLE ARCHITECTURE … an address
+> cannot be checked against a map while the diner is looking at it. Both of
+> those want an endpoint, and **both are worth less than the entire encryption
+> stack they would cost**.
+
+That was correct arithmetic against the price at the time. **The price has since
+been paid for a different reason.** The order tracker needed an endpoint, so
+[§98](#98-every-tracker-was-encrypted-to-a-key-no-number-held-2026-09-09) built
+per-tenant keys, per-tenant endpoints, provisioning, repair and
+rotation-on-reconnect — verified working today, a `421` from a real key on a
+real number. The stack is no longer a cost this feature has to justify.
+
+What it buys is the round trip §44 accepted: today a first-time diner types
+their address INTO the form, the form closes, Google's "which one is yours?"
+arrives as a separate chat message, and they tap. Three turns for one answer.
+
+### ⚠️ The cost the plan did not name
+
+An endpoint makes checkout depend on **our** uptime. The static flow renders
+even when this application is down; a data-exchange flow does not.
+
+That is not hypothetical, and §98 is the proof: the tracker was undecryptable
+for months and nobody noticed, because a tracker is secondary. Checkout is not.
+
+So the published static flow **stays**, `cart_flow_id` keeps pointing at it, and
+this is `cart_flow_v2_id`. The ladder is v2 → static flow → button cart, which
+is the same three-level fallback discipline `CartFlow.offer` already uses.
+
+### The token had to become resolvable
+
+A decrypted callback carries `{action, screen, data, flow_token}` and **nothing
+else** — no diner, no restaurant. The tracker gets away with it because its
+`flow_token` IS an order's tracking token, resolvable by the hash lookup the
+tracking page already uses. Checkout has no such natural key.
+
+`diner_sessions.flow_v2_token` is a column rather than a key inside
+`pending_flow`, because the lookup is BY TOKEN ACROSS DINERS and no portable
+`WHERE` reaches inside a JSON blob — the same reason
+`whatsapp_accounts.flow_endpoint_token` is a column. The lookup is scoped by
+restaurant as well as token, so one tenant's endpoint cannot answer for a
+session another tenant minted.
+
+`app/api/flows.py` also had to learn to route: it dispatched every callback to
+`tracking_flow.exchange`, which was right while the tracker was "THE ONE FLOW IN
+THIS PRODUCT WITH A `data_api_version`".
+
+### What the tests are standing in for
+
+Flow JSON can only be validated by uploading it, and a published flow can never
+be updated. So `tests/cart/test_order_flow_v2.py` is a substitute for that
+upload: every `${data.x}` resolves on its own screen, every `${form.x}` names a
+component that exists, `routing_model` covers every navigation, no empty
+strings, no `data-source` bound to an empty array behind a visible component,
+`terms` required and `save` not — and **no `If`, no comparison condition**,
+which is the construct §44 refused and this file must keep refusing.
+
+### Not done
+
+The flow is defined, its callback is implemented and routed, and its structure
+is pinned. **Provisioning, sending and the terminal submission are not built** —
+`cart_flow_v2_id` has no column, nothing mints the token yet, and nothing places
+an order from the CONFIRM screen. It is inert until those land, which is the
+right state to leave a flow that can never be edited once published.
