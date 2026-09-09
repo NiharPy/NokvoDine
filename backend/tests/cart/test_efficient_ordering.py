@@ -47,6 +47,25 @@ def confirmation(replies):
     return replies[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
 
 
+
+async def _fresh_session(db, restaurant_id):
+    """Re-read the diner's session, defeating the identity map.
+
+    ⚠️ `handle_inbound` commits on ITS OWN session. Without `populate_existing`
+    the test's map hands back the row as it was before, and an assertion about
+    what the handler just wrote passes or fails on stale data. `expire_all()` is
+    the wrong tool here — it triggers lazy IO outside the greenlet.
+    """
+    from app.models.messaging import DinerSession
+
+    return (await db.execute(
+        select(DinerSession).where(
+            DinerSession.restaurant_id == restaurant_id,
+            DinerSession.diner_wa_id == DINER,
+        ).execution_options(populate_existing=True)
+    )).scalar_one()
+
+
 async def test_saved_address_journey_with_late_add_takes_five_actions(chat, db, restaurant, menu):
     chat.account.menu_flow_id = "menu-flow"
     await home(db, restaurant)
@@ -251,3 +270,93 @@ async def test_fast_checkout_still_demands_a_geocode_when_there_is_a_key(
     replies = await checkout_mod.review(db, restaurant, DINER, ungeocoded)
 
     assert "couldn't find that address" in str(replies)
+
+
+async def test_two_dishes_one_with_required_options_takes_five_actions(
+    chat, db, restaurant, menu
+):
+    """⚠️ THE JOURNEY THE BASELINE PUT AT SIXTEEN ACTIONS.
+
+    Two dishes, one of which must be customized, for a diner with a saved
+    address. The plan's target is 5-6 and the number is ASSERTED rather than
+    described — an action count nobody counts is an aspiration.
+
+    An "action" is one inbound message from the diner: a tap, a typed message,
+    or one Flow submission. Opening a Flow CTA sends nothing inbound, which is
+    why it is not counted (and why the 9/16 baseline figures, which did count
+    it, are not directly comparable).
+
+    What collapses the sixteen: both dishes and their quantities arrive in ONE
+    picker submission, the dish needing options opens its form directly rather
+    than via a "Customize?" card, and checkout reuses the saved address without
+    asking.
+    """
+    from app.messaging.inbox import envelope
+    from tests.cart.test_customize_flow import _group
+
+    chat.account.menu_flow_id = "menu-flow"
+    chat.account.customize_flow_id = "customize-flow"
+    spice = await _group(
+        db, restaurant, menu["chicken_biryani"], "Spice", min_select=1,
+        options=(("Medium", 0), ("Hot", 0)),
+    )
+    await home(db, restaurant)
+
+    actions = 0
+
+    # 1. Ask for the menu.
+    await send("Add items", button="more:last", wamid="two1")
+    actions += 1
+    params = chat.recorder.sent[-1]["interactive"]["action"]["parameters"]
+    stored = navigation._slot(
+        await _fresh_session(db, restaurant.id), menu_picker.SLOT
+    )
+    naan = next(k for k, v in stored["slots"].items() if v == menu["butter_naan"].id)
+    biryani = next(
+        k for k, v in stored["slots"].items() if v == menu["chicken_biryani"].id
+    )
+
+    # 2. Both dishes and their quantities, in ONE submission.
+    await webhooks.handle_inbound(envelope("flow-phone", {
+        "id": "two2", "from": DINER, "type": "interactive", "interactive": {
+            "type": "nfm_reply", "nfm_reply": {"response_json": json.dumps(
+                {"flow_token": params["flow_token"], naan: "2", biryani: "1"}
+            )}}}), ChannelProvider.gupshup)
+    actions += 1
+
+    customize = navigation._slot(
+        await _fresh_session(db, restaurant.id), navigation.CUSTOMIZE_SLOT
+    )
+    assert customize, "the dish needing options asks directly, with no card first"
+
+    # 3. Answer the required group. Slot names are 1-indexed; the stored map
+    #    says which group each belongs to.
+    slot = next(k for k, v in customize["slots"].items()
+                if v == spice.id and k.startswith("r"))
+    await webhooks.handle_inbound(envelope("flow-phone", {
+        "id": "two3", "from": DINER, "type": "interactive", "interactive": {
+            "type": "nfm_reply", "nfm_reply": {"response_json": json.dumps(
+                {"flow_token": customize["flow_token"], slot: str(spice.options[0].id)}
+            )}}}), ChannelProvider.gupshup)
+    actions += 1
+
+    lines = (await db.execute(
+        select(CartItem).execution_options(populate_existing=True)
+    )).scalars().all()
+    assert len(lines) == 2, (
+        "both dishes reach the cart — the held one was not lost while the "
+        f"other was being customized; got {[(l.name, l.qty) for l in lines]}"
+    )
+
+    # 4. Checkout reuses the saved address and prices it, without asking.
+    await send("Checkout", button="checkout", wamid="two4")
+    actions += 1
+    assert "Deliver to" in str(chat.recorder.sent[-1]), "no address question"
+    assert not (await db.execute(select(Order))).scalars().all(), "not placed yet"
+
+    # 5. One confirmation places it.
+    await send("Confirm", button=confirmation(chat.recorder.sent[-1:]), wamid="two5")
+    actions += 1
+
+    assert (await db.execute(select(Order))).scalar_one()
+    assert actions == 5, f"target is 5-6 actions, took {actions}"

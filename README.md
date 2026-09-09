@@ -13216,3 +13216,52 @@ is one Graph GET per live tenant per hour.
 It was found by asking Meta what the endpoint actually was, not by reading the
 code — which is the same lesson §98 drew about stored ids, arriving again from
 the other side.
+
+
+---
+
+## 101. Part B was already built; the number was not proved (2026-09-09)
+
+Every item in §2 of the ordering plan turned out to be implemented by the merged
+work — `more:last` reopens the category the diner was in, `menu_picker` takes
+several dishes and quantities in one submission, `addition_summary` returns one
+updated cart with **Add items / Edit cart / Place order**, and
+`webhooks.py:975-993` intercepts a dish tap with option groups and opens the
+options form **directly**, skipping the "Customize?" card entirely.
+
+⚠️ **That last one leaves `MenuNavigation._item`'s `offer_customization` branch
+unreachable from a tap.** It is kept as the fallback it now is, but two places
+decide the same thing and only one of them runs.
+
+### What was missing was the measurement
+
+The plan's own verification says the action count must be **asserted, not
+described** — "an action count nobody counts is an aspiration". The
+returning-diner journey had a test. The one the baseline put at **sixteen** —
+two dishes, one needing options — had none.
+
+    test_two_dishes_one_with_required_options_takes_five_actions
+
+**Sixteen to five.** What collapses it: both dishes and their quantities arrive
+in one picker submission; the dish needing options opens its form directly; and
+checkout reuses the saved address without asking.
+
+⚠️ **An "action" here is one INBOUND message** — a tap, a typed message, or a
+Flow submission. Opening a Flow CTA sends nothing inbound, so it is not counted.
+The 9/16 baseline figures DID count it, so the two are not directly comparable;
+the honest claim is that the same journey now costs five inbound messages.
+
+### Two things the test taught about testing this
+
+⚠️ **`handle_inbound` commits on its own session.** Reading `DinerSession` back
+through the test's `db` returns the identity-map copy from before the handler
+ran, so an assertion about what the handler just wrote passes or fails on stale
+data. `_fresh_session` re-reads with `populate_existing`. `expire_all()` is the
+wrong tool — it triggers lazy IO outside the greenlet and raises
+`MissingGreenlet`.
+
+⚠️ **A first-time diner cannot be tested in the cart suite.** Typing an address
+into the cart Flow records taste consent, which needs the `diners` table that
+`tests/cart/conftest.py` deliberately does not create. The journey worth
+asserting is the returning diner anyway — a first-timer necessarily pays for
+entering an address once.
