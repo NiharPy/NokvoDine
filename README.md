@@ -13265,3 +13265,59 @@ into the cart Flow records taste consent, which needs the `diners` table that
 `tests/cart/conftest.py` deliberately does not create. The journey worth
 asserting is the returning diner anyway — a first-timer necessarily pays for
 entering an address once.
+
+
+---
+
+## 102. Part C was built too; what it spent was invisible (2026-09-09)
+
+Multi-item extraction is implemented and wired into the typed path —
+`pipeline.py:124-133` routes `multi_item_order` and `simple_cart_add` through
+`app/cart/batch.py`, which returns bounded proposals and leaves menu ids to
+`resolver.py` exactly as the split requires. "Two Chicken 65, one without
+onions, three naans… actually two" is handled.
+
+What was missing is the half the plan named as a condition, not a nicety.
+
+### ⚠️ The second model call reached no counter at all
+
+`app/cart/extract.py` records a **measured** decision not to put a model in the
+extraction path: *"the router already costs p50 ~1.9s on the WhatsApp path, a
+second model call would roughly double that."* Batch extraction reverses that
+decision. The plan accepted the trade and said the pilot **must measure latency,
+not assume it**.
+
+`batch.extract` did `text, _ = await Dispatcher().complete(...)` — discarding the
+`attempts` that carry the model, the latency and the token counts. And
+`accounting.record` had exactly **one** caller in the whole application: the
+console SSE endpoint. So no WhatsApp-path model spend has ever reached
+`llm_calls`, and the newest, largest source of calls was the least visible.
+
+That is not only a dashboard problem. `app/core/limits.py:within_daily_budget`
+sums `llm_calls` tokens, and its docstring is blunt: *"A RATE LIMIT DOES NOT
+BOUND A BILL… 600 model calls an hour, sustained, is a perfectly ordinary
+looking traffic graph attached to an invoice nobody authorised."* **A source of
+calls the cap cannot see is a source of calls it cannot cap** — and this one
+fires on every ordering message.
+
+Recorded now, attributed to the tenant that spent it.
+
+⚠️ **Guarded at the call site as well as inside `record`.** The console's caller
+runs it AFTER the reply is complete, so `record`'s own try/except is enough
+there. This one sits mid-extraction, before the diner has anything — so a
+counter that cannot be written must not be able to take the order with it. It is
+recorded BEFORE parsing, so a call that was paid for is counted even when the
+model returned something unusable.
+
+The first version of the test asserted the unsafe behaviour — that a metrics
+failure kills the order — which is how a gap becomes a specification. It asserts
+the opposite now.
+
+### The comment that lied for months, corrected
+
+`cart/intents.py` said *"The pipeline expands this into one add per dish"* for
+`multi_item_order`. Nothing did: `pipeline.py` called `propose()` once, so a
+multi-item message resolved to nothing and came back as "I couldn't tell which
+item you meant". The expansion is real now, but it lives in `batch.py` and only
+when `ordering_batch_enabled` is on for that tenant — with the flag off, the
+mapping still yields a single add. The comment says so.

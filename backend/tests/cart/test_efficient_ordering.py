@@ -360,3 +360,71 @@ async def test_two_dishes_one_with_required_options_takes_five_actions(
 
     assert (await db.execute(select(Order))).scalar_one()
     assert actions == 5, f"target is 5-6 actions, took {actions}"
+
+
+# ============ what the second model call costs, and who can see it ============
+
+
+async def test_batch_extraction_records_what_it_spent(db, restaurant, monkeypatch):
+    """⚠️ THE TRADE IS ONLY DEFENSIBLE IF THE COST IS WATCHED.
+
+    `cart/extract.py` records a MEASURED decision not to put a model here — the
+    router already costs p50 ~1.9s and a second call roughly doubles it. Batch
+    extraction reverses that. It was reversed invisibly: `accounting.record`
+    had exactly one caller, the console SSE endpoint, so no WhatsApp-path model
+    spend reached `llm_calls` at all.
+
+    `app/core/limits.py:within_daily_budget` sums `llm_calls` tokens and its
+    docstring is blunt that "a rate limit does not bound a bill". A source of
+    calls the cap cannot see is a source it cannot cap — and this one fires on
+    every ordering message.
+    """
+    from app.cart import batch
+    from app.chat import accounting, dispatcher
+
+    recorded = []
+
+    async def record(attempts, decision, *, restaurant_id=None):
+        recorded.append((attempts, restaurant_id))
+
+    async def complete(self, decision, messages, **kwargs):
+        return '{"items":[{"item_reference":"naan","quantity":2,"modifier_text":""}]}', [
+            SimpleNamespace(model="test-model", status=200, latency_ms=1200,
+                            prompt_tokens=800, completion_tokens=40)
+        ]
+
+    monkeypatch.setattr(accounting, "record", record)
+    monkeypatch.setattr(dispatcher.Dispatcher, "complete", complete)
+
+    request = await batch.extract(decision(Intent.multi_item_order), "two naans", restaurant.id)
+
+    assert request.items[0].quantity == 2
+    assert recorded, "the call was recorded"
+    attempts, restaurant_id = recorded[0]
+    assert restaurant_id == restaurant.id, "attributed to the tenant that spent it"
+    assert attempts[0].prompt_tokens == 800, "tokens reach the daily budget"
+
+
+async def test_a_recording_failure_never_costs_the_order(db, restaurant, monkeypatch):
+    """⚠️ NEVER ON THE CRITICAL PATH. A counter that cannot be written must not
+    turn a diner's order into an error — the rule `accounting.py` states and
+    `OrderService._issue_invoice` follows."""
+    from app.cart import batch
+    from app.chat import accounting, dispatcher
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("the metrics database is having a day")
+
+    async def complete(self, decision, messages, **kwargs):
+        return '{"items":[{"item_reference":"naan","quantity":1,"modifier_text":""}]}', []
+
+    monkeypatch.setattr(accounting, "record", boom)
+    monkeypatch.setattr(dispatcher.Dispatcher, "complete", complete)
+
+    request = await batch.extract(
+        decision(Intent.multi_item_order), "a naan", restaurant.id
+    )
+
+    assert request.items[0].item_reference == "naan", (
+        "the order survives a metrics failure"
+    )

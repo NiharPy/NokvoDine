@@ -43,8 +43,15 @@ _MUTATIONS: dict[Intent, CartOperation] = {
     Intent.simple_cart_add: CartOperation.add,
     Intent.simple_cart_remove: CartOperation.remove,
     Intent.simple_cart_update: CartOperation.update,
-    # Several distinct dishes in one message. The pipeline expands this into one
-    # add per dish; the operation is still "add".
+    # Several distinct dishes in one message.
+    #
+    # ⚠️ THIS COMMENT USED TO SAY "the pipeline expands this into one add per
+    # dish", and for months nothing did — `pipeline.py` called `propose()`
+    # ONCE, so a multi-item message resolved to nothing and came back as "I
+    # couldn't tell which item you meant". The expansion is real now, but it
+    # lives in `app/cart/batch.py` and only when `ordering_batch_enabled` is on
+    # for the tenant; with the flag off this mapping still yields a single add.
+    # The operation is "add" either way.
     Intent.multi_item_order: CartOperation.add,
 }
 

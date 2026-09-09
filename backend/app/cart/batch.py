@@ -42,8 +42,8 @@ def enabled(restaurant_id):
     )
 
 
-async def extract(decision, message: str) -> BatchRequest:
-    text, _ = await asyncio.wait_for(Dispatcher().complete(decision, [
+async def extract(decision, message: str, restaurant_id: int | None = None) -> BatchRequest:
+    text, attempts = await asyncio.wait_for(Dispatcher().complete(decision, [
         {"role": "system", "content": (
             'Extract only explicitly requested additions. Return JSON only: '
             '{"items":[{"item_reference":"dish words","quantity":2,'
@@ -59,6 +59,36 @@ async def extract(decision, message: str) -> BatchRequest:
         )},
         {"role": "user", "content": message},
     ], max_tokens=1600, temperature=0), timeout=15)
+
+    # ⚠️ THE SECOND MODEL CALL ON THE ORDERING PATH, AND IT WAS INVISIBLE.
+    #
+    # `extract.py` records a MEASURED decision not to put a model here — "the
+    # router already costs p50 ~1.9s … a second model call would roughly double
+    # that". This reverses that decision, which is a defensible trade only if
+    # the cost is actually watched. It was not: `accounting.record` had exactly
+    # one caller, the console SSE endpoint, so no WhatsApp-path model spend
+    # reached `llm_calls` at all.
+    #
+    # That matters beyond dashboards. `app/core/limits.py:within_daily_budget`
+    # sums `llm_calls` tokens, and its docstring is blunt that "a rate limit
+    # does not bound a bill". A source of calls it cannot see is a source of
+    # calls it cannot cap — and this one fires on every ordering message.
+    #
+    # Never on the critical path: `record` opens its own session and swallows
+    # its own failures, so the diner's order cannot fail for a counter.
+    # ⚠️ GUARDED HERE AS WELL AS INSIDE `record`. The console's caller runs
+    # this AFTER the reply is complete, so its own guard is enough there. This
+    # one sits mid-extraction, before the diner has anything — so a counter
+    # that cannot be written must not be able to take the order with it.
+    # Recorded BEFORE parsing, so a call we paid for is counted even when the
+    # model returned something unusable.
+    from app.chat import accounting
+
+    try:
+        await accounting.record(attempts, decision, restaurant_id=restaurant_id)
+    except Exception:  # noqa: BLE001 — never fail an order for a counter
+        log.warning("could not record batch extraction spend", exc_info=True)
+
     return BatchRequest.model_validate_json(text)
 
 
@@ -66,7 +96,7 @@ async def handle(db, decision, message, restaurant_id, diner):
     from app.chat.navigation import _put_slot, _session
 
     try:
-        request = await extract(decision, message)
+        request = await extract(decision, message, restaurant_id)
     except Exception:  # No fallback to the single-item parser: it could drop food.
         log.warning("batch extraction unavailable or invalid")
         return CartOutcome(Effect.needs_clarification, decision.intent,
