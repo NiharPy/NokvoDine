@@ -82,6 +82,31 @@ async def _pidge_account(db: AsyncSession, restaurant_id: int) -> CourierAccount
     ).scalar_one_or_none()
 
 
+def _coverage_from(restaurant: Restaurant) -> dict:
+    """Pidge's coverage vocabulary, built from the restaurant's own address.
+
+    ⚠️ ONE FUNCTION, BECAUSE TWO CALLERS MUST NOT DISAGREE. Connecting an
+    account writes this, and changing the address rewrites it; if those two
+    built the dict differently, a restaurant that moved would keep booking from
+    wherever it was when it connected. Empty keys are omitted rather than sent
+    as null — `Pidge._sender` falls back per field, and a null overwrites a
+    perfectly good pickup value with nothing.
+    """
+    coverage: dict = {}
+    if restaurant.latitude is not None and restaurant.longitude is not None:
+        coverage["latitude"] = restaurant.latitude
+        coverage["longitude"] = restaurant.longitude
+    if restaurant.delivery_radius_km:
+        coverage["radius_km"] = restaurant.delivery_radius_km
+    for source, key in (
+        ("city", "city"), ("state", "state"), ("postal_code", "pincode"),
+    ):
+        value = getattr(restaurant, source, None)
+        if value:
+            coverage[key] = value
+    return coverage
+
+
 async def _settings_out(
     db: AsyncSession, restaurant: Restaurant, account: CourierAccount | None
 ) -> DeliverySettingsOut:
@@ -126,6 +151,10 @@ async def _settings_out(
         latitude=restaurant.latitude,
         longitude=restaurant.longitude,
         delivery_radius_km=restaurant.delivery_radius_km,
+        pickup_address=restaurant.pickup_address,
+        city=restaurant.city,
+        state=restaurant.state,
+        postal_code=restaurant.postal_code,
     )
 
 
@@ -221,6 +250,8 @@ async def set_location(
     restaurant = await _restaurant(db, restaurant_id)
     before = (
         restaurant.latitude, restaurant.longitude, restaurant.delivery_radius_km,
+        restaurant.pickup_address, restaurant.city, restaurant.state,
+        restaurant.postal_code,
     )
 
     if body.latitude is not None:
@@ -228,9 +259,15 @@ async def set_location(
         restaurant.longitude = body.longitude
     if body.delivery_radius_km is not None:
         restaurant.delivery_radius_km = body.delivery_radius_km
+    for field in ("pickup_address", "city", "state", "postal_code"):
+        value = getattr(body, field)
+        if value is not None:
+            setattr(restaurant, field, value)
 
     after = (
         restaurant.latitude, restaurant.longitude, restaurant.delivery_radius_km,
+        restaurant.pickup_address, restaurant.city, restaurant.state,
+        restaurant.postal_code,
     )
     if after != before:
         record(
@@ -240,8 +277,16 @@ async def set_location(
             target_type="restaurant",
             target_id=restaurant.id,
             detail={"latitude": str(after[0]), "longitude": str(after[1]),
-                    "delivery_radius_km": str(after[2])},
+                    "delivery_radius_km": str(after[2]),
+                    "pickup_address": str(after[3])},
         )
+        # ⚠️ THE COURIER'S COVERAGE FOLLOWS THE ADDRESS, or a restaurant that
+        # moved keeps having riders sent to where it used to be. The account
+        # stores a snapshot because that is what `Pidge` reads; this is what
+        # keeps the snapshot true.
+        account = await _pidge_account(db, restaurant_id)
+        if account is not None:
+            account.coverage = _coverage_from(restaurant)
         await db.commit()
         await db.refresh(restaurant)
 
@@ -295,17 +340,18 @@ async def connect_pidge(
     restaurant = await _restaurant(db, restaurant_id)
 
     credentials = {"api_key": body.api_key}
-    coverage: dict = {}
-    if body.radius_km is not None:
-        coverage["radius_km"] = body.radius_km
-    if body.latitude is not None:
-        coverage["latitude"] = body.latitude
-    if body.longitude is not None:
-        coverage["longitude"] = body.longitude
-    for field in ("city", "state", "pincode"):
-        value = getattr(body, field)
-        if value:
-            coverage[field] = value
+
+    # ⚠️ FROM THE RESTAURANT, NEVER FROM THE REQUEST. The form used to ask for
+    # a centre, a radius and a city/state/pincode that the settings page had
+    # already collected — two records of one fact, and the address a rider was
+    # actually sent to was whichever got typed second.
+    coverage = _coverage_from(restaurant)
+    if "latitude" not in coverage:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Set where you deliver from in Settings first — Pidge needs a "
+            "pickup point before it can quote or book.",
+        )
 
     probe = Pidge(credentials, coverage)
     try:

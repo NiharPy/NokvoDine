@@ -108,9 +108,18 @@ export default function SettingsPage() {
                 setError(null);
                 setSaved(false);
                 try {
+                  // ⚠️ THE WHOLE PLACE, NOT JUST THE PIN. The picker returns
+                  // city, state and pincode and this used to discard them —
+                  // so a restaurant that had said where it is still had to
+                  // type its address again to connect a courier, whose
+                  // create-order refuses to book without them.
                   const next = await setDeliveryLocation({
                     latitude: details.latitude,
                     longitude: details.longitude,
+                    pickup_address: details.formatted_address,
+                    city: details.city ?? undefined,
+                    state: details.state ?? undefined,
+                    postal_code: details.pincode ?? undefined,
                   });
                   setSettings(next);
                   setSaved(true);
@@ -122,9 +131,11 @@ export default function SettingsPage() {
               }}
             />
             <span className="mt-1.5 block text-xs text-neutral-500">
-              {settings.latitude !== null && settings.longitude !== null
-                ? `Currently ${settings.latitude.toFixed(4)}, ${settings.longitude.toFixed(4)}.`
-                : "Not set yet — deliveries can't be radius-checked until this is."}
+              {settings.pickup_address
+                ? `Currently ${settings.pickup_address}.`
+                : settings.latitude !== null && settings.longitude !== null
+                  ? `Currently ${settings.latitude.toFixed(4)}, ${settings.longitude.toFixed(4)}. Re-pick it to store the full address — couriers need the city and pincode.`
+                  : "Not set yet — deliveries can't be radius-checked until this is, and couriers can't collect."}
             </span>
           </label>
 

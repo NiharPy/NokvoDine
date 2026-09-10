@@ -13956,3 +13956,50 @@ wrong, not behind a comment asking a future reader to care.
 the connect form needs it BEFORE an account exists: getting the API key means
 going to Pidge first. The console renders that one value in both places, so
 there is a single URL on screen.
+
+## 113. One record of where the kitchen is (2026-09-11)
+
+The Pidge connect form asked "Where you deliver from" — a place picker, a city,
+a state, a pincode and a radius. The settings page had already asked for the
+same place. Two records of one fact, and **the address a rider was actually
+sent to was whichever got typed second.**
+
+The cause was one line on the settings page. `PlaceDetails` comes back from the
+picker carrying `formatted_address`, `city`, `state` and `pincode`; the handler
+sent `latitude` and `longitude` and **discarded the rest**. So the address
+existed, we had fetched it, and we threw away exactly the parts a courier's
+create-order refuses to book without — which is why the delivery page had to
+ask for them again.
+
+Now: `restaurants` gains `pickup_address`, `city`, `state`, `postal_code`,
+written from that same picker. `PartnerConnectIn` is an API key and nothing
+else. `_coverage_from(restaurant)` builds Pidge's vocabulary in one place, and
+an address sent alongside the key is ignored rather than honoured.
+
+⚠️ **NOT `registered_address`.** That is the address on the GST registration —
+a legal fact about the business, and frequently an accountant's office rather
+than a kitchen. A rider sent there finds no food. Two addresses that are
+usually different; two columns.
+
+⚠️ **THE COVERAGE SNAPSHOT FOLLOWS THE ADDRESS.** `Pidge` reads
+`CourierAccount.coverage`, so the account keeps a copy — and a copy that is
+never refreshed means a kitchen that moved keeps having riders sent to where it
+used to be. `set_location` rewrites it. The restaurant row stays the one
+record; the snapshot is derived, in one function, so the two callers cannot
+disagree.
+
+⚠️ **CONNECTING WITHOUT AN ADDRESS IS REFUSED, NOT STORED.** A Pidge account
+with no pickup point cannot quote or book, so accepting one buys a row that
+looks connected and fails on the first real order — the same reasoning §73
+gives for probing the credential before writing it. Connect time is the only
+moment anybody is looking.
+
+### The shape of the bug
+
+Nothing was broken. Both forms worked, both saved, and a restaurant that typed
+the same address twice never noticed. It only becomes visible when the two
+disagree — and by then it is a rider standing at the wrong gate, which is not a
+bug report anybody can trace back to a form.
+
+**A duplicated question is a divergence waiting for a reason.** The fix was not
+to sync the two; it was to notice that one of them already had the answer.

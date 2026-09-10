@@ -113,6 +113,15 @@ async def test_a_rep_can_connect_for_a_restaurant_they_do_not_belong_to(
     staff = await make_user("rep", role=UserRole.superadmin)
     assert staff.restaurant_id is None
     sign_in(client, staff)
+    # Coverage comes off the restaurant now, so a rep connecting for one needs
+    # it to have an address — the same precondition the owner's route has, and
+    # for the same reason: a Pidge account with no pickup point cannot book.
+    restaurant.latitude = 17.4126
+    restaurant.longitude = 78.4392
+    restaurant.city = "Hyderabad"
+    restaurant.state = "Telangana"
+    restaurant.postal_code = "500034"
+    await db.commit()
 
     response = await client.put(_url(restaurant.id), json=CONNECT_BODY)
 

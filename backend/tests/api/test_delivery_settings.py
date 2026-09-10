@@ -78,15 +78,27 @@ def pidge_http(monkeypatch):
     return recorder
 
 
-CONNECT_BODY = {
-    "api_key": "pk_live_test_9c1a4f2a",
-    "latitude": 17.4126,
-    "longitude": 78.4392,
-    "radius_km": 8,
-    "city": "Hyderabad",
-    "state": "Telangana",
-    "pincode": "500034",
-}
+# ⚠️ THE KEY, AND NOTHING ELSE. The address used to travel with it; it now
+# comes off the restaurant row — see `_located` below and README §113.
+CONNECT_BODY = {"api_key": "pk_live_test_9c1a4f2a"}
+
+
+async def _located(db, restaurant):
+    """Give the restaurant the address a courier is sent to.
+
+    Connecting refuses without one, deliberately: a Pidge account with no
+    pickup point cannot quote or book, and failing at connect time is the only
+    moment anybody is looking.
+    """
+    restaurant.latitude = 17.4126
+    restaurant.longitude = 78.4392
+    restaurant.delivery_radius_km = 8
+    restaurant.pickup_address = "Road No 12, Banjara Hills, Hyderabad"
+    restaurant.city = "Hyderabad"
+    restaurant.state = "Telangana"
+    restaurant.postal_code = "500034"
+    await db.commit()
+    return restaurant
 
 
 async def _owner(client, make_user, restaurant, sign_in):
@@ -138,6 +150,7 @@ async def test_connecting_with_a_good_key_never_echoes_it(
     client, db, restaurant, make_user, sign_in, pidge_http
 ):
     await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
 
     response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
 
@@ -162,6 +175,8 @@ async def test_a_second_connect_replaces_the_first_and_clears_stale_state(
     from app.models.delivery import CourierAccount, CourierProvider
 
     await _owner(client, make_user, restaurant, sign_in)
+
+    await _located(db, restaurant)
     await client.put("/api/delivery/partner", json=CONNECT_BODY)
 
     account = (
@@ -208,6 +223,7 @@ async def test_enabling_before_connecting_is_refused(
 
 async def test_enable_then_disable(client, db, restaurant, make_user, sign_in, pidge_http):
     await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
     await client.put("/api/delivery/partner", json=CONNECT_BODY)
 
     on = await client.patch("/api/delivery/partner", json={"enabled": True})
@@ -240,6 +256,8 @@ async def test_the_probe_is_the_i_topped_up_button(
     from app.models.delivery import CourierAccount
 
     await _owner(client, make_user, restaurant, sign_in)
+
+    await _located(db, restaurant)
     await client.put("/api/delivery/partner", json=CONNECT_BODY)
     account = (
         await db.execute(
@@ -270,6 +288,8 @@ async def test_a_failed_probe_leaves_the_hold_alone(
     from app.delivery.pidge import TOKEN_TTL
 
     await _owner(client, make_user, restaurant, sign_in)
+
+    await _located(db, restaurant)
     await client.put("/api/delivery/partner", json=CONNECT_BODY)
     account = (
         await db.execute(
@@ -402,6 +422,7 @@ async def test_another_restaurants_delivery_settings_are_unreachable(
     client, db, restaurant, make_user, sign_in, pidge_http
 ):
     await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
     await client.put("/api/delivery/partner", json=CONNECT_BODY)
 
     stranger = Restaurant(slug="stranger", name="Stranger's Kitchen")
@@ -499,3 +520,142 @@ async def test_another_restaurants_location_cannot_be_moved(
     assert response.json()["latitude"] is None, (
         "signing in as another restaurant must never see the first one's location"
     )
+
+
+# The later tests reach for the account row directly; imported here rather
+# than inside each one, as the file already does per-test above.
+from sqlalchemy import select  # noqa: E402
+from app.models.delivery import CourierAccount  # noqa: E402
+
+
+# ------------------------------------- the address comes from the restaurant
+
+
+async def test_coverage_is_built_from_the_restaurant_not_the_request(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    """⚠️ ONE RECORD OF WHERE THE KITCHEN IS.
+
+    The connect form used to ask for a centre, a radius and a city/state/
+    pincode the settings page had already collected. Two records of one fact,
+    and the address a rider was actually sent to was whichever got typed
+    second. The request now carries a key and nothing else.
+    """
+    await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
+
+    response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+    assert response.status_code == 200, response.text
+
+    account = (
+        await db.execute(
+            select(CourierAccount).where(
+                CourierAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one()
+    assert account.coverage == {
+        "latitude": 17.4126,
+        "longitude": 78.4392,
+        "radius_km": 8,
+        "city": "Hyderabad",
+        "state": "Telangana",
+        "pincode": "500034",
+    }
+
+
+async def test_an_address_sent_with_the_key_is_ignored(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    """A caller cannot smuggle a pickup point past the settings page."""
+    await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
+
+    await client.put(
+        "/api/delivery/partner",
+        json={**CONNECT_BODY, "latitude": 1.0, "longitude": 2.0, "city": "Nowhere"},
+    )
+
+    account = (
+        await db.execute(
+            select(CourierAccount).where(
+                CourierAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one()
+    assert account.coverage["latitude"] == 17.4126
+    assert account.coverage["city"] == "Hyderabad"
+
+
+async def test_connecting_without_an_address_is_refused(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    """Failing at connect time is the only moment anybody is looking.
+
+    A Pidge account with no pickup point cannot quote or book, so storing one
+    would buy a row that looks connected and fails on the first real order.
+    """
+    await _owner(client, make_user, restaurant, sign_in)
+
+    response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    assert response.status_code == 400
+    assert "Settings" in response.json()["detail"]
+    assert (
+        await db.execute(
+            select(CourierAccount).where(
+                CourierAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one_or_none() is None
+
+
+async def test_moving_the_restaurant_moves_where_riders_are_sent(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    """⚠️ THE SNAPSHOT HAS TO FOLLOW, or a kitchen that moved keeps having
+    riders sent to where it used to be.
+
+    `Pidge` reads `CourierAccount.coverage`, so the account stores a copy. This
+    is what keeps the copy true — the restaurant row stays the one record.
+    """
+    await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
+    await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    await client.patch(
+        "/api/delivery/location",
+        json={
+            "latitude": 12.9716,
+            "longitude": 77.5946,
+            "pickup_address": "MG Road, Bengaluru",
+            "city": "Bengaluru",
+            "state": "Karnataka",
+            "postal_code": "560001",
+        },
+    )
+
+    account = (
+        await db.execute(
+            select(CourierAccount)
+            .where(CourierAccount.restaurant_id == restaurant.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert account.coverage["city"] == "Bengaluru"
+    assert account.coverage["latitude"] == 12.9716
+    assert account.coverage["pincode"] == "560001"
+
+
+async def test_the_console_reads_the_address_back(
+    client, db, restaurant, make_user, sign_in, pidge_http
+):
+    """Coordinates cannot be checked by eye; an address can."""
+    await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
+
+    body = (await client.get("/api/delivery")).json()
+
+    assert body["pickup_address"] == "Road No 12, Banjara Hills, Hyderabad"
+    assert body["city"] == "Hyderabad"
+    assert body["postal_code"] == "500034"

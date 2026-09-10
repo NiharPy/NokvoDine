@@ -1650,6 +1650,12 @@ export type DeliverySettings = {
   latitude: number | null;
   longitude: number | null;
   delivery_radius_km: number | null;
+  /** Where a courier is sent to collect. Read back so the console can show an
+   *  address a human can check, rather than a pair of coordinates. */
+  pickup_address: string | null;
+  city: string | null;
+  state: string | null;
+  postal_code: string | null;
 };
 
 /** One of the restaurant's own riders.
@@ -1713,6 +1719,13 @@ export const setDeliveryLocation = (body: {
   latitude?: number;
   longitude?: number;
   delivery_radius_km?: number;
+  /** The same place picker yields these alongside the coordinates. Send them
+   *  together — they describe one place, and a courier's create-order refuses
+   *  to book without the city, state and pincode. */
+  pickup_address?: string;
+  city?: string;
+  state?: string;
+  postal_code?: string;
 }) =>
   request<DeliverySettings>("/api/delivery/location", {
     method: "PATCH",

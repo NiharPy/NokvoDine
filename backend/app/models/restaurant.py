@@ -198,6 +198,28 @@ class Restaurant(Base):
     #: never become a refusal.
     delivery_radius_km: Mapped[float | None] = mapped_column(Float)
 
+    # ---------------------------------------------------- where couriers collect
+    #
+    # The kitchen's own address, in the parts a courier's create-order insists
+    # on. Written from the SAME place picker that already sets the coordinates
+    # above — it returns all of these and the console was discarding them, so a
+    # restaurant that had told us where it is still had to type its city,
+    # state and pincode again to connect Pidge. See README §113.
+    #
+    # ⚠️ NOT `registered_address`. That is the address on the GST registration,
+    # which is a legal fact about the business and is frequently an accountant's
+    # office rather than a kitchen. A rider sent there finds no food. Two
+    # different addresses that are usually different; two columns.
+    #
+    # Nullable, like the coordinates, and for the same reason: a restaurant
+    # that has not set one keeps working exactly as it did.
+    pickup_address: Mapped[str | None] = mapped_column(String(400))
+    city: Mapped[str | None] = mapped_column(String(80))
+    state: Mapped[str | None] = mapped_column(String(80))
+    #: The pincode. Named `postal_code` because `state_code` above is the GST
+    #: state code and a `pincode`/`state_code` pair reads as one scheme.
+    postal_code: Mapped[str | None] = mapped_column(String(12))
+
     # -------------------------------------------------------- GST identity
     #
     # ⚠️ THESE FIVE DECIDE WHETHER A TAX INVOICE MAY BE ISSUED AT ALL. Rule 46

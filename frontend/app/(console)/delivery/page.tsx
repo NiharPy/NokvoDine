@@ -1,9 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
-import PlacesAutocomplete from "@/components/PlacesAutocomplete";
 import { paiseToRupeeInput, parseRupeesToPaise } from "@/lib/money";
 import {
   ApiError,
@@ -51,6 +51,17 @@ function rupees(paise: number | null): string {
 
 const errorMessage = (err: unknown, fallback: string) =>
   err instanceof ApiError ? err.message : fallback;
+
+/** The address a rider is sent to, or null when there is not one yet.
+ *
+ * Coordinates alone are NOT enough: a courier's create-order refuses to book
+ * without the city and pincode, so a restaurant whose location predates those
+ * columns reads as unset here and is sent back to the picker. */
+function pickupLabel(settings: DeliverySettings): string | null {
+  if (!settings.city || settings.latitude === null) return null;
+  const parts = [settings.pickup_address, settings.city, settings.postal_code];
+  return parts.filter(Boolean).join(", ");
+}
 
 export default function DeliveryPage() {
   const [settings, setSettings] = useState<DeliverySettings | null>(null);
@@ -340,7 +351,11 @@ function PartnerCard({
       </h2>
 
       {!partner ? (
-        <ConnectForm onConnected={onChange} topupUrl={settings.topup_url} />
+        <ConnectForm
+          onConnected={onChange}
+          topupUrl={settings.topup_url}
+          pickup={pickupLabel(settings)}
+        />
       ) : (
         <>
           <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -411,37 +426,28 @@ function PartnerCard({
 function ConnectForm({
   onConnected,
   topupUrl,
+  pickup,
 }: {
   onConnected: (next: DeliverySettings) => void;
   topupUrl: string | null;
+  /** The restaurant's own address, or null when it has not set one. */
+  pickup: string | null;
 }) {
   const [apiKey, setApiKey] = useState("");
-  const [city, setCity] = useState("");
-  const [state, setState] = useState("");
-  const [pincode, setPincode] = useState("");
-  const [radiusKm, setRadiusKm] = useState("8");
-  const [latitude, setLatitude] = useState<number | undefined>(undefined);
-  const [longitude, setLongitude] = useState<number | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const valid = apiKey.trim() !== "";
+  // Both halves: a key to send, and somewhere for a rider to collect from.
+  // The server enforces the second too — this only avoids offering a button
+  // whose only possible outcome is a 400.
+  const valid = apiKey.trim() !== "" && pickup !== null;
 
   async function connect() {
     if (!valid || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const radius = Number(radiusKm);
-      const next = await connectDeliveryPartner({
-        api_key: apiKey.trim(),
-        city: city.trim() || undefined,
-        state: state.trim() || undefined,
-        pincode: pincode.trim() || undefined,
-        radius_km: Number.isFinite(radius) && radius > 0 ? radius : undefined,
-        latitude,
-        longitude,
-      });
+      const next = await connectDeliveryPartner({ api_key: apiKey.trim() });
       onConnected(next);
       // Cleared on success only. A rejected key stays in the box — retyping
       // forty characters because the first attempt failed is a punishment for
@@ -490,55 +496,31 @@ function ConnectForm({
             </a>
           )}
         </label>
-        <label className="text-sm sm:col-span-2">
+        {/* ⚠️ WHERE YOU DELIVER FROM IS NOT ASKED FOR HERE ANY MORE.
+            This was a place picker plus city, state, pincode and radius — all
+            of which the settings page already collects. Two records of one
+            fact, and the address a rider is actually sent to was whichever got
+            typed second. The server builds Pidge's coverage from the
+            restaurant row and refuses to connect without one. */}
+        <div className="text-sm sm:col-span-2">
           <span className="text-neutral-600 dark:text-neutral-400">
-            Where you deliver from
+            Where riders collect from
           </span>
-          <PlacesAutocomplete
-            onSelect={(details) => {
-              setLatitude(details.latitude);
-              setLongitude(details.longitude);
-              if (details.city) setCity(details.city);
-              if (details.state) setState(details.state);
-              if (details.pincode) setPincode(details.pincode);
-            }}
-          />
-        </label>
-        <label className="text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">City</span>
-          <input
-            value={city}
-            onChange={(event) => setCity(event.target.value)}
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
-          />
-        </label>
-        <label className="text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">State</span>
-          <input
-            value={state}
-            onChange={(event) => setState(event.target.value)}
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
-          />
-        </label>
-        <label className="text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">Pincode</span>
-          <input
-            value={pincode}
-            onChange={(event) => setPincode(event.target.value)}
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm tabular-nums dark:border-white/15 dark:bg-neutral-900"
-          />
-        </label>
-        <label className="text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">
-            Delivery radius (km)
-          </span>
-          <input
-            value={radiusKm}
-            onChange={(event) => setRadiusKm(event.target.value)}
-            inputMode="decimal"
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm tabular-nums dark:border-white/15 dark:bg-neutral-900"
-          />
-        </label>
+          {pickup ? (
+            <p className="mt-1 rounded-lg border border-black/10 bg-neutral-50 px-3 py-2 text-sm dark:border-white/10 dark:bg-neutral-800/50">
+              {pickup}
+            </p>
+          ) : (
+            <p className="mt-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
+              Not set yet. Pidge needs a pickup point before it can quote or
+              book —{" "}
+              <Link href="/settings" className="underline underline-offset-2">
+                set your location in Settings
+              </Link>{" "}
+              first.
+            </p>
+          )}
+        </div>
       </div>
 
       {error && (

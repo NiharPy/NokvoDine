@@ -40,6 +40,16 @@ class LocationIn(BaseModel):
     longitude: float | None = None
     delivery_radius_km: float | None = Field(default=None, gt=0, le=100)
 
+    #: The same picker that yields the coordinates yields these, and the
+    #: console used to throw them away — so a restaurant that had said where it
+    #: is still had to type its city, state and pincode again to connect a
+    #: courier. They travel together because they describe one place; sending
+    #: coordinates without them is how the two halves drift apart.
+    pickup_address: str | None = Field(default=None, max_length=400)
+    city: str | None = Field(default=None, max_length=80)
+    state: str | None = Field(default=None, max_length=80)
+    postal_code: str | None = Field(default=None, max_length=12)
+
 
 class ModeIn(BaseModel):
     """Who delivers. Always sent in full — this endpoint IS the switch, not a
@@ -58,11 +68,17 @@ class ModeIn(BaseModel):
 
 
 class PartnerConnectIn(BaseModel):
-    """A restaurant's own Pidge API key, plus where it delivers from.
+    """A restaurant's own Pidge API key. Nothing else.
 
-    Coverage is Pidge's own vocabulary (`app/couriers.py:cmd_attach` builds the
-    identical dict from CLI flags) — a centre, a radius, and the city/state/
-    pincode Pidge's create-order refuses to book without.
+    ⚠️ IT NO LONGER CARRIES AN ADDRESS, AND THAT IS THE POINT. Coverage is
+    Pidge's own vocabulary — a centre, a radius, and the city/state/pincode its
+    create-order refuses to book without — and this form used to ask for every
+    one of them. The restaurant had already given us its address on the
+    settings page; asking again made two records of one fact, and the one a
+    rider is sent to was whichever was typed second.
+
+    `app/api/courier.py:connect_pidge` now builds coverage from the restaurant
+    row, and `set_location` rewrites it when the address changes.
     """
 
     #: ⚠️ WRITE-ONLY, AND THE ONLY CREDENTIAL. This replaced a username and a
@@ -70,13 +86,6 @@ class PartnerConnectIn(BaseModel):
     #: no login to make, no opaque token to cache and no expiry to discover.
     #: Nothing this module returns ever contains it — see the module docstring.
     api_key: str = Field(min_length=1, max_length=400)
-
-    radius_km: float | None = Field(default=None, gt=0, le=100)
-    latitude: float | None = None
-    longitude: float | None = None
-    city: str | None = Field(default=None, max_length=80)
-    state: str | None = Field(default=None, max_length=80)
-    pincode: str | None = Field(default=None, max_length=12)
 
 
 class PartnerEnableIn(BaseModel):
@@ -141,6 +150,12 @@ class DeliverySettingsOut(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
     delivery_radius_km: float | None = None
+    #: Read back so the console can show the address a courier will be sent to
+    #: rather than a pair of coordinates nobody can check by eye.
+    pickup_address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
 
 
 def credential_masked(value: str | None) -> str | None:
