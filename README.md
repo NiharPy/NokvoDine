@@ -13824,3 +13824,62 @@ the ladder continues to v2 and then to fast checkout. That is the same
 fall-through §103 built for a WABA not cleared for Flows, doing the same job
 here for a different reason — which is why enabling a draft in production is
 safe at all.
+
+## 111. Riders move to the restaurant's own dashboard (2026-09-10)
+
+The model was already there and well drawn — `delivery_partners`, deactivated
+never deleted, one row per person per restaurant. What was missing is who could
+touch it. The routes lived at `/api/admin/restaurants/{id}/partners` behind
+`SuperAdmin`, and `app/api/admin.py` said exactly what would end that:
+
+> ⚠️ HERE AND NOT IN THE MERCHANT CONSOLE … one rider list is not worth a
+> console page nobody asked for; **when the console grows an operations screen
+> this moves and the model does not.**
+
+It has, and it did. A kitchen adds its own riders now, at
+`/api/delivery/riders`, on the Delivery page under **Your riders**.
+
+### Moved, not copied
+
+The admin routes are gone rather than kept alongside. A roster the restaurant
+maintains *and* NOKVO staff can also edit is two sources of truth for one fact,
+and the audit trail stops answering "who added this person". Staff who need to
+*see* a rider still have `delivery_runs` and the audit log; staff who need to
+*change* one should be asking the restaurant to.
+
+### The move changes the security shape, not just the address
+
+⚠️ **THE CONSOLE ROUTES TAKE NO `restaurant_id` AND CANNOT.**
+`app/core/tenancy.py` draws the line: admin routes authorise on *staff role* and
+therefore may name a tenant; console routes derive it from the signed-in user
+and have no parameter to tamper with. `tests/api/test_route_authz.py` walks the
+assembled app and fails the build if any route outside `/api/admin` accepts one.
+
+That is why the cross-tenant test had to change SHAPE rather than address. It
+used to create another restaurant's rider through the API and then try to reach
+it; there is no longer any request a signed-in owner can send that would put a
+rider on another restaurant. The other rider is now inserted directly, and the
+only tamperable input left — the id in the path — is the only thing still worth
+testing. 404, not 403, for both "no such rider" and "not yours".
+
+### "Rider", not "partner", on this surface
+
+`/api/delivery/partner` already means the restaurant's **Pidge account** —
+a username, a password and a wallet. Two nouns one letter apart on one router,
+one a person and the other a billing login, is how somebody eventually disables
+the wrong thing at seven on a Friday. The database keeps `DeliveryPartner`; the
+API and the console say what a merchant would say. `app/schemas/rider.py` exists
+to hold that rename in one place.
+
+The card renders only while in-house delivery is on — a roster is meaningless to
+a restaurant Pidge delivers for — and sits ABOVE the Pidge card, so the two are
+never adjacent under one heading.
+
+### Kept exactly as it was
+
+Ten digits is enough: `to_e164` completes a bare local number rather than
+refusing it, because the person typing is standing in a kitchen reading a
+helmet, not reading a spec. Re-adding a deactivated number reactivates that row
+instead of erroring about one the console never showed. Removing deactivates.
+Every change is still audited — a rider list decides where food goes, and a
+change nobody can attribute is one nobody can undo.

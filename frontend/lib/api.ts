@@ -1647,6 +1647,48 @@ export type DeliverySettings = {
   delivery_radius_km: number | null;
 };
 
+/** One of the restaurant's own riders.
+ *
+ *  ⚠️ "RIDER" HERE, `DeliveryPartner` IN THE DATABASE, and neither of them is
+ *  `DeliveryPartnerAccount` above — that one is the Pidge LOGIN, with a wallet
+ *  attached. A person and a billing account should not share a noun on the
+ *  same screen. */
+export type Rider = {
+  id: number;
+  name: string;
+  /** E.164 digits, no '+'. The server completes a bare ten-digit number, so
+   *  what comes back is often longer than what was typed. */
+  phone: string;
+  /** Deactivated riders are still listed — that is what makes "bring them
+   *  back" offerable, and a rider who is off this week is not the same fact
+   *  as one who never existed. */
+  active: boolean;
+  created_at: string;
+};
+
+export const listRiders = () => request<Rider[]>("/api/delivery/riders");
+
+export const addRider = (body: { name: string; phone: string }) =>
+  request<Rider>("/api/delivery/riders", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const updateRider = (
+  id: number,
+  body: { name?: string; phone?: string; active?: boolean },
+) =>
+  request<Rider>(`/api/delivery/riders/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+/** ⚠️ DEACTIVATES; NEVER DELETES. `delivery_runs.partner_id` is SET NULL, so a
+ *  real delete would anonymise every delivery this person ever made — and "who
+ *  carried this order" is the question asked when one goes wrong. */
+export const removeRider = (id: number) =>
+  request<Rider>(`/api/delivery/riders/${id}`, { method: "DELETE" });
+
 export const getDeliverySettings = () =>
   request<DeliverySettings>("/api/delivery");
 

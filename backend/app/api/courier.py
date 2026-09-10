@@ -37,7 +37,9 @@ from app.delivery import registry
 from app.delivery.base import CourierError
 from app.delivery.pidge import Pidge
 from app.delivery.wallet import sync_account
+from app.core.audit import changed_fields
 from app.models.delivery import CourierAccount, CourierProvider
+from app.models.self_delivery import DeliveryPartner
 from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE, Restaurant
 from app.schemas.courier import (
     DeliveryWalletHold,
@@ -48,6 +50,7 @@ from app.schemas.courier import (
     PartnerEnableIn,
     partner_out,
 )
+from app.schemas.rider import RiderCreate, RiderOut, RiderUpdate
 from app.wallet.service import wallet_for
 
 log = logging.getLogger("nokvo.api.courier")
@@ -444,3 +447,214 @@ async def probe_partner(
     await db.refresh(account)
 
     return await _settings_out(db, restaurant, account)
+
+
+# ------------------------------------------------------------------- riders
+#
+# ⚠️ `/riders`, ON A ROUTER WHERE `/partner` ALREADY MEANS THE PIDGE ACCOUNT.
+# The model is `DeliveryPartner` and it stays that way; the URL says what a
+# merchant would say. Two nouns one letter apart on one router — one a person,
+# one a billing login with a wallet attached — is how somebody eventually
+# disables the wrong thing at seven on a Friday.
+#
+# ⚠️ AND NO `restaurant_id` ANYWHERE IN THE SIGNATURE. These moved here from
+# `/api/admin/restaurants/{id}/partners`, where taking that parameter is both
+# allowed and required. Here it is forbidden: `tests/api/test_route_authz.py`
+# walks the assembled app and fails the build if any route outside `/api/admin`
+# accepts one. The tenant comes from the signed-in user and nothing else, which
+# is what makes a cross-tenant leak structurally impossible rather than merely
+# unlikely — see `app/core/tenancy.py`.
+
+
+async def _rider(
+    db: AsyncSession, restaurant_id: int, rider_id: int
+) -> DeliveryPartner:
+    """One rider of THIS restaurant, or 404.
+
+    Scoped by restaurant as well as id. `RestaurantId` makes the tenant
+    untamperable, but the id in the path is still a number a signed-in merchant
+    can change, and 404 — not 403 — for another tenant's rider is the house
+    rule: a distinct 403 would confirm that the id exists somewhere.
+    """
+    rider = (
+        await db.execute(
+            select(DeliveryPartner).where(
+                DeliveryPartner.id == rider_id,
+                DeliveryPartner.restaurant_id == restaurant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if rider is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such rider.")
+    return rider
+
+
+@router.get("/riders", response_model=list[RiderOut])
+async def list_riders(
+    db: SessionDep, restaurant_id: RestaurantId
+) -> list[DeliveryPartner]:
+    """Every rider, active or not.
+
+    Deactivated ones are returned rather than filtered out: they are what the
+    console needs in order to offer "bring them back", and a rider who is off
+    this week is not the same fact as one who never existed.
+    """
+    return list(
+        (
+            await db.execute(
+                select(DeliveryPartner)
+                .where(DeliveryPartner.restaurant_id == restaurant_id)
+                .order_by(DeliveryPartner.active.desc(), DeliveryPartner.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+@router.post(
+    "/riders", response_model=RiderOut, status_code=status.HTTP_201_CREATED
+)
+async def add_rider(
+    body: RiderCreate,
+    db: SessionDep,
+    restaurant_id: RestaurantId,
+    user: CurrentUser,
+) -> DeliveryPartner:
+    """Put a rider on the roster.
+
+    ⚠️ A REPEATED NUMBER REACTIVATES RATHER THAN 409s. `uq_partner_phone` makes
+    a second row impossible, and the realistic way an owner hits it is
+    re-adding somebody who left in March — for whom the right answer is "they
+    are back", not an error about a row the console never showed them. A number
+    that is already ACTIVE is a genuine duplicate and is refused, because
+    silently succeeding would suggest something changed.
+    """
+    existing = (
+        await db.execute(
+            select(DeliveryPartner).where(
+                DeliveryPartner.restaurant_id == restaurant_id,
+                DeliveryPartner.phone == body.phone,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if existing is not None and existing.active:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"{existing.name} is already registered on this number.",
+        )
+
+    if existing is not None:
+        existing.active = True
+        existing.name = body.name
+        rider = existing
+        action = "partner.reactivated"
+    else:
+        rider = DeliveryPartner(
+            restaurant_id=restaurant_id, name=body.name, phone=body.phone
+        )
+        db.add(rider)
+        action = "partner.added"
+
+    await db.flush()
+    record(
+        db,
+        actor=user,
+        action=action,
+        target_type="delivery_partner",
+        target_id=rider.id,
+        detail={"restaurant_id": restaurant_id, "name": rider.name},
+    )
+    await db.commit()
+    await db.refresh(rider)
+    return rider
+
+
+@router.patch("/riders/{rider_id}", response_model=RiderOut)
+async def update_rider(
+    rider_id: int,
+    body: RiderUpdate,
+    db: SessionDep,
+    restaurant_id: RestaurantId,
+    user: CurrentUser,
+) -> DeliveryPartner:
+    """Rename, renumber, or bring a rider back.
+
+    ⚠️ CHANGING THE NUMBER DOES NOT REDIRECT A LINK ALREADY SENT.
+    `delivery_runs.partner_phone` snapshots what was messaged, exactly as
+    `orders.delivery_address_text` snapshots where an order went, so correcting
+    a typo tomorrow does not rewrite who was actually contacted today.
+    """
+    rider = await _rider(db, restaurant_id, rider_id)
+
+    sent = {
+        k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None
+    }
+    before = {field: getattr(rider, field) for field in sent}
+
+    if "phone" in sent and sent["phone"] != rider.phone:
+        clash = (
+            await db.execute(
+                select(DeliveryPartner).where(
+                    DeliveryPartner.restaurant_id == restaurant_id,
+                    DeliveryPartner.phone == sent["phone"],
+                    DeliveryPartner.id != rider.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if clash is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"{clash.name} already has that number.",
+            )
+
+    for field, value in sent.items():
+        setattr(rider, field, value)
+
+    moved = changed_fields(before, sent)
+    if moved:
+        record(
+            db,
+            actor=user,
+            action="partner.updated",
+            target_type="delivery_partner",
+            target_id=rider.id,
+            detail={"restaurant_id": restaurant_id, **moved},
+        )
+
+    await db.commit()
+    await db.refresh(rider)
+    return rider
+
+
+@router.delete("/riders/{rider_id}", response_model=RiderOut)
+async def remove_rider(
+    rider_id: int,
+    db: SessionDep,
+    restaurant_id: RestaurantId,
+    user: CurrentUser,
+) -> DeliveryPartner:
+    """Take a rider off the roster. DEACTIVATES; never deletes.
+
+    ⚠️ A DELETE THAT DOES NOT DELETE, and the verb is the honest one for what
+    the console is asking. `delivery_runs.partner_id` is `ON DELETE SET NULL`,
+    so a real delete would quietly anonymise every delivery this person ever
+    made — and "who carried order ND4K2P9" is the question asked when something
+    went wrong with it. The row stays; `active` is what the offer path reads.
+    """
+    rider = await _rider(db, restaurant_id, rider_id)
+
+    if rider.active:
+        rider.active = False
+        record(
+            db,
+            actor=user,
+            action="partner.deactivated",
+            target_type="delivery_partner",
+            target_id=rider.id,
+            detail={"restaurant_id": restaurant_id, "name": rider.name},
+        )
+        await db.commit()
+        await db.refresh(rider)
+    return rider

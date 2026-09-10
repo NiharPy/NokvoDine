@@ -69,7 +69,6 @@ from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
 from app.core.storage import delete_blob
 from app.models import (
-    DeliveryPartner,
     Restaurant,
     RestaurantDocument,
     Subscription,
@@ -87,9 +86,6 @@ from app.core.config import settings
 from app.onboarding.service import OnboardingError, OnboardingService, PhoneNumberTaken
 from app.schemas.admin import (
     OnboardIn,
-    PartnerCreate,
-    PartnerOut,
-    PartnerUpdate,
     OnboardOut,
     OwnerAccountOut,
     RestaurantCreate,
@@ -986,219 +982,18 @@ async def adjust_wallet(
     return await wallet_view(db, wallet)
 
 
-# ------------------------------------------------------------ delivery partners
+# ------------------------------------------------------------ delivery riders
 #
-# Who a self-delivery restaurant sends orders to. Nested under the restaurant
-# because a rider belongs to exactly one and the tenant check is then the path
-# itself — `_restaurant` 404s for a restaurant that does not exist, and every
-# query below is scoped by the id it validated.
+# MOVED TO THE MERCHANT CONSOLE — `/api/delivery/riders`, in
+# `app/api/courier.py`. The comment that used to sit here said what would end
+# it: *"when the console grows an operations screen this moves and the model
+# does not."* It has, and it did.
 #
-# ⚠️ HERE AND NOT IN THE MERCHANT CONSOLE, matching where the `self_delivery`
-# switch already lives (README §56). One rider list is not worth a console page
-# nobody asked for; when the console grows an operations screen this moves and
-# the model does not.
-
-
-async def _partner(
-    db: AsyncSession, restaurant_id: int, partner_id: int
-) -> DeliveryPartner:
-    """One rider, or 404.
-
-    ⚠️ SCOPED BY RESTAURANT, NOT JUST BY ID. A bare `db.get(partner_id)` would
-    let a staff member edit another restaurant's rider through a URL that looks
-    tenant-scoped, and 404 rather than 403 for both "no such rider" and "not
-    this restaurant's" is the rule the rest of this file follows.
-    """
-    partner = (
-        await db.execute(
-            select(DeliveryPartner).where(
-                DeliveryPartner.id == partner_id,
-                DeliveryPartner.restaurant_id == restaurant_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if partner is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such delivery partner.")
-    return partner
-
-
-@router.get(
-    "/restaurants/{restaurant_id}/partners", response_model=list[PartnerOut]
-)
-async def list_partners(
-    restaurant_id: int, db: SessionDep
-) -> list[DeliveryPartner]:
-    """Every rider, active or not.
-
-    Deactivated ones are returned rather than filtered out: they are what the
-    console needs to show in order to offer "reactivate", and a rider who is off
-    this week is not the same fact as one who never existed.
-    """
-    await _restaurant(db, restaurant_id)
-    return list(
-        (
-            await db.execute(
-                select(DeliveryPartner)
-                .where(DeliveryPartner.restaurant_id == restaurant_id)
-                .order_by(
-                    DeliveryPartner.active.desc(), DeliveryPartner.created_at
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-
-@router.post(
-    "/restaurants/{restaurant_id}/partners",
-    response_model=PartnerOut,
-    status_code=status.HTTP_201_CREATED,
-)
-async def add_partner(
-    restaurant_id: int, body: PartnerCreate, db: SessionDep, actor: SuperAdmin
-) -> DeliveryPartner:
-    """Register a rider.
-
-    ⚠️ A REPEATED NUMBER REACTIVATES RATHER THAN 409s. `uq_partner_phone` makes
-    a second row impossible, and the realistic way somebody hits it is
-    re-adding a rider who was deactivated last month — for whom the right
-    answer is "they are back", not an error about a row the console never
-    showed them. A number that is already ACTIVE is a genuine duplicate and is
-    refused, because silently succeeding would suggest something changed.
-    """
-    await _restaurant(db, restaurant_id)
-
-    existing = (
-        await db.execute(
-            select(DeliveryPartner).where(
-                DeliveryPartner.restaurant_id == restaurant_id,
-                DeliveryPartner.phone == body.phone,
-            )
-        )
-    ).scalar_one_or_none()
-
-    if existing is not None and existing.active:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            f"{existing.name} is already registered on this number.",
-        )
-
-    if existing is not None:
-        existing.active = True
-        existing.name = body.name
-        partner = existing
-        action = "partner.reactivated"
-    else:
-        partner = DeliveryPartner(
-            restaurant_id=restaurant_id, name=body.name, phone=body.phone
-        )
-        db.add(partner)
-        action = "partner.added"
-
-    await db.flush()
-    record(
-        db,
-        actor=actor,
-        action=action,
-        target_type="delivery_partner",
-        target_id=partner.id,
-        detail={"restaurant_id": restaurant_id, "name": partner.name},
-    )
-    await db.commit()
-    await db.refresh(partner)
-    return partner
-
-
-@router.patch(
-    "/restaurants/{restaurant_id}/partners/{partner_id}", response_model=PartnerOut
-)
-async def update_partner(
-    restaurant_id: int,
-    partner_id: int,
-    body: PartnerUpdate,
-    db: SessionDep,
-    actor: SuperAdmin,
-) -> DeliveryPartner:
-    """Rename, renumber, or take a rider off the roster.
-
-    ⚠️ CHANGING THE NUMBER DOES NOT REDIRECT A LINK ALREADY SENT.
-    `delivery_runs.partner_phone` snapshots what was messaged, exactly as
-    `orders.delivery_address_text` snapshots where an order went, so correcting
-    a typo tomorrow does not rewrite who was actually contacted today.
-    """
-    await _restaurant(db, restaurant_id)
-    partner = await _partner(db, restaurant_id, partner_id)
-
-    sent = {k: v for k, v in body.model_dump(exclude_unset=True).items()
-            if v is not None}
-    before = {field: getattr(partner, field) for field in sent}
-
-    if "phone" in sent and sent["phone"] != partner.phone:
-        clash = (
-            await db.execute(
-                select(DeliveryPartner).where(
-                    DeliveryPartner.restaurant_id == restaurant_id,
-                    DeliveryPartner.phone == sent["phone"],
-                    DeliveryPartner.id != partner.id,
-                )
-            )
-        ).scalar_one_or_none()
-        if clash is not None:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"{clash.name} already has that number.",
-            )
-
-    for field, value in sent.items():
-        setattr(partner, field, value)
-
-    moved = changed_fields(before, sent)
-    if moved:
-        record(
-            db,
-            actor=actor,
-            action="partner.updated",
-            target_type="delivery_partner",
-            target_id=partner.id,
-            detail={"restaurant_id": restaurant_id, **moved},
-        )
-
-    await db.commit()
-    await db.refresh(partner)
-    return partner
-
-
-@router.delete(
-    "/restaurants/{restaurant_id}/partners/{partner_id}", response_model=PartnerOut
-)
-async def remove_partner(
-    restaurant_id: int, partner_id: int, db: SessionDep, actor: SuperAdmin
-) -> DeliveryPartner:
-    """Take a rider off the roster. DEACTIVATES; never deletes.
-
-    ⚠️ A DELETE THAT DOES NOT DELETE, and the verb is the honest one for what
-    the console is asking. `delivery_runs.partner_id` is `ON DELETE SET NULL`,
-    so a real delete would quietly anonymise every delivery this person ever
-    made — and "who carried order ND4K2P9" is the question asked when something
-    went wrong with it. The row stays; `active` is what the offer path reads.
-    """
-    await _restaurant(db, restaurant_id)
-    partner = await _partner(db, restaurant_id, partner_id)
-
-    if partner.active:
-        partner.active = False
-        record(
-            db,
-            actor=actor,
-            action="partner.deactivated",
-            target_type="delivery_partner",
-            target_id=partner.id,
-            detail={"restaurant_id": restaurant_id, "name": partner.name},
-        )
-        await db.commit()
-        await db.refresh(partner)
-    return partner
+# ⚠️ NOT DUPLICATED HERE, DELIBERATELY. A roster a restaurant maintains and a
+# roster NOKVO staff can also edit are two sources of truth for one fact, and
+# the audit trail stops answering "who added this person". Staff who need to
+# see a rider have `delivery_runs` and the audit log; staff who need to CHANGE
+# one should be asking the restaurant to.
 
 
 @router.put(

@@ -8,14 +8,19 @@ import { paiseToRupeeInput, parseRupeesToPaise } from "@/lib/money";
 import {
   ApiError,
   SELF_DELIVERY_FEE_CAP_PAISE,
+  addRider,
   connectDeliveryPartner,
   disconnectDeliveryPartner,
   getDeliverySettings,
+  listRiders,
+  removeRider,
+  updateRider,
   probeDeliveryPartner,
   setDeliveryMode,
   setDeliveryPartnerEnabled,
   type DeliveryPartnerAccount,
   type DeliverySettings,
+  type Rider,
 } from "@/lib/api";
 
 /**
@@ -89,6 +94,11 @@ export default function DeliveryPage() {
       {settings && (
         <>
           <ModeCard settings={settings} onChange={setSettings} />
+          {/* ⚠️ ABOVE the Pidge card, and only while in-house delivery is on.
+              A roster is meaningless to a restaurant Pidge delivers for, and
+              putting it under a card headed "Delivery partner" — a different
+              noun for a different thing — is how the wrong one gets edited. */}
+          {settings.self_delivery && <RidersCard />}
           <PartnerCard settings={settings} onChange={setSettings} />
         </>
       )}
@@ -627,5 +637,192 @@ function WalletSection({
         </p>
       )}
     </div>
+  );
+}
+
+
+// ---------------------------------------------------------------- your riders
+
+/**
+ * The restaurant's own riders — added here, by them, and nowhere else.
+ *
+ * ⚠️ THIS IS NOT THE "DELIVERY PARTNER" CARD BELOW IT. That one is a Pidge
+ * LOGIN with a wallet attached; these are people. The API says `riders` for
+ * the same reason this component does, even though the table is still
+ * `delivery_partners` — see `app/schemas/rider.py`.
+ *
+ * ⚠️ REMOVING DEACTIVATES. A run names the rider who took it, so erasing the
+ * row would erase who carried forty orders. Deactivated riders stay listed,
+ * which is what makes "bring them back" offerable at all.
+ */
+function RidersCard() {
+  const [riders, setRiders] = useState<Rider[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    listRiders()
+      .then((next) => {
+        if (!active) return;
+        setRiders(next);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        // An account not yet linked to a restaurant is a 409, and the page
+        // above already says so. Staying silent beats saying it twice.
+        if (err instanceof ApiError && err.status === 409) return;
+        setError(errorMessage(err, "Could not load your riders."));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function run(action: () => Promise<Rider>) {
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await action();
+      // Re-read rather than splice: adding a number that was deactivated
+      // REACTIVATES the existing row instead of creating one, so appending
+      // would show the same person twice.
+      setRiders(await listRiders());
+      return saved;
+    } catch (err) {
+      setError(errorMessage(err, "That didn't go through."));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    const cleaned = phone.replace(/\D/g, "");
+    if (!name.trim() || !cleaned) return;
+    const saved = await run(() => addRider({ name: name.trim(), phone: cleaned }));
+    if (saved) {
+      setName("");
+      setPhone("");
+    }
+  }
+
+  const active = riders?.filter((r) => r.active) ?? [];
+  const past = riders?.filter((r) => !r.active) ?? [];
+
+  return (
+    <section className="mt-6 rounded-xl border border-black/10 bg-white p-5 dark:border-white/10 dark:bg-neutral-900">
+      <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">
+        Your riders
+      </h2>
+      <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
+        Whoever is on this list can be sent an order. They get a link on
+        WhatsApp — no app to install, nothing to sign in to.
+      </p>
+
+      {error && (
+        <p
+          role="alert"
+          className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300"
+        >
+          {error}
+        </p>
+      )}
+
+      {riders === null && !error && (
+        <p className="mt-3 text-sm text-neutral-500">Loading…</p>
+      )}
+
+      {riders !== null && (
+        <>
+          {active.length === 0 && past.length === 0 ? (
+            <p className="mt-4 rounded-lg border border-dashed border-black/10 px-3 py-4 text-sm text-neutral-500 dark:border-white/10">
+              Nobody yet. Add the person who takes your orders out.
+            </p>
+          ) : (
+            <ul className="mt-4 divide-y divide-black/5 dark:divide-white/5">
+              {[...active, ...past].map((rider) => (
+                <li
+                  key={rider.id}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5"
+                >
+                  <span
+                    className={
+                      rider.active
+                        ? "text-sm font-medium"
+                        : "text-sm font-medium text-neutral-400 line-through"
+                    }
+                  >
+                    {rider.name}
+                  </span>
+                  <span className="text-sm tabular-nums text-neutral-500">
+                    +{rider.phone}
+                  </span>
+                  {!rider.active && (
+                    <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-xs text-neutral-500 dark:bg-neutral-800">
+                      Off the roster
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      run(() =>
+                        rider.active
+                          ? removeRider(rider.id)
+                          : updateRider(rider.id, { active: true }),
+                      )
+                    }
+                    className="ml-auto rounded-lg border border-black/10 px-3 py-1 text-sm hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
+                  >
+                    {rider.active ? "Remove" : "Bring back"}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <form onSubmit={submit} className="mt-4 flex flex-wrap items-end gap-3">
+            <label className="flex-1 basis-40 text-sm">
+              <span className="text-neutral-600 dark:text-neutral-400">Name</span>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                maxLength={120}
+                placeholder="Ravi"
+                className="mt-1 w-full rounded-lg border border-black/10 bg-transparent px-3 py-2 text-sm dark:border-white/15"
+              />
+            </label>
+            <label className="flex-1 basis-40 text-sm">
+              <span className="text-neutral-600 dark:text-neutral-400">
+                WhatsApp number
+              </span>
+              <input
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                inputMode="numeric"
+                maxLength={15}
+                placeholder="9876543210"
+                className="mt-1 w-full rounded-lg border border-black/10 bg-transparent px-3 py-2 text-sm tabular-nums dark:border-white/15"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={busy || !name.trim() || !phone.replace(/\D/g, "")}
+              className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 dark:bg-white dark:text-neutral-900"
+            >
+              Add rider
+            </button>
+          </form>
+          <p className="mt-2 text-xs text-neutral-500">
+            Ten digits is enough — the country code is added for you.
+          </p>
+        </>
+      )}
+    </section>
   );
 }
