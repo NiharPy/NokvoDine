@@ -101,7 +101,7 @@ async def submitted(db, restaurant, diner, response, stored):
             return [payloads.text("", "One of those items is no longer available. Nothing was added.")]
         requests.append({"item_reference": item.name, "quantity": quantity, "modifier_text": ""})
     if not requests:
-        return [await addition_summary(db, restaurant, diner)]
+        return await addition_summary(db, restaurant, diner)
     session = await _session(db, restaurant.id, diner)
     _put_slot(session, batch.SLOT, {"items": requests, "selections": {},
         "expires_at": (datetime.now(UTC) + timedelta(minutes=20)).isoformat()})
@@ -113,5 +113,5 @@ async def submitted(db, restaurant, diner, response, stored):
         outcome.needs_options_quantity = outcome.command.quantity
         return await CustomizeFlow(db).from_outcome(account, restaurant, diner, outcome)
     if outcome.effect is Effect.mutated:
-        return await resume(db, restaurant, diner) or [await addition_summary(db, restaurant, diner)]
+        return await resume(db, restaurant, diner) or await addition_summary(db, restaurant, diner)
     return [payloads.text("", outcome.message)]

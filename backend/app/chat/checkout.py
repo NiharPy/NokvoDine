@@ -86,14 +86,24 @@ async def review(db, restaurant, diner, address) -> list[dict]:
     body = summary["interactive"]["body"]["text"] + f"\n\nDeliver to: {address.line}"
     # WhatsApp button bodies have a hard 1024-character limit. Keep the full
     # receipt in a text message when a large cart needs more room.
+    # ⚠️ NO "ADD ITEMS" BUTTON. It pointed at `more:last`, which opens the
+    # paged quantity FLOW — a second flow on the one screen whose whole job is
+    # to get a single confirmation. The dishes follow as a list instead, so
+    # "Confirm order" is the only control here that opens anything.
     controls = [
         {"id": f"addr:confirm:{token}", "title": "Confirm order"},
-        {"id": "more:last", "title": "Add items"},
         {"id": "cart", "title": "Edit order / address"},
     ]
+    from app.chat.navigation import add_items
+
+    extra = await add_items(db, restaurant, diner)
     if len(body) > 1024:
-        return [payloads.text("", body), payloads.buttons("", "Confirm this order?", controls)]
-    return [payloads.buttons("", body, controls)]
+        return [
+            payloads.text("", body),
+            payloads.buttons("", "Confirm this order?", controls),
+            *extra,
+        ]
+    return [payloads.buttons("", body, controls), *extra]
 
 
 async def resume(db, restaurant, diner) -> list[dict] | None:

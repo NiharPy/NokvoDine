@@ -13600,3 +13600,56 @@ open is not conservative, it is off.
 `diagnose bot` now prints, per diner, the last-spoken time, whether it came from
 the stamp or the ledger, and how much grace is left — because the decision was
 made on a timestamp nothing displayed, and that is what cost the round trip.
+
+## 107. The order view: two buttons, a tappable menu, one flow (2026-09-10)
+
+The order showed three buttons — *Place order*, *Edit cart*, *Add items* — and
+two of them opened WhatsApp Flows:
+
+| Control | What it did | Cost |
+|---|---|---|
+| Place order | address + confirm flow | correct |
+| Edit cart | `_send_cart` → the **cart flow** | a form to look at your own cart |
+| Add items | `more:last` → the **paged quantity flow** | a tap, a round trip, a form, a submit |
+
+"Add items" was the worst of it. It bought nothing: the tap did not add
+anything, it only asked for a menu. One naan cost four interactions.
+
+**Now:** the summary carries `[Place order] [Edit cart]`, and the dishes follow
+as a second message — an interactive list, ranked by `most_ordered`. Tapping a
+row adds that dish. `item:<slug>` already routed to a direct add for a dish with
+no option groups, so the rows needed no new action, only somewhere to live.
+
+⚠️ **TWO MESSAGES, NOT ONE, AND THAT IS A CONSTRAINT NOT A PREFERENCE.** A
+WhatsApp interactive message carries up to three reply buttons **or** one list,
+never both. Folding the dishes into the summary would have made it a list
+message, and *Place order* — the one control that has to be effortless — would
+have become the second tap of a list instead of a button. The extra bubble buys
+that button back.
+
+### Place order is the only control that opens a flow
+
+Extended to *Edit cart* and typed "show my cart", which both used to open the
+cart flow. Being handed a form is a fair price for checkout, where an address
+and a confirmation are genuinely needed; it is not a fair price for glancing at
+a cart or changing a quantity. Those now answer with `cart_line_list` and
+ordinary buttons, which is also what lets the add-items list travel with them.
+
+**Still reachable:** "See menu" on a dish's customization card
+(`render.offer_customization`) opens the paged quantity flow, since `more:` is
+unchanged and `batch.enabled` is on. That is a dish card rather than an order
+view, and picking several quantities at once is what that flow is good at — but
+it is the one surviving path to a flow that *Place order* did not open.
+
+### What did not change
+
+The measured journeys. `test_efficient_ordering.py` still pins **five actions**
+for both the saved-address journey and the two-dishes-with-required-options
+journey. The helpers there were reading `sent[-1]`, which is now the list rather
+than the controls; they search for the buttons message instead. A test that
+counts actions must not break when presentation moves — if it does, it was
+counting messages.
+
+Every cart display now goes through `CartNavigation.summary()`. Four call sites
+used to build the pair by hand, and only one would have grown the list — so a
+diner's options would have depended on how they arrived at their own cart.

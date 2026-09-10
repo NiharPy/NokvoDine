@@ -44,7 +44,27 @@ async def home(db, restaurant):
 
 
 def confirmation(replies):
-    return replies[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+    """The primary control of the most recent BUTTONS message.
+
+    ⚠️ NOT `replies[-1]`. Every order view is now followed by the add-items
+    list, so the controls are the second-to-last message rather than the last.
+    Searching for the buttons makes these tests count ACTIONS — which is what
+    they exist to pin — instead of message positions, which are presentation.
+    """
+    found = [
+        r for r in replies
+        if r.get("interactive", {}).get("type") == "button"
+    ]
+    assert found, "no buttons message among the replies"
+    return found[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+
+
+def latest(replies):
+    """The order view itself, skipping the add-items list that trails it."""
+    for reply in reversed(replies):
+        if reply.get("interactive", {}).get("type") != "list":
+            return reply
+    return replies[-1]
 
 
 
@@ -84,19 +104,19 @@ async def test_saved_address_journey_with_late_add_takes_five_actions(chat, db, 
         }}), ChannelProvider.gupshup)
     # 3: Checkout reuses Home and shows final fees without an address question.
     await send("Checkout", button="checkout", wamid="journey3")
-    old = confirmation(chat.recorder.sent[-1:])
-    assert "Deliver to" in str(chat.recorder.sent[-1])
+    old = confirmation(chat.recorder.sent)
+    assert "Deliver to" in str(latest(chat.recorder.sent))
     assert not (await db.execute(select(Order))).scalars().all()
     # 4: Add a late item from an earlier menu, retaining the address.
     await send("Coke", button="item:coke", wamid="journey4")
-    current = confirmation(chat.recorder.sent[-1:])
+    current = confirmation(chat.recorder.sent)
     assert current != old
-    assert "Near the park" in str(chat.recorder.sent[-1])
+    assert "Near the park" in str(latest(chat.recorder.sent))
     # 5: A single final confirmation places the current cart.
     await send("Confirm", button=current, wamid="journey5")
     order = (await db.execute(select(Order))).scalar_one()
     assert "Test Building" in order.delivery_address_text
-    assert "with the kitchen" in str(chat.recorder.sent[-1])
+    assert "with the kitchen" in str(latest(chat.recorder.sent))
     await send("Confirm", button=current, wamid="journey6-replay")
     assert len((await db.execute(select(Order))).scalars().all()) == 1
 
@@ -351,11 +371,11 @@ async def test_two_dishes_one_with_required_options_takes_five_actions(
     # 4. Checkout reuses the saved address and prices it, without asking.
     await send("Checkout", button="checkout", wamid="two4")
     actions += 1
-    assert "Deliver to" in str(chat.recorder.sent[-1]), "no address question"
+    assert "Deliver to" in str(latest(chat.recorder.sent)), "no address question"
     assert not (await db.execute(select(Order))).scalars().all(), "not placed yet"
 
     # 5. One confirmation places it.
-    await send("Confirm", button=confirmation(chat.recorder.sent[-1:]), wamid="two5")
+    await send("Confirm", button=confirmation(chat.recorder.sent), wamid="two5")
     actions += 1
 
     assert (await db.execute(select(Order))).scalar_one()

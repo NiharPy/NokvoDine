@@ -289,18 +289,64 @@ def cart_summary(lines: list, totals) -> dict:
             f"\n\n_{rupees(short)} more to reach the "
             f"{rupees(totals.minimum_paise)} minimum._"
         )
-        buttons = [
-            {"id": f"{MORE}:0", "title": "Add more"},
-            {"id": EDIT, "title": "Edit cart"},
-        ]
+        # No "Place order" below the minimum — there is nothing it could do.
+        buttons = [{"id": EDIT, "title": "Edit cart"}]
     else:
         buttons = [
             {"id": CHECKOUT, "title": "Place order"},
             {"id": EDIT, "title": "Edit cart"},
-            {"id": f"{MORE}:0", "title": "Add more"},
         ]
 
+    # ⚠️ NO THIRD "ADD MORE" BUTTON, AND THAT IS THE POINT. It cost a whole
+    # diner turn that added nothing: tap it, wait, get a menu, then choose. The
+    # dishes now ride along in `add_items_list` as a second message, so
+    # choosing one is a tap on a list rather than a round trip — and `CHECKOUT`
+    # stays a one-tap button, which a list row could never be.
     return payloads.buttons("", body, buttons)
+
+
+#: What the "add items" list calls its section, per `most_ordered`'s basis.
+#:
+#: ⚠️ THE WORDING IS CHOSEN BY THE EVIDENCE, NOT BY THE DEVELOPER. `composer.py`
+#: sets the rule this obeys: the `popular` column is the kitchen's own label and
+#: is never proof that anyone ordered anything. Only a `recent` or `all_time`
+#: basis has earned a sentence about what people order, so only those two get
+#: one here.
+_BASIS_TITLE = {
+    "recent": "Ordered most this month",
+    "all_time": "Ordered most here",
+    "none": "More on the menu",
+}
+
+
+def add_items_list(items: list, basis: str = "none") -> dict | None:
+    """The dishes, tappable, as a companion to the order summary.
+
+    Returns None when there is nothing to offer, so the caller sends one
+    message rather than an empty second one.
+
+    A LIST AND NOT BUTTONS because three buttons cannot hold a menu, and a
+    SEPARATE MESSAGE because WhatsApp allows a message to carry buttons or a
+    list and never both — putting these rows on the summary itself would have
+    demoted "Place order" from a one-tap button to the second tap of a list.
+    """
+    rows = [
+        {
+            "id": f"{ITEM}:{item.slug}",
+            "title": item.name,
+            "description": _row_description(item),
+        }
+        for item in items[:payloads.MAX_LIST_ROWS]
+    ]
+    if not rows:
+        return None
+    return payloads.list_(
+        "",
+        "Add to your order",
+        "Anything else? Tap a dish to add it.",
+        "Add items",
+        [{"title": _BASIS_TITLE.get(basis, _BASIS_TITLE["none"]), "rows": rows}],
+    )
 
 
 def _line_label(line) -> str:

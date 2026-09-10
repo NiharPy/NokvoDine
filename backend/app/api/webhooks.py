@@ -1063,14 +1063,16 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     provider_message_id, restaurant_id, diner_wa_id
                 ):
                     continue
-                # "View cart" and "Edit cart" both MEAN "show me the cart", and
-                # the flow is the cart. Routing only the typed request through
-                # it left every button on the old stepper — which is most of
-                # the ways a diner actually gets here.
-                if tapped.split(":", 1)[0] in (render.CART, render.EDIT):
-                    await _send_cart(db, channel, restaurant, diner_wa_id)
-                    replies = None
-                elif tapped == render.CHECKOUT:
+                # ⚠️ "VIEW CART" AND "EDIT CART" NO LONGER OPEN A FLOW.
+                #
+                # They used to: `_send_cart` offers the cart Flow and the whole
+                # order view was a form. The rule now is that PLACE ORDER is the
+                # only control that opens one — a diner tapping to look at their
+                # own cart, or to change a quantity, should not be handed a form
+                # to fill in and submit. `CartNavigation.handle` answers both
+                # with ordinary buttons and lists, which is also what makes the
+                # add-items list able to travel with them.
+                if tapped == render.CHECKOUT:
                     await _send_address(db, channel, restaurant, diner_wa_id)
                     replies = None
                 else:
@@ -1190,7 +1192,13 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 if navigation.looks_like_tracking(typed):
                     await _send_tracking(db, channel, restaurant, diner_wa_id, typed)
                 elif navigation.looks_like_cart_view(typed):
-                    await _send_cart(db, channel, restaurant, diner_wa_id)
+                    # Buttons and a list, not the cart Flow — see the tap path.
+                    await _send_all(channel, render.addressed(
+                        await navigation.CartNavigation(db).summary(
+                            restaurant.id, diner_wa_id
+                        ),
+                        diner_wa_id,
+                    ))
                 else:
                     await _send_address(
                         db, channel, restaurant, diner_wa_id,
@@ -1346,7 +1354,7 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     from app.chat.checkout import resume
                     replies = await resume(db, restaurant, diner_wa_id)
                     if replies is None:
-                        replies = [await navigation.addition_summary(db, restaurant, diner_wa_id)]
+                        replies = await navigation.addition_summary(db, restaurant, diner_wa_id)
                     await _send_all(channel, render.addressed(replies, diner_wa_id))
                 continue
 

@@ -83,10 +83,11 @@ async def filled_cart(db, restaurant, menu):
     )
 
 
+# ⚠️ THE CART SCREEN IS NO LONGER REACHED BY TAPPING OR TYPING.
+# "View cart" and "Edit cart" used to open the cart Flow; PLACE ORDER is now
+# the only control that opens a flow at all. `test_looking_at_the_cart_never_
+# opens_a_flow` below pins the replacement.
 @pytest.mark.parametrize("text,button,screen", [
-    ("edit my cart", None, flow.CART),
-    ("Could you please edit my cart?", None, flow.CART),
-    ("Edit cart", render.EDIT, flow.CART),
     ("Checkout", render.CHECKOUT, flow.ADDRESS),
     ("Please add my delivery address", None, flow.ADDRESS),
     ("New address", f"{render.ADDR}:{render.ADDR_NEW}", flow.ADDRESS),
@@ -112,11 +113,35 @@ async def test_chat_opens_the_expected_flow(
 async def test_navigation_is_not_mistaken_for_a_typed_address(
     chat, filled_cart, db, restaurant,
 ):
+    """Mid-checkout, "edit my cart" is navigation — never a street address."""
     await navigation.CartNavigation(db)._checkout(restaurant, DINER)
     await send("edit my cart")
-    assert chat.recorder.sent[0]["interactive"]["action"]["parameters"][
-        "flow_action_payload"
-    ]["screen"] == flow.CART
+    first = chat.recorder.sent[0]
+    assert first["interactive"]["type"] == "button"
+    assert "Your order" in first["interactive"]["body"]["text"]
+
+
+@pytest.mark.parametrize("text,button", [
+    ("edit my cart", None),
+    ("Could you please edit my cart?", None),
+    ("Edit cart", render.EDIT),
+    ("show my cart", None),
+])
+async def test_looking_at_the_cart_never_opens_a_flow(
+    chat, filled_cart, db, restaurant, text, button,
+):
+    """PLACE ORDER IS THE ONLY CONTROL THAT OPENS A FLOW.
+
+    Being handed a form to fill in and submit is a reasonable price for
+    checkout, where an address and a confirmation are genuinely needed. It is
+    not a reasonable price for glancing at your own cart, and it was what
+    every one of these phrasings used to cost.
+    """
+    await send(text, button=button)
+    assert chat.recorder.sent, "the diner got nothing"
+    assert all(
+        m.get("interactive", {}).get("type") != "flow" for m in chat.recorder.sent
+    )
 
 
 @pytest.mark.parametrize("text,expected_stage", [
@@ -127,8 +152,13 @@ async def test_flow_send_refusal_has_a_usable_fallback(
 ):
     chat.recorder.refuse_flow = True
     await send(text)
-    assert len(chat.recorder.sent) == 1
-    assert chat.recorder.sent[0].get("interactive", {}).get("type") != "flow"
+    # Not a message COUNT — an order view now brings its add-items list with
+    # it. What must hold is that the diner got something and none of it is the
+    # flow that just refused to send.
+    assert chat.recorder.sent, "the refusal left the diner with nothing"
+    assert all(
+        m.get("interactive", {}).get("type") != "flow" for m in chat.recorder.sent
+    )
     session = (await db.execute(select(DinerSession).where(
         DinerSession.restaurant_id == restaurant.id, DinerSession.diner_wa_id == DINER,
     ))).scalar_one()
@@ -136,10 +166,12 @@ async def test_flow_send_refusal_has_a_usable_fallback(
     assert session.pending_flow is None
 
 
-async def test_redelivery_does_not_send_a_second_flow(chat, filled_cart):
+async def test_redelivery_does_not_answer_twice(chat, filled_cart):
+    """Same `wamid` twice — the second is a WhatsApp retry, not a diner."""
     await send("edit cart")
+    once = len(chat.recorder.sent)
     await send("edit cart")
-    assert len(chat.recorder.sent) == 1
+    assert len(chat.recorder.sent) == once
 
 
 async def test_empty_cart_does_not_open_checkout(chat):
@@ -159,11 +191,15 @@ async def test_cart_result_preserves_questions_and_shows_summary_for_changes(
 
     monkeypatch.setattr(webhooks, "handle_message", pipeline)
     await send("make it two")
-    (reply,) = chat.recorder.sent
     if effect is Effect.mutated:
-        assert reply["interactive"]["type"] == "button"
-        assert "Add items" in str(reply)
+        summary, *rest = chat.recorder.sent
+        assert summary["interactive"]["type"] == "button"
+        # "Add items" moved from a button that cost a turn to the list that
+        # follows the summary. The offer survives; the round trip does not.
+        assert rest and rest[0]["interactive"]["type"] == "list"
+        assert "Add items" in str(rest[0])
     else:
+        (reply,) = chat.recorder.sent
         assert reply["text"]["body"] == "Which item did you mean?"
 
 

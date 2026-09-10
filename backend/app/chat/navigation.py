@@ -222,18 +222,64 @@ class MenuNavigation:
         # `is_default`, and `read_response(...)` when every group is optional
         # and the diner picked nothing. Both diners HAD seen the card — the
         # photo is its `header_image` — so they got the picture twice.
-        return [confirmation]
+        return confirmation
 
 
-async def addition_summary(db, restaurant, diner_wa_id: str) -> dict:
+async def add_items(db, restaurant, diner_wa_id: str) -> list[dict]:
+    """The tappable menu that rides beside every order summary.
+
+    ⚠️ THIS REPLACES A DINER TURN, WHICH IS THE WHOLE REASON IT EXISTS. The
+    "Add more" button it supersedes did nothing but ask for the menu, and on a
+    tenant with `menu_flow_id` set it did that by opening the paged quantity
+    FLOW — so adding one naan cost a tap, a round trip, a form, and a submit.
+
+    Ranked by what people actually order, filled out in menu order. Returns
+    `[]` rather than an empty list message when there is nothing to offer.
+    """
+    from app.orders.popularity import most_ordered
+
+    basis, ranked = await most_ordered(db, restaurant, limit=payloads.MAX_LIST_ROWS)
+    chosen = list(ranked)
+    seen = {item.id for item in chosen}
+    if len(chosen) < payloads.MAX_LIST_ROWS:
+        rest = (
+            (
+                await db.execute(
+                    select(MenuItem)
+                    .where(
+                        MenuItem.restaurant_id == restaurant.id,
+                        MenuItem.available.is_(True),
+                    )
+                    .order_by(MenuItem.sort_order, MenuItem.id)
+                    .limit(payloads.MAX_LIST_ROWS * 2)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for item in rest:
+            if item.id not in seen:
+                chosen.append(item)
+                seen.add(item.id)
+            if len(chosen) >= payloads.MAX_LIST_ROWS:
+                break
+        # Padding the ranking with menu order means the section can no longer
+        # claim to be a ranking. Say what is true of the whole list, not of the
+        # rows that happen to be first.
+        if ranked and len(chosen) > len(ranked):
+            basis = "none"
+
+    listed = render.add_items_list(chosen, basis)
+    return [listed] if listed is not None else []
+
+
+async def addition_summary(db, restaurant, diner_wa_id: str) -> list[dict]:
+    """The order, then the menu — two messages, no turn between them."""
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner_wa_id)
+    # An empty cart's "summary" is a plain nudge to order something, and the
+    # menu is the useful half of that — so the list goes either way.
     summary = render.cart_summary(lines, totals)
-    buttons = summary.get("interactive", {}).get("action", {}).get("buttons", [])
-    for button in buttons:
-        reply = button.get("reply", {})
-        if reply.get("id") == f"{render.MORE}:0":
-            reply.update(id=f"{render.MORE}:last", title="Add items")
-    return summary
+    return [summary, *await add_items(db, restaurant, diner_wa_id)]
 
 
 #: How long a quoted delivery fee is held while the diner decides. Couriers
@@ -275,8 +321,19 @@ class CartNavigation:
         return out.items, out.totals
 
     async def summary(self, restaurant_id: int, diner_wa_id: str) -> list[dict]:
+        """The order, and the menu beside it. THE ONLY WAY THE CART IS SHOWN.
+
+        Four call sites used to build this pair by hand and only one of them
+        would have grown the menu list, so the diner's options depended on how
+        they arrived at their own cart. Going through one method is what makes
+        "whenever the order is shown" true rather than aspirational.
+        """
         lines, totals = await self._view(restaurant_id, diner_wa_id)
-        return [render.cart_summary(lines, totals)]
+        summary = render.cart_summary(lines, totals)
+        restaurant = await self._db.get(Restaurant, restaurant_id)
+        if restaurant is None:
+            return [summary]
+        return [summary, *await add_items(self._db, restaurant, diner_wa_id)]
 
     async def handle(
         self, restaurant: Restaurant, diner_wa_id: str, reply_id: str
@@ -313,7 +370,7 @@ class CartNavigation:
         if found is None:
             # Removed, or never theirs. Falling back to the summary is the
             # honest answer — it shows what the cart actually holds now.
-            return [render.cart_summary(lines, totals)]
+            return await self.summary(restaurant_id, diner_wa_id)
         return [render.line_controls(found, totals)]
 
     async def _change(
@@ -332,8 +389,7 @@ class CartNavigation:
                 # saying "minimum is 1" would be technically correct and
                 # useless — the diner is plainly telling us they want it gone.
                 await self._carts.remove_item(restaurant.id, diner_wa_id, line_id)
-                lines, totals = await self._view(restaurant.id, diner_wa_id)
-                return [render.cart_summary(lines, totals)]
+                return await self.summary(restaurant.id, diner_wa_id)
 
             await self._carts.update_item_quantity(
                 restaurant.id,
@@ -343,8 +399,7 @@ class CartNavigation:
             )
         except CartError as exc:
             log.info("cart tap refused: %s", exc)
-            lines, totals = await self._view(restaurant.id, diner_wa_id)
-            return [render.cart_summary(lines, totals)]
+            return await self.summary(restaurant.id, diner_wa_id)
 
         # Re-show the SAME controls so + can be pressed repeatedly without
         # navigating back each time.

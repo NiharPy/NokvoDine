@@ -198,6 +198,6 @@ async def options_answered(db, restaurant, diner, stored, selection):
         outcome.needs_options_quantity = outcome.command.quantity
         return await CustomizeFlow(db).from_outcome(account, restaurant, diner, outcome)
     if outcome.effect is Effect.mutated:
-        return await resume(db, restaurant, diner) or [await addition_summary(db, restaurant, diner)]
+        return await resume(db, restaurant, diner) or await addition_summary(db, restaurant, diner)
     from app.channels import payloads
     return [payloads.text("", outcome.message)]
