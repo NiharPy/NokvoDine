@@ -13812,3 +13812,15 @@ renders only for people holding a role on the Meta app: turning the feature on
 sends the form to the rehearsal audience, and flipping the second one sends it
 to diners. It can only be flipped honestly once the flow has been published,
 and publishing is permanent — so the handset walkthrough comes first.
+
+**2026-09-10, rehearsal:** `ordering-flow-v3-enabled` is `true` in Key Vault
+(tagged `nokvo-environment=production`, the only thing that carries a secret to
+the droplet). `ordering-flow-v3-published` is still absent, so the form is sent
+in DRAFT mode and Meta delivers it only to people holding a role on the app.
+
+⚠️ **A DINER WHO IS NOT A ROLE-HOLDER DEGRADES, IT DOES NOT BREAK.** Meta
+refuses the send, `_send_address` catches it with every other flow failure, and
+the ladder continues to v2 and then to fast checkout. That is the same
+fall-through §103 built for a WABA not cleared for Flows, doing the same job
+here for a different reason — which is why enabling a draft in production is
+safe at all.
