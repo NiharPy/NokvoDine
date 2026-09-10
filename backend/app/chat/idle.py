@@ -23,10 +23,18 @@ task to supervise, a second writer racing the webhook for the same rows, and a
 source of unprompted messages to people who did not ask for one. It also means
 a restart cannot miss an expiry: the clock is a stored timestamp, not a job.
 
-⚠️ **A NULL `last_diner_message_at` IS NOT IDLE.** Every session predating the
-migration has one, and treating unknown as expired would abandon every live
-cart in the table the moment this deploys. Unknown means "start the clock",
-which costs at most one un-forgotten order per diner, once.
+⚠️ **A NULL `last_diner_message_at` FALLS BACK, IT DOES NOT GIVE UP.** Every
+session predating the migration has one, and treating unknown as expired would
+abandon every live cart in the table the moment this deploys. The first draft
+therefore read null as "not idle" — and that made the feature untestable and
+wrong in the one case that matters most: a bot switched OFF stamps nothing (the
+gate returns above the stamp), so a diner who was ignored for twelve hours came
+back with a null and was treated as if they had just spoken.
+
+`processed_messages` already knows. Every delivery is claimed there before it is
+dropped — including the ones the gate refuses, which is precisely why the gate
+claims them — so `MAX(received_at)` for this diner is the true last time they
+spoke, bot or no bot. One indexed query, only ever on the null path.
 
 ⚠️ **AN OPEN FLOW IS NOT SILENCE.** A diner can spend twenty minutes inside the
 address form looking up their flat number, and their submission is the first
@@ -40,6 +48,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cart.service import CartService
@@ -65,14 +74,42 @@ def window() -> timedelta | None:
     return timedelta(minutes=minutes) if minutes > 0 else None
 
 
-def is_idle(session, *, now: datetime | None = None) -> bool:
-    """Whether this diner has been silent longer than the window."""
-    span = window()
-    if span is None:
-        return False
+async def last_spoke(
+    db: AsyncSession, session, restaurant_id: int, diner_wa_id: str
+) -> datetime | None:
+    """When this diner last said anything, from the best source available.
+
+    The session column normally answers. It is null only for a diner who has
+    not been heard from since the migration — or one whose messages all arrived
+    while the bot was switched off — and for those the delivery ledger is the
+    authority. See the second warning in the module docstring.
+    """
     # ⚠️ `as_utc`, NOT `.replace(tzinfo=UTC)` — see `app/core/db.py:as_utc`.
-    last = as_utc(session.last_diner_message_at)
-    if last is None:
+    stamped = as_utc(session.last_diner_message_at)
+    if stamped is not None:
+        return stamped
+    from app.models.messaging import ProcessedMessage
+
+    return as_utc(
+        (
+            await db.execute(
+                select(func.max(ProcessedMessage.received_at)).where(
+                    ProcessedMessage.restaurant_id == restaurant_id,
+                    ProcessedMessage.diner_wa_id == diner_wa_id,
+                )
+            )
+        ).scalar()
+    )
+
+
+def is_idle(last: datetime | None, *, now: datetime | None = None) -> bool:
+    """Whether a last-spoken time is further back than the window.
+
+    Takes the timestamp rather than the session, so the fallback above is the
+    only thing that decides where it came from.
+    """
+    span = window()
+    if span is None or last is None:
         return False
     return (now or datetime.now(UTC)) - last > span
 
@@ -149,7 +186,8 @@ async def reset_if_idle(
     notice BEFORE processing the message, so the diner reads the explanation
     first and the answer to what they actually said second.
     """
-    if not is_idle(session) or still_working(session, message):
+    last = await last_spoke(db, session, restaurant_id, diner_wa_id)
+    if not is_idle(last) or still_working(session, message):
         return None
 
     carts = CartService(db, autocommit=False)

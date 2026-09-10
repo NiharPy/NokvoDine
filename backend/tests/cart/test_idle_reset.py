@@ -17,7 +17,7 @@ from app.cart.service import CartService
 from app.chat import idle, navigation
 from app.core.config import settings
 from app.models.cart import Cart, CartStatus
-from app.models.messaging import DinerSession
+from app.models.messaging import DinerSession, MessageStatus, ProcessedMessage
 from tests.cart.conftest import DINER
 from tests.cart.test_flow_dispatch import chat, send  # noqa: F401
 
@@ -118,7 +118,7 @@ async def test_fifteen_minutes_is_still_the_same_order(
     assert pipeline.seen == []
 
 
-async def test_a_session_that_predates_the_column_is_never_idle(
+async def test_a_null_stamp_with_no_ledger_evidence_is_not_idle(
     pipeline, db, restaurant, menu
 ):
     """⚠️ THE MIGRATION RISK. A null must start the clock, not end an order.
@@ -236,3 +236,60 @@ def test_forgetting_never_hands_a_paused_conversation_back():
     idle._forget(session)
     assert session.bot_paused_until == paused
     assert session.last_operation is None
+
+
+async def test_a_night_of_being_ignored_still_counts_as_silence(
+    pipeline, db, restaurant, menu
+):
+    """⚠️ THE PRODUCTION BUG, 2026-09-10.
+
+    The bot was switched off for twelve hours. The gate returns above the
+    stamp, so every one of those messages left `last_diner_message_at` null —
+    and reading null as "not idle" meant the diner came back to yesterday's
+    cart and an `await_address` prompt they had long forgotten. The delivery
+    ledger knew all along: the gate CLAIMS what it drops.
+    """
+    await CartService(db).add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 2)
+    session = await navigation._session(db, restaurant.id, DINER)
+    session.stage = "await_address"
+    session.last_diner_message_at = None  # never stamped: the bot was off
+    db.add(
+        ProcessedMessage(
+            provider_message_id="wamid.IGNORED",
+            restaurant_id=restaurant.id,
+            diner_wa_id=DINER,
+            status=MessageStatus.ignored,
+            received_at=datetime.now(UTC) - timedelta(hours=12),
+        )
+    )
+    await db.commit()
+
+    await send("hi", wamid="wamid.MORNING")
+
+    assert [c.status for c in await carts(db, restaurant)] == [CartStatus.abandoned]
+    assert (await reread(db, restaurant)).stage == "new"
+    assert [m.message for m in pipeline.seen] == ["hi"]
+
+
+async def test_the_ledger_only_answers_when_the_stamp_cannot(
+    pipeline, db, restaurant, menu
+):
+    """A recent stamp wins over an ancient ledger row — no fallback query."""
+    await CartService(db).add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 2)
+    session = await navigation._session(db, restaurant.id, DINER)
+    session.stage = "await_address"
+    session.last_diner_message_at = datetime.now(UTC) - timedelta(minutes=2)
+    db.add(
+        ProcessedMessage(
+            provider_message_id="wamid.ANCIENT",
+            restaurant_id=restaurant.id,
+            diner_wa_id=DINER,
+            status=MessageStatus.processed,
+            received_at=datetime.now(UTC) - timedelta(days=3),
+        )
+    )
+    await db.commit()
+
+    await send("Flat 402, Sai Residency", wamid="wamid.RECENT")
+
+    assert [c.status for c in await carts(db, restaurant)] == [CartStatus.active]

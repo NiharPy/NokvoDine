@@ -13541,3 +13541,62 @@ The test that matters is not that a total appears but that it is **the same
 total that gets charged**: it reads the figure out of the message, taps through,
 and compares it to `orders.total_paise` in paise — because "442.50" and "442.5"
 are the same money and a string comparison fails on the zero.
+
+## 106. An order nobody came back to, and the evidence we already had (2026-09-10)
+
+A diner says "2 chicken biryanis", is asked where to deliver, and puts the phone
+down. Nothing noticed. `DinerSession.stage` stayed `await_address` forever, so
+the next message — two days later, saying "hi" — was geocoded:
+
+```
+diner (Tuesday 21:04)   2 chicken biryanis
+bot                     Where should I deliver?
+diner (Thursday 13:20)  hi
+bot                     I couldn't find "hi" — what's the full address?
+```
+
+Same shape as the four bugs in §100's part A: **state that outlives the intent
+it was recorded for.** The fix is an expiry on the state machine we have, not a
+new one. After `ORDERING_IDLE_RESET_MINUTES` (default 15) of diner silence the
+next message abandons the cart, clears the conversation memory, and starts over
+— with a line naming the food that was dropped, because a cart that empties
+itself between two messages is indistinguishable from a bug and the diner is the
+one person who cannot check.
+
+**Lazy, not swept.** The reset happens on the diner's next message, not on a
+timer at minute sixteen. `bot_paused_until` already set the house style: "an
+expired value reads as 'not paused' with no sweeper needed". Nobody can observe
+a cart between two of their own messages, so the behaviour is identical, and a
+sweeper would be a task to supervise, a second writer racing the webhook for the
+same rows, and a source of unprompted messages to people who did not ask for one.
+
+`CartStatus.abandoned` already existed and nothing wrote it. This is what it was
+for; the cart is closed, not deleted, so what somebody nearly bought survives.
+
+### ⚠️ The bug in the first version, and why "no evidence" was the wrong default
+
+Shipped, deployed, and it did not fire. The reset reads
+`last_diner_message_at`, a new column, and every existing row had a null. Null
+was read as **"no evidence — not idle"**, chosen so a deploy could not
+mass-abandon every live cart at once. That reasoning was sound and the
+conclusion was still wrong, because it made the feature unfireable in the one
+case that matters most:
+
+**the stamp is written under the bot gate, and the bot had been off for twelve
+hours.** Every message in that window returned above the stamp, so a diner who
+was ignored all night came back with a null and was treated as if they had just
+spoken. The first message after the outage only started the clock.
+
+`processed_messages` knew the whole time. The gate **claims what it drops** —
+it has to, so WhatsApp stops redelivering and the 24-hour service window stays
+honest — so `MAX(received_at)` for that diner is the true last time they spoke,
+bot on or off. The null path now asks it: one indexed query, once per diner,
+ever. Unknown is still not idle; there is just far less that is unknown.
+
+The rule this leaves behind: **when a default exists to make a migration safe,
+check whether the safe default is also unreachable.** A guard that can never
+open is not conservative, it is off.
+
+`diagnose bot` now prints, per diner, the last-spoken time, whether it came from
+the stamp or the ledger, and how much grace is left — because the decision was
+made on a timestamp nothing displayed, and that is what cost the round trip.

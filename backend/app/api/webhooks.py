@@ -949,10 +949,13 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             forgotten = await idle.reset_if_idle(
                 db, session, restaurant_id, diner_wa_id, message
             )
-            # Stamped for EVERY message, including ones the branches below drop.
-            # The column means "the diner spoke", and a message we chose not to
-            # answer is still the diner speaking — treating it as silence would
-            # start abandoning carts over our own handling decisions.
+            # Stamped for every message that gets THIS far, which is not every
+            # message: the gate above returns first when the bot is off or the
+            # owner is answering by hand, so a diner ignored all night leaves no
+            # stamp at all. That gap is real and is covered in `idle.last_spoke`
+            # by `processed_messages`, which the gate claims into before it
+            # drops anything. Do not "fix" it by moving this above the gate —
+            # the reset must not run for a conversation the bot does not own.
             session.last_diner_message_at = datetime.now(UTC)
             await db.commit()
             if forgotten:

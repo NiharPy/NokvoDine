@@ -36,6 +36,7 @@ from app.models import (
     Restaurant,
     WhatsAppAccount,
 )
+from app.chat import idle
 from app.models.messaging import DinerSession
 from app.models.whatsapp import ACTIVE
 
@@ -121,6 +122,40 @@ async def _bot() -> int:
                     f"restaurant {a.restaurant_id}: {len(active)} conversation(s) "
                     "paused because the business was seen replying by hand"
                 )
+
+            # 6. The idle-reset clock. Read-only, and the answer to "why did my
+            #    order not get forgotten" — which cost a debugging round on
+            #    2026-09-10 because nothing showed the timestamp the decision is
+            #    made on. See `app/chat/idle.py`.
+            span = idle.window()
+            print(f"  6. idle reset          "
+                  f"{'off' if span is None else f'after {span}'}")
+            if span is not None:
+                recent = (
+                    (
+                        await db.execute(
+                            select(DinerSession)
+                            .where(DinerSession.restaurant_id == a.restaurant_id)
+                            .order_by(DinerSession.updated_at.desc())
+                            .limit(5)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for sess in recent:
+                    last = await idle.last_spoke(
+                        db, sess, a.restaurant_id, sess.diner_wa_id
+                    )
+                    if last is None:
+                        state = "never heard from — will not reset"
+                    elif idle.is_idle(last, now=now):
+                        state = f"IDLE {now - last} — next message resets"
+                    else:
+                        state = f"active, {span - (now - last)} of grace left"
+                    source = "stamp" if sess.last_diner_message_at else "ledger"
+                    print(f"       {sess.diner_wa_id}  stage={sess.stage}  "
+                          f"[{source}] {state}")
             print()
 
         # ---- is anything even arriving? A silent webhook is a different fault.
