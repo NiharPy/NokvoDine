@@ -300,18 +300,25 @@ def cart_summary(lines: list, totals) -> dict:
             f"{rupees(totals.minimum_paise)} minimum._"
         )
         # No "Place order" below the minimum — there is nothing it could do.
-        buttons = [{"id": EDIT, "title": "Edit cart"}]
+        # The add-items list beside this message is the way forward.
+        buttons = []
     else:
-        buttons = [
-            {"id": CHECKOUT, "title": "Place order"},
-            {"id": EDIT, "title": "Edit cart"},
-        ]
+        # ⚠️ ONE BUTTON. Editing moved INSIDE the checkout flow, which opens on
+        # its cart screen — so "Edit cart" would be a second door to a room the
+        # only remaining button already walks through. Quantities, options and
+        # the address are all answered in the one form.
+        buttons = [{"id": CHECKOUT, "title": "Place order"}]
 
-    # ⚠️ NO THIRD "ADD MORE" BUTTON, AND THAT IS THE POINT. It cost a whole
-    # diner turn that added nothing: tap it, wait, get a menu, then choose. The
+    # ⚠️ NO "ADD MORE" BUTTON, AND THAT IS THE POINT. It cost a whole diner
+    # turn that added nothing: tap it, wait, get a menu, then choose. The
     # dishes now ride along in `add_items_list` as a second message, so
     # choosing one is a tap on a list rather than a round trip — and `CHECKOUT`
     # stays a one-tap button, which a list row could never be.
+    #
+    # A buttons payload with an EMPTY action is rejected by Meta, so below the
+    # minimum this is plain text and the list beside it is the way on.
+    if not buttons:
+        return payloads.text("", body)
     return payloads.buttons("", body, buttons)
 
 

@@ -13736,3 +13736,79 @@ headers, footers and button titles keep `clip`.
 The rule worth keeping: **a helper named for its truncation was doing something
 else as well.** The collapse was never mentioned at the call sites, so six of
 them inherited a decision made for a seventh.
+
+## 110. One form for the whole order, and the ladder that ranks it (2026-09-10)
+
+Two complaints, one cause. "It's not using the flows" and "place order should
+send customization + cart + address" are the same problem seen from both ends.
+
+### Why the flows disappeared
+
+Not the button work — `ordering_fast_checkout`. `checkout.start` short-circuits
+for the commonest diner there is, one saved geocoded address, and returns a
+BUTTON confirmation before any flow is considered. That was §F's success
+condition: skip the form. Removing the cart and picker flows left that journey
+with no flow in it at all, and the short-circuit became visible.
+
+### The ladder, which is the real answer
+
+```
+v3  (options + quantities + address + confirm, one form)   ← new
+v2  (address + confirm, endpoint-backed)
+fast checkout (one-tap button confirmation)                ← §F
+static flow (published, no endpoint, survives our downtime)
+button cart
+```
+
+⚠️ **THE CONSOLIDATED FLOWS OUTRANK FAST CHECKOUT; THE STATIC ONE DOES NOT.**
+Both orderings are wrong on their own. Fast checkout first means "place order"
+opens nothing. Fast checkout last means a returning diner is handed the static
+flow, which cannot show a saved address and so asks them to type one they have
+already given us — trading §F's measured five actions for a form with *more*
+questions. A flow that can carry the address wins; otherwise the fastest
+confirmation wins. `test_efficient_ordering` still pins five actions, unchanged.
+
+### v3 introduces no construct that has not already shipped
+
+`If` conditions and dynamic `min/max-selected-items` were refused twice, and
+stay refused — a published flow can never be edited, so a construct that turns
+out not to render is permanent. "Options if applicable" is a conditional, and
+it is resolved WITHOUT one:
+
+- the **entry screen is chosen at send time** — a cart whose dishes ask nothing
+  opens on CART;
+- the **endpoint names the next screen** in its reply, which is what
+  `data_api_version` is for.
+
+Everything else is borrowed intact: the option pools are `customize.py`'s
+(`MAX_GROUPS` radios and `MAX_GROUPS` checkboxes, `visible` bound to plain
+booleans, because a component is one kind or the other), the quantity dropdowns
+are `flow.py`'s, and ADDRESS and CONFIRM are v2's, delegated rather than copied.
+`test_order_flow_v3` walks the serialised JSON and fails on any of the three
+forbidden strings.
+
+**The one new idea** is that the option pool is filled ACROSS dishes rather than
+for one: a checkout form cannot open once per dish, so group *i* is labelled
+"Chicken Biryani — Spice". A cart whose questions overflow six slots skips the
+screen entirely and keeps the answers it has — never a silent subset.
+
+⚠️ **`payloads.flow` DROPS THE DATA WHEN `live` IS SET**, and it is right to:
+a `data_exchange` open is answered by the endpoint, so baking a copy in the
+send renders stale and then flickers. The entry screen is therefore RECORDED in
+the session slot and built in `exchange` on `INIT`. Passing screen data to
+`offer` looks correct and is silently discarded.
+
+⚠️ **A GROUP'S SELECTION IS A JOINED STRING, NOT A LIST.**
+`options.py:parse_selection` reads it with `str(value).split("+")`, so `["12"]`
+stringifies to `"['12']"`, parses to nothing, and the group is refused as
+unanswered — a required group failing on a choice the diner *did* make. Caught
+by a test, not by review.
+
+### Not published
+
+`cart_flow_v3_id` is provisioned as a DRAFT and `ORDERING_FLOW_V3_ENABLED` is
+off. `ORDERING_FLOW_V3_PUBLISHED` is a second, separate flag because a draft
+renders only for people holding a role on the Meta app: turning the feature on
+sends the form to the rehearsal audience, and flipping the second one sends it
+to diners. It can only be flipped honestly once the flow has been published,
+and publishing is permanent — so the handset walkthrough comes first.

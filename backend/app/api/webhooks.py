@@ -195,11 +195,14 @@ async def _send_address(
     db, channel, restaurant, diner_wa_id: str, *, new_address: bool = False,
 ) -> None:
     from app.chat import flow as flowmod
-    from app.chat.checkout import start
+    from app.chat.checkout import resume, start
 
-    ready = await start(db, restaurant, diner_wa_id, new_address=new_address)
-    if ready is not None:
-        await _send_all(channel, render.addressed(ready, diner_wa_id))
+    # ⚠️ AN IN-FLIGHT CONFIRMATION OUTRANKS EVERYTHING, including a flow. The
+    # diner has a live token and a held courier quote; handing them a fresh
+    # form would strand both.
+    resumed = await resume(db, restaurant, diner_wa_id)
+    if resumed is not None:
+        await _send_all(channel, render.addressed(resumed, diner_wa_id))
         return
 
     nav = navigation.CartNavigation(db)
@@ -225,6 +228,20 @@ async def _send_address(
     # even when this application is down. Checkout must not inherit our uptime,
     # so the newer surface is tried and the older one is kept — README §103.
     if account is not None:
+        # ⚠️ v3 FIRST: it is the only surface that answers the whole order in
+        # one form. Everything below it is a rung of the same ladder, and each
+        # rung works without the one above — v3 → v2 → static flow → buttons.
+        from app.chat import order_flow_v3
+
+        try:
+            v3_offer = await order_flow_v3.offer(db, account, restaurant, diner_wa_id)
+            if v3_offer is not None:
+                await channel.send(render.addressed([v3_offer], diner_wa_id)[0])
+                return
+        except Exception:  # noqa: BLE001 — fall to the surface below
+            log.exception("could not send checkout v3; falling back")
+
+    if account is not None:
         from app.chat import order_flow_v2
 
         try:
@@ -234,6 +251,26 @@ async def _send_address(
                 return
         except Exception:  # noqa: BLE001 — fall to the surface below
             log.exception("could not send checkout v2; falling back")
+
+    # ⚠️ THE CONSOLIDATED FLOWS OUTRANK FAST CHECKOUT; THE STATIC ONE DOES NOT.
+    #
+    # This is the whole ordering question, and it used to be answered wrongly
+    # in both directions. Fast checkout ran FIRST, so for the commonest diner
+    # there is — one saved, geocoded address — it returned a button
+    # confirmation before any flow was considered. That is why "place order"
+    # stopped opening anything: §F's own success condition was to skip the form.
+    #
+    # Moving it below EVERY flow is the opposite mistake. v3 and v2 know the
+    # saved address and show it; the static flow cannot, so it would ask a
+    # returning diner to type an address they have already given us — trading
+    # §F's measured five actions for a form that asks more questions, not fewer.
+    #
+    # So: a flow that can carry the address wins, and otherwise the fastest
+    # confirmation wins. Both halves of the argument survive.
+    ready = await start(db, restaurant, diner_wa_id, new_address=new_address)
+    if ready is not None:
+        await _send_all(channel, render.addressed(ready, diner_wa_id))
+        return
 
     if account is not None:
         try:
@@ -246,6 +283,7 @@ async def _send_address(
                 return
         except Exception:  # noqa: BLE001 — the address prompt remains usable
             log.exception("could not send address flow; falling back to chat")
+
     session = await navigation._session(db, restaurant.id, diner_wa_id)
     session.stage = navigation.ADDRESS_STAGE
     # ⚠️ THE CART SLOT, NOT THE ADDRESS ONE. `_send_address` offers the CART

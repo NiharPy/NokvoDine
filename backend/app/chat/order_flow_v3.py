@@ -1,0 +1,524 @@
+"""One form for the whole order: options, quantities, address, confirmation.
+
+⚠️ WHAT THIS SUPERSEDES, AND WHY THE OLD REASONING NO LONGER HOLDS.
+
+`customize.py` explains at length why the questions a dish asks live in their
+own flow: they are answered when a dish is ADDED, not when a cart is checked
+out, "with its own lifecycle and a much higher change rate". That was right for
+a flow with no endpoint, where every screen's data has to be baked into the
+send and forwarded by hand from screen to screen.
+
+It stops being right once the flow has an endpoint. With `data_api_version`
+the SERVER picks the next screen and supplies its data, so a four-screen form
+is not four times the payload — it is four small exchanges. The lifecycle
+argument survives in a different form: this file changes when checkout changes,
+and `customize.py` stays exactly where it is for the add-a-dish moment.
+
+⚠️ NOTHING HERE IS A NEW CONSTRUCT. Every component is one already shipping:
+
+  * the option pools are `customize.py`'s — `MAX_GROUPS` radios and
+    `MAX_GROUPS` checkboxes, `visible` bound to plain booleans, because "a
+    `RadioButtonsGroup` cannot become a `CheckboxGroup`" and binding
+    cardinality to dynamic data is unproven;
+  * the quantity dropdowns are `flow.py`'s, `visible` bound the same way;
+  * the address and confirmation screens are `order_flow_v2`'s, reused
+    verbatim rather than copied.
+
+`If` conditions and dynamic `min/max-selected-items` are still refused. The
+routing this needs — skip the options screen when nothing asks a question — is
+done by CHOOSING THE ENTRY SCREEN AT SEND TIME and by the endpoint's own
+`navigate` reply, both of which are proven. See README §110.
+
+⚠️ AND IT IS NEVER AUTO-PUBLISHED, for the reason §103 gives: Meta cannot
+update a published flow, so a mistake is permanent. Provisioned as a DRAFT,
+which renders for anyone holding a role on the app. That is the rehearsal, and
+it is the only one available.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from sqlalchemy import select
+
+from app.cart.service import CartService
+from app.chat import customize as customizemod
+from app.chat import flow as flowmod
+from app.chat import order_flow_v2 as v2
+from app.core.config import settings
+from app.core.money import rupees
+from app.models.menu_option import MAX_GROUPS
+from app.models.whatsapp import WhatsAppAccount
+
+log = logging.getLogger("nokvo.chat.order_flow_v3")
+
+NAME = "NOKVO Dine order v3"
+SLOT = "order_v3"
+
+FLOW_VERSION = v2.FLOW_VERSION
+DATA_API_VERSION = v2.DATA_API_VERSION
+
+OPTIONS = "OPTIONS"
+CART = "CART"
+ADDRESS = v2.ADDRESS
+CONFIRM = v2.CONFIRM
+
+EMPTY = v2.EMPTY
+
+#: Cart lines the quantity screen can show. `flow.py`'s cap, for its reason:
+#: hidden slots are declared but not rendered, and a per-cart-size flow would
+#: be a separate published object for every possible cart.
+MAX_LINES = flowmod.MAX_LINES
+
+
+def _options_screen() -> dict:
+    """Every question the cart asks, across every dish, on one screen.
+
+    ⚠️ ACROSS DISHES, NOT PER DISH — the difference from `customize.py`, and
+    the only new idea in this file. A checkout form cannot open once per dish,
+    so group *i* is labelled with the dish it belongs to ("Chicken Biryani —
+    Spice") and the pool is filled from every line in the cart. `MAX_GROUPS`
+    is 6, which covers any cart a diner is realistically holding; a cart whose
+    questions overflow keeps the answers it already has and skips this screen,
+    which is what `fits` decides.
+    """
+    data = customizemod._group_data()
+    data["heading"] = {"type": "string", "__example__": "How would you like it?"}
+    data["subheading"] = {
+        "type": "string",
+        "__example__": "Your picks are already selected — change what you like.",
+    }
+    children: list[dict] = [
+        {"type": "TextHeading", "text": "${data.heading}"},
+        {"type": "TextBody", "text": "${data.subheading}"},
+    ]
+    for n in range(1, MAX_GROUPS + 1):
+        children.append({
+            "type": "RadioButtonsGroup",
+            "name": f"{customizemod.SINGLE}{n}",
+            "label": f"${{data.g{n}_title}}",
+            # Never `required` — `customize.py`'s rule, unchanged: requiredness
+            # is per-dish, this JSON is per-WABA, and `price_options` enforces
+            # it server-side and names the group it is asking about.
+            "required": False,
+            "visible": f"${{data.g{n}_single}}",
+            "data-source": f"${{data.g{n}_options}}",
+        })
+        children.append({
+            "type": "CheckboxGroup",
+            "name": f"{customizemod.MULTI}{n}",
+            "label": f"${{data.g{n}_title}}",
+            "required": False,
+            "visible": f"${{data.g{n}_multi}}",
+            "data-source": f"${{data.g{n}_options}}",
+        })
+
+    payload = {name: f"${{form.{name}}}" for name in customizemod._slot_names()}
+    children.append({
+        "type": "Footer",
+        "label": "Next: quantities",
+        # `data_exchange`, not `navigate`. The server has to price the choices
+        # before the next screen can show a total, and it is the only thing
+        # that knows which slot was which group.
+        "on-click-action": {"name": "data_exchange", "payload": payload},
+    })
+    return {
+        "id": OPTIONS,
+        "title": "Your choices",
+        "data": data,
+        "layout": {"type": "SingleColumnLayout", "children": [
+            {"type": "Form", "name": "options", "children": children}
+        ]},
+    }
+
+
+def _cart_screen() -> dict:
+    """Quantities. `flow.py`'s dropdowns, minus the forwarded address data.
+
+    The static flow declares everything ADDRESS renders on this screen too,
+    "because the ONLY way data reaches a second screen in a flow with no
+    endpoint is the navigate payload". This flow has an endpoint, so that
+    entire duplication disappears.
+    """
+    data: dict = {
+        "heading": {"type": "string", "__example__": "Your order"},
+        "subheading": {"type": "string", "__example__": "Set quantities."},
+        "total_line": {"type": "string", "__example__": "Total ₹420"},
+    }
+    children: list[dict] = [
+        {"type": "TextHeading", "text": "${data.heading}"},
+        {"type": "TextBody", "text": "${data.subheading}"},
+    ]
+    for n in range(1, MAX_LINES + 1):
+        data[f"l{n}_visible"] = {"type": "boolean", "__example__": n == 1}
+        data[f"l{n}_label"] = {"type": "string", "__example__": "Chicken 65 — ₹320 each"}
+        data[f"l{n}_qty"] = {"type": "string", "__example__": "1"}
+        children.append({
+            "type": "Dropdown",
+            "name": f"q{n}",
+            "label": f"${{data.l{n}_label}}",
+            "required": False,
+            "visible": f"${{data.l{n}_visible}}",
+            "data-source": flowmod._quantity_options(),
+        })
+    children.append({
+        "type": "TextInput",
+        "name": "notes",
+        "label": "Notes for the kitchen",
+        "required": False,
+        "input-type": "text",
+    })
+    children.append({"type": "TextBody", "text": "${data.total_line}"})
+    children.append({
+        "type": "Footer",
+        "label": "Next: address",
+        "on-click-action": {
+            "name": "data_exchange",
+            "payload": {
+                **{f"q{n}": f"${{form.q{n}}}" for n in range(1, MAX_LINES + 1)},
+                "notes": "${form.notes}",
+            },
+        },
+    })
+    return {
+        "id": CART,
+        "title": "Your order",
+        "data": data,
+        "layout": {"type": "SingleColumnLayout", "children": [
+            {"type": "Form", "name": "cart", "children": children}
+        ]},
+    }
+
+
+def flow_json() -> dict:
+    """The definition. Static — the same JSON serves every restaurant."""
+    return {
+        "version": FLOW_VERSION,
+        "data_api_version": DATA_API_VERSION,
+        "routing_model": {
+            OPTIONS: [CART],
+            CART: [ADDRESS],
+            ADDRESS: [CONFIRM],
+            CONFIRM: [],
+        },
+        "screens": [
+            _options_screen(),
+            _cart_screen(),
+            v2._address_screen(),
+            v2._confirm_screen(),
+        ],
+    }
+
+
+def fits(groups: list) -> bool:
+    """Whether the cart's questions fit the pool. `MAX_GROUPS` slots, total."""
+    return 0 < len(groups) <= MAX_GROUPS
+
+
+def enabled(restaurant_id: int) -> bool:
+    return settings.ordering_flow_v3_enabled and (
+        not settings.ordering_pilot_restaurant_ids
+        or restaurant_id in settings.ordering_pilot_restaurant_ids
+    )
+
+
+async def cart_groups(db, restaurant_id: int, diner: str) -> list[tuple]:
+    """`(line, group)` for every question the current cart asks, in cart order.
+
+    Flattened across lines, because the screen is one pool. Capped by the
+    caller via `fits` rather than truncated here: showing a diner four of their
+    six questions and silently keeping the rest is worse than showing none.
+    """
+    from app.cart.options import groups_for
+
+    lines, _ = await _view(db, restaurant_id, diner)
+    found: list[tuple] = []
+    for line in lines:
+        for group in await groups_for(db, line.menu_item_id):
+            found.append((line, group))
+    return found
+
+
+async def _view(db, restaurant_id: int, diner: str):
+    from app.chat.navigation import CartNavigation
+
+    return await CartNavigation(db)._view(restaurant_id, diner)
+
+
+def options_data(pairs: list) -> tuple[dict, dict]:
+    """Screen data for the pooled groups, and the slot→group map to read back.
+
+    The map is what makes the submission legible: slot `s3` means nothing
+    without knowing which line and which group it was rendered for, and the
+    diner's own form cannot be trusted to say.
+    """
+    data: dict = {
+        "heading": "How would you like it?",
+        "subheading": "Your picks are already selected — change what you like.",
+    }
+    slots: dict[str, dict] = {}
+    for index in range(1, MAX_GROUPS + 1):
+        line, group = pairs[index - 1] if index <= len(pairs) else (None, None)
+        single = bool(group and group.single)
+        data[f"g{index}_single"] = bool(group) and single
+        data[f"g{index}_multi"] = bool(group) and not single
+        # ⚠️ THE DISH NAME IS THE POINT. `customize.py` can head the screen
+        # with one dish because it is about one dish; here "Spice" alone would
+        # be ambiguous the moment a cart holds two things that ask it.
+        data[f"g{index}_title"] = (
+            f"{line.name} — {customizemod._title(group)}" if group else "-"
+        )
+        data[f"g{index}_options"] = (
+            [
+                {"id": str(option.id), "title": customizemod.option_label(option)}
+                for option in group.options
+            ]
+            if group
+            else []
+        )
+        chosen = [
+            str(option_id)
+            for option_id in (line.customizations or {}).get(str(group.id), [])
+        ] if group and line else []
+        data[f"g{index}_init"] = chosen[0] if (single and chosen) else EMPTY
+        data[f"g{index}_init_multi"] = [] if single else chosen
+        if group:
+            slots[f"{customizemod.SINGLE}{index}"] = {
+                "line": line.cart_item_id, "group": group.id,
+            }
+            slots[f"{customizemod.MULTI}{index}"] = {
+                "line": line.cart_item_id, "group": group.id,
+            }
+    return data, slots
+
+
+def cart_data(lines: list, totals) -> tuple[dict, dict]:
+    """Screen data for the quantity dropdowns, and the slot→line map."""
+    data: dict = {
+        "heading": "Your order",
+        "subheading": "Set quantities, then choose where to deliver.",
+        "total_line": f"Total {rupees(totals.total_paise)}",
+    }
+    slots: dict[str, int] = {}
+    for index in range(1, MAX_LINES + 1):
+        line = lines[index - 1] if index <= len(lines) else None
+        data[f"l{index}_visible"] = line is not None
+        data[f"l{index}_label"] = (
+            f"{line.name} — {rupees(line.unit_price_paise)} each" if line else "-"
+        )
+        data[f"l{index}_qty"] = str(line.quantity) if line else "0"
+        if line:
+            slots[f"q{index}"] = line.cart_item_id
+    return data, slots
+
+
+async def offer(db, account, restaurant, diner: str):
+    """The whole checkout as one form, or None to fall to the surface below.
+
+    ⚠️ THE ENTRY SCREEN IS CHOSEN HERE, AND THAT IS THE ROUTING. "Options if
+    applicable" is a conditional, and a conditional inside Flow JSON is the
+    `If` construct this codebase has twice refused as unproven and permanent.
+    Picking the first screen at send time needs no construct at all: a cart
+    whose dishes ask nothing simply opens on CART.
+    """
+    from app.chat.navigation import CartNavigation, _session
+    from app.chat.address import AddressBook
+    from app.legal import policy_link
+    from app.channels import payloads
+    import secrets as _secrets
+
+    if not enabled(restaurant.id) or not getattr(account, "cart_flow_v3_id", None):
+        return None
+
+    lines, totals = await CartNavigation(db)._view(restaurant.id, diner)  # noqa: SLF001
+    if not lines or not totals.meets_minimum:
+        return None
+    if len(lines) > MAX_LINES:
+        # More lines than the quantity screen has slots. `flow.py:fits` makes
+        # the same call for the same reason: a form that silently omits two of
+        # a diner's dishes is worse than no form.
+        return None
+
+    pairs = await cart_groups(db, restaurant.id, diner)
+    screen = OPTIONS if fits(pairs) else CART
+
+    token = _secrets.token_urlsafe(24)
+    session = await _session(db, restaurant.id, diner)
+    # The same column v2 uses, for the same reason: a decrypted callback names
+    # no diner, so the token is the only way back. One column serves both
+    # because a diner is never inside two checkout forms at once.
+    session.flow_v2_token = token
+    from app.chat.navigation import _put_slot
+
+    # ⚠️ NO SCREEN DATA IN THE SEND. `payloads.flow` drops it when `live` is
+    # set, and it is right to: "a `data_exchange` open carries no baked data —
+    # the endpoint answers with it. Sending both would render the stale copy
+    # first and then replace it." So the entry screen is RECORDED here and
+    # built in `exchange` when Meta opens the form.
+    _put_slot(session, SLOT, {"flow_token": token, "screen": screen, "slots": {}})
+    await db.commit()
+
+    return payloads.flow(
+        "",
+        flow_id=account.cart_flow_v3_id,
+        flow_token=token,
+        cta="Place order",
+        body=f"{restaurant.name} — confirm your order",
+        screen=screen,
+        data={},
+        live=True,
+        # ⚠️ DRAFT UNTIL SOMEBODY HAS WALKED IT ON A HANDSET. §103's rule, and
+        # the reason v2 shipped the way it did: a published flow can never be
+        # edited, so the rehearsal has to happen while editing is still legal.
+        draft=not settings.ordering_flow_v3_published,
+    )
+
+
+async def exchange(db, account, session, request) -> dict:
+    """One call from the open form. Returns the screen to show next.
+
+    Dispatches on the screen the diner just left. ADDRESS is v2's, delegated
+    rather than copied — it is the same screen, and two implementations of one
+    geocoding rule is how they drift.
+    """
+    from app.chat.navigation import _put_slot, _slot
+
+    diner = session.diner_wa_id
+    screen = getattr(request, "screen", None) or ""
+
+    if screen == ADDRESS:
+        return await v2.exchange(db, account, session, request)
+
+    stored = _slot(session, SLOT)
+    answers = getattr(request, "data", None) or {}
+    action = str(getattr(request, "action", "") or "").upper()
+
+    if action == "INIT" or not screen:
+        # The form just opened. Build whichever screen `offer` chose, and
+        # record the slot map the submission will be read against.
+        return await _entry(db, account.restaurant_id, diner, session, stored)
+
+    if screen == OPTIONS:
+        await _apply_options(db, account.restaurant_id, diner, stored, answers)
+        lines, totals = await _view(db, account.restaurant_id, diner)
+        data, slots = cart_data(lines, totals)
+        _put_slot(session, SLOT, {**stored, "screen": CART, "slots": slots})
+        await db.commit()
+        return {"screen": CART, "data": data}
+
+    if screen == CART:
+        await _apply_quantities(db, account.restaurant_id, diner, stored, answers)
+        from app.chat.address import AddressBook
+        from app.legal import policy_link
+
+        _, totals = await _view(db, account.restaurant_id, diner)
+        saved = await AddressBook(db).saved(account.restaurant_id, diner)
+        _put_slot(session, SLOT, {**stored, "screen": ADDRESS, "slots": {}})
+        await db.commit()
+        return {
+            "screen": ADDRESS,
+            "data": v2.address_data(totals, saved, policy_link()),
+        }
+
+    # An unknown screen is a flow definition that has moved on without this
+    # code. Answering with the cart is the honest recovery: it is always true.
+    lines, totals = await _view(db, account.restaurant_id, diner)
+    data, _ = cart_data(lines, totals)
+    return {"screen": CART, "data": data}
+
+
+async def _apply_options(db, restaurant_id: int, diner: str, stored, answers) -> None:
+    """Re-select a line's options. Remove-and-add, because the key changes.
+
+    `variant_key` is part of `uq_cart_line`, so changing what is in a dish is
+    not an update to a row — it IS a different row. Doing it in that order also
+    means `price_options` re-reads every price, so nothing the form said about
+    money is ever believed.
+    """
+    from app.cart.errors import CartError
+    from app.cart.options import JOIN
+
+    slots = (stored or {}).get("slots") or {}
+    carts = CartService(db, autocommit=False)
+    lines, _ = await _view(db, restaurant_id, diner)
+    by_id = {line.cart_item_id: line for line in lines}
+
+    chosen: dict[int, dict[str, list[str]]] = {}
+    for name, target in slots.items():
+        raw = answers.get(name)
+        if raw in (None, "", EMPTY, []):
+            continue
+        picked = [str(v) for v in (raw if isinstance(raw, list) else [raw])]
+        picked = [v for v in picked if v and v != EMPTY]
+        if not picked:
+            continue
+        # ⚠️ A JOINED STRING, NOT A LIST. `app/cart/options.py:parse_selection`
+        # reads one group's value with `str(value).split(JOIN)`, so handing it
+        # `["12"]` stringifies to `"['12']"`, parses to nothing, and the group
+        # is then refused as unanswered — a required group silently failing on
+        # a selection the diner did make.
+        chosen.setdefault(int(target["line"]), {})[str(target["group"])] = JOIN.join(
+            picked
+        )
+
+    for line_id, selection in chosen.items():
+        line = by_id.get(line_id)
+        if line is None:
+            continue
+        try:
+            await carts.remove_item(restaurant_id, diner, line_id)
+            await carts.add_item(
+                restaurant_id, diner, line.menu_item_id, line.quantity, selection
+            )
+        except CartError:
+            # The dish went away or the combination is illegal. The diner keeps
+            # what they had; `price_options` names the group when it refuses.
+            log.info("could not re-select options for line %s", line_id)
+    await db.commit()
+
+
+async def _apply_quantities(db, restaurant_id: int, diner: str, stored, answers) -> None:
+    """Set quantities. Zero removes, matching `flow.py:read_response`."""
+    from app.cart.errors import CartError
+
+    slots = (stored or {}).get("slots") or {}
+    carts = CartService(db, autocommit=False)
+    for name, line_id in slots.items():
+        raw = str(answers.get(name, "")).strip()
+        if not raw.isdigit():
+            continue
+        wanted = int(raw)
+        try:
+            if wanted <= 0:
+                await carts.remove_item(restaurant_id, diner, int(line_id))
+            else:
+                await carts.update_item_quantity(
+                    restaurant_id, diner, int(line_id), wanted
+                )
+        except CartError:
+            log.info("could not set quantity for line %s", line_id)
+    await db.commit()
+
+
+async def submitted(db, restaurant, diner: str, response: dict, session) -> list[dict]:
+    """The CONFIRM screen's `complete`. v2's, because it is the same screen."""
+    return await v2.submitted(db, restaurant, diner, response, session)
+
+
+async def _entry(db, restaurant_id: int, diner: str, session, stored) -> dict:
+    """The first screen, built when Meta opens the form rather than at send."""
+    from app.chat.navigation import _put_slot
+
+    screen = (stored or {}).get("screen") or CART
+    if screen == OPTIONS:
+        pairs = await cart_groups(db, restaurant_id, diner)
+        if fits(pairs):
+            data, slots = options_data(pairs)
+            _put_slot(session, SLOT, {**stored, "screen": OPTIONS, "slots": slots})
+            await db.commit()
+            return {"screen": OPTIONS, "data": data}
+    lines, totals = await _view(db, restaurant_id, diner)
+    data, slots = cart_data(lines, totals)
+    _put_slot(session, SLOT, {**stored, "screen": CART, "slots": slots})
+    await db.commit()
+    return {"screen": CART, "data": data}

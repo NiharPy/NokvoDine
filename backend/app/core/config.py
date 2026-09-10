@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     # rather than a constant because it is a judgement about diners, not about
     # correctness, and tuning it must not need a deploy. 0 disables the reset.
     ordering_idle_reset_minutes: int = 15
+    # README §110. The consolidated checkout form: options, quantities, address
+    # and confirmation in one flow. Off by default and never auto-published.
+    ordering_flow_v3_enabled: bool = False
+    # ⚠️ SEPARATE FROM `enabled`, because a DRAFT flow renders only for people
+    # holding a role on the Meta app. Turning the feature on sends the form to
+    # the rehearsal audience; flipping this sends it to diners, and it can only
+    # be flipped honestly once the flow has actually been published.
+    ordering_flow_v3_published: bool = False
     ordering_pilot_restaurant_ids: list[int] = []
     inbound_queue_enabled: bool = False
     voice_ordering_enabled: bool = False

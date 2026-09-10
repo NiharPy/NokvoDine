@@ -258,6 +258,15 @@ class WhatsAppAccount(Base):
     #: representation of "not provisioned", exactly as its siblings are.
     cart_flow_v2_id: Mapped[str | None] = mapped_column(String(64))
 
+    #: The CONSOLIDATED checkout form — options, quantities, address and
+    #: confirmation in one flow. README §110.
+    #:
+    #: A third id rather than repointing the second, for the reason the second
+    #: did not repoint the first: v2 is PUBLISHED, and Meta cannot update a
+    #: published flow. Keeping both means the ladder degrades one rung at a
+    #: time — v3 → v2 → static flow → button cart — instead of failing whole.
+    cart_flow_v3_id: Mapped[str | None] = mapped_column(String(64))
+
     #: ⚠️ THIS TENANT'S OWN FLOW ENDPOINT PATH, AND IT IS WHAT PICKS THE KEY.
     #:
     #: A Flow data-exchange request carries `{encrypted_flow_data,

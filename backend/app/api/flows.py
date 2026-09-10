@@ -180,7 +180,7 @@ async def flow_endpoint(
     # Checked in this order because the tracker's lookup is a hash comparison
     # against an order and cannot be confused with a session slot, whereas the
     # reverse could be.
-    from app.chat import order_flow_v2
+    from app.chat import order_flow_v2, order_flow_v3
     from app.models.messaging import DinerSession
 
     # ⚠️ SCOPED BY RESTAURANT AS WELL AS TOKEN. The token arrives from outside;
@@ -198,7 +198,18 @@ async def flow_endpoint(
         ).scalar_one_or_none()
 
     if checkout_session is not None:
-        payload = await order_flow_v2.exchange(db, account, checkout_session, decrypted)
+        # ⚠️ ONE TOKEN COLUMN, TWO FORMS. v3 reuses `flow_v2_token` because a
+        # diner is never inside two checkout forms at once, so the slot — not
+        # the token — is what says which one is open. v3's own OPTIONS and CART
+        # screens are its business; its ADDRESS screen delegates back to v2.
+        from app.chat.navigation import _slot
+
+        handler = (
+            order_flow_v3
+            if _slot(checkout_session, order_flow_v3.SLOT)
+            else order_flow_v2
+        )
+        payload = await handler.exchange(db, account, checkout_session, decrypted)
         return _sealed(payload, decrypted)
 
     payload = await tracking_flow.exchange(db, decrypted)

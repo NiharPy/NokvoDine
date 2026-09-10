@@ -449,6 +449,7 @@ class OnboardingService:
         await self._provision_customize_flow(account, meta, token)
         await self._provision_tracking_flow(account, meta, token)
         await self._provision_order_flow_v2(account, meta, token)
+        await self._provision_order_flow_v3(account, meta, token)
         await self._transition(
             account,
             ConnectionStatus.live,
@@ -509,6 +510,7 @@ class OnboardingService:
                 # Its own entry, so a tenant that has everything else still
                 # gets it — the mistake §98's postscript records.
                 ("checkout_v2", "cart_flow_v2_id"),
+                ("checkout_v3", "cart_flow_v3_id"),
             )
             if not getattr(account, attr, None)
         ]
@@ -548,6 +550,7 @@ class OnboardingService:
             account.tracking_flow_id,
             account.flow_key_uploaded_at,
             account.cart_flow_v2_id,
+            account.cart_flow_v3_id,
         )
         # ⚠️ THE KEY BEFORE THE TRACKER, whatever order `missing` was built in.
         # A tracker registered against an endpoint whose number holds no key is
@@ -562,6 +565,8 @@ class OnboardingService:
                     await self._provision_customize_flow(account, meta, token)
                 elif name == "checkout_v2":
                     await self._provision_order_flow_v2(account, meta, token)
+                elif name == "checkout_v3":
+                    await self._provision_order_flow_v3(account, meta, token)
                 else:
                     await self._provision_tracking_flow(account, meta, token)
             except Exception:  # noqa: BLE001
@@ -580,11 +585,12 @@ class OnboardingService:
             account.tracking_flow_id,
             account.flow_key_uploaded_at,
             account.cart_flow_v2_id,
+            account.cart_flow_v3_id,
         )
         fixed = [
             name
             for name, was, now in zip(
-                ("cart", "customize", "tracking", "key", "checkout_v2"),
+                ("cart", "customize", "tracking", "key", "checkout_v2", "checkout_v3"),
                 before, after, strict=True
             )
             if not was and now
@@ -796,6 +802,52 @@ class OnboardingService:
             "restaurant %s: flow key registered on %s",
             account.restaurant_id, account.phone_number_id,
         )
+
+    async def _provision_order_flow_v3(self, account, meta, token: str) -> None:
+        """The consolidated checkout flow. Same contract as its siblings.
+
+        ⚠️ CREATED AS A DRAFT AND NEVER PUBLISHED HERE. Doubly so for this one:
+        it is four screens rather than two, so there is four times as much to
+        get wrong and exactly as little opportunity to fix it afterwards. A
+        null `cart_flow_v3_id` falls back to v2, then to the static flow, then
+        to buttons — every rung works without the one above.
+        """
+        from app.chat import order_flow_v3 as v3
+
+        if account.cart_flow_v3_id:
+            return
+        endpoint = _tracking_endpoint(account)
+        if endpoint is None:
+            log.info(
+                "restaurant %s: checkout v3 skipped — no endpoint configured",
+                account.restaurant_id,
+            )
+            return
+
+        try:
+            result = await meta.ensure_order_flow(
+                account.waba_id, token, v3.NAME, v3.flow_json(),
+                endpoint_uri=endpoint,
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: checkout v3 not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        # READ THE WRITE BACK — Meta answers 200 and puts the problem in the
+        # body. On a four-screen flow this is the only thing standing between a
+        # typo and a permanently broken checkout.
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: checkout v3 %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.cart_flow_v3_id = result.get("id") or None
 
     async def _provision_order_flow_v2(self, account, meta, token: str) -> None:
         """The endpoint-backed checkout flow. Same contract as its siblings.

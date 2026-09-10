@@ -50,11 +50,13 @@ async def cart(db, restaurant, menu):
     )
 
 
-async def test_the_order_offers_two_buttons_and_a_menu_list(chat, cart):  # noqa: F811
+async def test_the_order_offers_one_button_and_a_menu_list(chat, cart):  # noqa: F811
     await send("show my cart")
     summary, listing = chat.recorder.sent
 
-    assert controls(summary) == ["Place order", "Edit cart"]
+    # ⚠️ ONE BUTTON. Editing lives inside the checkout flow now, so a separate
+    # "Edit cart" would be a second door to the same room.
+    assert controls(summary) == ["Place order"]
     assert summary["interactive"]["type"] == "button"
 
     # The third button became a message the diner can act on directly.
@@ -112,8 +114,9 @@ async def test_below_the_minimum_there_is_no_place_order(
     await send("show my cart")
     summary, listing = chat.recorder.sent
 
-    assert controls(summary) == ["Edit cart"]
-    # And the list is still there, which is the only way to reach the minimum.
+    # No buttons at all — a `buttons` payload with an empty action is rejected
+    # by Meta, so the summary is plain text and the list is the way forward.
+    assert "interactive" not in summary
     assert rows(listing)
 
 
