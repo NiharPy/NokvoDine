@@ -30,6 +30,7 @@ on:
           - bot            # why is the bot not answering
           - flows-status   # per-tenant flow ids and their live status
           - flows-keys     # per-tenant Flow encryption key, as Meta sees it
+          - settings       # would the production safety check let this boot
 
 permissions:
   contents: read
@@ -61,6 +62,7 @@ jobs:
             bot)          CMD="python -m app.diagnose bot" ;;
             flows-status) CMD="python -m app.onboarding.flows status" ;;
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
+            settings)     CMD="python -m app.diagnose settings" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
           echo "::group::${{ inputs.task }}"

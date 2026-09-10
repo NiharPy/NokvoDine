@@ -391,7 +391,17 @@ class Settings(BaseSettings):
     #: rotation this way rather than by deletion — its adapter, its tests and
     #: any account row someone attached all survive, so putting it back is this
     #: one line and nothing else. Checked in `app/delivery/registry.py:build_courier`.
-    delivery_providers_enabled: list[str] = ["pidge", "shadowfax", "fake"]
+    #: ⚠️ `fake` IS NOT IN HERE, AND WAS. `FakeCourier` books nothing and
+    #: reports success, so an order carrying it looks dispatched and no rider
+    #: is coming — the one delivery failure a kitchen cannot see. It reached
+    #: nothing without a `CourierAccount` row of its own, which made it one row
+    #: of depth rather than a live hole; a default nobody sets is still the
+    #: value production runs on, and this one was.
+    #:
+    #: Tests turn it on explicitly (`tests/conftest.py`), which is the right
+    #: place for a fixture to live. `app/core/deployment.py:check_settings`
+    #: refuses to boot production with it.
+    delivery_providers_enabled: list[str] = ["pidge", "shadowfax"]
 
     #: MEASURED 2026-09-10, and the guess it replaces was wrong.
     #:

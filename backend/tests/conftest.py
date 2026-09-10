@@ -22,6 +22,25 @@ from app.router.schemas import Classification  # noqa: E402
 from app.router.taxonomy import Intent  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _fake_courier_available():
+    """The offline suite dispatches through `FakeCourier`.
+
+    ⚠️ HERE RATHER THAN IN THE PRODUCTION DEFAULT, which is where it used to
+    live. A courier that books nothing and reports success is exactly the right
+    thing for a test and exactly the wrong thing for a kitchen — see
+    `app/core/config.py:delivery_providers_enabled`. A test dependency belongs
+    in a fixture; the moment it is a default, production runs on it.
+    """
+    from app.core.config import settings
+
+    original = list(settings.delivery_providers_enabled)
+    if "fake" not in original:
+        settings.delivery_providers_enabled = [*original, "fake"]
+    yield
+    settings.delivery_providers_enabled = original
+
+
 @pytest.fixture(scope="session")
 def config():
     return load_config()

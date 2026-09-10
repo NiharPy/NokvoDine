@@ -119,6 +119,78 @@ async def verify(db: AsyncSession) -> str:
     return stamped
 
 
+class UnsafeSettings(RuntimeError):
+    """A development-only affordance is switched on in production."""
+
+
+#: Settings that are ordinary in development and dangerous in production.
+#:
+#: ⚠️ EACH ONE ALREADY CARRIES A COMMENT SAYING SO, AND A COMMENT HAS NEVER
+#: STOPPED A DEPLOY. `allow_unsigned_webhooks` says "must never be set anywhere
+#: Meta or Gupshup can reach"; `pidge_topup_url` said it was unverified and
+#: shipped to restaurants as a 404 for weeks (§112). The difference between a
+#: warning and a guard is whether anything fails when it is ignored.
+#:
+#: The bar for adding a row here: could this be true in production without
+#: anybody noticing, and would it be bad? Both, or leave it out — a boot check
+#: that cries wolf gets an `|| true` in front of it.
+def _unsafe(settings) -> list[str]:
+    problems: list[str] = []
+
+    if settings.allow_unsigned_webhooks:
+        problems.append(
+            "ALLOW_UNSIGNED_WEBHOOKS is on. Meta's X-Hub-Signature-256 would "
+            "not be checked, so anyone who knows the URL could post orders and "
+            "messages as any restaurant."
+        )
+
+    if "fake" in settings.delivery_providers_enabled:
+        # It reaches nothing without a `CourierAccount` row of its own, so this
+        # is depth rather than a live hole — but it is ONE ROW of depth, and
+        # what it buys is an order marked booked that no rider is coming for.
+        # A delivery that fails loudly is recoverable; one that succeeds on
+        # paper is found by the diner.
+        problems.append(
+            "'fake' is in DELIVERY_PROVIDERS_ENABLED. It books nothing and "
+            "reports success, which is worse than failing."
+        )
+
+    if not settings.secret_key:
+        # Generated per process when unset — so every replica signs with a
+        # different key and every restart invalidates every session.
+        problems.append(
+            "SECRET_KEY is unset. Session cookies would be signed with a "
+            "per-process key that no other replica or restart can verify."
+        )
+
+    return problems
+
+
+def check_settings() -> None:
+    """Refuse to start production with a development affordance switched on.
+
+    Called from the lifespan beside `verify`, and fatal for the same reason:
+    every one of these is silent. Nothing fails, nothing alerts, and the first
+    evidence is a forged order or a delivery nobody made.
+    """
+    if not settings.is_production:
+        return
+    problems = _unsafe(settings)
+    if not problems:
+        return
+    listed = "".join(f"\n    - {problem}" for problem in problems)
+    raise UnsafeSettings(
+        "\n"
+        "\n  REFUSING TO START"
+        "\n  This process is configured as 'production' with development-only"
+        f"\n  settings enabled:{listed}"
+        "\n"
+        "\n  Nothing has been read or written. Fix the setting, or run this"
+        "\n  process with ENVIRONMENT=development."
+        "\n"
+    )
+
+
 async def claim(db: AsyncSession, environment: str) -> None:
     """Re-stamp a database. The awkward escape hatch; see the module docstring."""
     await db.execute(text("DELETE FROM deployment"))

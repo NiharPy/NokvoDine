@@ -224,7 +224,45 @@ async def _bot() -> int:
     return 0
 
 
+def _settings_report() -> int:
+    """Would `deployment.check_settings` let this process start?
+
+    ⚠️ READ-ONLY, AND IT RUNS BEFORE THE GUARD DOES. The check is fatal by
+    design, so shipping it blind would risk refusing to boot the very
+    deployment it is meant to protect. This reports the same verdict from
+    inside the running container, so the answer is known before anything
+    depends on it.
+    """
+    from app.core.config import settings
+    from app.core.deployment import _unsafe
+
+    print(f"environment          {settings.environment}")
+    print(f"delivery providers   {settings.delivery_providers_enabled}")
+    print(f"unsigned webhooks    {settings.allow_unsigned_webhooks}")
+    # ⚠️ PRESENCE AND LENGTH, NEVER THE VALUE. Same rule the rest of this file
+    # follows for credentials.
+    print(f"secret_key           {'set' if settings.secret_key else 'UNSET'}"
+          f" ({len(settings.secret_key)} chars)")
+    print(f"whatsapp_app_secret  "
+          f"{'set' if settings.whatsapp_app_secret else 'UNSET'}")
+    print()
+
+    problems = _unsafe(settings)
+    if not settings.is_production:
+        print("not production — check_settings would not run")
+        return 0
+    if not problems:
+        print("✅ check_settings would allow this process to start")
+        return 0
+    print("⛔ check_settings WOULD REFUSE TO START:")
+    for problem in problems:
+        print(f"   - {problem}")
+    return 1
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "settings":
+        return _settings_report()
     if len(argv) < 2 or argv[1] != "bot":
         return _usage()
     return asyncio.run(_bot())
