@@ -110,24 +110,45 @@ class CartService:
 
     # ------------------------------------------------------------- read paths
     async def get_cart(
-        self, restaurant_id: int, diner_wa_id: str, *, create: bool = False
+        self,
+        restaurant_id: int,
+        diner_wa_id: str,
+        *,
+        create: bool = False,
+        for_update: bool = False,
     ) -> Cart | None:
-        cart = (
-            await self._db.execute(
-                select(Cart)
-                # Explicit eager load rather than relying on the relationship's
-                # lazy="selectin". After a rollback the identity-mapped Cart is
-                # expired, and the implicit post-load then runs outside the
-                # awaited greenlet and raises MissingGreenlet. Naming it in the
-                # statement makes the load part of this await.
-                .options(selectinload(Cart.items))
-                .where(
-                    Cart.restaurant_id == restaurant_id,
-                    Cart.diner_wa_id == diner_wa_id,
-                    Cart.status == CartStatus.active,
-                )
+        """The diner's active cart.
+
+        `for_update` takes a ROW LOCK, and exactly one caller wants it:
+        `OrderService.place_order`. Closing the cart in the same transaction as
+        the order stops a SECOND order being placed afterwards, but on its own
+        it is still check-then-act — two concurrent placements both read an
+        active cart, both write an order, and both set `ordered`, which
+        violates no constraint because `uq_active_cart_per_diner` is partial
+        and neither row is active any more. The lock is what makes the read and
+        the transition one step. Every other caller is a read and must not
+        queue behind a checkout.
+        """
+        statement = (
+            select(Cart)
+            # Explicit eager load rather than relying on the relationship's
+            # lazy="selectin". After a rollback the identity-mapped Cart is
+            # expired, and the implicit post-load then runs outside the awaited
+            # greenlet and raises MissingGreenlet. Naming it in the statement
+            # makes the load part of this await.
+            .options(selectinload(Cart.items))
+            .where(
+                Cart.restaurant_id == restaurant_id,
+                Cart.diner_wa_id == diner_wa_id,
+                Cart.status == CartStatus.active,
             )
-        ).scalar_one_or_none()
+        )
+        if for_update:
+            # ⚠️ `of=Cart`, so the lock is on the cart row and not on the lines
+            # `selectinload` fetches separately. SQLite ignores this entirely,
+            # which is why the race is pinned in `test_postgres_constraints`.
+            statement = statement.with_for_update(of=Cart)
+        cart = (await self._db.execute(statement)).scalar_one_or_none()
 
         if cart is not None or not create:
             return cart

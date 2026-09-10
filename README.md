@@ -14003,3 +14003,85 @@ bug report anybody can trace back to a form.
 
 **A duplicated question is a divergence waiting for a reason.** The fix was not
 to sync the two; it was to notice that one of them already had the answer.
+
+## 114. Idempotency audit (2026-09-11)
+
+Asked before the pilot: how well does this survive being told the same thing
+twice? Mostly very well, by construction rather than by care — and two gaps,
+both on the money path, both now closed.
+
+### What holds
+
+**The mechanism is a constraint, never a lookup.** `IdempotencyGuard.claim`
+inserts and lets the database refuse; two replicas handling one retry both pass
+a check-then-act and exactly one wins an INSERT. Same idiom throughout:
+
+| Guard | Stops |
+|---|---|
+| `uq_processed_provider_msg_id` | a redelivered "add 2 biryanis" adding four |
+| `uq_active_cart_per_diner` (partial) | two active carts racing into existence |
+| `uq_live_delivery_per_order` (partial) | two couriers carrying the same food |
+| `delivery_runs` live index (partial) | two riders offered one order |
+| `uq_wallet_entry_payment` | one Razorpay payment credited twice |
+| `uq_topup_order` | one top-up order duplicated |
+| `uq_notification_event_key` | one event emailed twice |
+| `uq_message_usage_provider_msg_id` | one message billed twice |
+
+**The order and the cart closure are one transaction**, with the outbox event
+and the taste signal inside it — so there is no ordering in which an order
+exists without its event, or an event survives a rolled-back order.
+
+**The WhatsApp checkout is serialised four times over**: the `wamid` claim, a
+`SELECT … FOR UPDATE` on the session, a single-use confirmation token compared
+with `compare_digest`, and the cart's `ordered` transition. A second confirm
+finds an empty slot because the drop is committed before the order is placed.
+
+**Delivery status is monotonic** — a status no further along than the one on
+the row changes nothing, which makes redelivered courier callbacks free.
+**Provisioning matches flows by name**, so `repair_flows` can run every hour
+without minting a second flow. **Adding a rider reactivates** rather than
+erroring.
+
+### ⚠️ Gap 1: `place_order` was check-then-act
+
+Closing the cart in the same transaction stops anything checking that cart out
+**afterwards**. It does not stop two placements that start at the same instant:
+both read an active cart, both write an order, both set `ordered` — and
+`uq_active_cart_per_diner` cannot refuse either, because it is partial and
+neither row is left active.
+
+The WhatsApp path never reached this, being serialised twice before it got
+there. `POST /api/diner/order` has no `wamid`, no token, no lock and no
+idempotency key — nothing at all. It is agent-authenticated rather than public,
+which bounds the exposure; it does not remove it, and "double order" is the one
+duplicate that costs a diner money.
+
+`get_cart(for_update=True)` now takes a row lock, and `place_order` is its only
+caller — every other call is a read and must not queue behind a checkout.
+
+### ⚠️ Gap 2: a guard with nothing guarding it
+
+`uq_live_delivery_per_order`'s predicate is a hand-written SQL string sitting a
+few lines from `LIVE`, the tuple every query filters on. **Nothing connected
+them.** Add a state to `DeliveryStatus`, put it in `LIVE`, forget the string,
+and the index silently stops covering it — surfacing as a duplicate booking
+somebody paid for, not as an error.
+
+`tests/self_delivery/test_migration.py` already pins exactly this for
+`delivery_runs`, and says why: *"One live-set definition, or the database
+permits what the model forbids."* The **in-house rider** table was guarded. The
+**paid courier** table was not.
+
+Now tested — and the test was verified by breaking the predicate on purpose and
+watching it fail, because a guard nobody has seen fail is a guess. It lives in
+`tests/delivery/`, not `tests/cart/test_postgres_constraints.py` where it was
+first written: that file skips without a Postgres connection, and a guard that
+only runs on one developer's machine is not a guard.
+
+### The pattern in both
+
+Neither gap was a missing idea — the codebase already had the right idiom, and
+had applied it to the neighbouring case. What was missing was the second copy.
+**Protection stops at the boundary of whoever was thinking about it that day**,
+so the useful question is not "is this idempotent" but "which of these two
+identical things did somebody get to".

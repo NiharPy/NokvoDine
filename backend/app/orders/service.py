@@ -288,7 +288,17 @@ class OrderService:
         itself. Null on every other caller, which is every path that never
         collected an address and therefore could not be quoted.
         """
-        cart = await self._carts.get_cart(restaurant_id, diner_wa_id)
+        # ⚠️ LOCKED, BECAUSE CLOSING THE CART IS NOT ENOUGH ON ITS OWN. The
+        # order and the `ordered` transition share a transaction, so nothing can
+        # check the same cart out AFTERWARDS — but two placements that start at
+        # the same instant both read an active cart and both write an order,
+        # and `uq_active_cart_per_diner` cannot stop them because it is partial
+        # and neither row is left active. The WhatsApp path is serialised twice
+        # over (a `wamid` claim and a `FOR UPDATE` on the session); this is the
+        # guard `POST /api/diner/order` never had.
+        cart = await self._carts.get_cart(
+            restaurant_id, diner_wa_id, for_update=True
+        )
         if cart is None or not cart.items:
             raise EmptyCart("There is nothing in the cart to order.")
 
