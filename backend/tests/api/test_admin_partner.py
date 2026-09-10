@@ -28,8 +28,7 @@ from app.models.delivery import CourierAccount
 pytestmark = pytest.mark.asyncio
 
 CONNECT_BODY = {
-    "username": "nokvo_test",
-    "password": "s3cr3t-p4ssword",
+    "api_key": "pk_live_test_9c1a4f2a",
     "latitude": 17.4126,
     "longitude": 78.4392,
     "radius_km": 8,
@@ -141,7 +140,7 @@ async def test_the_owners_route_still_refuses_a_rep(
     assert response.status_code == 409
 
 
-async def test_the_password_never_comes_back(
+async def test_the_api_key_never_comes_back(
     client, restaurant, make_user, sign_in, pidge_http
 ):
     """§73.4: write-only, and nothing this module returns contains it."""
@@ -149,7 +148,7 @@ async def test_the_password_never_comes_back(
 
     response = await client.put(_url(restaurant.id), json=CONNECT_BODY)
 
-    assert CONNECT_BODY["password"] not in response.text
+    assert CONNECT_BODY["api_key"] not in response.text
 
 
 async def test_a_credential_pidge_rejects_stores_nothing(

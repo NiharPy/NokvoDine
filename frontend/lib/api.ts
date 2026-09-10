@@ -1602,8 +1602,9 @@ export const placeDetails = (placeId: string, sessionToken: string) =>
 export type DeliveryPartnerAccount = {
   provider: "pidge";
   connected: boolean;
-  /** e.g. "nok***" — enough to recognise, never enough to reuse. */
-  username_masked: string | null;
+  /** e.g. "••••4f2a" — the LAST four characters, so it identifies the key to
+   *  whoever pasted it and is worth nothing to anyone else. */
+  credential_masked: string | null;
   enabled: boolean;
   verified_at: string | null;
   last_error: string | null;
@@ -1632,6 +1633,10 @@ export type DeliveryWalletHold = {
 };
 
 export type DeliverySettings = {
+  /** Pidge's own dashboard — where an owner fetches their API key and tops the
+   *  wallet up. Present whether or not an account is connected, because
+   *  getting the key means going there first. */
+  topup_url: string | null;
   self_delivery: boolean;
   self_delivery_fee_paise: number | null;
   partner: DeliveryPartnerAccount | null;
@@ -1716,12 +1721,11 @@ export const setDeliveryLocation = (body: {
 
 /** Connect, or replace, this restaurant's own Pidge account.
  *
- *  ⚠️ `password` NEVER COMES BACK. Nothing this call — or any other in this
+ *  ⚠️ `api_key` NEVER COMES BACK. Nothing this call — or any other in this
  *  section — returns contains it; the server proves it against Pidge's own
  *  API before storing anything. */
 export const connectDeliveryPartner = (body: {
-  username: string;
-  password: string;
+  api_key: string;
   radius_km?: number;
   latitude?: number;
   longitude?: number;

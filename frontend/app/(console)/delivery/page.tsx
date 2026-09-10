@@ -33,9 +33,10 @@ import {
  * money. Confusing the two is the one mistake this page exists to make
  * impossible.
  *
- * ⚠️ THE PASSWORD IS NEVER READ BACK. `DeliverySettings.partner` carries a
- * masked username and nothing else that could reconstruct a login — see
- * `lib/api.ts`'s comment on `DeliveryPartnerAccount`.
+ * ⚠️ THE API KEY IS NEVER READ BACK. `DeliverySettings.partner` carries the
+ * key's last four characters and nothing else — see `lib/api.ts`'s comment on
+ * `DeliveryPartnerAccount`. Pidge's key authenticates every call on its own,
+ * so there is no username, no login and no token for this page to know about.
  *
  * Same conventions as the rest of this console: plain `useState`/`useEffect`,
  * no optimistic updates — every mutation replaces state with what the server
@@ -339,13 +340,13 @@ function PartnerCard({
       </h2>
 
       {!partner ? (
-        <ConnectForm onConnected={onChange} />
+        <ConnectForm onConnected={onChange} topupUrl={settings.topup_url} />
       ) : (
         <>
           <div className="mt-3 flex flex-wrap items-center gap-3">
             <span className="text-base font-medium">Pidge</span>
             <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-xs text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400">
-              {partner.username_masked}
+              {partner.credential_masked}
             </span>
             {partner.enabled ? (
               <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300">
@@ -394,7 +395,13 @@ function PartnerCard({
             </p>
           )}
 
-          {partner && <WalletSection partner={partner} onChange={onChange} />}
+          {partner && (
+            <WalletSection
+              partner={partner}
+              topupUrl={settings.topup_url}
+              onChange={onChange}
+            />
+          )}
         </>
       )}
     </section>
@@ -403,11 +410,12 @@ function PartnerCard({
 
 function ConnectForm({
   onConnected,
+  topupUrl,
 }: {
   onConnected: (next: DeliverySettings) => void;
+  topupUrl: string | null;
 }) {
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
+  const [apiKey, setApiKey] = useState("");
   const [city, setCity] = useState("");
   const [state, setState] = useState("");
   const [pincode, setPincode] = useState("");
@@ -417,7 +425,7 @@ function ConnectForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const valid = username.trim() !== "" && password.trim() !== "";
+  const valid = apiKey.trim() !== "";
 
   async function connect() {
     if (!valid || busy) return;
@@ -426,8 +434,7 @@ function ConnectForm({
     try {
       const radius = Number(radiusKm);
       const next = await connectDeliveryPartner({
-        username: username.trim(),
-        password,
+        api_key: apiKey.trim(),
         city: city.trim() || undefined,
         state: state.trim() || undefined,
         pincode: pincode.trim() || undefined,
@@ -436,9 +443,12 @@ function ConnectForm({
         longitude,
       });
       onConnected(next);
-      setPassword("");
+      // Cleared on success only. A rejected key stays in the box — retyping
+      // forty characters because the first attempt failed is a punishment for
+      // the wrong mistake.
+      setApiKey("");
     } catch (err) {
-      setError(errorMessage(err, "Pidge would not accept those credentials."));
+      setError(errorMessage(err, "Pidge would not accept that API key."));
     } finally {
       setBusy(false);
     }
@@ -447,32 +457,38 @@ function ConnectForm({
   return (
     <div className="mt-3">
       <p className="max-w-prose text-sm text-neutral-600 dark:text-neutral-400">
-        Connect your own Pidge business account. Your username and password go
-        straight to Pidge to prove they work — NOKVO stores them encrypted and
-        never shows the password again.
+        Connect your own Pidge business account with its API key. We send it to
+        Pidge once to prove it works before storing anything — NOKVO keeps it
+        encrypted and never shows it again.
       </p>
 
       <div className="mt-4 grid max-w-md gap-3 sm:grid-cols-2">
         <label className="text-sm sm:col-span-2">
           <span className="text-neutral-600 dark:text-neutral-400">
-            Pidge username
+            Pidge API key
           </span>
           <input
-            value={username}
-            onChange={(event) => setUsername(event.target.value)}
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
-          />
-        </label>
-        <label className="text-sm sm:col-span-2">
-          <span className="text-neutral-600 dark:text-neutral-400">
-            Pidge password
-          </span>
-          <input
+            // `password`, even though it is not one: it keeps the key off a
+            // shoulder-surfer's screen and out of the browser's saved-value
+            // dropdown, where a credential has no business being.
             type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
+            value={apiKey}
+            onChange={(event) => setApiKey(event.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Paste the key from your Pidge dashboard"
             className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
           />
+          {topupUrl && (
+            <a
+              href={topupUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-1.5 inline-block text-xs text-neutral-500 underline underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-200"
+            >
+              Open your Pidge dashboard to copy it →
+            </a>
+          )}
         </label>
         <label className="text-sm sm:col-span-2">
           <span className="text-neutral-600 dark:text-neutral-400">
@@ -548,9 +564,11 @@ const PIDGE_LOW_BALANCE_PAISE = 10_000;
 
 function WalletSection({
   partner,
+  topupUrl,
   onChange,
 }: {
   partner: DeliveryPartnerAccount;
+  topupUrl: string | null;
   onChange: (next: DeliverySettings) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -610,9 +628,9 @@ function WalletSection({
       )}
 
       <div className="mt-4 flex flex-wrap gap-2">
-        {partner.topup_url && (
+        {topupUrl && (
           <a
-            href={partner.topup_url}
+            href={topupUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"

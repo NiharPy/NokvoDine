@@ -79,8 +79,7 @@ def pidge_http(monkeypatch):
 
 
 CONNECT_BODY = {
-    "username": "nokvo_test",
-    "password": "s3cr3t-p4ssword",
+    "api_key": "pk_live_test_9c1a4f2a",
     "latitude": 17.4126,
     "longitude": 78.4392,
     "radius_km": 8,
@@ -135,7 +134,7 @@ async def test_connecting_with_bad_credentials_stores_nothing(
     assert rows == [], "a rejected probe must leave no row behind"
 
 
-async def test_connecting_with_good_credentials_never_echoes_the_password(
+async def test_connecting_with_a_good_key_never_echoes_it(
     client, db, restaurant, make_user, sign_in, pidge_http
 ):
     await _owner(client, make_user, restaurant, sign_in)
@@ -147,7 +146,7 @@ async def test_connecting_with_good_credentials_never_echoes_the_password(
     body = response.json()
     partner = body["partner"]
     assert partner["connected"] is True
-    assert partner["username_masked"] == "nok***"
+    assert partner["credential_masked"] == "••••4f2a"
     # Connecting is not agreeing to use it — same distinction
     # `courier_accounts.enabled`'s docstring draws.
     assert partner["enabled"] is False
@@ -178,12 +177,12 @@ async def test_a_second_connect_replaces_the_first_and_clears_stale_state(
     await db.commit()
 
     response = await client.put(
-        "/api/delivery/partner", json={**CONNECT_BODY, "username": "nokvo_new"}
+        "/api/delivery/partner", json={**CONNECT_BODY, "api_key": "pk_live_replaced_e777"}
     )
 
     assert response.status_code == 200
     body = response.json()["partner"]
-    assert body["username_masked"] == "nok***"
+    assert body["credential_masked"] == "••••e777"
     assert body["funds_exhausted_at"] is None
 
     rows = (

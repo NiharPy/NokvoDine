@@ -85,12 +85,13 @@ async def _pidge_account(db: AsyncSession, restaurant_id: int) -> CourierAccount
 async def _settings_out(
     db: AsyncSession, restaurant: Restaurant, account: CourierAccount | None
 ) -> DeliverySettingsOut:
-    username = None
+    credential = None
     if account is not None and account.credentials_encrypted:
         try:
-            username = crypto.decrypt_json(account.credentials_encrypted).get(
-                "username"
-            )
+            stored = crypto.decrypt_json(account.credentials_encrypted)
+            # `username` is the legacy shape, still stored on accounts attached
+            # before the key replaced it — see `Pidge.configured`.
+            credential = stored.get("api_key") or stored.get("username")
         except crypto.CredentialsUnavailable:
             # A rotated key, not a reason to fail the whole page — the same
             # call `app/delivery/registry.py:build_courier` makes and logs
@@ -115,10 +116,11 @@ async def _settings_out(
             )
 
     return DeliverySettingsOut(
+        topup_url=settings.pidge_topup_url or None,
         self_delivery=restaurant.self_delivery,
         self_delivery_fee_paise=restaurant.self_delivery_fee_paise,
         partner=partner_out(
-            account, username=username, topup_url=settings.pidge_topup_url
+            account, credential=credential, topup_url=settings.pidge_topup_url
         ),
         wallet_hold=hold,
         latitude=restaurant.latitude,
@@ -292,7 +294,7 @@ async def connect_pidge(
 
     restaurant = await _restaurant(db, restaurant_id)
 
-    credentials = {"username": body.username, "password": body.password}
+    credentials = {"api_key": body.api_key}
     coverage: dict = {}
     if body.radius_km is not None:
         coverage["radius_km"] = body.radius_km
@@ -322,9 +324,10 @@ async def connect_pidge(
         )
         db.add(account)
 
-    # `probe.credentials`, not the bare dict above: `verify_credentials()` just
-    # logged in for real, and it left the fresh token on its own copy. Storing
-    # that means the first real dispatch does not pay for a second login.
+    # `probe.credentials`, not the bare dict above. It carries whatever the
+    # probe learned — nothing extra for an API key, and a freshly minted login
+    # token for a legacy account, which is what stops the first real dispatch
+    # paying for a second login.
     account.credentials_encrypted = crypto.encrypt_json(probe.credentials)
     account.coverage = coverage
     account.verified_at = _now()

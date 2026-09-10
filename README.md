@@ -13883,3 +13883,76 @@ helmet, not reading a spec. Re-adding a deactivated number reactivates that row
 instead of erroring about one the console never showed. Removing deactivates.
 Every change is still audited — a rider list decides where food goes, and a
 change nobody can attribute is one nobody can undo.
+
+## 112. Pidge by API key, and a top-up button that 404ed (2026-09-10)
+
+The console asked for a Pidge username and password, logged in with them, and
+cached the opaque token that came back. It now asks for an API key, which
+authenticates every call on its own — no login, no cached token, no expiry to
+discover, and one fewer secret stored per restaurant.
+
+### Proving a key without a login to prove it with
+
+`/login` WAS the proof: `verify_credentials()` called it, and a bad password
+came back as a failed login. A key has no such call, and §53's rule stands —
+"a test written from a guess tests the guess". So the key is proven the way
+every other contract in `pidge.py` was discovered: **send a deliberately
+incomplete body and read Pidge's own answer back.**
+
+The distinction is exact, and this module already documented it:
+
+> the auth middleware runs before routing, so the symptom is "the entire API is
+> 404/401" rather than anything about the token
+
+A bad credential is a flat 401 on every route, including ones that do not
+exist. So a key that authenticates **cannot** answer 401 — it answers the
+validation error for the empty body. `POST /quote {}` and **anything that is
+not a 401 is proof the key was accepted**, whatever else Pidge complains about.
+That runs before anything is stored, so a wrong key is a 400 at connect time
+rather than a row that silently never books.
+
+⚠️ **"Bearer " is added only when missing.** The first of this module's four
+traps is that `/login`'s token already begins with `Bearer `, and doubling it
+401s everything. A key copied from the dashboard usually has no prefix; an
+owner may paste one that does. Both must produce exactly one.
+
+⚠️ **A 401 on a key is not retried.** The retry exists for a login token that
+expired into a different one. A key cannot, so a second attempt sends the
+identical header, earns the identical 401, and doubles the latency of every
+genuine auth failure.
+
+⚠️ **Legacy username/password still works, and removing it is a migration.**
+An account attached before this change must keep booking until somebody
+re-enters a key. `Pidge.configured` accepts either; nothing writes a username
+again.
+
+### The mask now shows the END of the credential
+
+`f"{username[:3]}***"` was right for a login name and wrong the moment the
+value became a secret: it handed the first three characters of an API key to
+anyone who could open the page. `credential_masked` shows the last four —
+enough for the person who pasted it to tell which key is stored, worth nothing
+to anyone else — behind a fixed number of dots, so the length still leaks
+nothing either way.
+
+### ⚠️ The top-up button has been pointing at a 404
+
+Found while adding the same link to the connect form. `pidge_topup_url` was
+`https://pidge.in/login` and carried its own warning:
+
+> ⚠️ UNVERIFIED — a starting guess … confirm the real path before this ships
+
+It shipped anyway, and the console's "Top up on Pidge" button has been sending
+restaurants to a dead page. Measured today: `https://pidge.in/login` → **404**;
+`pidge.in`'s own Login link points at `https://dashboard.pidge.in/` → **200**.
+
+The lesson is not "verify URLs". It is that **a comment saying a value is
+unverified does not stop it shipping** — nothing failed, nothing alerted, and
+the only reason it surfaced is that somebody happened to reuse the value. A
+guess that must be checked belongs behind something that fails when it is
+wrong, not behind a comment asking a future reader to care.
+
+`topup_url` is now on `DeliverySettingsOut` as well as `PartnerOut`, because
+the connect form needs it BEFORE an account exists: getting the API key means
+going to Pidge first. The console renders that one value in both places, so
+there is a single URL on screen.

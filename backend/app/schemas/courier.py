@@ -6,7 +6,7 @@ README §73. Three independent things share this surface: WHO delivers
 `delivery_radius_km`, moved here the same way — see `LocationIn`), and Pidge,
 the one courier a restaurant can connect itself.
 
-⚠️ `PartnerConnectIn.password` NEVER COMES BACK. `PartnerOut` is built field by
+⚠️ `PartnerConnectIn.api_key` NEVER COMES BACK. `PartnerOut` is built field by
 field from the account row rather than from the ORM instance, the same
 discipline `app/schemas/whatsapp.py`'s docstring states for `ConnectionOut` —
 so a credential can never be added to the model later and serialised to a
@@ -58,16 +58,18 @@ class ModeIn(BaseModel):
 
 
 class PartnerConnectIn(BaseModel):
-    """A restaurant's own Pidge credentials, plus where it delivers from.
+    """A restaurant's own Pidge API key, plus where it delivers from.
 
     Coverage is Pidge's own vocabulary (`app/couriers.py:cmd_attach` builds the
     identical dict from CLI flags) — a centre, a radius, and the city/state/
     pincode Pidge's create-order refuses to book without.
     """
 
-    username: str = Field(min_length=1, max_length=200)
-    #: Write-only. See the module docstring.
-    password: str = Field(min_length=1, max_length=200)
+    #: ⚠️ WRITE-ONLY, AND THE ONLY CREDENTIAL. This replaced a username and a
+    #: password: Pidge's key authenticates every call on its own, so there is
+    #: no login to make, no opaque token to cache and no expiry to discover.
+    #: Nothing this module returns ever contains it — see the module docstring.
+    api_key: str = Field(min_length=1, max_length=400)
 
     radius_km: float | None = Field(default=None, gt=0, le=100)
     latitude: float | None = None
@@ -84,10 +86,10 @@ class PartnerEnableIn(BaseModel):
 class PartnerOut(BaseModel):
     provider: CourierProvider
     connected: bool
-    #: e.g. `"nokvo_r***"` — enough for an owner to recognise their own login,
-    #: never enough to reuse. Built in `app/api/courier.py`, never from a raw
-    #: field, so there is one place this masking can be gotten right.
-    username_masked: str | None = None
+    #: e.g. `"••••4f2a"` — enough for an owner to tell which key is stored,
+    #: never enough to reuse. Built here, never from a raw field, so there is
+    #: one place this masking can be gotten right.
+    credential_masked: str | None = None
     enabled: bool = False
     verified_at: datetime | None = None
     last_error: str | None = None
@@ -120,6 +122,13 @@ class DeliveryWalletHold(BaseModel):
 
 
 class DeliverySettingsOut(BaseModel):
+    #: Pidge's own dashboard. ⚠️ TOP-LEVEL, NOT ONLY ON `PartnerOut`, because
+    #: the console needs it BEFORE an account exists: getting the API key means
+    #: going to Pidge, so the connect form has to be able to point there too.
+    #: `PartnerOut.topup_url` stays for the wallet-email path that already
+    #: reads it; the console renders this one in both places so there is a
+    #: single URL on screen.
+    topup_url: str | None = None
     self_delivery: bool
     self_delivery_fee_paise: int | None = None
     partner: PartnerOut | None = None
@@ -134,21 +143,31 @@ class DeliverySettingsOut(BaseModel):
     delivery_radius_km: float | None = None
 
 
-def username_masked(username: str | None) -> str | None:
-    """The first three characters and nothing else. Never the length either —
-    a masked value that leaks length narrows a guess."""
-    if not username:
+def credential_masked(value: str | None) -> str | None:
+    """The LAST four characters, and never the length.
+
+    ⚠️ THE END, NOT THE BEGINNING — the opposite of the username masking this
+    replaced, and the change matters now that the value is a secret rather
+    than a login name. `f"{value[:3]}***"` handed out the first three
+    characters of an API key, which is three characters of a credential given
+    to anyone who can open the page. The tail identifies the key to the person
+    who pasted it and is worth nothing to anyone else.
+
+    A fixed number of dots, so the length stays hidden either way — a masked
+    value that leaks length narrows a guess.
+    """
+    if not value:
         return None
-    return f"{username[:3]}***"
+    return f"••••{value[-4:]}"
 
 
 def partner_out(
     account: CourierAccount | None,
     *,
-    username: str | None,
+    credential: str | None,
     topup_url: str | None,
 ) -> PartnerOut | None:
-    """`username` is decrypted by the caller — this module never imports
+    """`credential` is decrypted by the caller — this module never imports
     `app.core.crypto`, so a schema file is never the place a credential could
     be mishandled."""
     if account is None:
@@ -156,7 +175,7 @@ def partner_out(
     return PartnerOut(
         provider=account.provider,
         connected=True,
-        username_masked=username_masked(username),
+        credential_masked=credential_masked(credential),
         enabled=account.enabled,
         verified_at=account.verified_at,
         last_error=account.last_error,

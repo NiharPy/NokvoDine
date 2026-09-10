@@ -132,9 +132,32 @@ class Pidge(Courier):
         self.credentials_changed = False
 
     @property
+    def api_key(self) -> str:
+        """The account's API key, as the Authorization header wants it.
+
+        ⚠️ "Bearer " IS ADDED WHEN IT IS MISSING, AND THAT IS MEASURED RATHER
+        THAN ASSUMED. `/login` returns a token that ALREADY BEGINS WITH
+        "Bearer " — see the fourth trap in this module's docstring — so the
+        header value Pidge accepts is known to carry the prefix. A key copied
+        out of the dashboard normally does not, and an owner who pastes one
+        with it must not end up with `Bearer Bearer …`, which 401s every route
+        in the API including ones that do not exist.
+        """
+        raw = str(self.credentials.get("api_key") or "").strip()
+        if not raw:
+            return ""
+        return raw if raw.lower().startswith("bearer ") else f"Bearer {raw}"
+
+    @property
     def configured(self) -> bool:
         return bool(
-            self.credentials.get("username") and self.credentials.get("password")
+            self.api_key
+            # ⚠️ LEGACY, AND ONLY UNTIL THE ACCOUNT IS RECONNECTED. The console
+            # asks for an API key now and nothing writes a username again, but
+            # an account attached before this change still has one stored and
+            # must keep booking until somebody re-enters a key. Removing this
+            # branch is a migration, not a cleanup.
+            or (self.credentials.get("username") and self.credentials.get("password"))
         )
 
     # --------------------------------------------------------------- coverage
@@ -194,6 +217,12 @@ class Pidge(Courier):
 
     # ------------------------------------------------------------------ auth
     async def _token(self) -> str:
+        # An API key IS the credential — there is no login, no cache and no
+        # expiry to discover. Checked first so a reconnected account stops
+        # calling `/login` the moment a key is stored.
+        if self.api_key:
+            return self.api_key
+
         cached = self.credentials.get("token")
         fetched = self.credentials.get("token_fetched_at")
         if cached and fetched:
@@ -265,7 +294,13 @@ class Pidge(Courier):
             except ValueError as exc:
                 raise CourierError("pidge returned non-JSON") from exc
 
-        if response.status_code == 401 and retry:
+        if response.status_code == 401 and retry and not self.api_key:
+            # ⚠️ THE RETRY IS FOR AN EXPIRED LOGIN TOKEN, AND AN API KEY CANNOT
+            # EXPIRE INTO A DIFFERENT ONE. Retrying with a key would send the
+            # identical header a second time, earn the identical 401, and
+            # double the latency of every genuine auth failure. A 401 on a key
+            # means the key is wrong; say so on the first answer.
+            #
             # The opaque token has no stated lifetime, so expiry is discovered
             # rather than predicted. Drop it and try once more.
             self.credentials.pop("token", None)
@@ -309,7 +344,30 @@ class Pidge(Courier):
         comes back as a rejected request rather than a row that quietly never
         works.
         """
-        await self._token()
+        if not self.api_key:
+            # Legacy username/password: logging in IS the proof.
+            await self._token()
+            return
+
+        # ⚠️ AN API KEY HAS NO LOGIN TO PROVE IT, so it is proven the way every
+        # other contract in this module was discovered — by sending a
+        # deliberately incomplete body and reading Pidge's own answer back.
+        #
+        # The distinction is exact and is stated in this module's docstring:
+        # Pidge's auth middleware runs BEFORE routing, so a bad credential is
+        # "a flat 401 on every route, including ones that do not exist". A key
+        # that authenticates therefore cannot produce 401 — it produces the
+        # validation error for the empty body. Anything that is not a 401 is
+        # proof the key was accepted, whatever else it complains about.
+        try:
+            await self._request("POST", "/quote", json={}, retry=False)
+        except CourierError as exc:
+            if "HTTP 401" in str(exc):
+                raise CourierError(
+                    "Pidge rejected that API key.", permanent=True
+                ) from exc
+            # Any other refusal is Pidge talking to an authenticated caller.
+            return
 
 
     async def wallet_balance(self, path: str | None = None) -> int | None:

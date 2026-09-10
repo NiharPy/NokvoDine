@@ -393,13 +393,18 @@ class Settings(BaseSettings):
     #: one line and nothing else. Checked in `app/delivery/registry.py:build_courier`.
     delivery_providers_enabled: list[str] = ["pidge", "shadowfax", "fake"]
 
-    #: ⚠️ UNVERIFIED — a starting guess, not a measured URL the way every path
-    #: in `app/delivery/pidge.py` was. Pidge publishes no recharge API (README
-    #: §73), so this only ever points a restaurant at their own dashboard to
-    #: top up by hand; confirm the real path before this ships and update it
-    #: the same way §54 pinned each endpoint — by looking at the live site,
-    #: not by guessing again.
-    pidge_topup_url: str = "https://pidge.in/login"
+    #: MEASURED 2026-09-10, and the guess it replaces was wrong.
+    #:
+    #: ⚠️ THE OLD VALUE — `https://pidge.in/login` — RETURNS 404. It carried a
+    #: comment saying so ("a starting guess, not a measured URL the way every
+    #: path in `app/delivery/pidge.py` was … confirm the real path before this
+    #: ships"), and it shipped anyway: the console's "Top up on Pidge" button
+    #: has been sending restaurants to a dead page. `pidge.in`'s own Login link
+    #: points at `dashboard.pidge.in`, which answers 200.
+    #:
+    #: Pidge publishes no recharge API (README §73), so this only ever points a
+    #: restaurant at their own dashboard to top up by hand.
+    pidge_topup_url: str = "https://dashboard.pidge.in/"
     pidge_wallet_balance_path: str = ""
 
     # Where this API is reachable from the public internet, e.g.

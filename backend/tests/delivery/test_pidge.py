@@ -485,3 +485,88 @@ async def test_quote_would_have_hidden_that_same_bad_password(http):
             KITCHEN, DOOR, pickup_ready_at=READY, order_value_paise=1
         )
     ) is None
+
+
+# ------------------------------------------------------- the API key (README §112)
+
+
+def _keyed(key: str = "pk_live_9c1a4f2a") -> Pidge:
+    return Pidge({"api_key": key})
+
+
+async def test_an_api_key_never_calls_login(http):
+    """No login, no cached token, no expiry to discover — the key IS the auth."""
+    http.respond(lambda request: httpx.Response(200, json={"data": []}))
+
+    await _keyed()._request("POST", "/quote", json={})
+
+    assert [r.url.path for r in http.requests] == [f"{API_BASE}/quote".split(".in")[1]]
+    assert all("/login" not in str(r.url) for r in http.requests)
+
+
+async def test_bearer_is_added_once_and_only_once(http):
+    """⚠️ THE FIRST TRAP, ON THE NEW CREDENTIAL.
+
+    `/login` hands back a token that already begins with "Bearer ", and
+    doubling it 401s every route in the API. A key pasted from the dashboard
+    usually has no prefix and an owner may paste one that does; both must
+    produce exactly one.
+    """
+    http.respond(lambda request: httpx.Response(200, json={}))
+
+    await _keyed("plain-key")._request("POST", "/quote", json={})
+    await _keyed("Bearer plain-key")._request("POST", "/quote", json={})
+
+    assert [r.headers["Authorization"] for r in http.requests] == [
+        "Bearer plain-key",
+        "Bearer plain-key",
+    ]
+
+
+async def test_a_401_on_a_key_is_not_retried(http):
+    """⚠️ RETRYING A KEY SENDS THE IDENTICAL HEADER AGAIN.
+
+    The retry exists for a login token that expired into a different one. A key
+    cannot, so a second attempt earns the same 401 and doubles the latency of
+    every genuine auth failure.
+    """
+    http.respond(lambda request: httpx.Response(401, json={"error": "no"}))
+
+    with pytest.raises(CourierError):
+        await _keyed()._request("POST", "/quote", json={})
+
+    assert len(http.requests) == 1
+
+
+async def test_verify_reads_a_401_as_the_only_proof_of_a_bad_key(http):
+    """⚠️ WHAT MAKES THIS PROBE HONEST.
+
+    Pidge's auth middleware runs BEFORE routing — a bad credential is "a flat
+    401 on every route, including ones that do not exist". So a key that
+    authenticates cannot answer 401; it answers the validation error for the
+    deliberately empty body. Anything that is not a 401 is proof the key was
+    accepted, whatever else Pidge complains about.
+    """
+    http.respond(lambda request: httpx.Response(401, json={"error": "no"}))
+    with pytest.raises(CourierError, match="rejected that API key"):
+        await _keyed().verify_credentials()
+
+    # A validation refusal means the caller got PAST auth.
+    http.respond(lambda request: httpx.Response(400, json={"error": "pickup required"}))
+    await _keyed().verify_credentials()
+
+    http.respond(lambda request: httpx.Response(200, json={"data": []}))
+    await _keyed().verify_credentials()
+
+
+async def test_a_legacy_username_still_logs_in(http):
+    """⚠️ NOT A CLEANUP TARGET. An account attached before the key existed must
+    keep booking until somebody re-enters one; removing this is a migration."""
+    http.respond(
+        lambda request: httpx.Response(200, json={"data": {"token": "Bearer old"}})
+    )
+    legacy = Pidge({"username": "nokvo_r", "password": "s3cr3t"})
+
+    assert legacy.configured is True
+    assert await legacy._token() == "Bearer old"
+    assert any("/login" in str(r.url) for r in http.requests)
