@@ -79,9 +79,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # dispatcher books couriers. Checking after any of that has begun would be
     # checking after the damage. See `app/core/deployment.py`.
     try:
+        # ⚠️ SETTINGS FIRST, AND IT NEEDS NO DATABASE. A production process with
+        # unsigned webhooks switched on should not get as far as opening one.
+        # Verified against the live droplet through `diagnose settings` BEFORE
+        # this was wired in, because a fatal check shipped blind can refuse to
+        # boot the deployment it exists to protect.
+        deployment.check_settings()
         async with SessionLocal() as db:
             environment = await deployment.verify(db)
-    except deployment.WrongDeployment as exc:
+    except (deployment.WrongDeployment, deployment.UnsafeSettings) as exc:
         # ⚠️ PRINTED, NOT JUST LOGGED, AND TO stderr. This is the one message in
         # the system that has to be readable by somebody who has just made a
         # dangerous mistake and is staring at a terminal. Routing it through the

@@ -14085,3 +14085,99 @@ had applied it to the neighbouring case. What was missing was the second copy.
 **Protection stops at the boundary of whoever was thinking about it that day**,
 so the useful question is not "is this idempotent" but "which of these two
 identical things did somebody get to".
+
+## 115. Security audit (2026-09-11)
+
+Same question as §114, one layer out. The structural work is good; what it
+lacks is anything that fails when a setting is wrong.
+
+### What holds
+
+**Tenancy is structural, not careful.** `tenancy.RestaurantId` derives the
+tenant from the signed-in user and console routes take no `restaurant_id` at
+all — and `tests/api/test_route_authz.py` walks the assembled app and fails the
+build if one ever does. §111 showed this paying off: moving riders to the
+console made a whole class of cross-tenant test *unwritable*, because there is
+no longer a request that could express the attack.
+
+**Webhooks fail closed, everywhere.** Meta's `X-Hub-Signature-256` is HMAC'd
+and compared with `compare_digest`; Gupshup, Uber, Razorpay and the flow
+endpoint each verify a high-entropy path token the same way. Every one of them
+**refuses every request when its secret is unset** rather than skipping the
+check — `razorpay_webhook_secret is unset; refusing every webhook`.
+
+**Public capability tokens are treated as secrets.** Tracking and rider-run
+tokens are HMAC-SHA256 hashed at rest, compared in constant time, TTL'd, and a
+null hash never matches — "False by luck rather than by design" is called out
+as the thing to avoid.
+
+**Nothing logs a credential.** Every line naming one names the SETTING, never
+the value, and `diagnose` reports presence and length only.
+
+**The model cannot invent money or reach another tenant.** No command object
+carries a price field, so an invented price is unrepresentable rather than
+rejected; the model supplies words and `resolver.py` alone turns them into menu
+ids, scoped by restaurant.
+
+### ⚠️ The gap: `is_production` was consulted in exactly one place
+
+One check, in `channels/base.py`, stopping dev message-blocking from applying
+in production. **Nothing anywhere refused to START on an unsafe setting**, and
+three could be true in production with nothing failing and nothing alerting:
+
+| Setting | If wrong in production |
+|---|---|
+| `ALLOW_UNSIGNED_WEBHOOKS` | signatures unchecked — anyone with the URL posts orders as any restaurant |
+| `fake` in `DELIVERY_PROVIDERS_ENABLED` | a courier that books nothing and reports success |
+| `SECRET_KEY` unset | sessions signed per-process; no replica or restart can verify another's |
+
+Each already carried a comment saying so. `allow_unsigned_webhooks` says "must
+never be set anywhere Meta or Gupshup can reach". **A comment has never stopped
+a deploy** — §112's 404 top-up URL shipped under one saying it was unverified.
+
+`deployment.check_settings()` now refuses to boot, printed to stderr like
+`WrongDeployment`, for the same reason: this is a message for somebody who has
+just made a dangerous mistake and is staring at a terminal.
+
+⚠️ **`fake` WAS IN THE PRODUCTION DEFAULT** — `["pidge", "shadowfax", "fake"]`,
+and no Key Vault secret overrides it, so production ran on it. It reached
+nothing without a `CourierAccount` row of its own, which made it one row of
+depth rather than a live hole. Removed from the default; tests enable it in a
+fixture, which is where a test dependency belongs.
+
+### How this shipped without risking the thing it protects
+
+A fatal boot check is itself a way to take production down. `SECRET_KEY` is not
+among the production-tagged Key Vault secrets, so whether it reaches the
+droplet through `.env.prod` was **unknown, not safe**.
+
+So it went out in two steps: a read-only `diagnose settings` task first,
+reporting the same verdict from inside the running container, and the fatal
+check wired in only once that came back clean —
+
+```
+environment          production
+delivery providers   ['pidge', 'shadowfax']
+unsigned webhooks    False
+secret_key           set (64 chars)
+whatsapp_app_secret  set
+✅ check_settings would allow this process to start
+```
+
+**A guard you have not watched pass is as untested as one you have not watched
+fail.**
+
+### Also fixed
+
+`app/chat/idle.py` compared a live flow token with `==`. It only decides
+whether to skip an idle reset, so the timing leak buys little — but every other
+secret comparison in the codebase uses `compare_digest`, and an exemption that
+depends on where the code sits today is one refactor from being cited as
+precedent. Now constant-time, with no early exit across candidates.
+
+### Not closed, and deliberately
+
+Public discovery and history routes carry no rate limiter (seven other routes
+do). That is a scraping and cost concern rather than an authorisation one, and
+the right layer for it is the edge, not FastAPI — noted here so it is a
+decision rather than an oversight.

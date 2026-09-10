@@ -46,6 +46,7 @@ demonstrably still working. `still_working` exempts them.
 from __future__ import annotations
 
 import logging
+import secrets
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
@@ -128,14 +129,25 @@ def still_working(session, message: dict) -> bool:
     token = str(submission.get("flow_token") or "")
     if not token:
         return False
-    if token == (session.flow_v2_token or ""):
-        return True
+
+    # ⚠️ `compare_digest`, NOT `==`. This only decides whether to skip an idle
+    # reset, so the timing leak buys an attacker very little — but the value is
+    # a live single-use flow token, the house rule is that secrets are compared
+    # in constant time (`checkout.confirm`, `tokens.matches`,
+    # `verify_meta_signature` all do), and a comparison that is exempt because
+    # of where it happens to sit today is one refactor from being quoted as
+    # precedent.
     from app.chat.navigation import _slots
 
-    return any(
-        token == str((slot or {}).get("flow_token") or "")
+    known = [session.flow_v2_token or ""]
+    known.extend(
+        str((slot or {}).get("flow_token") or "")
         for slot in _slots(session).values()
     )
+    # Every candidate is compared, with no early exit: returning as soon as one
+    # matches leaks which slot it was through timing, which is the same class
+    # of leak `compare_digest` is here to close.
+    return any([secrets.compare_digest(token, other) for other in known if other])
 
 
 def _forget(session) -> None:
