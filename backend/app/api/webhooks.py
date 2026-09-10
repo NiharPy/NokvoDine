@@ -1181,6 +1181,7 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
 
             if (
                 navigation.looks_like_cart_view(typed)
+                or navigation.looks_like_clear_request(typed)
                 or navigation.looks_like_address_view(typed)
                 or navigation.looks_like_checkout(typed)
                 or navigation.looks_like_tracking(typed)
@@ -1191,6 +1192,18 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     continue
                 if navigation.looks_like_tracking(typed):
                     await _send_tracking(db, channel, restaurant, diner_wa_id, typed)
+                elif navigation.looks_like_clear_request(typed):
+                    # BEFORE the cart view, which shares no phrase with this
+                    # but would be the wrong answer if one were ever added.
+                    # One action and no model call: "clear my cart" used to
+                    # cost a classification, a confirmation question, and a
+                    # second message saying yes.
+                    await _send_all(channel, render.addressed(
+                        await navigation.CartNavigation(db).clear(
+                            restaurant, diner_wa_id
+                        ),
+                        diner_wa_id,
+                    ))
                 elif navigation.looks_like_cart_view(typed):
                     # Buttons and a list, not the cart Flow — see the tap path.
                     await _send_all(channel, render.addressed(

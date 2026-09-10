@@ -359,7 +359,47 @@ class CartNavigation:
         if action == render.CHECKOUT:
             return await self._checkout(restaurant, diner_wa_id)
 
+        if action == render.CLEAR:
+            return await self.clear(restaurant, diner_wa_id)
+
+        if action == render.UNDO and line_id:
+            return await self._undo(restaurant, diner_wa_id, line_id)
+
         return None
+
+    async def clear(self, restaurant: Restaurant, diner_wa_id: str) -> list[dict]:
+        """Empty the cart in one action, and offer the way back in one more.
+
+        ⚠️ NO CONFIRMATION, ON PURPOSE. `app/cart/pipeline.py:_clear` demands a
+        yes and states the reason plainly — "the one operation with no cheap
+        undo". That is a fact about the undo, not about clearing, so this path
+        supplies the undo and drops the question. The arithmetic is what
+        settles it: asking costs a turn to EVERY diner who meant it, to save a
+        turn for the few who did not; undoing costs a turn only to the ones who
+        were wrong. There is no reading of the traffic where asking wins.
+        """
+        cart = await self._carts.abandon_cart(restaurant.id, diner_wa_id)
+        if cart is None or not cart.items:
+            # Nothing was in it. "Cleared 0 items" with an Undo button is a
+            # message about our internals, not about their order.
+            return await self.summary(restaurant.id, diner_wa_id)
+        return [
+            render.cart_cleared(len(cart.items), cart.id),
+            *await add_items(self._db, restaurant, diner_wa_id),
+        ]
+
+    async def _undo(
+        self, restaurant: Restaurant, diner_wa_id: str, cart_id: int
+    ) -> list[dict]:
+        restored = await self._carts.restore_cart(
+            restaurant.id, diner_wa_id, cart_id
+        )
+        if restored is None:
+            return [
+                render.nothing_to_undo(),
+                *await add_items(self._db, restaurant, diner_wa_id),
+            ]
+        return await self.summary(restaurant.id, diner_wa_id)
 
     # ----------------------------------------------------------------- steps
     async def _show_line(
@@ -760,6 +800,42 @@ _FORGET = frozenset({"forget me", "forgetme", "forget my data", "delete my data"
 
 def looks_like_forget_me(text: str | None) -> bool:
     return " ".join((text or "").lower().split()).strip(".!") in _FORGET
+
+
+#: Typed ways of saying "throw the whole thing away and let me start again".
+#:
+#: ⚠️ NO "CANCEL MY ORDER" IN HERE, AND THAT IS DELIBERATE. `app/cart/intents
+#: .py` states the rule: cancelling an ORDER and emptying a CART are different
+#: acts, and conflating them "would let 'cancel my order' silently discard a
+#: cart while the real order stood". `app/orders/lifecycle.py` owns the first
+#: one. Every phrase below names the cart, the basket, or starting over — none
+#: of them names an order that has already been placed.
+#:
+#: Whole-phrase, like `_CART_VIEW`: "remove all the naans" is a line edit and
+#: must reach the pipeline, where a model can read the quantity.
+_CART_CLEAR = frozenset({
+    "clear cart", "clear my cart", "clear the cart",
+    "empty cart", "empty my cart", "empty the cart",
+    "reset cart", "reset my cart", "reset the cart",
+    "clear basket", "clear my basket", "empty basket", "empty my basket",
+    "remove everything", "remove it all", "delete everything",
+    "clear everything", "clear it all",
+    "start over", "start again", "start fresh", "start from scratch",
+    "cart clear karo", "cart khali karo", "sab hata do", "sab nikal do",
+    "cart clear cheyi", "anni teesey",
+})
+
+
+def looks_like_clear_request(text: str | None) -> bool:
+    """Is this a request to empty the WHOLE cart?
+
+    Conservative like its neighbours: anything unrecognised falls through to
+    the pipeline, which still asks for a confirmation. A missed phrasing costs
+    a turn; a false positive costs somebody's dinner.
+    """
+    if not text:
+        return False
+    return _navigation_text(text) in _CART_CLEAR
 
 
 def looks_like_cart_view(text: str | None) -> bool:

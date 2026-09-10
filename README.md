@@ -13653,3 +13653,86 @@ counting messages.
 Every cart display now goes through `CartNavigation.summary()`. Four call sites
 used to build the pair by hand, and only one would have grown the list — so a
 diner's options would have depended on how they arrived at their own cart.
+
+## 108. Clearing a cart: attack the confirmation, not the tap (2026-09-10)
+
+There was no way to empty a cart by tapping anything. Typing worked, and cost
+two turns and two model calls:
+
+```
+diner  clear my cart          → classify → CartOperation.remove + looks_like_clear
+bot    Clear your whole cart? Reply yes to confirm.
+diner  yes                    → classify again
+bot    Cleared 3 item(s).
+```
+
+`pipeline.py:_clear` states its reason exactly, and it is the interesting part:
+
+> The one operation with no cheap undo. Always ask, even when the reference is
+> perfectly unambiguous.
+
+**That is a claim about the undo, not about clearing.** So build the undo and
+the question stops earning its place. The arithmetic settles it: a confirmation
+charges a turn to EVERY diner who meant it, to save a turn for the few who did
+not. An undo charges only the ones who were wrong — and it is the same one tap.
+
+Clearing is now one action, reversible in one:
+
+```
+Cleared — 3 items removed.        [Undo]
+```
+
+### The undo is a status flip, which is why it is honest
+
+`clear` does not delete lines. It calls `abandon_cart`, which sets
+`CartStatus.abandoned` — so quantities, snapshotted prices, variants and chosen
+options are all still sitting there, and `restore_cart` puts them back with one
+field. An undo built on re-adding from a snapshot would re-price at today's menu
+and have to reconstruct `variant_key`; this one cannot drift because nothing
+moved. `uq_active_cart_per_diner` is partial, so a closed cart stops blocking
+the next one — the same property `mark_ordered` relies on.
+
+Two guards, both load-bearing:
+
+- **Ownership is rechecked, never inferred.** The cart id arrives from a button
+  that has been sitting in a diner's chat history. It is an argument, not a
+  capability, so restoring verifies restaurant AND diner.
+- **It refuses once a new order has real lines.** Two active carts cannot exist,
+  and silently merging a fresh order into a resurrected one is worse than saying
+  the old one is gone.
+
+### Reaching it
+
+A **"Clear everything"** row at the foot of the Edit-cart list, shown only when
+the cart holds more than one line — a single-item cart already has *Remove*, and
+a second way to do one thing is just a way to pick the wrong one. Typed phrases
+(`_CART_CLEAR`) take the same path with no model call.
+
+⚠️ **No cancellation phrasing in that set.** `app/cart/intents.py` has the rule:
+cancelling an ORDER and emptying a CART are different acts, and conflating them
+"would let 'cancel my order' silently discard a cart while the real order
+stood". Every phrase names the cart, the basket, or starting over.
+
+The pipeline's confirming path stays for phrasings the whole-phrase set misses.
+A missed phrasing costs a turn; a false positive costs somebody's dinner.
+
+## 109. The cart receipt was one run-on line, for everyone (2026-09-10)
+
+Found while adding the clear button, and it had been shipping to every diner:
+
+```
+*Your order* • 2 × Chicken Biryani — ₹838 • 1 × Butter Naan — ₹60 Subtotal ₹898 Tax ₹44.90 *Total ₹982.90*
+```
+
+`payloads.clip` collapses whitespace, and it is right to: a newline inside a
+LIST ROW renders as a broken row rather than a wrapped one, which is what its
+docstring says. But it was also applied to message **bodies**, where WhatsApp
+renders newlines perfectly well — so every `render.py` function that carefully
+assembled a receipt out of `\n` had that work undone on the way to the wire.
+
+`clip_body` keeps the line breaks and still enforces Meta's limit. Rows,
+headers, footers and button titles keep `clip`.
+
+The rule worth keeping: **a helper named for its truncation was doing something
+else as well.** The collapse was never mentioned at the call sites, so six of
+them inherited a decision made for a seventh.

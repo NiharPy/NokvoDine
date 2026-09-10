@@ -395,6 +395,60 @@ class CartService:
         cart.status = CartStatus.ordered
         await self._db.commit()
 
+    async def abandon_cart(self, restaurant_id: int, diner_wa_id: str) -> Cart | None:
+        """Close the active cart without deleting a thing. The undo primitive.
+
+        Status, not deletion, is what makes putting it back a one-field write:
+        the lines, their prices, their variants and their options are all
+        exactly where they were. `uq_active_cart_per_diner` is partial, so a
+        closed cart stops blocking the next one — see `mark_ordered`.
+        """
+        cart = await self.get_cart(restaurant_id, diner_wa_id)
+        if cart is None:
+            return None
+        cart.status = CartStatus.abandoned
+        await self._finish()
+        return cart
+
+    async def restore_cart(
+        self, restaurant_id: int, diner_wa_id: str, cart_id: int
+    ) -> int | None:
+        """Put an abandoned cart back. `None` when that is no longer possible.
+
+        ⚠️ OWNERSHIP IS RECHECKED, NOT TRUSTED. `cart_id` arrives from a button
+        id that has been sitting in a diner's chat history, so it is an
+        argument like any other: a cart belonging to another diner or another
+        restaurant must not be restorable by holding its number.
+
+        Refuses once a NEW cart has real lines in it. Two active carts cannot
+        exist — the partial unique index sees to that — and silently merging
+        somebody's fresh order into a resurrected one is a worse outcome than
+        telling them the old one is gone.
+        """
+        cart = await self._db.get(Cart, cart_id)
+        if (
+            cart is None
+            or cart.restaurant_id != restaurant_id
+            or cart.diner_wa_id != diner_wa_id
+            or cart.status is not CartStatus.abandoned
+        ):
+            return None
+
+        current = await self.get_cart(restaurant_id, diner_wa_id)
+        if current is not None:
+            if current.items:
+                return None
+            # An empty active cart is a placeholder some read path created. It
+            # holds nothing, and it is the only thing standing between the
+            # diner and their order.
+            await self._db.delete(current)
+            await self._db.flush()
+
+        cart.status = CartStatus.active
+        await self._finish()
+        await self._refresh_cart(cart.id)
+        return len(cart.items)
+
     async def mark_abandoned(
         self, restaurant_id: int, diner_wa_id: str
     ) -> list[tuple[int, str]]:

@@ -51,12 +51,35 @@ def clip(text: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def clip_body(value: Any, limit: int) -> str:
+    """Fit a message BODY within `limit`, keeping its line breaks.
+
+    ⚠️ NOT `clip`, AND THE DIFFERENCE WAS VISIBLE TO EVERY DINER. `clip`
+    collapses whitespace because a newline inside a LIST ROW renders as a
+    broken row rather than a wrapped one. A body is the opposite case:
+    WhatsApp renders its newlines, and collapsing them turned the cart receipt
+    into a single run-on line —
+
+        *Your order* • 2 × Chicken Biryani — ₹838 • 1 × Butter Naan — ₹60
+        Subtotal ₹898 Tax ₹44.90 *Total ₹982.90*
+
+    — with the itemisation, the subtotal and the total all in one paragraph.
+    Every `render.py` function that carefully builds a body out of `\n` was
+    having that work undone on the way out.
+
+    Trailing spaces still go: they are invisible and they count against the
+    limit Meta enforces.
+    """
+    text = "\n".join(line.rstrip() for line in str(value).strip().splitlines())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def text(to: str, body: str) -> dict:
     return {
         "messaging_product": "whatsapp",
         "to": to,
         "type": "text",
-        "text": {"preview_url": False, "body": clip(body, BODY_TEXT)},
+        "text": {"preview_url": False, "body": clip_body(body, BODY_TEXT)},
     }
 
 
@@ -216,7 +239,7 @@ def list_(
     interactive: dict[str, Any] = {
         "type": "list",
         "header": {"type": "text", "text": clip(header, HEADER_TEXT)},
-        "body": {"text": clip(body, BODY_TEXT)},
+        "body": {"text": clip_body(body, BODY_TEXT)},
         "action": {"button": clip(button, LIST_BUTTON), "sections": clean},
     }
     if footer:
@@ -241,7 +264,7 @@ def buttons(
     """Reply buttons. `buttons`: [{"id": str, "title": str}] — maximum of 3."""
     interactive: dict[str, Any] = {
         "type": "button",
-        "body": {"text": clip(body, BODY_TEXT)},
+        "body": {"text": clip_body(body, BODY_TEXT)},
         "action": {
             "buttons": [
                 {
@@ -312,7 +335,7 @@ def catalog_message(
 
     interactive: dict[str, Any] = {
         "type": "catalog_message",
-        "body": {"text": clip(body, BODY_TEXT)},
+        "body": {"text": clip_body(body, BODY_TEXT)},
         "action": action,
     }
     if footer:
@@ -398,7 +421,7 @@ def product_list(
     interactive: dict[str, Any] = {
         "type": "product_list",
         "header": {"type": "text", "text": clip(header, HEADER_TEXT)},
-        "body": {"text": clip(body, BODY_TEXT)},
+        "body": {"text": clip_body(body, BODY_TEXT)},
         "action": {"catalog_id": catalog_id, "sections": clean},
     }
     if footer:
@@ -508,7 +531,7 @@ def flow(
 
     interactive: dict[str, Any] = {
         "type": "flow",
-        "body": {"text": clip(body, BODY_TEXT)},
+        "body": {"text": clip_body(body, BODY_TEXT)},
         "action": {
             "name": "flow",
             "parameters": {

@@ -245,8 +245,18 @@ INC = "inc"
 DEC = "dec"
 DEL = "del"
 CHECKOUT = "checkout"
+#: Empty the whole cart, and put it back.
+#:
+#: ⚠️ CLEARING DOES NOT ASK. `pipeline.py:_clear` refuses to clear without a
+#: yes, and names its reason exactly: "the one operation with no cheap undo".
+#: That is a statement about the undo, not about the clearing — so this path
+#: builds the undo instead of inheriting the question. A confirmation costs
+#: every diner who meant it a turn, to protect the few who did not; an UNDO
+#: costs only the ones who were wrong, and it is the same single tap.
+CLEAR = "clear"
+UNDO = "undo"
 
-_CART_ACTIONS = (CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT)
+_CART_ACTIONS = (CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, CLEAR, UNDO)
 
 
 def is_cart_action(reply_id: str | None) -> bool:
@@ -365,12 +375,47 @@ def cart_line_list(lines: list) -> dict:
         }
         for line in lines[:payloads.MAX_LIST_ROWS]
     ]
+    # Last, in its own section, and only worth a row when there is more than
+    # one line — clearing a single-item cart is what `Remove` already does, and
+    # a second way to do the same thing is just a way to pick the wrong one.
+    sections = [{"title": "In your cart", "rows": rows}]
+    if len(lines) > 1:
+        sections.append({
+            "title": "Start again",
+            "rows": [{
+                "id": CLEAR,
+                "title": "Clear everything",
+                "description": f"Empty all {len(lines)} items — you can undo it",
+            }],
+        })
     return payloads.list_(
         "",
         "Edit your order",
         "Tap an item to change how many you want, or remove it.",
         "Choose item",
-        [{"title": "In your cart", "rows": rows}],
+        sections,
+    )
+
+
+def cart_cleared(removed: int, cart_id: int) -> dict:
+    """What a cleared cart says, with the way back.
+
+    The undo is the whole design. It is offered ONCE, on the message that
+    reports the clearing, because that is the moment a mistake is realised —
+    and because the next thing the diner adds starts a new cart, after which
+    there is nothing coherent to put back.
+    """
+    return payloads.buttons(
+        "",
+        f"Cleared — {removed} item{'' if removed == 1 else 's'} removed."
+        "\n\nTapped that by mistake?",
+        [{"id": f"{UNDO}:{cart_id}", "title": "Undo"}],
+    )
+
+
+def nothing_to_undo() -> dict:
+    return payloads.text(
+        "", "That order is gone for good — you've already started a new one."
     )
 
 
