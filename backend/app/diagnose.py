@@ -224,6 +224,93 @@ async def _bot() -> int:
     return 0
 
 
+async def _checkout() -> int:
+    """Which rung of the checkout ladder "Place order" would reach, and why.
+
+    ⚠️ THE LADDER HAS FOUR RUNGS AND FALLING DOWN IT IS SILENT BY DESIGN —
+    every rung works without the one above, which is the property that keeps
+    checkout alive when a flow is unprovisioned. The cost is that "the flow
+    isn't opening" has four possible answers and the diner sees the same thing
+    for all of them. This prints the answer.
+    """
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.chat.checkout import enabled as fast_enabled
+    from app.core.config import settings
+
+    async with SessionLocal() as db:
+        accounts = (
+            (await db.execute(select(WhatsAppAccount).order_by(WhatsAppAccount.id)))
+            .scalars().all()
+        )
+        for a in accounts:
+            r = await db.get(Restaurant, a.restaurant_id)
+            print(f"restaurant {a.restaurant_id} — {r.name if r else '?'}")
+            print(f"  v3  enabled={v3.enabled(a.restaurant_id)}"
+                  f"  flow_id={a.cart_flow_v3_id or 'MISSING'}"
+                  f"  published={settings.ordering_flow_v3_published}")
+            print(f"  v2  enabled={v2.enabled(a.restaurant_id)}"
+                  f"  flow_id={a.cart_flow_v2_id or 'MISSING'}")
+            print(f"  fast checkout  enabled={fast_enabled(a.restaurant_id)}")
+            print(f"  static flow    flow_id={a.cart_flow_id or 'MISSING'}")
+
+            # ⚠️ THE DECISION ALSO DEPENDS ON THE CART, so it is answered per
+            # diner rather than per tenant. A tenant with every flow in place
+            # still falls through for an empty cart or one below the minimum.
+            sessions = (
+                (await db.execute(
+                    select(DinerSession)
+                    .where(DinerSession.restaurant_id == a.restaurant_id)
+                    .order_by(DinerSession.updated_at.desc())
+                    .limit(3)
+                )).scalars().all()
+            )
+            for sess in sessions:
+                verdict = await _rung(db, a, r, sess.diner_wa_id, v3, v2)
+                print(f"       {sess.diner_wa_id}  ->  {verdict}")
+            print()
+
+        print("flow skips recorded since this process started:")
+        from app.core.observability import FLOW_SKIPS
+
+        samples = [
+            (s.labels.get("flow"), s.labels.get("reason"), int(s.value))
+            for metric in FLOW_SKIPS.collect()
+            for s in metric.samples
+            if s.name.endswith("_total") and s.value
+        ]
+        for flow, reason, value in sorted(samples) or []:
+            print(f"  {flow:14} {reason:18} {value}")
+        if not samples:
+            print("  none — either no checkout has been attempted since the last"
+                  " restart, or every one of them sent a flow")
+    return 0
+
+
+async def _rung(db, account, restaurant, diner, v3, v2) -> str:
+    """What this diner would actually be sent, without sending it."""
+    from app.chat.navigation import CartNavigation
+
+    lines, totals = await CartNavigation(db)._view(restaurant.id, diner)
+    if not lines:
+        return "nothing — empty cart (checkout refuses before any flow)"
+    if not totals.meets_minimum:
+        return f"refusal — below the {totals.minimum_paise / 100:.0f} minimum"
+
+    offered = await v3.offer(db, account, restaurant, diner)
+    if offered is not None:
+        mode = offered["interactive"]["action"]["parameters"].get("mode", "published")
+        screen = offered["interactive"]["action"]["parameters"][
+            "flow_action_payload"
+        ]["screen"]
+        return f"v3 flow, opening on {screen} ({mode})"
+
+    offered = await v2.offer(db, account, restaurant, diner)
+    if offered is not None:
+        return "v2 flow (v3 declined — see the skip counters below)"
+    return "no endpoint-backed flow; fast checkout or the static flow will answer"
+
+
 def _settings_report() -> int:
     """Would `deployment.check_settings` let this process start?
 
@@ -263,6 +350,8 @@ def _settings_report() -> int:
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
+    if len(argv) >= 2 and argv[1] == "checkout":
+        return asyncio.run(_checkout())
     if len(argv) < 2 or argv[1] != "bot":
         return _usage()
     return asyncio.run(_bot())

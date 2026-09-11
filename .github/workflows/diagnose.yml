@@ -31,6 +31,7 @@ on:
           - flows-status   # per-tenant flow ids and their live status
           - flows-keys     # per-tenant Flow encryption key, as Meta sees it
           - settings       # would the production safety check let this boot
+          - checkout       # which rung of the checkout ladder "Place order" reaches
 
 permissions:
   contents: read
@@ -63,6 +64,7 @@ jobs:
             flows-status) CMD="python -m app.onboarding.flows status" ;;
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
             settings)     CMD="python -m app.diagnose settings" ;;
+            checkout)     CMD="python -m app.diagnose checkout" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
           echo "::group::${{ inputs.task }}"

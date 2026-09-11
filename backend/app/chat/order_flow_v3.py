@@ -327,16 +327,32 @@ async def offer(db, account, restaurant, diner: str):
     from app.channels import payloads
     import secrets as _secrets
 
-    if not enabled(restaurant.id) or not getattr(account, "cart_flow_v3_id", None):
+    # ⚠️ EVERY `return None` IS RECORDED, and this file shipped without that.
+    # §68's rule is one function so the reasons stay a closed set — four silent
+    # returns is exactly how "why is it not using flows" became unanswerable
+    # the first time. Falling to v2 is correct behaviour; falling to v2 for a
+    # reason nobody can name is not.
+    from app.chat.navigation import _flow_skipped
+
+    if not enabled(restaurant.id):
+        _flow_skipped("checkout_v3", "not_enabled", restaurant.id)
+        return None
+    if not getattr(account, "cart_flow_v3_id", None):
+        _flow_skipped("checkout_v3", "not_provisioned", restaurant.id)
         return None
 
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner)  # noqa: SLF001
-    if not lines or not totals.meets_minimum:
+    if not lines:
+        _flow_skipped("checkout_v3", "empty_cart", restaurant.id)
+        return None
+    if not totals.meets_minimum:
+        _flow_skipped("checkout_v3", "below_minimum", restaurant.id)
         return None
     if len(lines) > MAX_LINES:
         # More lines than the quantity screen has slots. `flow.py:fits` makes
         # the same call for the same reason: a form that silently omits two of
         # a diner's dishes is worse than no form.
+        _flow_skipped("checkout_v3", "cart_too_large", restaurant.id)
         return None
 
     pairs = await cart_groups(db, restaurant.id, diner)

@@ -303,11 +303,22 @@ def cart_summary(lines: list, totals) -> dict:
         # The add-items list beside this message is the way forward.
         buttons = []
     else:
-        # ⚠️ ONE BUTTON. Editing moved INSIDE the checkout flow, which opens on
-        # its cart screen — so "Edit cart" would be a second door to a room the
-        # only remaining button already walks through. Quantities, options and
-        # the address are all answered in the one form.
+        # ⚠️ NO "EDIT CART". Editing moved INSIDE the checkout flow, which opens
+        # on its cart screen — so it would be a second door to a room "Place
+        # order" already walks through. Quantities, options and the address are
+        # all answered in the one form.
         buttons = [{"id": CHECKOUT, "title": "Place order"}]
+
+    # ⚠️ ALWAYS PRESENT, INCLUDING BELOW THE MINIMUM — which is precisely where
+    # a diner is most likely to want it. Starting over is the one action whose
+    # availability must not depend on the cart being in a good state, because
+    # the reason somebody reaches for it is that it is not.
+    #
+    # Destructive and UNCONFIRMED, because `CartNavigation.clear` offers an
+    # Undo — see §108. The whole argument for dropping the confirmation is that
+    # a mis-tap costs one tap to reverse, and that argument only holds while
+    # the undo is actually offered on the message this produces.
+    buttons.append({"id": CLEAR, "title": "Refresh order"})
 
     # ⚠️ NO "ADD MORE" BUTTON, AND THAT IS THE POINT. It cost a whole diner
     # turn that added nothing: tap it, wait, get a menu, then choose. The
