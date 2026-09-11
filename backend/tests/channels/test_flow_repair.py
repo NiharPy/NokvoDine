@@ -131,7 +131,7 @@ async def test_repair_only_touches_what_is_missing(
     assert set(fixed) == {"tracking", "key", "checkout_v2", "checkout_v3"}
     assert account.cart_flow_id == "already-here", "must not be repointed"
     assert meta.calls == [
-        "NOKVO Dine tracking", "NOKVO Dine order v2", "NOKVO Dine order v3",
+        "NOKVO Dine tracking", "NOKVO Dine order v2", "NOKVO Dine order v3.1",
     ], (
         "only the two that were missing"
     )

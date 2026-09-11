@@ -52,7 +52,11 @@ from app.models.whatsapp import WhatsAppAccount
 
 log = logging.getLogger("nokvo.chat.order_flow_v3")
 
-NAME = "NOKVO Dine order v3"
+# ⚠️ "v3.1" — THE SAME DESIGN, A SECOND META OBJECT. The first one is
+# PUBLISHED and therefore frozen, and its routing model made the design
+# impossible to run: see `flow_json` below. A published flow can only be
+# replaced, never corrected.
+NAME = "NOKVO Dine order v3.1"
 SLOT = "order_v3"
 
 FLOW_VERSION = v2.FLOW_VERSION
@@ -195,15 +199,36 @@ def flow_json() -> dict:
     return {
         "version": FLOW_VERSION,
         "data_api_version": DATA_API_VERSION,
+        # ⚠️ THE FIRST SCREEN MUST BE A ROOT, AND THIS IS WHAT THAT COSTS.
+        #
+        # Meta refuses an INIT reply naming a screen that has incoming edges:
+        #
+        #   The first screen -[CART] that was provided with response already
+        #   have incoming nodes found in the routing model
+        #
+        # The first cut routed OPTIONS -> CART, which made CART unenterable —
+        # and CART is exactly where a cart whose dishes ask nothing has to
+        # open. "Choose the entry screen at send time", the idea that let this
+        # flow avoid an `If` construct entirely, is only expressible when every
+        # candidate entry is a root. One of them was not.
+        #
+        # So CART is the single root and the fork moved one screen later: the
+        # endpoint sends CART -> OPTIONS when the cart asks questions and
+        # CART -> ADDRESS when it does not. The conditional still lives in the
+        # endpoint rather than in Flow JSON, which was the point.
+        #
+        # It reads better too. Quantities, then "how would you like it", then
+        # where it goes — rather than being asked about spice before seeing
+        # what is in the order.
         "routing_model": {
-            OPTIONS: [CART],
-            CART: [ADDRESS],
+            CART: [OPTIONS, ADDRESS],
+            OPTIONS: [ADDRESS],
             ADDRESS: [CONFIRM],
             CONFIRM: [],
         },
         "screens": [
-            _options_screen(),
             _cart_screen(),
+            _options_screen(),
             v2._address_screen(),
             v2._confirm_screen(),
         ],
@@ -355,8 +380,10 @@ async def offer(db, account, restaurant, diner: str):
         _flow_skipped("checkout_v3", "cart_too_large", restaurant.id)
         return None
 
-    pairs = await cart_groups(db, restaurant.id, diner)
-    screen = OPTIONS if fits(pairs) else CART
+    # ⚠️ ALWAYS CART. The entry screen is no longer a choice — Meta requires
+    # the first screen to be a root, and CART is the only one. Whether the
+    # cart asks any questions is decided one screen later, in `exchange`.
+    screen = CART
 
     token = _secrets.token_urlsafe(24)
     session = await _session(db, restaurant.id, diner)
@@ -414,27 +441,24 @@ async def exchange(db, account, session, request) -> dict:
         # record the slot map the submission will be read against.
         return await _entry(db, account.restaurant_id, diner, session, stored)
 
-    if screen == OPTIONS:
-        await _apply_options(db, account.restaurant_id, diner, stored, answers)
-        lines, totals = await _view(db, account.restaurant_id, diner)
-        data, slots = cart_data(lines, totals)
-        _put_slot(session, SLOT, {**stored, "screen": CART, "slots": slots})
-        await db.commit()
-        return {"screen": CART, "data": data}
-
     if screen == CART:
         await _apply_quantities(db, account.restaurant_id, diner, stored, answers)
-        from app.chat.address import AddressBook
-        from app.legal import policy_link
+        # ⚠️ THE FORK, AND IT LIVES HERE RATHER THAN IN THE FLOW JSON. "Options
+        # if applicable" is a conditional, and a conditional inside Flow JSON is
+        # the `If` construct this codebase has refused three times as unproven
+        # and permanent. The endpoint naming the next screen is the proven way
+        # to express it — it is what `data_api_version` is for.
+        pairs = await cart_groups(db, account.restaurant_id, diner)
+        if fits(pairs):
+            data, slots = options_data(pairs)
+            _put_slot(session, SLOT, {**stored, "screen": OPTIONS, "slots": slots})
+            await db.commit()
+            return {"screen": OPTIONS, "data": data}
+        return await _to_address(db, account.restaurant_id, diner, session, stored)
 
-        _, totals = await _view(db, account.restaurant_id, diner)
-        saved = await AddressBook(db).saved(account.restaurant_id, diner)
-        _put_slot(session, SLOT, {**stored, "screen": ADDRESS, "slots": {}})
-        await db.commit()
-        return {
-            "screen": ADDRESS,
-            "data": v2.address_data(totals, saved, policy_link()),
-        }
+    if screen == OPTIONS:
+        await _apply_options(db, account.restaurant_id, diner, stored, answers)
+        return await _to_address(db, account.restaurant_id, diner, session, stored)
 
     # An unknown screen is a flow definition that has moved on without this
     # code. Answering with the cart is the honest recovery: it is always true.
@@ -522,19 +546,31 @@ async def submitted(db, restaurant, diner: str, response: dict, session) -> list
 
 
 async def _entry(db, restaurant_id: int, diner: str, session, stored) -> dict:
-    """The first screen, built when Meta opens the form rather than at send."""
+    """The first screen, built when Meta opens the form rather than at send.
+
+    Always CART — the only root in the routing model, and therefore the only
+    screen Meta will accept in an INIT reply. See `flow_json`.
+    """
     from app.chat.navigation import _put_slot
 
-    screen = (stored or {}).get("screen") or CART
-    if screen == OPTIONS:
-        pairs = await cart_groups(db, restaurant_id, diner)
-        if fits(pairs):
-            data, slots = options_data(pairs)
-            _put_slot(session, SLOT, {**stored, "screen": OPTIONS, "slots": slots})
-            await db.commit()
-            return {"screen": OPTIONS, "data": data}
     lines, totals = await _view(db, restaurant_id, diner)
     data, slots = cart_data(lines, totals)
-    _put_slot(session, SLOT, {**stored, "screen": CART, "slots": slots})
+    _put_slot(session, SLOT, {**(stored or {}), "screen": CART, "slots": slots})
     await db.commit()
     return {"screen": CART, "data": data}
+
+
+async def _to_address(db, restaurant_id: int, diner: str, session, stored) -> dict:
+    """Hand off to v2's ADDRESS screen. Reached from CART or from OPTIONS."""
+    from app.chat.address import AddressBook
+    from app.chat.navigation import _put_slot
+    from app.legal import policy_link
+
+    _, totals = await _view(db, restaurant_id, diner)
+    saved = await AddressBook(db).saved(restaurant_id, diner)
+    _put_slot(session, SLOT, {**(stored or {}), "screen": ADDRESS, "slots": {}})
+    await db.commit()
+    return {
+        "screen": ADDRESS,
+        "data": v2.address_data(totals, saved, policy_link()),
+    }

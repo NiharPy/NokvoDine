@@ -14356,3 +14356,62 @@ handset rehearsal. Neither produced the 400.
 The log line existed the whole time. **Three rounds of inference lost to not
 reading the error the system had already written down** — and the `send-errors`
 task that found it took ten minutes to build.
+
+## 119. The first screen must be a root (2026-09-11)
+
+The flow arrived, opened, and said "Something went wrong. Try again later."
+Meta's own words, once the endpoint logged them:
+
+```
+The first screen -[CART] that was provided with response already have
+incoming nodes found in the routing model
+```
+
+⚠️ **AN INIT REPLY MAY ONLY NAME A SCREEN WITH NO INCOMING EDGES.** §110's
+routing model was `OPTIONS → CART → ADDRESS → CONFIRM`, so CART had an incoming
+edge — and CART is precisely where a cart whose dishes ask nothing has to open.
+
+That breaks the idea the whole design rested on. §110 avoided the forbidden
+`If` construct by **choosing the entry screen at send time**, and that is only
+expressible when every candidate entry is a root. One of them was not, and
+nothing local could have told us: the JSON is valid, Meta's validator accepts
+it, and the refusal exists only at the moment a diner opens the form.
+
+### The fix, and why it reads better
+
+CART is now the single root, and the fork moved one screen later — the endpoint
+answers CART with OPTIONS when the cart asks questions and with ADDRESS when it
+does not. The conditional still lives in the endpoint rather than in Flow JSON,
+which was always the point.
+
+It is a better order anyway: **quantities, then how you want it, then where it
+goes** — rather than being asked about spice before seeing what is in the order.
+
+### It cost a published flow object
+
+`NOKVO Dine order v3` (920651500668023) is PUBLISHED and therefore frozen, so
+it cannot be corrected — only replaced. `NOKVO Dine order v3.1` is the same
+design with a routing model that can actually run. The module stays
+`order_flow_v3.py`: the DESIGN is the third generation, and this is its second
+Meta object.
+
+⚠️ **`_provision_order_flow_v3` used to return the moment an id was stored**,
+which would have pinned every tenant to the broken object forever. It now asks
+Meta what that id is actually called and re-provisions when the name has moved
+on. A version bump looks exactly like a stale name, so this self-heals the next
+one — §68's lesson in its most literal form: **a stored id is not a usable
+flow.** It answers "still ours" when it cannot ask, because re-minting a good
+flow is worse than keeping a stale id.
+
+### The count, and what it says
+
+Four wrong answers preceded this one: a payment method, a draft status, an
+unverified inference about service windows, and finally the send payload —
+which was real, and fixed, and still not the last thing wrong. Each was a
+reading of metadata rather than of an error.
+
+**Every one of them would have been skipped by reading the log first.** The
+endpoint had no logging on its exchange path at all, so the first four rounds
+were spent inferring in the absence of the one artefact that names the cause.
+The lesson is not "log more". It is that **an unlogged failure path will be
+diagnosed by guesswork, and guesswork is confident, plausible and wrong.**

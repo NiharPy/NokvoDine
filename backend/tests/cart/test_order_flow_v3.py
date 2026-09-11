@@ -56,7 +56,7 @@ def test_every_screen_hands_off_to_the_endpoint_except_the_last():
     definition = v3.flow_json()
     found = screens(definition)
     assert list(definition["routing_model"]) == [
-        v3.OPTIONS, v3.CART, v3.ADDRESS, v3.CONFIRM
+        v3.CART, v3.OPTIONS, v3.ADDRESS, v3.CONFIRM
     ]
     for name in (v3.OPTIONS, v3.CART):
         footer = found[name]["layout"]["children"][0]["children"][-1]
@@ -89,7 +89,34 @@ async def test_a_cart_that_asks_nothing_opens_on_quantities(
     assert entry_screen(await _slot(db, restaurant)) == v3.CART
 
 
-async def test_a_dish_with_questions_opens_on_them(db, restaurant, menu):
+def test_exactly_one_screen_is_a_root():
+    """⚠️ THE BUG THAT COST A PUBLISHED FLOW OBJECT.
+
+        The first screen -[CART] that was provided with response already have
+        incoming nodes found in the routing model
+
+    Meta accepts an INIT reply only for a screen with NO incoming edges. The
+    first cut routed OPTIONS -> CART, so CART — the screen a cart with no
+    questions has to open on — could never be the first. "Choose the entry
+    screen at send time" is only expressible when every candidate is a root,
+    and that was never checked because nothing local could check it.
+    """
+    definition = v3.flow_json()
+    reachable = {
+        target
+        for targets in definition["routing_model"].values()
+        for target in targets
+    }
+    roots = [s["id"] for s in definition["screens"] if s["id"] not in reachable]
+
+    assert roots == [v3.CART], (
+        "exactly one root, and it must be the screen INIT answers with"
+    )
+
+
+async def test_a_dish_with_questions_reaches_them_from_the_cart(
+    db, restaurant, menu
+):
     spice = await _group(
         db, restaurant, menu["chicken_biryani"], "Spice", min_select=1, max_select=1,
         options=[("Mild", 0), ("Hot", 2000)],
@@ -108,9 +135,12 @@ async def test_a_dish_with_questions_opens_on_them(db, restaurant, menu):
 
     params = offered["interactive"]["action"]["parameters"]
     assert "flow_action_payload" not in params
-    assert entry_screen(await _slot(db, restaurant)) == v3.OPTIONS
+    # ⚠️ CART, EVEN THOUGH THIS CART ASKS A QUESTION. The entry is not a
+    # choice any more — it is the routing model's only root. OPTIONS is where
+    # `exchange` sends them next.
+    assert entry_screen(await _slot(db, restaurant)) == v3.CART
 
-    # The screen itself is built when the form opens.
+    # The options screen itself is built on the way out of CART.
     pairs = await v3.cart_groups(db, restaurant.id, DINER)
     data, slots = v3.options_data(pairs)
     # A single-select group renders as the radio and hides its checkbox twin.

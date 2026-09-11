@@ -80,6 +80,40 @@ def _tracking_endpoint(account: WhatsAppAccount) -> str | None:
     return f"{base}/api/webhooks/flows/{account.flow_endpoint_token}"
 
 
+async def _flow_named(account, name: str, flow_id: str) -> bool:
+    """Whether `flow_id` is still the flow we call `name`.
+
+    Answers True when it cannot ask — an unreadable credential or an
+    unreachable Graph must not cause a perfectly good flow to be re-minted,
+    which is the one failure mode worse than a stale id.
+    """
+    from app.core.crypto import CredentialsUnavailable, decrypt_json
+
+    try:
+        token = decrypt_json(account.credentials_encrypted).get("access_token")
+    except (CredentialsUnavailable, Exception):  # noqa: BLE001
+        return True
+    if not token:
+        return True
+
+    import httpx
+
+    from app.channels.meta import GRAPH_VERSION
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as http:
+            response = await http.get(
+                f"https://graph.facebook.com/{GRAPH_VERSION}/{flow_id}",
+                params={"fields": "name"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+    except Exception:  # noqa: BLE001
+        return True
+    if response.status_code != 200:
+        return True
+    return (response.json() or {}).get("name") == name
+
+
 def _repair_blocked(reason: str, restaurant_id: int | None) -> None:
     """Record that the flow repair could not even be attempted, and why.
 
@@ -814,8 +848,23 @@ class OnboardingService:
         """
         from app.chat import order_flow_v3 as v3
 
-        if account.cart_flow_v3_id:
+        if account.cart_flow_v3_id and await _flow_named(
+            account, v3.NAME, account.cart_flow_v3_id
+        ):
             return
+        if account.cart_flow_v3_id:
+            # ⚠️ THE STORED ID IS A DIFFERENT FLOW NOW, so it is not ours to
+            # keep. A published flow cannot be corrected, only replaced, and a
+            # replacement is a NEW object with a new id — so a version bump
+            # looks exactly like this: an id that points at a flow carrying the
+            # previous name. Clearing it lets `ensure_order_flow` mint the
+            # current one, which is the §68 lesson in its most literal form —
+            # a stored id is not a usable flow.
+            log.info(
+                "restaurant %s: checkout flow %s is not '%s'; re-provisioning",
+                account.restaurant_id, account.cart_flow_v3_id, v3.NAME,
+            )
+            account.cart_flow_v3_id = None
         endpoint = _tracking_endpoint(account)
         if endpoint is None:
             log.info(
