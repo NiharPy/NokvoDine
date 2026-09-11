@@ -209,8 +209,37 @@ async def flow_endpoint(
             if _slot(checkout_session, order_flow_v3.SLOT)
             else order_flow_v2
         )
-        payload = await handler.exchange(db, account, checkout_session, decrypted)
+        payload = await _exchanged(
+            handler.exchange(db, account, checkout_session, decrypted),
+            decrypted, account.restaurant_id, handler.__name__,
+        )
         return _sealed(payload, decrypted)
 
-    payload = await tracking_flow.exchange(db, decrypted)
+    payload = await _exchanged(
+        tracking_flow.exchange(db, decrypted),
+        decrypted, account.restaurant_id, "tracking_flow",
+    )
     return _sealed(payload, decrypted)
+
+
+async def _exchanged(awaitable, request, restaurant_id: int, who: str) -> dict:
+    """Run one exchange, and make its failure findable.
+
+    ⚠️ AN EXCEPTION HERE USED TO BE AN UNLOGGED 500. FastAPI answers 500, the
+    Flow client renders "Something went wrong" with no detail, and the only
+    record was a bare ASGI traceback that named neither the flow, the screen
+    nor the tenant. The diner sees a dead end and we see nothing worth
+    grepping — which is how §118's send bug survived for weeks in its own way.
+
+    The 500 is KEPT. Meta treats a failed exchange as a failed exchange and
+    there is no screen we could honestly render instead: whatever the next
+    screen was meant to say, we just failed to work it out.
+    """
+    try:
+        return await awaitable
+    except Exception:
+        log.exception(
+            "flow exchange failed: handler=%s action=%s screen=%s restaurant=%s",
+            who, request.action, request.screen, restaurant_id,
+        )
+        raise

@@ -33,6 +33,7 @@ on:
           - settings       # would the production safety check let this boot
           - checkout       # which rung of the checkout ladder "Place order" reaches
           - send-errors    # what Meta said when a flow send was refused
+          - flow-endpoint  # why an open Flow showed "Something went wrong"
 
 permissions:
   contents: read
@@ -72,8 +73,19 @@ jobs:
             # and an error code, and nothing here should be printing a diner's
             # message body into a workflow log.
             send-errors)  CMD="" ;;
+            flow-endpoint) CMD="" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
+          if [ "${{ inputs.task }}" = "flow-endpoint" ]; then
+            echo "::group::flow-endpoint"
+            # The whole traceback, because the failure is ours and the frame
+            # that raised is the answer. Bounded to one hour and 120 lines.
+            $COMPOSE logs --since 1h --no-color api 2>&1 \
+              | grep -A 30 -iE "flow exchange failed|flow request could not be|rejected flow request" \
+              | tail -120 || echo "no flow endpoint errors logged in the last hour"
+            echo "::endgroup::"
+            exit 0
+          fi
           if [ "${{ inputs.task }}" = "send-errors" ]; then
             echo "::group::send-errors"
             $COMPOSE logs --since 3h --no-color api 2>&1 \
