@@ -32,6 +32,7 @@ on:
           - flows-keys     # per-tenant Flow encryption key, as Meta sees it
           - settings       # would the production safety check let this boot
           - checkout       # which rung of the checkout ladder "Place order" reaches
+          - send-errors    # what Meta said when a flow send was refused
 
 permissions:
   contents: read
@@ -65,8 +66,22 @@ jobs:
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
             settings)     CMD="python -m app.diagnose settings" ;;
             checkout)     CMD="python -m app.diagnose checkout" ;;
+            # ⚠️ NOT `exec` — this reads the CONTAINER LOG rather than running
+            # anything in it, because a refused send leaves no database row.
+            # The pattern is deliberately narrow: send failures name a provider
+            # and an error code, and nothing here should be printing a diner's
+            # message body into a workflow log.
+            send-errors)  CMD="" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
+          if [ "${{ inputs.task }}" = "send-errors" ]; then
+            echo "::group::send-errors"
+            $COMPOSE logs --since 3h --no-color api 2>&1 \
+              | grep -iE "falling back|SendError|send refused|could not send|#13[0-9]{4}|error_code" \
+              | tail -40 || echo "no send failures logged in the last 3h"
+            echo "::endgroup::"
+            exit 0
+          fi
           echo "::group::${{ inputs.task }}"
           # `|| true` on purpose: these commands exit non-zero when they FIND
           # something, which is the normal case for a diagnostic and must not
