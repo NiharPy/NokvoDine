@@ -14286,3 +14286,73 @@ it is the argument to check before publishing anything else.
   `Publish flows` workflow does not weaken that rule, it moves where the person
   types. The literal word `PUBLISH`, a dry run recorded in the same log, then
   `--yes`.
+
+## 118. Every endpoint-backed flow has been failing at the wire (2026-09-11)
+
+A screenshot settled what three rounds of API archaeology had not. The bot
+answers "Place order" with a chat prompt asking for an address — the BOTTOM of
+§103's ladder, reached only after v3, v2 and the static flow have all failed.
+And the buttons message and the menu list beside it delivered perfectly, so
+this was never "the account cannot send".
+
+The container log, once asked:
+
+```
+(#131009) Parameter value is not valid
+Unexpected key "flow_action_payload" when "flow_action" is "data_exchange".
+```
+
+⚠️ **META REJECTS THE KEY'S PRESENCE, NOT ITS CONTENTS.** `payloads.flow`
+shipped `{"screen": screen}` for live flows, reasoning that a data-exchange
+open "carries no baked DATA — the endpoint answers with it". The data half was
+right and the conclusion was half-applied: the endpoint answers with the SCREEN
+too, in its INIT reply, so there is nothing left for the key to carry.
+
+**This broke every endpoint-backed flow in the product** — the tracker from
+§68, checkout v2 from §103, checkout v3 from §110 — from the day each shipped.
+The static flow was broken independently and differently:
+
+```
+Specified screen ADDRESS is not allowed as first screen of this flow.
+Allowed screen name is: CART.
+```
+
+Its published JSON carries `routing_model: null`, so Meta infers the entry from
+the first screen in the array and refuses any other. `_send_address` had asked
+for ADDRESS since it was written.
+
+### Why none of it was visible
+
+**The ladder worked.** Every rung caught its `SendError`, logged it, and
+degraded to the next surface, exactly as §103 designed. The diner always got
+*something* — a chat prompt instead of a form — so nothing looked broken,
+`FLOW_SKIPS` stayed silent (correctly: nothing was skipped, four things were
+chosen and refused), and §114's audit found the ladder and called it a
+strength.
+
+⚠️ **A FALLBACK THAT WORKS IS HOW A BROKEN RUNG STAYS BROKEN.** The property
+that keeps checkout alive when a flow is unprovisioned is the same property
+that hides a flow that is provisioned and refused. The ladder needs an alarm on
+DEPTH — "we reached rung four" is an incident even when rung four succeeds —
+and it did not have one.
+
+### Why the tests passed
+
+Every one of them asserted `flow_action_payload["screen"]`. They passed because
+nothing in the suite talks to Meta: the payload was well-formed by our own
+definition of well-formed, and the only authority on the real shape refuses it.
+`tests/channels/test_flow_payload.py` now asserts the refusals we actually
+received rather than a reading of the documentation — §53's rule, applied to a
+payload rather than an endpoint.
+
+### And the three wrong answers before it
+
+§116 blamed a failed payment method (`can_send_message: BLOCKED`, error
+141006). §117 corrected that to "the draft was the blocker". Both were readings
+of API metadata that were *true* and not the cause: the billing error is real
+and blocks business-initiated conversations; the draft was real and gated the
+handset rehearsal. Neither produced the 400.
+
+The log line existed the whole time. **Three rounds of inference lost to not
+reading the error the system had already written down** — and the `send-errors`
+task that found it took ten minutes to build.

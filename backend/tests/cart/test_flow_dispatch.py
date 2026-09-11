@@ -87,11 +87,17 @@ async def filled_cart(db, restaurant, menu):
 # "View cart" and "Edit cart" used to open the cart Flow; PLACE ORDER is now
 # the only control that opens a flow at all. `test_looking_at_the_cart_never_
 # opens_a_flow` below pins the replacement.
+# ⚠️ `flow.CART`, NOT `flow.ADDRESS`. The published static flow carries
+# `routing_model: null`, so Meta infers the entry from the first screen and
+# refuses any other — "Specified screen ADDRESS is not allowed as first screen
+# of this flow. Allowed screen name is: CART." This test asserted ADDRESS and
+# passed, because nothing here talks to Meta; the refusal only exists at the
+# wire. See `tests/channels/test_flow_payload.py`.
 @pytest.mark.parametrize("text,button,screen", [
-    ("Checkout", render.CHECKOUT, flow.ADDRESS),
-    ("Please add my delivery address", None, flow.ADDRESS),
-    ("New address", f"{render.ADDR}:{render.ADDR_NEW}", flow.ADDRESS),
-    ("place my order", None, flow.ADDRESS),
+    ("Checkout", render.CHECKOUT, flow.CART),
+    ("Please add my delivery address", None, flow.CART),
+    ("New address", f"{render.ADDR}:{render.ADDR_NEW}", flow.CART),
+    ("place my order", None, flow.CART),
 ])
 async def test_chat_opens_the_expected_flow(
     chat, filled_cart, db, restaurant, text, button, screen,
@@ -102,12 +108,21 @@ async def test_chat_opens_the_expected_flow(
     assert parameters["flow_id"] == "cart-flow"
     assert parameters["flow_action_payload"]["screen"] == screen
     assert (await db.execute(select(Order))).scalars().all() == []
-    if screen == flow.ADDRESS:
+    if screen == flow.CART:
         data = parameters["flow_action_payload"]["data"]
-        declared = flow.flow_json()["screens"][1]["data"]
-        assert set(data) == set(declared)
-        assert data["q1"] == "4"
-        assert flow.read_response(data, {"q1": filled_cart.id}) == {filled_cart.id: 4}
+        # `screens[0]`, the CART screen — which declares everything ADDRESS
+        # renders as well, because a flow with no endpoint can only move data
+        # forward through the navigate payload.
+        declared = flow.flow_json()["screens"][0]["data"]
+        # SUPERSET, not equality. The payload must supply everything the
+        # screen DECLARES — that is the property that makes it render — and it
+        # also carries the form's own `q1..q8` initial values, which are field
+        # values rather than declarations.
+        assert set(declared) <= set(data)
+        # The CART screen carries quantities in `l{n}_qty`; `q{n}` is the
+        # dropdown the diner fills in. `address_screen_data` is what forwarded
+        # `q{n}` when the flow opened at ADDRESS — which it can no longer do.
+        assert data["l1_qty"] == "4"
 
 
 async def test_navigation_is_not_mistaken_for_a_typed_address(

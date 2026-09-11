@@ -276,7 +276,19 @@ async def _send_address(
         try:
             offered = await navigation.CartFlow(db).offer(
                 account, restaurant, diner_wa_id,
-                screen=flowmod.ADDRESS, new_address=new_address,
+                # ⚠️ `CART`, NOT `ADDRESS`, AND META DECIDES THAT — NOT US.
+                # The published static flow carries `routing_model: null`, so
+                # Meta infers the entry from the FIRST screen in the array and
+                # refuses any other:
+                #
+                #   (#131009) Specified screen ADDRESS is not allowed as first
+                #   screen of this flow. Allowed screen name is: CART.
+                #
+                # So this rung has never opened either. The diner sets
+                # quantities and walks to ADDRESS inside the form, which is one
+                # extra screen on a FALLBACK and vastly better than the chat
+                # prompt this was silently degrading to.
+                screen=flowmod.CART, new_address=new_address,
             )
             if offered is not None:
                 await channel.send(render.addressed([offered], diner_wa_id)[0])

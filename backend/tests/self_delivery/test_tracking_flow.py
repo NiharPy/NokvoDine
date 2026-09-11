@@ -186,7 +186,12 @@ async def test_accepting_an_order_sends_the_tracker_instead_of_plain_text(
     assert payload["interactive"]["type"] == "flow"
     parameters = payload["interactive"]["action"]["parameters"]
     assert parameters["flow_id"] == account.tracking_flow_id
-    assert parameters["flow_action_payload"]["screen"] == trackingmod.TRACK
+    # ⚠️ NO ACTION PAYLOAD. Meta rejects the key's presence alongside
+    # `data_exchange`, so the first screen comes from the endpoint's INIT
+    # reply — `tracking_flow.exchange` answers with TRACK. This assertion used
+    # to read the payload, and passed, because nothing here talks to Meta.
+    assert "flow_action_payload" not in parameters
+    assert parameters["flow_action"] == "data_exchange"
 
 
 async def test_the_link_in_the_flow_opens_this_order(
@@ -235,7 +240,7 @@ async def test_the_send_opens_the_flow_live_and_bakes_nothing(
     parameters = channel.sent[0]["interactive"]["action"]["parameters"]
 
     assert parameters["flow_action"] == "data_exchange"
-    assert parameters["flow_action_payload"] == {"screen": trackingmod.TRACK}
+    assert "flow_action_payload" not in parameters
 
 
 async def test_the_live_screen_reads_the_order_as_it_stands_now(

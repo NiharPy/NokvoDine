@@ -521,13 +521,29 @@ def flow(
     holding a role on the app, which is what makes a draft testable before
     publishing clears.
     """
-    action_payload: dict[str, Any] = {"screen": screen, "data": data}
-    if live:
-        # A `data_exchange` open carries no baked data — the endpoint answers
-        # with it. Sending both would render the stale copy first and then
-        # replace it, which reads as a flicker and is a lie for the instant it
-        # is on screen.
-        action_payload = {"screen": screen}
+    # ⚠️ `data_exchange` TAKES NO `flow_action_payload` AT ALL. Not an empty
+    # one, not a screen-only one — Meta rejects the key's PRESENCE:
+    #
+    #   (#131009) Parameter value is not valid
+    #   Unexpected key "flow_action_payload" when "flow_action" is
+    #   "data_exchange".
+    #
+    # This shipped with `{"screen": screen}` on the reasoning that a
+    # data_exchange open "carries no baked DATA — the endpoint answers with
+    # it". The data half was right and the conclusion was half-applied: the
+    # endpoint answers with the SCREEN too, from its INIT reply, so there is
+    # nothing left for this key to carry. Every endpoint-backed flow — v2 from
+    # the day it was published, v3 from the day it was — failed at the wire on
+    # this, and the failure was invisible because §103's ladder caught it and
+    # degraded to the next surface. A fallback that works is how a broken rung
+    # stays broken for weeks.
+    #
+    # `screen` is still accepted and still used by `navigate`. For a live flow
+    # the entry screen is recorded on the session and rebuilt in the
+    # endpoint's INIT handler — see `order_flow_v3._entry`.
+    action_payload: dict[str, Any] | None = None if live else {
+        "screen": screen, "data": data
+    }
 
     interactive: dict[str, Any] = {
         "type": "flow",
@@ -547,7 +563,8 @@ def flow(
                 # `app/chat/tracking_flow.py`; every other flow here is
                 # `navigate` and should stay that way.
                 "flow_action": "data_exchange" if live else "navigate",
-                "flow_action_payload": action_payload,
+                **({} if action_payload is None
+                   else {"flow_action_payload": action_payload}),
                 **({"mode": "draft"} if draft else {}),
             },
         },

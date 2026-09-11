@@ -25,6 +25,17 @@ def on(monkeypatch):
     monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
+def entry_screen(db_session_slot):
+    """Where `offer` recorded that the form should open.
+
+    ⚠️ NOT THE SEND PAYLOAD. A `data_exchange` flow carries no
+    `flow_action_payload` at all — Meta rejects the key's presence — so the
+    entry screen travels on the session and is rebuilt by the endpoint's INIT
+    reply. See `tests/channels/test_flow_payload.py`.
+    """
+    return db_session_slot.get("screen")
+
+
 def screens(definition):
     return {s["id"]: s for s in definition["screens"]}
 
@@ -70,11 +81,12 @@ async def test_a_cart_that_asks_nothing_opens_on_quantities(
 
     offered = await v3.offer(db, account, restaurant, DINER)
 
-    payload = offered["interactive"]["action"]["parameters"]["flow_action_payload"]
-    assert payload["screen"] == v3.CART
-    # ⚠️ NO DATA IN THE SEND — a data_exchange open is answered by the
-    # endpoint, so baking a copy here would render stale and then flicker.
-    assert "data" not in payload
+    params = offered["interactive"]["action"]["parameters"]
+    assert params["flow_action"] == "data_exchange"
+    # ⚠️ NO ACTION PAYLOAD AT ALL. Meta rejects the key's presence alongside
+    # data_exchange; the entry screen rides on the session instead.
+    assert "flow_action_payload" not in params
+    assert entry_screen(await _slot(db, restaurant)) == v3.CART
 
 
 async def test_a_dish_with_questions_opens_on_them(db, restaurant, menu):
@@ -94,8 +106,9 @@ async def test_a_dish_with_questions_opens_on_them(db, restaurant, menu):
 
     offered = await v3.offer(db, account, restaurant, DINER)
 
-    payload = offered["interactive"]["action"]["parameters"]["flow_action_payload"]
-    assert payload["screen"] == v3.OPTIONS
+    params = offered["interactive"]["action"]["parameters"]
+    assert "flow_action_payload" not in params
+    assert entry_screen(await _slot(db, restaurant)) == v3.OPTIONS
 
     # The screen itself is built when the form opens.
     pairs = await v3.cart_groups(db, restaurant.id, DINER)
@@ -121,10 +134,9 @@ async def test_questions_that_overflow_the_pool_skip_the_screen(
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
     account = SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
 
-    offered = await v3.offer(db, account, restaurant, DINER)
+    await v3.offer(db, account, restaurant, DINER)
 
-    payload = offered["interactive"]["action"]["parameters"]["flow_action_payload"]
-    assert payload["screen"] == v3.CART
+    assert entry_screen(await _slot(db, restaurant)) == v3.CART
 
 
 async def test_it_stays_a_draft_until_someone_says_it_is_published(
@@ -153,3 +165,10 @@ async def test_setting_a_quantity_to_zero_removes_the_line(db, restaurant, menu)
     lines, _ = await v3._view(db, restaurant.id, DINER)
     assert menu["chicken_biryani"].name not in {line.name for line in lines}
     assert menu["butter_naan"].name in {line.name for line in lines}
+
+
+async def _slot(db, restaurant):
+    """The v3 slot `offer` wrote on this diner's session."""
+    from app.chat.navigation import _session, _slot as read_slot
+
+    return read_slot(await _session(db, restaurant.id, DINER), v3.SLOT)
