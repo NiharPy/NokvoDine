@@ -120,7 +120,15 @@ async def _meta_status(account) -> dict[str, str]:
 
     out: dict[str, str] = {}
     async with httpx.AsyncClient(timeout=15.0) as http:
-        for attr in ("cart_flow_id", "customize_flow_id", "tracking_flow_id", "menu_flow_id"):
+        # ⚠️ v2 AND v3 WERE MISSING FROM THIS TUPLE, which made every tool
+        # built on it blind to them: `flows status` reported four flows for a
+        # tenant that has six, and `flows publish` — whose draft set comes from
+        # exactly this dict — could not publish the checkout flow at all. The
+        # §68 shape once more: the id was stored, so nothing looked wrong.
+        for attr in (
+            "cart_flow_id", "customize_flow_id", "tracking_flow_id",
+            "menu_flow_id", "cart_flow_v2_id", "cart_flow_v3_id",
+        ):
             flow_id = getattr(account, attr, None)
             if not flow_id:
                 continue

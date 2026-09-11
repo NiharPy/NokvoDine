@@ -1,0 +1,75 @@
+# Publish a tenant's DRAFT Flows. PERMANENT.
+#
+# ⚠️ ITS OWN WORKFLOW BECAUSE IT IS THE ONE IRREVERSIBLE ACT IN THIS REPOSITORY.
+# `repair.yml` says so itself — "IT DOES NOT PUBLISH, AND MUST NOT LEARN TO …
+# publishing a Flow is irreversible, so it stays behind an explicit `--yes`,
+# typed by a person who has read what they are about to make permanent."
+#
+# This does not weaken that rule; it moves where the person types. The
+# confirmation is an input on this form rather than a shell on the droplet,
+# because the alternative was SSH steps on a laptop — and the `--yes` is still
+# a deliberate act by a human who had to read the word to write it.
+#
+# ⚠️ RUN `Diagnose -> flows-status` FIRST. A flow published from a broken JSON
+# cannot be fixed, only replaced by a new one with a new id, which every tenant
+# must then be repointed at. Meta's validation is not a rehearsal: it accepts a
+# layout that renders as an empty screen.
+name: Publish flows
+
+on:
+  workflow_dispatch:
+    inputs:
+      restaurant_id:
+        description: Restaurant id whose DRAFT flows should be published
+        required: true
+        type: string
+      confirm:
+        description: Type PUBLISH to confirm this cannot be undone
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: [self-hosted, production]
+    environment: production
+
+    steps:
+      - name: Refuse unless confirmed
+        # Checked in its own step so a mistyped confirmation fails BEFORE the
+        # container is touched, and reads as a refusal rather than a traceback.
+        run: |
+          if [ "${{ inputs.confirm }}" != "PUBLISH" ]; then
+            echo "::error::confirm must be exactly PUBLISH. Nothing was published."
+            exit 1
+          fi
+
+      - name: Show what would be published
+        env:
+          COMPOSE: docker compose --env-file /opt/nokvo/.env.prod -f docker-compose.prod.yml
+        working-directory: /opt/nokvo/app
+        run: |
+          set -euo pipefail
+          echo "::group::dry run"
+          # No `--yes`: the CLI lists the drafts and exits 2. This is the record
+          # of what the next step made permanent, in the same log.
+          $COMPOSE exec -T api \
+            python -m app.onboarding.flows publish "${{ inputs.restaurant_id }}" || true
+          echo "::endgroup::"
+
+      - name: Publish
+        env:
+          COMPOSE: docker compose --env-file /opt/nokvo/.env.prod -f docker-compose.prod.yml
+        working-directory: /opt/nokvo/app
+        run: |
+          set -euo pipefail
+          echo "::group::publish"
+          $COMPOSE exec -T api \
+            python -m app.onboarding.flows publish "${{ inputs.restaurant_id }}" --yes
+          echo "::endgroup::"
