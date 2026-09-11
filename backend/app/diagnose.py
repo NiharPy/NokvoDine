@@ -270,6 +270,14 @@ async def _checkout() -> int:
                 print(f"       {sess.diner_wa_id}  ->  {verdict}")
             print()
 
+        # ⚠️ META'S OWN VERDICT, BECAUSE OURS IS NOT THE LAST WORD. Everything
+        # above can read perfectly — flow provisioned, enabled, cart valid,
+        # "v3 flow, opening on CART" — and the send still fail, because
+        # `can_send_message` is computed from the WABA, the business and the
+        # app as well as the flow. On 2026-09-11 it was BLOCKED for a failed
+        # payment method, which no counter in this file could ever have shown.
+        await _flow_health(db, accounts)
+
         print("flow skips recorded since this process started:")
         from app.core.observability import FLOW_SKIPS
 
@@ -285,6 +293,59 @@ async def _checkout() -> int:
             print("  none — either no checkout has been attempted since the last"
                   " restart, or every one of them sent a flow")
     return 0
+
+
+async def _flow_health(db, accounts) -> None:
+    """Whether Meta will actually deliver each checkout flow, and why not."""
+    from app.core import crypto
+    from app.core.crypto import decrypt_json
+
+    print("can Meta send it (health_status):")
+    if not crypto.configured():
+        print("  credentials key unavailable — cannot ask")
+        print()
+        return
+
+    import httpx
+
+    from app.channels.meta import GRAPH_VERSION
+
+    for a in accounts:
+        try:
+            token = decrypt_json(a.credentials_encrypted).get("access_token")
+        except Exception:  # noqa: BLE001
+            token = None
+        if not token:
+            print(f"  restaurant {a.restaurant_id}: no access token stored")
+            continue
+        async with httpx.AsyncClient(timeout=15.0) as http:
+            for attr in ("cart_flow_v3_id", "cart_flow_v2_id"):
+                flow_id = getattr(a, attr, None)
+                if not flow_id:
+                    continue
+                try:
+                    r = await http.get(
+                        f"https://graph.facebook.com/{GRAPH_VERSION}/{flow_id}",
+                        params={"fields": "health_status"},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    health = (r.json() or {}).get("health_status") or {}
+                except Exception as exc:  # noqa: BLE001 — a probe must not crash
+                    print(f"  {attr}: unreachable ({type(exc).__name__})")
+                    continue
+                overall = health.get("can_send_message", "unknown")
+                flag = "" if overall == "AVAILABLE" else "   ⚠️"
+                print(f"  {attr}: {overall}{flag}")
+                for entity in health.get("entities", []):
+                    if entity.get("can_send_message") == "AVAILABLE":
+                        continue
+                    print(f"      {entity.get('entity_type')} is "
+                          f"{entity.get('can_send_message')}")
+                    for err in entity.get("errors", []):
+                        print(f"        [{err.get('error_code')}] "
+                              f"{err.get('error_description')}")
+                        print(f"        fix: {err.get('possible_solution')}")
+    print()
 
 
 async def _rung(db, account, restaurant, diner, v3, v2) -> str:

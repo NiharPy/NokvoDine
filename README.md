@@ -14181,3 +14181,60 @@ Public discovery and history routes carry no rate limiter (seven other routes
 do). That is a scraping and cost concern rather than an authorisation one, and
 the right layer for it is the edge, not FastAPI — noted here so it is a
 decision rather than an oversight.
+
+## 116. The flow was fine. The WABA's payment method was not (2026-09-11)
+
+"The WhatsApp flow is not working when I hit Place order." Three plausible
+culprits, all ours, all wrong:
+
+```
+restaurant 1 — Nihar's Biriyani
+  v3  enabled=True  flow_id=920651500668023  published=False
+  v2  enabled=True  flow_id=2326389364768789
+  919705636850  ->  v3 flow, opening on CART (draft)
+```
+
+Provisioned, enabled, cart valid, the right rung of the ladder chosen. Meta's
+own answer:
+
+```
+OVERALL: BLOCKED
+  FLOW      AVAILABLE
+  WABA      BLOCKED
+      [141006] There is an error with the payment method.
+      fix: Please add a new payment method to the account.
+  BUSINESS  AVAILABLE
+  APP       AVAILABLE
+```
+
+**The flow is healthy and the account cannot send it.** `can_send_message` is
+computed across four entities and every one of them has to be AVAILABLE; ours
+fails on billing, which is a Meta Business settings problem and not a line of
+code anywhere in this repository.
+
+The diner-visible symptom is a fallback, not an error: the send raises, §103's
+ladder catches it, and checkout degrades v3 → v2 → fast checkout → buttons
+until something works. That is the ladder doing exactly its job — the diner
+still gets to order — and it is also why this looked like "the flow silently
+does not open" for days rather than announcing itself.
+
+### What this says about the instrumentation
+
+§68 built `FLOW_SKIPS` so "why is it not using flows" had a closed set of
+answers, and it reported **nothing** here, correctly: no flow was skipped. One
+was chosen, built, and refused at the wire by somebody else.
+
+Every counter in this system measures OUR decisions. None of them could see a
+verdict computed on Meta's side from a payment method, and no amount of local
+logging would have produced it. `diagnose checkout` now asks Meta directly and
+prints the failing entity and its suggested fix, beside our own reasoning.
+
+⚠️ Two lessons, and the second is the general one:
+
+1. **`order_flow_v3.offer` had four silent `return None`s** and called
+   `_flow_skipped` for none of them — §68's mistake, reintroduced by me in
+   §110. Now recorded.
+2. **An instrumented system can still be blind to the answer**, because the
+   thing that failed was not a decision it makes. When every counter reads
+   clean and the behaviour is still wrong, the next question is not "which
+   counter is missing" but "whose decision was this".
