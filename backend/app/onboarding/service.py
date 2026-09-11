@@ -612,6 +612,9 @@ class OnboardingService:
         # ⚠️ RUNS WHETHER OR NOT ANYTHING WAS MISSING. A stale endpoint is
         # invisible to the `missing` list by construction — the flow id is set.
         await self._repair_tracking_endpoint(account, meta, token)
+        # Same reasoning, same blind spot: a checkout flow whose NAME has moved
+        # on is set, therefore not missing, therefore never looked at.
+        await self._provision_order_flow_v3(account, meta, token)
 
         after = (
             account.cart_flow_id,
@@ -731,6 +734,13 @@ class OnboardingService:
         if not (token and account.waba_id):
             return
         await self._repair_tracking_endpoint(account, self._meta(), token)
+        # ⚠️ AND THE CHECKOUT FLOW, for the same reason the endpoint is checked
+        # here: a STALE one is invisible to the `missing` list by construction,
+        # because the id is set. That is exactly the §68 shape this method's
+        # own docstring warns about, and it bit again — a version bump left
+        # every tenant pinned to the previous, broken flow object with the
+        # repair reporting "nothing missing".
+        await self._provision_order_flow_v3(account, self._meta(), token)
 
     async def _repair_tracking_endpoint(self, account, meta, token: str) -> None:
         """Point an EXISTING tracker at this tenant's own endpoint.
