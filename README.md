@@ -14238,3 +14238,51 @@ prints the failing entity and its suggested fix, beside our own reasoning.
    thing that failed was not a decision it makes. When every counter reads
    clean and the behaviour is still wrong, the next question is not "which
    counter is missing" but "whose decision was this".
+
+## 117. v3 published (2026-09-11)
+
+`NOKVO Dine order v3` — `920651500668023` — is PUBLISHED, and
+`ORDERING_FLOW_V3_PUBLISHED` is true, so sends no longer carry `mode: draft`.
+
+**The draft was the blocker, not the billing.** §116 found `can_send_message:
+BLOCKED` on a failed payment method and stopped there. That reading was
+incomplete: error 141006 says *business-initiated conversations*, and tapping
+"Place order" is a reply inside the 24-hour service window, which is not one.
+The account is `ACTIVE`, `APPROVED`, verified, GREEN and `CONNECTED`. Meta's
+aggregate verdict was right about the WABA and wrong as an explanation of this
+symptom, and the aggregate is what got quoted.
+
+⚠️ **The billing error is still real** and still blocks template sends. It is
+not fixed by anything here.
+
+### The rehearsal that could not happen
+
+§110 said publishing waits for a handset walkthrough, and §103's rule is that a
+DRAFT "renders for anyone holding a role on the app — that is the rehearsal, and
+it is the only one available". It was not available: draft delivery matches the
+RECIPIENT's number against an app role, and the owner's WhatsApp number holds
+none. So the rehearsal was gated behind the state it was supposed to precede.
+
+What stood in for it: Meta accepted all four screens with zero validation
+errors, the preview rendered the pooled radio/checkbox construct correctly, and
+ADDRESS and CONFIRM are v2's own published definitions reused verbatim rather
+than copied. Thin, and named as thin.
+
+⚠️ **The real safety net is the flag, not the rehearsal.**
+`ORDERING_FLOW_V3_ENABLED` turns v3 off in one secret and one deploy, and the
+ladder degrades v3 → v2 → fast checkout → static → buttons with every rung
+working without the one above. Publishing is permanent; USING the published
+thing is not. That asymmetry is what made this safe to do on thin evidence, and
+it is the argument to check before publishing anything else.
+
+### Two tool gaps this exposed
+
+- **`flows._meta_status` inspected four flow columns** and knew nothing about
+  `cart_flow_v2_id` or `cart_flow_v3_id`, so `flows status` under-reported and
+  `flows publish` — whose draft set is that dict — could not publish checkout
+  at all. §68's shape a third time: the id was stored, so nothing looked wrong.
+- **Publishing had no path that was not a shell on somebody's laptop.**
+  `repair.yml` refuses to publish by design and should keep refusing; the
+  `Publish flows` workflow does not weaken that rule, it moves where the person
+  types. The literal word `PUBLISH`, a dry run recorded in the same log, then
+  `--yes`.
