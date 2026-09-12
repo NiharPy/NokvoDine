@@ -645,7 +645,17 @@ async def _diff_one_flow(
     try:
         meta = (await http.get(
             f"https://graph.facebook.com/{graph_version}/{flow_id}",
-            params={"fields": "name,status,endpoint_uri,validation_errors"},
+            # ⚠️ `preview` IS A TEST THAT NEEDS NO HANDSET. It renders the
+            # flow in a browser and, for a data_exchange flow, drives the real
+            # endpoint — so it separates "the form and our endpoint work" from
+            # "this account cannot open a flow", which is the one boundary
+            # every other check in this file sits on the wrong side of.
+            # `invalidate(false)` reuses the existing link rather than minting
+            # a new one on every diagnostic run.
+            params={
+                "fields": "name,status,endpoint_uri,validation_errors,"
+                          "preview.invalidate(false)"
+            },
             headers=auth,
         )).json() or {}
     except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
@@ -674,6 +684,9 @@ async def _diff_one_flow(
     print(f"    endpoint    {endpoint}")
     if endpoint != want_endpoint:
         print(f"                ⚠️ this tenant's endpoint is {want_endpoint}")
+    preview = (meta.get("preview") or {}).get("preview_url")
+    if preview:
+        print(f"    preview     {preview}")
     for error in meta.get("validation_errors") or []:
         print(f"    ⚠️ validation: {error}")
 
