@@ -28,6 +28,7 @@ on:
         type: choice
         options:
           - flows          # provision any Flow, endpoint token or key a live tenant is missing
+          - flow-exchange  # drive a real checkout exchange and print every screen
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
@@ -58,6 +59,12 @@ jobs:
           set -euo pipefail
           case "${{ inputs.task }}" in
             flows) CMD="python -m app.onboarding.flows repair ${{ inputs.restaurant_id }}" ;;
+            # ⚠️ IN `repair.yml` AND NOT `diagnose.yml`, even though it only
+            # reads: it WRITES a throwaway session row to drive the exchange,
+            # and diagnose.yml's contract is that every task in it is
+            # read-only. A task that writes belongs where writes are expected —
+            # the same boundary that kept publishing out of this file.
+            flow-exchange) CMD="python -m app.diagnose flow-exchange" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
           echo "::group::${{ inputs.task }}"

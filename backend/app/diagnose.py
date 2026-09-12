@@ -384,6 +384,131 @@ async def _rung(db, account, restaurant, diner, v3, v2) -> str:
     )
 
 
+async def _flow_exchange() -> int:
+    """Drive a real diner's checkout exchange, screen by screen, and print it.
+
+    ⚠️ THE ONE PATH NOTHING COULD REACH. Every other check answers a question
+    about CONFIGURATION — is the flow published, does the account point at it,
+    does the key verify — and all of them passed while the form showed
+    "Something went wrong". The failure is in what the ENDPOINT ANSWERS, and
+    the only client that had ever exercised it was a phone.
+
+    This is that client, minus the crypto: the transport is proven (a garbage
+    body earns a 421, a wrong token a 403), so what is left to test is the
+    handler, and the handler takes a decrypted request. Building one directly
+    tests exactly the untested half against real production state.
+
+    ⚠️ READ-ONLY IS NOT AVAILABLE HERE AND THAT IS THE POINT. `exchange`
+    advances the session's slot, which is what makes it worth testing. It is
+    run against a COPY of the diner's session — a row created, driven and
+    deleted — so the diner's own form is never touched. See `_shadow`.
+    """
+    from app.chat import order_flow_v3 as v3
+    from app.chat.flow_crypto import Request
+
+    async with SessionLocal() as db:
+        accounts = (
+            (await db.execute(select(WhatsAppAccount).order_by(WhatsAppAccount.id)))
+            .scalars().all()
+        )
+        for a in accounts:
+            restaurant = await db.get(Restaurant, a.restaurant_id)
+            a.restaurant = restaurant
+            diner = await _busiest_diner(db, a.restaurant_id)
+            if diner is None:
+                print(f"restaurant {a.restaurant_id}: no diner with a cart to test")
+                continue
+            print(f"restaurant {a.restaurant_id} — driving {diner}")
+
+            session = await _shadow(db, a.restaurant_id, diner)
+            try:
+                screen = None
+                for step in range(1, 5):
+                    request = Request(
+                        action="INIT" if step == 1 else "data_exchange",
+                        screen=screen, data={}, flow_token=session.flow_v2_token,
+                        version="3.0", aes_key=b"", iv=b"",
+                    )
+                    try:
+                        answer = await v3.exchange(db, a, session, request)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  {step}. RAISED {type(exc).__name__}: {exc}")
+                        import traceback
+                        traceback.print_exc()
+                        break
+
+                    screen = answer.get("screen")
+                    data = answer.get("data") or {}
+                    declared = {
+                        s["id"]: set(s["data"])
+                        for s in v3.flow_json()["screens"]
+                    }
+                    want = declared.get(screen, set())
+                    missing = sorted(want - set(data))
+                    extra = sorted(set(data) - want)
+                    verdict = "ok" if not missing and not extra else "MISMATCH"
+                    print(f"  {step}. -> {screen:9} {len(data):3} keys  {verdict}")
+                    if missing:
+                        print(f"       MISSING: {missing}")
+                    if extra:
+                        print(f"       EXTRA  : {extra}")
+                    # ⚠️ EVERY VALUE, NOT JUST THE KEYS. Flow JSON 6.0 made an
+                    # empty string invalid, and a screen bound to one renders
+                    # as an error rather than as a blank — which is exactly
+                    # what "Something went wrong" looks like.
+                    for key, value in sorted(data.items()):
+                        if value == "" or value is None:
+                            print(f"       ⚠️ {key} is {value!r} — invalid in Flow JSON")
+                    if screen == v3.CONFIRM or screen is None:
+                        break
+            finally:
+                await db.delete(session)
+                await db.commit()
+            print()
+    return 0
+
+
+async def _busiest_diner(db, restaurant_id: int) -> str | None:
+    """A diner with something in the cart — the only ones checkout answers."""
+    from app.models.cart import Cart, CartStatus
+
+    return (
+        await db.execute(
+            select(Cart.diner_wa_id)
+            .where(
+                Cart.restaurant_id == restaurant_id,
+                Cart.status == CartStatus.active,
+            )
+            .order_by(Cart.updated_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def _shadow(db, restaurant_id: int, diner: str):
+    """A throwaway session carrying a v3 slot, so a real one is never advanced."""
+    import secrets as _secrets
+
+    from app.chat.order_flow_v3 import CART, SLOT
+    from app.models.messaging import DinerSession
+
+    session = DinerSession(
+        restaurant_id=restaurant_id,
+        # ⚠️ A DIFFERENT `diner_wa_id`, because `uq_diner_session_per_restaurant`
+        # would otherwise refuse the insert — and because a row sharing the
+        # diner's id is a row something else could pick up.
+        diner_wa_id=f"diagnostic-{_secrets.token_hex(4)}",
+        flow_v2_token=_secrets.token_urlsafe(24),
+        pending_flow={SLOT: {"screen": CART, "slots": {}}},
+    )
+    db.add(session)
+    await db.commit()
+    # The handler reads the diner off the session, so point it at the real one
+    # only AFTER the row is safely inserted under its own id.
+    session.diner_wa_id = diner
+    return session
+
+
 def _settings_report() -> int:
     """Would `deployment.check_settings` let this process start?
 
@@ -425,6 +550,8 @@ def main(argv: list[str]) -> int:
         return _settings_report()
     if len(argv) >= 2 and argv[1] == "checkout":
         return asyncio.run(_checkout())
+    if len(argv) >= 2 and argv[1] == "flow-exchange":
+        return asyncio.run(_flow_exchange())
     if len(argv) < 2 or argv[1] != "bot":
         return _usage()
     return asyncio.run(_bot())
