@@ -14415,3 +14415,36 @@ endpoint had no logging on its exchange path at all, so the first four rounds
 were spent inferring in the absence of the one artefact that names the cause.
 The lesson is not "log more". It is that **an unlogged failure path will be
 diagnosed by guesswork, and guesswork is confident, plausible and wrong.**
+
+### §119 postscript: what it took to land (2026-09-12)
+
+`NOKVO Dine order v3.1` — `1787675402657355` — is PUBLISHED, provisioned, and
+the ladder reaches it for every diner with a cart:
+
+```
+v3  enabled=True  flow_id=1787675402657355  published=True
+918688442797  ->  v3 flow, opening on CART (the routing model's only root)
+919705636850  ->  v3 flow, opening on CART (the routing model's only root)
+```
+
+Two more things had to be fixed to get there, and both were the same shape as
+the bug itself — **a check that could not see the case it was written for.**
+
+⚠️ **`repair_flows` computes `missing` from `not getattr(account, attr)`**, so
+a STALE flow — id set, name moved on — is invisible to it by construction. The
+name check landed inside `_provision_order_flow_v3`, which `repair_flows` only
+calls for a MISSING flow, so it never ran and the repair reported "nothing
+missing" twice in a row. It now runs beside `_repair_tracking_endpoint`, which
+is already positioned there for precisely this reason and says so.
+
+⚠️ **`diagnose checkout` was not read-only.** `_rung` called
+`order_flow_v3.offer` to work out which rung a diner would reach — and `offer`
+mints a single-use flow token and writes it over the session slot. A diner with
+a form open on their phone would have had it invalidated by somebody running a
+diagnostic. `diagnose.yml`'s contract is that every task in it is read-only,
+and that contract is the only reason it is safe to hand to anyone who can
+dispatch a workflow. It now reads the same gates instead of running them.
+
+The pattern across all three: **the instrument shared the blind spot of the
+thing it was measuring**, because both were written by the same person on the
+same day with the same assumption in mind.
