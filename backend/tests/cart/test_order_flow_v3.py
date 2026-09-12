@@ -202,3 +202,58 @@ async def _slot(db, restaurant):
     from app.chat.navigation import _session, _slot as read_slot
 
     return read_slot(await _session(db, restaurant.id, DINER), v3.SLOT)
+
+
+# ------------------------------------- the data must match what is declared
+
+
+def _line(**kwargs):
+    base = dict(
+        name="Paneer Butter Masala", quantity=1, unit_price_paise=34000,
+        cart_item_id=1, customizations={}, menu_item_id=7,
+        line_total_paise=34000,
+    )
+    return SimpleNamespace(**{**base, **kwargs})
+
+
+def _totals(**kwargs):
+    base = dict(
+        subtotal_paise=42000, tax_paise=2100, delivery_paise=2000,
+        service_paise=750, total_paise=46850, meets_minimum=True,
+        minimum_paise=0,
+    )
+    return SimpleNamespace(**{**base, **kwargs})
+
+
+@pytest.mark.parametrize("screen", ["CART", "OPTIONS", "ADDRESS", "CONFIRM"])
+def test_every_screens_data_matches_what_it_declares(screen):
+    """⚠️ A MISMATCH HERE IS "Something went wrong" ON SOMEBODY'S PHONE.
+
+    A screen declares its data model; the endpoint answers with a dict. A key
+    the screen declares and the endpoint omits — or the reverse — is not a
+    validation error, because the JSON is perfectly valid. It exists only at
+    the moment the endpoint replies, which is the one moment nothing in this
+    suite was watching.
+
+    Every other check on this flow passed while it was unopenable: the JSON
+    validated, Meta accepted it, the preview rendered, the ladder chose it.
+    This is the assertion that covers the gap between "well-formed" and
+    "works".
+    """
+    from app.chat import order_flow_v2 as v2mod
+
+    declared = {s["id"]: set(s["data"]) for s in v3.flow_json()["screens"]}
+    produced = {
+        "CART": lambda: v3.cart_data([_line()], _totals())[0],
+        "OPTIONS": lambda: v3.options_data([])[0],
+        "ADDRESS": lambda: v2mod.address_data(_totals(), [], "https://x/legal"),
+        "CONFIRM": lambda: v2mod.confirm_data(
+            heading="Confirm", resolved="Flat 4", total_line="Total ₹468.50",
+            candidates=[],
+        ),
+    }[screen]()
+
+    assert set(produced) == declared[screen], (
+        f"missing {sorted(declared[screen] - set(produced))}, "
+        f"extra {sorted(set(produced) - declared[screen])}"
+    )
