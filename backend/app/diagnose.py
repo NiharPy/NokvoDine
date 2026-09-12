@@ -576,6 +576,19 @@ async def _flow_published() -> int:
 
             want_endpoint = _tracking_endpoint(a)
             async with httpx.AsyncClient(timeout=30.0) as http:
+                # ⚠️ EVERY FLOW ON THE WABA, NOT ONLY THE IDS WE STILL STORE.
+                # A message embeds the flow id it was sent with and lives in
+                # the chat forever, so the objects that MATTER are the ones a
+                # diner can still tap — including the ones we have replaced and
+                # stopped tracking. §119 left `NOKVO Dine order v3` published
+                # and unreferenced; nothing in this repository could see it.
+                #
+                # Status is the point: a DRAFT flow opens only for someone
+                # holding a role on the app, and a DEPRECATED one opens for
+                # nobody. Either shows as "Something went wrong" the instant it
+                # is tapped, with no call to our endpoint at all — which is a
+                # different fault from every one this file already reports.
+                await _flow_inventory(http, GRAPH_VERSION, token, a)
                 for label, attr, module in (
                     ("checkout v3", "cart_flow_v3_id", v3),
                     ("checkout v2", "cart_flow_v2_id", v2),
@@ -590,6 +603,38 @@ async def _flow_published() -> int:
                     )
             print()
     return 0
+
+
+async def _flow_inventory(http, graph_version, token, account) -> None:
+    """Every flow object on this WABA, and whether we still point at it."""
+    try:
+        listed = (await http.get(
+            f"https://graph.facebook.com/{graph_version}/{account.waba_id}/flows",
+            params={"fields": "id,name,status"},
+            headers={"Authorization": f"Bearer {token}"},
+        )).json() or {}
+    except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
+        print(f"  cannot list this WABA's flows ({type(exc).__name__})")
+        return
+
+    ours = {
+        str(getattr(account, attr, "") or ""): attr
+        for attr in (
+            "cart_flow_id", "customize_flow_id", "tracking_flow_id",
+            "menu_flow_id", "cart_flow_v2_id", "cart_flow_v3_id",
+        )
+    }
+    print("  every flow object on this WABA:")
+    for row in listed.get("data") or []:
+        flow_id = str(row.get("id") or "")
+        status = str(row.get("status") or "")
+        held = ours.get(flow_id)
+        # A published object we no longer send is not a fault — it is a
+        # message still sitting in somebody's chat. Named so it is not
+        # mistaken for one.
+        note = f"  <- {held}" if held else "  (superseded; still tappable in old chats)"
+        flag = "" if status == "PUBLISHED" else "   ⚠️ will not open for a diner"
+        print(f"    {flow_id:20} {status:12} {row.get('name')}{note}{flag}")
 
 
 async def _diff_one_flow(
