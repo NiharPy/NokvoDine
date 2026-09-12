@@ -662,11 +662,18 @@ async def _diff_one_flow(
     # whatever it was born with — how a tracker came to point at a dead ngrok
     # tunnel for weeks. Compared rather than printed, because the two strings
     # differ in one path segment and the eye slides over it.
+    # ⚠️ PRINTED, NOT ONLY COMPARED, AND THE FIRST CUT ONLY COMPARED.
+    # Both sides of that comparison are built from `PUBLIC_BASE_URL` — Meta's
+    # copy was written by `_tracking_endpoint` at provisioning time and ours is
+    # `_tracking_endpoint` right now — so a WRONG base url agrees with itself
+    # and reports "matches". The check could not see the one failure it exists
+    # to find: an endpoint Meta faithfully calls and we never hear from,
+    # which is how a tracker pointed at a dead ngrok tunnel for weeks.
+    # Same shape as §119's `repair_flows` and §120's `_rung`: the instrument
+    # sharing the blind spot of the thing it measures.
+    print(f"    endpoint    {endpoint}")
     if endpoint != want_endpoint:
-        print(f"    endpoint    {endpoint}")
         print(f"                ⚠️ this tenant's endpoint is {want_endpoint}")
-    else:
-        print("    endpoint    matches this tenant's")
     for error in meta.get("validation_errors") or []:
         print(f"    ⚠️ validation: {error}")
 
