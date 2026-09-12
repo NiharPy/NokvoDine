@@ -14635,3 +14635,85 @@ The WABA's `can_send_message` is still `BLOCKED` on error 141006, a failed
 payment method. It blocks business-initiated conversations; tapping "Place
 order" is a reply inside the service window. §116 quoted it as the answer and
 was wrong; it is recorded here so the next person does not quote it either.
+
+## 122. Eight checks green, and the request never arrives (2026-09-12)
+
+"Place order", error the instant it is tapped, no form ever drawn. That last
+detail is the one that matters, and it took asking for it: **an endpoint-backed
+flow that fails before rendering is a flow Meta refused to open**, and Meta
+refuses before it calls us.
+
+Everything on our side of the boundary is now checked directly rather than
+inferred, and all of it passes:
+
+| Checked | Answer |
+|---|---|
+| every flow object on the WABA | six, all `PUBLISHED` |
+| v3.1 / v2 published JSON vs `flow_json()` | byte-identical |
+| `endpoint_uri` Meta holds | `https://dine.nokvo.org/api/webhooks/flows/…`, correct |
+| endpoint from the open internet | 403 / 400 / 421 exactly as designed |
+| Flow encryption key | Meta says `VALID` |
+| flow rendering | Meta's own preview draws every screen |
+| sends | no failure in three hours |
+| **requests from Meta when tapped** | **none, in over two hours** |
+
+⚠️ **AND THE SILENCE WAS VALIDATED BEFORE IT WAS BELIEVED.** "No activity
+logged" is worthless from an instrument nobody has watched succeed — §121's
+`FLOW_SKIPS` reader printed "none" for its whole life. So the endpoint was
+POSTed from a laptop on the open internet, and the refusal came back in the log
+within the second:
+
+```
+{"event": "rejected flow request: unknown path token",
+ "logger": "nokvo.api.flows", "timestamp": "2026-09-12T10:50:48Z"}
+```
+
+The pipeline works, the grep works, the endpoint works. The diner's taps are
+not arriving.
+
+### Two checks that were agreeing with themselves
+
+**`endpoint_uri` was compared, not printed.** Meta's copy was written by
+`_tracking_endpoint` at provisioning time and ours is `_tracking_endpoint`
+right now — both from `PUBLIC_BASE_URL`. A wrong base url agrees with itself
+and reports "matches", which is precisely the failure that check exists to
+find: an endpoint Meta calls faithfully and we never hear from. It prints the
+value now.
+
+**Meta's preview renders `__example__` data, not the endpoint's.** The CART
+screen came up with "Chicken 65 — ₹320" and "Total ₹420" and it looked like a
+live cart. Those are the literal `__example__` values in `_cart_screen()`. It
+proves the LAYOUT is valid — worth having, and it is why validation errors and
+empty-string bindings are now ruled out — but it is not a test of the endpoint,
+and reading it as one would have been the seventh wrong answer.
+
+### What is left, and it is not code
+
+The only red light anywhere is Meta's own, and it is the one §116 found and
+§117 talked itself out of:
+
+```
+can_send_message: BLOCKED
+  WABA  [141006] There is an error with the payment method.
+```
+
+§117's correction was that 141006 blocks *business-initiated conversations*,
+and tapping a button is a reply inside the service window. That argument was
+about SENDING, and sending demonstrably works — no send has failed in hours.
+Whether the same aggregate gates a flow being OPENED was never established
+either way, and every alternative has now been eliminated by direct evidence.
+
+⚠️ **THE READING WAS DISMISSED ON AN UNTESTED DISTINCTION.** It is back to
+being the leading candidate, not because new evidence supports it, but because
+everything that displaced it has been ruled out. Fixing the payment method is
+now the next move, and it is a Meta Business Settings problem.
+
+### Also worth ruling out before the next round
+
+`bot_enabled` was switched OFF from the console five times this morning, and
+was off during testing — while it is off the bot answers nothing, so no fresh
+checkout message can be sent and only old buttons remain to tap. And the chat
+under test was paused by `gate.pause` because **the business number was seen
+sending a message by hand**, which is what a self-chat from the WhatsApp
+Business app looks like from here. A flow sent from a number to itself does not
+open, and it would look exactly like this.
