@@ -80,9 +80,16 @@ jobs:
             echo "::group::flow-endpoint"
             # The whole traceback, because the failure is ours and the frame
             # that raised is the answer. Bounded to one hour and 120 lines.
-            $COMPOSE logs --since 1h --no-color api 2>&1 \
-              | grep -A 30 -iE "flow exchange failed|flow request could not be|rejected flow request" \
-              | tail -120 || echo "no flow endpoint errors logged in the last hour"
+            # ⚠️ THE LOGGER NAME, NOT A LIST OF PHRASES. The first cut listed
+            # three messages by hand and missed `flow client reported an
+            # error` — the one line that names what the CLIENT refused, and
+            # the line that had already solved this once. A grep that has to
+            # be kept in sync with the log statements will fall out of sync
+            # with them; the module emits everything under one logger, so ask
+            # for the logger.
+            $COMPOSE logs --since 2h --no-color api 2>&1 \
+              | grep -A 30 -iE "nokvo\.api\.flows|nokvo\.chat\.flow_crypto|flow exchange failed" \
+              | tail -150 || echo "no flow endpoint activity logged in the last 2h"
             echo "::endgroup::"
             exit 0
           fi
