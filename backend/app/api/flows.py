@@ -199,6 +199,27 @@ async def flow_endpoint(
         ).scalar_one_or_none()
 
     if checkout_session is not None:
+        # ⚠️ FILLING IN A FORM IS THE DINER SPEAKING, AND IT USED TO COUNT AS
+        # SILENCE. Opening a Flow and moving between its screens sends nothing
+        # to the messages webhook — every one of those taps arrives HERE
+        # instead — so `last_diner_message_at` sat unchanged for as long as
+        # somebody took over the form. Fifteen minutes of that and
+        # `idle.reset_if_idle` fires on their next message and drops the cart
+        # they were in the middle of ordering. Seen doing exactly that on
+        # 2026-09-12:
+        #
+        #   11:35:41  flow exchange: INIT -> CART
+        #   11:35:48  flow exchange: CART -> ADDRESS
+        #   11:36:01  forgot an idle order for restaurant 1: 1 lines dropped
+        #
+        # `idle.still_working` already covers the SUBMISSION — a completed form
+        # arriving as an `nfm_reply` — and this is the other half of the same
+        # rule: the diner was inside our UI the whole time, so the silence was
+        # ours to expect.
+        from datetime import UTC, datetime
+
+        checkout_session.last_diner_message_at = datetime.now(UTC)
+
         # ⚠️ ONE TOKEN COLUMN, TWO FORMS. v3 reuses `flow_v2_token` because a
         # diner is never inside two checkout forms at once, so the slot — not
         # the token — is what says which one is open. v3's own OPTIONS and CART

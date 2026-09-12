@@ -325,6 +325,53 @@ async def test_a_dead_checkout_token_is_not_answered_with_the_tracker(
     assert response.status_code == 500
 
 
+async def test_working_a_form_counts_as_the_diner_speaking(
+    client, keys, db, restaurant, account
+):
+    """⚠️ FILLING IN A FLOW USED TO COUNT AS SILENCE.
+
+    Opening a Flow and moving between its screens sends nothing to the
+    messages webhook — every tap arrives at THIS endpoint instead — so
+    `last_diner_message_at` stood still for as long as somebody took over the
+    form. Fifteen minutes of that and `idle.reset_if_idle` fires on their next
+    message and drops the cart they were in the middle of ordering. Seen doing
+    exactly that in production on 2026-09-12, thirteen seconds after the diner
+    moved from CART to ADDRESS.
+
+    `idle.still_working` already covers a completed submission arriving as an
+    `nfm_reply`. This is the other half: they were inside our UI the whole
+    time, so the silence was ours to expect.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from app.chat import order_flow_v3 as v3
+    from app.chat.navigation import _put_slot, _session
+
+    stale = datetime.now(UTC) - timedelta(hours=2)
+    session = await _session(db, restaurant.id, "919876543210")
+    session.flow_v2_token = "a-live-checkout-token"
+    session.last_diner_message_at = stale
+    _put_slot(session, v3.SLOT, {"screen": v3.CART, "slots": {}})
+    await db.commit()
+
+    body, _aes, _iv = _request(
+        {
+            "version": "3.0",
+            "action": "INIT",
+            "flow_token": "a-live-checkout-token",
+        },
+        keys,
+    )
+    await client.post(f"/api/webhooks/flows/{TOKEN}", json=body)
+
+    await db.refresh(session)
+    # `as_utc` because SQLite hands back a naive datetime — the same helper
+    # `idle.last_spoke` uses on this exact column, for this exact reason.
+    from app.core.db import as_utc
+
+    assert as_utc(session.last_diner_message_at) > stale
+
+
 # --------------------------------------------------------------- the tenancy
 
 
