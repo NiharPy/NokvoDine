@@ -420,7 +420,27 @@ async def _flow_exchange() -> int:
                 continue
             print(f"restaurant {a.restaurant_id} — driving {diner}")
 
-            session = await _shadow(db, a.restaurant_id, diner)
+            from app.chat.navigation import _session as load_session
+
+            session = await load_session(db, a.restaurant_id, diner)
+            # ⚠️ SNAPSHOT AND RESTORE, because `exchange` COMMITS. The first
+            # cut drove a throwaway row and renamed it to the real diner, which
+            # `uq_diner_session_per_restaurant` refused the moment the handler
+            # committed — a second session for one diner is exactly what that
+            # constraint exists to prevent. So this drives the real row and
+            # puts it back, rather than inventing a row the schema forbids.
+            before_flow = session.pending_flow
+            before_token = session.flow_v2_token
+            import secrets as _secrets
+
+            from app.chat.order_flow_v3 import CART, SLOT
+
+            session.flow_v2_token = _secrets.token_urlsafe(24)
+            session.pending_flow = {
+                **(session.pending_flow or {}),
+                SLOT: {"screen": CART, "slots": {}},
+            }
+            await db.commit()
             try:
                 screen = None
                 for step in range(1, 5):
@@ -462,7 +482,8 @@ async def _flow_exchange() -> int:
                     if screen == v3.CONFIRM or screen is None:
                         break
             finally:
-                await db.delete(session)
+                session.pending_flow = before_flow
+                session.flow_v2_token = before_token
                 await db.commit()
             print()
     return 0
@@ -483,30 +504,6 @@ async def _busiest_diner(db, restaurant_id: int) -> str | None:
             .limit(1)
         )
     ).scalar_one_or_none()
-
-
-async def _shadow(db, restaurant_id: int, diner: str):
-    """A throwaway session carrying a v3 slot, so a real one is never advanced."""
-    import secrets as _secrets
-
-    from app.chat.order_flow_v3 import CART, SLOT
-    from app.models.messaging import DinerSession
-
-    session = DinerSession(
-        restaurant_id=restaurant_id,
-        # ⚠️ A DIFFERENT `diner_wa_id`, because `uq_diner_session_per_restaurant`
-        # would otherwise refuse the insert — and because a row sharing the
-        # diner's id is a row something else could pick up.
-        diner_wa_id=f"diagnostic-{_secrets.token_hex(4)}",
-        flow_v2_token=_secrets.token_urlsafe(24),
-        pending_flow={SLOT: {"screen": CART, "slots": {}}},
-    )
-    db.add(session)
-    await db.commit()
-    # The handler reads the diner off the session, so point it at the real one
-    # only AFTER the row is safely inserted under its own id.
-    session.diner_wa_id = diner
-    return session
 
 
 def _settings_report() -> int:
