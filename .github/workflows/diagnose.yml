@@ -35,6 +35,7 @@ on:
           - send-errors    # what Meta said when a flow send was refused
           - flow-endpoint  # why an open Flow showed "Something went wrong"
           - flow-message   # can the checkout message already in the chat still be answered
+          - flow-published # diff the published flow object against the code that answers it
 
 permissions:
   contents: read
@@ -69,6 +70,7 @@ jobs:
             settings)     CMD="python -m app.diagnose settings" ;;
             checkout)     CMD="python -m app.diagnose checkout" ;;
             flow-message) CMD="python -m app.diagnose flow-message" ;;
+            flow-published) CMD="python -m app.diagnose flow-published" ;;
             # ⚠️ NOT `exec` — this reads the CONTAINER LOG rather than running
             # anything in it, because a refused send leaves no database row.
             # The pattern is deliberately narrow: send failures name a provider

@@ -523,6 +523,188 @@ def _flow_skips() -> None:
               " attempted, or every one of them sent a flow")
 
 
+async def _flow_published() -> int:
+    """Diff the flow object diners actually open against the code that answers it.
+
+    ⚠️ EVERY CHECK SO FAR HAS COMPARED US WITH OURSELVES. `flow-exchange`
+    validates each answer against `v3.flow_json()` — the definition in THIS
+    checkout — so a screen the endpoint fills perfectly still fails on the
+    handset if the PUBLISHED object declares something else. The published
+    asset is the only authority on what a diner's phone will accept, and
+    nothing in this repository had ever read it back.
+
+    It can drift for one reason and the reason is structural: a published flow
+    "cannot be deleted or updated afterwards" in Meta's own words, so every
+    edit to `flow_json()` after a publish widens the gap silently. Meta accepts
+    our JSON, our tests pass against our JSON, and the object in the diner's
+    chat is the one from before the edit.
+
+    ⚠️ IT MAKES A GRAPH CALL, WHICH THIS FILE'S HEADER ONCE FORBADE. That rule
+    was about WRITES — `checkout` has asked Meta for `health_status` since
+    §116, for the same reason: our own state is not the last word. Nothing here
+    changes anything, on Meta's side or ours.
+    """
+    import json
+
+    import httpx
+
+    from app.channels.meta import GRAPH_VERSION
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.core import crypto
+    from app.core.crypto import decrypt_json
+    from app.onboarding.service import _tracking_endpoint
+
+    if not crypto.configured():
+        print("credentials key unavailable — cannot ask Meta")
+        return 1
+
+    async with SessionLocal() as db:
+        accounts = (
+            (await db.execute(select(WhatsAppAccount).order_by(WhatsAppAccount.id)))
+            .scalars().all()
+        )
+        for a in accounts:
+            print(f"restaurant {a.restaurant_id}")
+            try:
+                token = decrypt_json(a.credentials_encrypted).get("access_token")
+            except Exception:  # noqa: BLE001
+                token = None
+            if not token:
+                print("  no readable access token")
+                continue
+
+            want_endpoint = _tracking_endpoint(a)
+            async with httpx.AsyncClient(timeout=30.0) as http:
+                for label, attr, module in (
+                    ("checkout v3", "cart_flow_v3_id", v3),
+                    ("checkout v2", "cart_flow_v2_id", v2),
+                ):
+                    flow_id = getattr(a, attr, None)
+                    if not flow_id:
+                        print(f"  {label}: not provisioned")
+                        continue
+                    await _diff_one_flow(
+                        http, GRAPH_VERSION, token, label, flow_id,
+                        module, want_endpoint, json,
+                    )
+            print()
+    return 0
+
+
+async def _diff_one_flow(
+    http, graph_version, token, label, flow_id, module, want_endpoint, json
+) -> None:
+    """One flow: what Meta holds, and where it differs from `module.flow_json()`."""
+    auth = {"Authorization": f"Bearer {token}"}
+    try:
+        meta = (await http.get(
+            f"https://graph.facebook.com/{graph_version}/{flow_id}",
+            params={"fields": "name,status,endpoint_uri,validation_errors"},
+            headers=auth,
+        )).json() or {}
+    except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
+        print(f"  {label} {flow_id}: unreachable ({type(exc).__name__})")
+        return
+
+    print(f"  {label} {flow_id}")
+    print(f"    name        {meta.get('name')}")
+    print(f"    status      {meta.get('status')}")
+    endpoint = meta.get("endpoint_uri")
+    # ⚠️ AN ENDPOINT-BACKED FLOW WITH THE WRONG ENDPOINT OPENS TO AN ERROR AND
+    # NOTHING ON OUR SIDE EVER HEARS FROM IT. `ensure_order_flow` passes
+    # `endpoint_uri` only when it CREATES, so a flow that existed already kept
+    # whatever it was born with — how a tracker came to point at a dead ngrok
+    # tunnel for weeks. Compared rather than printed, because the two strings
+    # differ in one path segment and the eye slides over it.
+    if endpoint != want_endpoint:
+        print(f"    endpoint    {endpoint}")
+        print(f"                ⚠️ this tenant's endpoint is {want_endpoint}")
+    else:
+        print("    endpoint    matches this tenant's")
+    for error in meta.get("validation_errors") or []:
+        print(f"    ⚠️ validation: {error}")
+
+    try:
+        assets = (await http.get(
+            f"https://graph.facebook.com/{graph_version}/{flow_id}/assets",
+            headers=auth,
+        )).json() or {}
+        url = next(
+            (
+                item.get("download_url")
+                for item in assets.get("data") or []
+                if item.get("asset_type") == "FLOW_JSON"
+            ),
+            None,
+        )
+        if not url:
+            print("    ⚠️ Meta lists no FLOW_JSON asset for this flow")
+            return
+        # ⚠️ NO BEARER ON THIS ONE. `download_url` is a pre-signed CDN link on
+        # a different host, and the house rule is that a credential goes to the
+        # service it belongs to and nowhere else.
+        published = json.loads((await http.get(url)).text)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    ⚠️ could not read the published JSON ({type(exc).__name__}: {exc})")
+        return
+
+    ours = module.flow_json()
+    if published == ours:
+        print("    JSON        identical to this checkout's definition ✅")
+        return
+
+    print("    ⚠️ THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS")
+    if published.get("routing_model") != ours.get("routing_model"):
+        print(f"       published routing  {published.get('routing_model')}")
+        print(f"       code routing       {ours.get('routing_model')}")
+        # The refusal §119 cost a published flow object for. Meta accepts an
+        # INIT reply only for a screen with no incoming edges.
+        print(f"       published roots    {sorted(_roots(published))}")
+        print(f"       code roots         {sorted(_roots(ours))}")
+
+    pub_screens = {s["id"]: s for s in published.get("screens") or []}
+    our_screens = {s["id"]: s for s in ours.get("screens") or []}
+    for missing in sorted(set(our_screens) - set(pub_screens)):
+        print(f"       screen {missing} exists in the code and NOT in the "
+              "published flow — an answer naming it is refused")
+    for extra in sorted(set(pub_screens) - set(our_screens)):
+        print(f"       screen {extra} is published and the code never builds it")
+
+    for name in sorted(set(pub_screens) & set(our_screens)):
+        pub_data = (pub_screens[name].get("data") or {})
+        our_data = (our_screens[name].get("data") or {})
+        added = sorted(set(our_data) - set(pub_data))
+        gone = sorted(set(pub_data) - set(our_data))
+        retyped = sorted(
+            key for key in set(pub_data) & set(our_data)
+            if (pub_data[key] or {}).get("type") != (our_data[key] or {}).get("type")
+        )
+        if added:
+            print(f"       {name}: we send {added} — not declared where it renders")
+        if gone:
+            print(f"       {name}: published declares {gone} — we never send it")
+        for key in retyped:
+            print(f"       {name}.{key}: published "
+                  f"{(pub_data[key] or {}).get('type')}, "
+                  f"code {(our_data[key] or {}).get('type')}")
+
+
+def _roots(flow: dict) -> set[str]:
+    """Screens with no incoming edge — the only ones an INIT reply may name.
+
+    With no routing model Meta infers the entry from the first screen in the
+    array and refuses every other, which is how the static flow came to reject
+    ADDRESS. See README §118 and §119.
+    """
+    screens = [s["id"] for s in flow.get("screens") or []]
+    routing = flow.get("routing_model")
+    if not routing:
+        return set(screens[:1])
+    reachable = {target for targets in routing.values() for target in targets}
+    return set(screens) - reachable
+
+
 async def _flow_message() -> int:
     """Would a tap on the checkout message we last sent be answerable at all?
 
@@ -674,6 +856,8 @@ def main(argv: list[str]) -> int:
         return asyncio.run(_flow_exchange())
     if len(argv) >= 2 and argv[1] == "flow-message":
         return asyncio.run(_flow_message())
+    if len(argv) >= 2 and argv[1] == "flow-published":
+        return asyncio.run(_flow_published())
     if len(argv) < 2 or argv[1] != "bot":
         return _usage()
     return asyncio.run(_bot())
