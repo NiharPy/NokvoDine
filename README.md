@@ -14448,3 +14448,72 @@ dispatch a workflow. It now reads the same gates instead of running them.
 The pattern across all three: **the instrument shared the blind spot of the
 thing it was measuring**, because both were written by the same person on the
 same day with the same assumption in mind.
+
+## 120. The server was healthy the whole time (2026-09-12)
+
+"Still showing something went wrong." Every configuration check passed — and
+they had passed the previous four times too, which is why they were worth
+stopping to distrust.
+
+So the untested half got a client. `diagnose flow-exchange` drives a real
+diner's checkout the way a phone does, minus the crypto: the transport is
+already proven (a garbage body earns 421, a wrong token 403), so what was
+never exercised is the HANDLER, and the handler takes a decrypted request.
+
+Against production, on a real cart:
+
+```
+1. -> CART       27 keys  ok
+2. -> ADDRESS     5 keys  ok
+3. -> CONFIRM     5 keys  ok
+```
+
+Every screen's data matches what the screen declares, every declared type
+matches the value sent, no empty strings (invalid since Flow JSON 6.0 and
+rendered as an error rather than a blank). **The endpoint is fine.**
+
+### So what fails
+
+⚠️ **A WHATSAPP FLOW MESSAGE EMBEDS THE FLOW ID IT WAS SENT WITH, AND LIVES IN
+THE CHAT FOREVER.** §119 replaced the flow object because a published one
+cannot be corrected. The old object is still `PUBLISHED`, still in the chat
+history, and its only root is `OPTIONS`:
+
+```
+old  920651500668023  routing OPTIONS -> CART -> ADDRESS -> CONFIRM   root: OPTIONS
+new  1787675402657355 routing CART -> [OPTIONS, ADDRESS] -> CONFIRM   root: CART
+```
+
+Our INIT answers `CART`. For the old object CART is not a root, so Meta refuses
+it — **every tap on a pre-fix message fails permanently, and no change to the
+running code can make it work.** The fix is to send a fresh message.
+
+### Why this was worth a section rather than a shrug
+
+The symptom is identical to a real bug and the evidence points the wrong way:
+the diner sees a broken form, the logs show a healthy endpoint, and every
+status check is green. That is a full day of looking at correct code.
+
+The slot now records `flow_id` at send time, and INIT logs loudly when the
+message was minted for a different object than the tenant now uses. It is
+still answered — best effort beats a deliberate dead end, and a superseded
+flow whose shape happens to match will still open.
+
+### The shape of the whole episode
+
+Six diagnoses, five wrong: a payment method, a draft status, a service-window
+inference, the send payload (real, fixed, not last), the routing model (real,
+fixed, not last) — and finally a stale message carrying a frozen object.
+
+Each wrong answer was **a true fact that was not the cause.** The pattern that
+would have shortened it: every one of the first five came from reading METADATA
+about the system, and the two that were real came from reading what the system
+or its client actually SAID. Metadata tells you what is configured. Only an
+error tells you what happened.
+
+⚠️ And the diagnostic that finally worked had to be built twice, because
+`_rung` called `offer` — which mints a token and overwrites a live slot — and
+the first `flow-exchange` harness invented a second session row for one diner,
+which `uq_diner_session_per_restaurant` refused the moment the handler
+committed. **A tool that inspects a system has to obey the system's own rules**,
+and both of those were rules this codebase had already written down.

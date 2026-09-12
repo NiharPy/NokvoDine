@@ -257,3 +257,22 @@ def test_every_screens_data_matches_what_it_declares(screen):
         f"missing {sorted(declared[screen] - set(produced))}, "
         f"extra {sorted(set(produced) - declared[screen])}"
     )
+
+
+async def test_a_send_records_which_flow_object_it_used(db, restaurant, menu):
+    """⚠️ A WHATSAPP FLOW MESSAGE LIVES IN THE CHAT FOREVER.
+
+    It embeds the flow id it was sent with, so a message minted against a
+    superseded object is tappable months later — and a published flow can
+    never be corrected, only replaced. Without the id on the slot, the
+    endpoint cannot tell "the current form" from "a form whose object was
+    replaced", and the second is indistinguishable from a real bug: Meta
+    refuses it with a routing error, the diner sees "Something went wrong",
+    and whoever investigates finds a completely healthy endpoint.
+    """
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    account = SimpleNamespace(cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id)
+
+    await v3.offer(db, account, restaurant, DINER)
+
+    assert (await _slot(db, restaurant))["flow_id"] == "flow-abc"

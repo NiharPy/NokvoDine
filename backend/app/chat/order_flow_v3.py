@@ -398,7 +398,20 @@ async def offer(db, account, restaurant, diner: str):
     # the endpoint answers with it. Sending both would render the stale copy
     # first and then replace it." So the entry screen is RECORDED here and
     # built in `exchange` when Meta opens the form.
-    _put_slot(session, SLOT, {"flow_token": token, "screen": screen, "slots": {}})
+    # ⚠️ THE FLOW ID IS RECORDED, NOT JUST THE TOKEN. A WhatsApp flow message
+    # embeds the flow id it was sent with and lives in the chat forever, so a
+    # message sent against a PREVIOUS flow object is tappable months later —
+    # and a published flow can never be corrected, only replaced. Without this
+    # the endpoint cannot tell "the current form" from "a form whose object was
+    # superseded", and the second one is indistinguishable from a real bug:
+    # it fails on Meta's side with a routing error we did not cause and cannot
+    # fix. See §120.
+    _put_slot(session, SLOT, {
+        "flow_token": token,
+        "screen": screen,
+        "slots": {},
+        "flow_id": str(account.cart_flow_v3_id),
+    })
     await db.commit()
 
     return payloads.flow(
@@ -437,6 +450,24 @@ async def exchange(db, account, session, request) -> dict:
     action = str(getattr(request, "action", "") or "").upper()
 
     if action == "INIT" or not screen:
+        # ⚠️ A MESSAGE FROM A SUPERSEDED FLOW OBJECT CANNOT BE SERVED, and
+        # saying so in the log is the whole value of this branch. Every screen
+        # we could answer with is a root of the CURRENT flow and may be a
+        # non-root of the old one, which Meta refuses — so the diner sees
+        # "Something went wrong" through no fault of the running code, and
+        # whoever investigates finds a perfectly healthy endpoint. That cost a
+        # full day. It is answered normally regardless: best effort beats a
+        # deliberate dead end, and a flow whose shape happens to match will
+        # still open.
+        minted_for = str((stored or {}).get("flow_id") or "")
+        current = str(getattr(account, "cart_flow_v3_id", "") or "")
+        if minted_for and current and minted_for != current:
+            log.warning(
+                "flow message was minted for flow %s but this tenant now uses "
+                "%s — a tap on an old chat message, not a fault; the diner "
+                "should be sent a fresh one",
+                minted_for, current,
+            )
         # The form just opened. Build whichever screen `offer` chose, and
         # record the slot map the submission will be read against.
         return await _entry(db, account.restaurant_id, diner, session, stored)
