@@ -14717,3 +14717,89 @@ under test was paused by `gate.pause` because **the business number was seen
 sending a message by hand**, which is what a self-chat from the WhatsApp
 Business app looks like from here. A flow sent from a number to itself does not
 open, and it would look exactly like this.
+
+## 123. `account.restaurant` (2026-09-12)
+
+The seventh diagnosis, and the first one that came from an exception rather
+than from a reading of metadata:
+
+```
+File "/app/app/chat/order_flow_v2.py", line 246, in exchange
+    restaurant = account.restaurant
+AttributeError: 'WhatsAppAccount' object has no attribute 'restaurant'.
+Did you mean: 'restaurant_id'?
+```
+
+`WhatsAppAccount` has no such attribute — no column, no relationship. **Every
+diner who reached the delivery address screen and submitted it got a 500 out of
+the flow endpoint and "Something went wrong" on the handset**, from the day
+that line was written. It is loaded from the database now.
+
+⚠️ **IT SURVIVED BECAUSE BOTH CALLERS INVENTED THE ATTRIBUTE FIRST.**
+
+```
+tests/cart/test_order_flow_v2.py:191    row.restaurant = restaurant
+app/diagnose.py:403                     a.restaurant = restaurant
+```
+
+The second of those is §120's `flow-exchange` harness — the one built
+specifically to test "the one path nothing could reach", which then printed
+
+```
+1. -> CART       27 keys  ok
+2. -> ADDRESS     5 keys  ok
+3. -> CONFIRM     5 keys  ok
+```
+
+and concluded **"The endpoint is fine."** It was not fine. The harness repaired
+the object, exercised the repaired world, and certified the code that depended
+on the repair. §119's rule for `_rung` was that a diagnostic must not run code
+that WRITES; this is its other half: **a diagnostic must not hand the code
+under test a world production never provides.**
+
+And no test called `exchange` at all. `test_order_flow_v2.py` asserted `offer`
+and the flow JSON — the send side and the shape — and never once ran the
+handler that answers. There is a test now, driving the real dispatch with a
+plain account row, and it fails with the production `AttributeError` when the
+fix is reverted. Which is the only evidence that a regression test is one.
+
+### How it was finally found
+
+By reading the log. §121 added one line to `_exchanged` — what we were asked,
+what we answered — and §122 proved that instrument worked by POSTing to the
+endpoint from a laptop and watching the refusal appear. With that in place the
+next real tap wrote its own traceback, naming the file, the line and the
+attribute.
+
+Seven diagnoses: a payment method, a draft status, a service-window inference,
+the send payload, the routing model, a stale message, and this. **The first six
+were readings. This one was an error message.**
+
+### Also fixed: filling in a form counted as silence
+
+Opening a Flow and moving between screens sends nothing to the messages
+webhook — every tap arrives at the flow endpoint instead — so
+`last_diner_message_at` stood still for as long as somebody took over the form.
+Fifteen minutes of that and `idle.reset_if_idle` fires on their next message
+and drops the cart they were mid-way through ordering. Caught doing exactly
+that, thirteen seconds after the diner moved from CART to ADDRESS:
+
+```
+11:35:41  flow exchange: INIT -> CART
+11:35:48  flow exchange: CART -> ADDRESS
+11:36:01  forgot an idle order for restaurant 1: 1 lines dropped
+```
+
+`idle.still_working` already covered a completed submission arriving as an
+`nfm_reply`. The endpoint now stamps the session on every exchange, which is
+the other half of the same rule.
+
+### And what §122 got wrong
+
+§122 concluded the request "never arrives" and put the WABA payment block back
+as the leading candidate. That was true of the taps it looked at — old messages
+with rotated tokens, sent while `bot_enabled` was off — and wrong as a verdict.
+Once a fresh message was sent to a live session, the requests arrived
+immediately and the endpoint answered CART and ADDRESS correctly before dying
+on the submit. ⚠️ **An absence of traffic is a fact about the messages that
+were tapped, never about the system.**
