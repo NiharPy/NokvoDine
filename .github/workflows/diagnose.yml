@@ -34,6 +34,7 @@ on:
           - checkout       # which rung of the checkout ladder "Place order" reaches
           - send-errors    # what Meta said when a flow send was refused
           - flow-endpoint  # why an open Flow showed "Something went wrong"
+          - flow-message   # can the checkout message already in the chat still be answered
 
 permissions:
   contents: read
@@ -67,6 +68,7 @@ jobs:
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
             settings)     CMD="python -m app.diagnose settings" ;;
             checkout)     CMD="python -m app.diagnose checkout" ;;
+            flow-message) CMD="python -m app.diagnose flow-message" ;;
             # ⚠️ NOT `exec` — this reads the CONTAINER LOG rather than running
             # anything in it, because a refused send leaves no database row.
             # The pattern is deliberately narrow: send failures name a provider

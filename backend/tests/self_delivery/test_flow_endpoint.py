@@ -291,6 +291,40 @@ async def test_opening_it_returns_the_order_as_it_stands(
     assert order.code in answer["data"]["heading"]
 
 
+async def test_a_dead_checkout_token_is_not_answered_with_the_tracker(
+    client, keys
+):
+    """⚠️ THE SILENT WRONG ANSWER §120 LOOKED STRAIGHT PAST.
+
+    A token matching no live checkout session used to fall through to the
+    TRACKER, which answers an unresolvable token with its own friendly
+    `{"screen": "TRACK"}` fallback. For a CHECKOUT message that is a screen the
+    flow does not declare, so Meta refuses it and the diner sees "Something
+    went wrong" — while our side logged nothing at all, because no handler
+    raised.
+
+    And it is the ordinary state of every checkout message but the newest:
+    `flow_v2_token` is one column, overwritten on each send and cleared on
+    submit and on an idle reset.
+
+    A dead end is still a dead end — there is no screen we could honestly name
+    for a token we cannot place — but it must be an ERROR rather than a screen
+    from the wrong flow, so it is logged and findable.
+    """
+    body, _aes, _iv = _request(
+        {
+            "version": "3.0",
+            "action": "INIT",
+            "flow_token": "a-token-that-matches-nothing",
+        },
+        keys,
+    )
+
+    response = await client.post(f"/api/webhooks/flows/{TOKEN}", json=body)
+
+    assert response.status_code == 500
+
+
 # --------------------------------------------------------------- the tenancy
 
 

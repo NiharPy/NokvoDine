@@ -154,6 +154,7 @@ async def flow_endpoint(
     # replays against another's endpoint and reads that order back. Every other
     # inbound path in this codebase resolves a tenant and refuses to cross it —
     # see `app/channels/routing.py` and `app/core/tenancy.py`.
+    order = None
     if decrypted.flow_token:
         from app.self_delivery import tracking
 
@@ -215,11 +216,42 @@ async def flow_endpoint(
         )
         return _sealed(payload, decrypted)
 
-    payload = await _exchanged(
-        tracking_flow.exchange(db, decrypted),
-        decrypted, account.restaurant_id, "tracking_flow",
+    if order is not None:
+        payload = await _exchanged(
+            tracking_flow.exchange(db, decrypted),
+            decrypted, account.restaurant_id, "tracking_flow",
+        )
+        return _sealed(payload, decrypted)
+
+    # ⚠️ A TOKEN THAT IS NEITHER A LIVE CHECKOUT NOR AN ORDER, AND THIS USED TO
+    # FALL THROUGH TO THE TRACKER. That fall-through answered `{"screen":
+    # "TRACK"}` — the tracker's "we can't find that order any more" screen —
+    # to a request that in practice came from a CHECKOUT message, whose flow
+    # has no TRACK screen. Meta refuses a screen the flow does not declare, so
+    # the diner sees "Something went wrong" and NOTHING WAS LOGGED: the
+    # handler raised nothing, so §119's `flow exchange failed` never fired and
+    # the endpoint looked perfectly healthy.
+    #
+    # ⚠️ AND THIS IS THE ORDINARY STATE OF EVERY CHECKOUT MESSAGE BUT THE
+    # NEWEST. `flow_v2_token` is one column: `offer` overwrites it on every
+    # send, `submitted` clears it before placing, and `idle._forget` clears it
+    # on a reset. So a chat with three "Place order" buttons has two dead ones,
+    # and tapping either lands here.
+    #
+    # Answering the tracker's screen anyway was a guess dressed as a recovery.
+    # There is no screen we can honestly name — we do not know which flow the
+    # message belongs to, and with no session and no order we cannot even say
+    # which diner is holding it — so this says so, loudly, and lets the
+    # exchange fail as an exchange.
+    log.error(
+        "flow token matched no live checkout session and no order on "
+        "restaurant %s (action=%s screen=%s): the diner tapped a checkout "
+        "message whose token has been rotated, submitted or idled out, or a "
+        "tracker link whose order is gone. Nothing here can render a screen "
+        "for it — send a fresh message.",
+        account.restaurant_id, decrypted.action, decrypted.screen,
     )
-    return _sealed(payload, decrypted)
+    return Response(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 async def _exchanged(awaitable, request, restaurant_id: int, who: str) -> dict:
@@ -236,10 +268,22 @@ async def _exchanged(awaitable, request, restaurant_id: int, who: str) -> dict:
     screen was meant to say, we just failed to work it out.
     """
     try:
-        return await awaitable
+        answer = await awaitable
     except Exception:
         log.exception(
             "flow exchange failed: handler=%s action=%s screen=%s restaurant=%s",
             who, request.action, request.screen, restaurant_id,
         )
         raise
+    # ⚠️ THE SUCCESSFUL PATH WAS SILENT, AND THAT IS HOW A WRONG ANSWER HID.
+    # Every log line in this module fires on a failure, so a request that was
+    # answered — correctly or with a screen the open flow does not contain —
+    # left no trace at all. §120 spent a day on a healthy-looking endpoint for
+    # exactly this reason. One line, naming what we were asked and what we
+    # said, is the difference between reading the answer and inferring it.
+    log.info(
+        "flow exchange: handler=%s action=%s screen=%s -> %s restaurant=%s",
+        who, request.action, request.screen,
+        (answer or {}).get("screen") or "(no screen)", restaurant_id,
+    )
+    return answer

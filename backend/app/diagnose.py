@@ -278,20 +278,7 @@ async def _checkout() -> int:
         # payment method, which no counter in this file could ever have shown.
         await _flow_health(db, accounts)
 
-        print("flow skips recorded since this process started:")
-        from app.core.observability import FLOW_SKIPS
-
-        samples = [
-            (s.labels.get("flow"), s.labels.get("reason"), int(s.value))
-            for metric in FLOW_SKIPS.collect()
-            for s in metric.samples
-            if s.name.endswith("_total") and s.value
-        ]
-        for flow, reason, value in sorted(samples) or []:
-            print(f"  {flow:14} {reason:18} {value}")
-        if not samples:
-            print("  none — either no checkout has been attempted since the last"
-                  " restart, or every one of them sent a flow")
+        _flow_skips()
     return 0
 
 
@@ -489,6 +476,142 @@ async def _flow_exchange() -> int:
     return 0
 
 
+def _flow_skips() -> None:
+    """Why the server has skipped a flow, read from THE SERVER.
+
+    ⚠️ THIS USED TO READ ITS OWN REGISTRY AND ALWAYS PRINT "none".
+    `app.core.observability.REGISTRY` is a plain in-process `CollectorRegistry`,
+    and `python -m app.diagnose` is a DIFFERENT PROCESS from the uvicorn worker
+    that serves diners — so `FLOW_SKIPS.collect()` here returned the counters
+    this command had incremented, which is always zero of them. The line read
+    "none — either no checkout has been attempted, or every one of them sent a
+    flow" on every run, including runs where the server had recorded skips.
+
+    §68's whole point was that "why is the bot not using flows" should have a
+    closed set of answers. A reader that cannot see them is worse than no
+    reader: it answers the question wrongly and confidently. Same shape as
+    §119's `diagnose checkout` and §120's `_rung` — the instrument sharing the
+    blind spot of the thing it measures.
+
+    `/metrics` is not routed by the Caddyfile, so it is reachable only from
+    inside the droplet — which is exactly where this runs.
+    """
+    import urllib.request
+
+    print("flow skips recorded by the running server:")
+    try:
+        with urllib.request.urlopen(
+            "http://127.0.0.1:8000/metrics", timeout=5
+        ) as response:
+            body = response.read().decode()
+    except Exception as exc:  # noqa: BLE001 — a probe must not fail the report
+        print(f"  cannot read /metrics from the server ({type(exc).__name__}):"
+              " run this inside the api container")
+        return
+
+    found = False
+    for line in body.splitlines():
+        if not line.startswith("nokvo_flow_skips_total{"):
+            continue
+        labels, _, value = line.partition("} ")
+        if float(value or 0) == 0:
+            continue
+        found = True
+        print(f"  {labels[len('nokvo_flow_skips_total{'):]}  {int(float(value))}")
+    if not found:
+        print("  none since the server last restarted — either no checkout was"
+              " attempted, or every one of them sent a flow")
+
+
+async def _flow_message() -> int:
+    """Would a tap on the checkout message we last sent be answerable at all?
+
+    ⚠️ THIS IS THE QUESTION EVERY OTHER CHECK STEPS AROUND. `checkout` says
+    which rung a diner would be SENT; `flow-exchange` proves the handler
+    ANSWERS correctly. Neither asks whether the message already sitting in the
+    diner's chat can still be matched to a session — and that is a separate
+    fact with its own lifetime.
+
+    `DinerSession.flow_v2_token` is ONE COLUMN. `offer` overwrites it on every
+    send, `submitted` clears it before placing the order, and `idle._forget`
+    clears it on a reset. So at most ONE checkout message per diner is ever
+    live: every earlier "Place order" button in that chat is permanently dead,
+    and tapping one reaches the endpoint with a token that matches nothing.
+
+    A dead tap and a broken endpoint look identical on the handset — both say
+    "Something went wrong" — which is why this prints the distinction rather
+    than leaving it to be inferred.
+    """
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.chat.navigation import _slot
+
+    async with SessionLocal() as db:
+        accounts = (
+            (await db.execute(select(WhatsAppAccount).order_by(WhatsAppAccount.id)))
+            .scalars().all()
+        )
+        for a in accounts:
+            r = await db.get(Restaurant, a.restaurant_id)
+            print(f"restaurant {a.restaurant_id} — {r.name if r else '?'}")
+            print(f"  tenant now sends  v3={a.cart_flow_v3_id or 'MISSING'}  "
+                  f"v2={a.cart_flow_v2_id or 'MISSING'}")
+
+            sessions = (
+                (await db.execute(
+                    select(DinerSession)
+                    .where(DinerSession.restaurant_id == a.restaurant_id)
+                    .order_by(DinerSession.updated_at.desc())
+                    .limit(5)
+                )).scalars().all()
+            )
+            if not sessions:
+                print("  no diner sessions")
+                print()
+                continue
+
+            for sess in sessions:
+                slot_v3 = _slot(sess, v3.SLOT)
+                slot_v2 = _slot(sess, v2.SLOT)
+                slot, which = (slot_v3, "v3") if slot_v3 else (slot_v2, "v2")
+                # ⚠️ PRESENCE, NEVER THE VALUE. The token is a live credential
+                # and this prints into a workflow log — the same rule
+                # `onboarding/flows._token_state` follows for an access token.
+                live = "yes" if sess.flow_v2_token else "NO"
+                print(f"  {sess.diner_wa_id}")
+                print(f"    live checkout token   {live}")
+                print(f"    open slot             "
+                      f"{which + ' on ' + str(slot.get('screen')) if slot else 'none'}")
+
+                minted = str((slot or {}).get("flow_id") or "")
+                current = str(getattr(a, "cart_flow_v3_id", "") or "")
+                if minted:
+                    same = minted == current
+                    print(f"    minted for flow       {minted}"
+                          f"{'' if same else '   ⚠️ tenant now uses ' + current}")
+                elif slot:
+                    # Slots written before §120 carry no flow id. Not a fault —
+                    # just a message we cannot place, and saying which it is
+                    # beats printing a blank.
+                    print("    minted for flow       not recorded (sent before "
+                          "the flow id was stored)")
+
+                if not sess.flow_v2_token:
+                    print("    ⚠️ EVERY checkout message in this chat is dead. "
+                          "A tap reaches the endpoint with a token matching no "
+                          "session and no order; there is no screen to answer "
+                          "with. Send a fresh one.")
+                elif minted and current and minted != current:
+                    print("    ⚠️ The live message names a flow object this "
+                          "tenant has replaced. A published flow cannot be "
+                          "corrected, so Meta may refuse our entry screen. "
+                          "Send a fresh one.")
+                else:
+                    print("    ✅ a tap on the newest checkout message resolves")
+            print()
+    return 0
+
+
 async def _busiest_diner(db, restaurant_id: int) -> str | None:
     """A diner with something in the cart — the only ones checkout answers."""
     from app.models.cart import Cart, CartStatus
@@ -549,6 +672,8 @@ def main(argv: list[str]) -> int:
         return asyncio.run(_checkout())
     if len(argv) >= 2 and argv[1] == "flow-exchange":
         return asyncio.run(_flow_exchange())
+    if len(argv) >= 2 and argv[1] == "flow-message":
+        return asyncio.run(_flow_message())
     if len(argv) < 2 or argv[1] != "bot":
         return _usage()
     return asyncio.run(_bot())
