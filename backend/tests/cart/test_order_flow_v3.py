@@ -259,6 +259,58 @@ def test_every_screens_data_matches_what_it_declares(screen):
     )
 
 
+async def test_asking_to_check_out_twice_leaves_both_messages_answerable(
+    db, restaurant, menu
+):
+    """⚠️ EVERY CHECKOUT MESSAGE BUT THE NEWEST USED TO BE A DEAD END.
+
+    `flow_v2_token` is one column and `offer` minted a fresh token per send,
+    so a diner who asked to check out twice had two "Place order" buttons and
+    only the second resolved. The first reached the endpoint with a token
+    matching no session and no order — no screen can be built for that, and
+    the handset says "Something went wrong", which is exactly what a broken
+    endpoint says.
+
+    Rotation bought nothing: what stops a double submission is `submitted`
+    clearing the token BEFORE it places anything, which is unchanged.
+    """
+    from app.chat.navigation import _session
+
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    account = SimpleNamespace(cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id)
+
+    first = await v3.offer(db, account, restaurant, DINER)
+    second = await v3.offer(db, account, restaurant, DINER)
+
+    parameters = "interactive", "action", "parameters"
+    def _token(message):
+        node = message
+        for key in parameters:
+            node = node[key]
+        return node["flow_token"]
+
+    assert _token(first) == _token(second)
+    session = await _session(db, restaurant.id, DINER)
+    assert session.flow_v2_token == _token(first)
+
+
+async def test_a_reset_still_kills_every_open_form(db, restaurant, menu):
+    """The token is reused, not immortal. `idle._forget` drops it, and after
+    that no message in the chat resolves — which is the point of a reset."""
+    from app.chat import idle
+    from app.chat.navigation import _session
+
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
+    account = SimpleNamespace(cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id)
+    await v3.offer(db, account, restaurant, DINER)
+
+    session = await _session(db, restaurant.id, DINER)
+    idle._forget(session)  # noqa: SLF001 — the reset itself is what is asserted
+    await db.commit()
+
+    assert session.flow_v2_token is None
+
+
 async def test_a_send_records_which_flow_object_it_used(db, restaurant, menu):
     """⚠️ A WHATSAPP FLOW MESSAGE LIVES IN THE CHAT FOREVER.
 

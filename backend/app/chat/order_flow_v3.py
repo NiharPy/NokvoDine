@@ -385,13 +385,36 @@ async def offer(db, account, restaurant, diner: str):
     # cart asks any questions is decided one screen later, in `exchange`.
     screen = CART
 
-    token = _secrets.token_urlsafe(24)
     session = await _session(db, restaurant.id, diner)
+    from app.chat.navigation import _put_slot, _slot
+
+    # ⚠️ THE LIVE TOKEN IS REUSED WHILE A CHECKOUT IS STILL OPEN, AND MINTING A
+    # NEW ONE PER SEND IS WHAT MADE OLD MESSAGES DEAD ENDS.
+    #
+    # `flow_v2_token` is one column. Every send used to overwrite it, so a
+    # diner who asked to check out twice had two "Place order" buttons in the
+    # chat and only the second one worked — the first reached the endpoint with
+    # a token matching no session, which could not be answered with any screen
+    # and rendered as "Something went wrong". Nothing distinguished that from a
+    # broken endpoint, on the handset or in the log.
+    #
+    # Rotation bought nothing here. What stops a form being submitted twice is
+    # `submitted` CLEARING the token before it places anything, and that is
+    # untouched: the token still dies at submission, and `idle._forget` still
+    # drops it on a reset. What it costs is that a stale button opens the
+    # CURRENT cart — which is right, because every screen is built from live
+    # state when Meta opens the form and none of it was baked into the send.
+    #
+    # Reused only when a v3 form is the one already open. The slot, not the
+    # token, is what tells the endpoint which handler owns a request, so
+    # carrying a token across from v2 would hand v2's message to v3.
+    token = session.flow_v2_token
+    if not token or not _slot(session, SLOT):
+        token = _secrets.token_urlsafe(24)
     # The same column v2 uses, for the same reason: a decrypted callback names
     # no diner, so the token is the only way back. One column serves both
     # because a diner is never inside two checkout forms at once.
     session.flow_v2_token = token
-    from app.chat.navigation import _put_slot
 
     # ⚠️ NO SCREEN DATA IN THE SEND. `payloads.flow` drops it when `live` is
     # set, and it is right to: "a `data_exchange` open carries no baked data —
