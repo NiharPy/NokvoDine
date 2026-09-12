@@ -192,7 +192,9 @@ async def _account(db, restaurant, **kwargs):
         status=ConnectionStatus.live, phone_number_id="pn-v2",
         cart_flow_id="static-flow", **kwargs,
     )
-    row.restaurant = restaurant
+    # ⚠️ NO `row.restaurant = restaurant`. There is no such attribute on the
+    # model, and inventing one here is what let `exchange` read it for weeks
+    # while every diner who reached the address screen got a 500.
     db.add(row)
     await db.commit()
     return row
@@ -319,3 +321,46 @@ async def test_a_submission_without_terms_is_refused(db, restaurant):
     replies = await v2.submitted(db, restaurant, DINER, {}, session)
 
     assert replies, "the diner is answered rather than silently ordered for"
+
+
+async def test_submitting_the_address_screen_answers_rather_than_raising(
+    db, restaurant, menu
+):
+    """⚠️ THE SCREEN NO TEST HAD EVER CALLED, AND IT RAISED ON EVERY DINER.
+
+    `exchange` read `account.restaurant`, which is not an attribute of
+    `WhatsAppAccount` — no column, no relationship. Every submission of the
+    address screen was an `AttributeError`, a 500 out of the flow endpoint and
+    "Something went wrong" on the handset, from the day it shipped.
+
+    Nothing caught it because nothing ever ran it. This file exercised `offer`
+    and the flow JSON and stopped there, its fixture handed the account a
+    `restaurant` attribute the model does not have, and §120's
+    `diagnose flow-exchange` did the same before declaring the screen healthy.
+
+    So this drives `exchange` with an account row exactly as the endpoint
+    loads it — a plain `WhatsAppAccount` from the database, nothing added.
+    """
+    from types import SimpleNamespace
+
+    from app.cart.service import CartService
+    from app.chat.navigation import _session
+    from tests.cart.conftest import DINER
+
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 2)
+    account = await _account(db, restaurant, cart_flow_v2_id="v2-flow")
+    session = await _session(db, restaurant.id, DINER)
+
+    answer = await v2.exchange(
+        db, account, session,
+        SimpleNamespace(
+            action="data_exchange",
+            screen=v2.ADDRESS,
+            data={"new_address": "12 MG Road", "terms": True},
+            flow_token="tok",
+        ),
+    )
+
+    # What it answers with is this screen's business; that it ANSWERS is what
+    # the diner needs and what was broken.
+    assert answer.get("screen")

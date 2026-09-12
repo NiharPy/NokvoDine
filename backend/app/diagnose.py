@@ -400,7 +400,19 @@ async def _flow_exchange() -> int:
         )
         for a in accounts:
             restaurant = await db.get(Restaurant, a.restaurant_id)
-            a.restaurant = restaurant
+            # ⚠️ THE ACCOUNT IS HANDED OVER EXACTLY AS THE ENDPOINT HAS IT.
+            # This used to do `a.restaurant = restaurant` first, and that one
+            # line is why this harness reported "ADDRESS 5 keys ok" while every
+            # real diner submitting that screen got an AttributeError and
+            # "Something went wrong". `order_flow_v2.exchange` read
+            # `account.restaurant`, which does not exist on the model — the
+            # harness invented it, then certified the code that depended on it.
+            #
+            # A diagnostic may not adjust the thing it is measuring. It is the
+            # same rule §119 wrote for `_rung` (it must not call `offer`,
+            # because `offer` writes) turned the other way round: not only must
+            # it avoid changing production state, it must not hand the code
+            # under test a world production never provides.
             diner = await _busiest_diner(db, a.restaurant_id)
             if diner is None:
                 print(f"restaurant {a.restaurant_id}: no diner with a cart to test")

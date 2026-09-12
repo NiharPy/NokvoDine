@@ -243,7 +243,28 @@ async def exchange(db, account, session, request) -> dict:
     # `app/api/flows.py` looks the session up by token, scoped to this tenant,
     # and hands it here already proven to belong to this restaurant.
     diner = session.diner_wa_id
-    restaurant = account.restaurant
+    # ⚠️ LOADED, NOT READ OFF THE ACCOUNT. `WhatsAppAccount` HAS NO
+    # `restaurant` ATTRIBUTE — no column, no relationship — so this line was
+    # an `AttributeError` every single time a diner submitted the address
+    # screen, from the day it was written:
+    #
+    #   AttributeError: 'WhatsAppAccount' object has no attribute 'restaurant'
+    #
+    # It reached production because the only two callers that had ever run it
+    # both invented the attribute first. `tests/cart/test_order_flow_v2.py`
+    # did `row.restaurant = restaurant` in its fixture, and §120's
+    # `diagnose flow-exchange` did `a.restaurant = restaurant` before driving
+    # the exchange — then reported "ADDRESS 5 keys ok" and concluded the
+    # endpoint was healthy. **A harness that repairs the object before using
+    # it is testing a system that does not exist.** No test called `exchange`
+    # at all, so nothing else could have caught it.
+    #
+    # A relationship would work too and is the wrong answer here: this is an
+    # AsyncSession, a lazy load raises `MissingGreenlet`, and the point is to
+    # be explicit about the one query this needs.
+    from app.models.restaurant import Restaurant
+
+    restaurant = await db.get(Restaurant, account.restaurant_id)
 
     carts = CartService(db)
     cart = await carts.get_cart(account.restaurant_id, diner)
