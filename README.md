@@ -14517,3 +14517,121 @@ the first `flow-exchange` harness invented a second session row for one diner,
 which `uq_diner_session_per_restaurant` refused the moment the handler
 committed. **A tool that inspects a system has to obey the system's own rules**,
 and both of those were rules this codebase had already written down.
+
+## 121. The endpoint was never the problem, and neither was the flow (2026-09-12)
+
+"Still says something went wrong." §120 answered that with "a stale message
+carrying a frozen object — send a fresh one", which was true and, once again,
+not the whole cause. So this round asked a different question: **not "is the
+system healthy" but "can the thing the diner is actually holding be answered".**
+
+Everything on Meta's side checks out, and now there is a tool that says so
+rather than a chain of inference:
+
+```
+checkout v3 1787675402657355
+  name        NOKVO Dine order v3.1
+  status      PUBLISHED
+  endpoint    matches this tenant's
+  JSON        identical to this checkout's definition ✅
+checkout v2 2326389364768789
+  name        NOKVO Dine order v2
+  status      PUBLISHED
+  endpoint    matches this tenant's
+  JSON        identical to this checkout's definition ✅
+```
+
+⚠️ **NOTHING HAD EVER READ THE PUBLISHED FLOW BACK.** `flow-exchange` validates
+every answer against `v3.flow_json()` — the definition in the current checkout —
+so it can only ever agree with itself. A published flow cannot be updated, only
+replaced, so **every edit to `flow_json()` after a publish widens a gap in
+silence**: Meta accepts our JSON, the suite passes against our JSON, and the
+object in the diner's chat is the one from before the edit. `diagnose
+flow-published` downloads the FLOW_JSON asset Meta serves and diffs it — routing
+model, roots, screens, and per-screen data keys and types. Today it is clean.
+That is the point: it is now a fact rather than an assumption.
+
+### The bug: every checkout message but the newest was a dead end
+
+`flow_v2_token` is ONE COLUMN. `offer` overwrote it on every send, `submitted`
+clears it before placing, and `idle._forget` clears it on a reset. So at most
+one "Place order" button per diner was ever live — and a diner who asked to
+check out twice had two buttons in the chat, one of which could never work.
+
+What happened to a dead one is the part that hid it:
+
+    token matches no session  ->  fell through to the TRACKER
+                              ->  {"screen": "TRACK"}  (its "order not found")
+                              ->  the checkout flow has no TRACK screen
+                              ->  Meta refuses  ->  "Something went wrong"
+
+⚠️ **AND NOTHING WAS LOGGED, BECAUSE NOTHING RAISED.** §119 put
+`log.exception` on the exchange path, which fires only on an exception. This
+answered successfully with a screen from the wrong flow. Every log line in
+`api/flows.py` fires on a failure, so a request that was ANSWERED left no trace
+at all — the endpoint reads perfectly healthy while it is handing out a refusal.
+
+The tracker's fallback was never really for the tracker: `tracking.resolve` has
+**no TTL by design** — "a rider's link is a key, this one is a receipt" — so a
+tracking token stops resolving only if the order itself is gone. The realistic
+traffic reaching that branch was dead checkout tokens the whole time.
+
+### The three changes
+
+**The tracker is reached only when the token resolves to an order.** Anything
+else is logged as the error it is and fails as an exchange. A dead end is still
+a dead end — with no session and no order we cannot even say which diner is
+holding the message, let alone which flow it belongs to — but it is a findable
+one now.
+
+**One live checkout token per diner, not one per send.** Rotation bought
+nothing: what stops a double submission is `submitted` clearing the token
+BEFORE it places anything, which is untouched. What it cost was a dead button
+per resend. A stale button now opens the CURRENT cart, which is right — every
+screen is built from live state when Meta opens the form, and none of it was
+ever baked into the send. Reused only while a v3 form is the one open, because
+the SLOT is what tells the endpoint which handler owns a request.
+
+**Every successful exchange logs what it was asked and what it answered.**
+
+### And an instrument that was answering its own question
+
+`diagnose checkout` read `FLOW_SKIPS` from `app.core.observability.REGISTRY` —
+a plain in-process `CollectorRegistry`. `python -m app.diagnose` is a DIFFERENT
+PROCESS from the uvicorn worker serving diners, so it collected the counters
+this command had incremented, which is always none of them. It printed
+"none — either no checkout has been attempted, or every one of them sent a
+flow" on every run ever made, including runs where the server had recorded
+skips. It scrapes the server's own `/metrics` now.
+
+⚠️ Fourth time in four sections: §119's `repair_flows` could not see a stale
+flow, §119's `diagnose checkout` was not read-only, §120's `_rung` minted a
+token, and this. **An instrument written beside the thing it measures inherits
+its assumptions.** The test that catches it is not "does the tool run" but
+"has anyone watched it report the state it exists to find".
+
+### `diagnose flow-message`
+
+The new task answers the question none of the others do — whether the message
+already sitting in a diner's chat can be matched to anything:
+
+```
+918688442797
+  live checkout token   yes
+  open slot             v3 on CART
+  minted for flow       1787675402657355
+  ✅ a tap on the newest checkout message resolves
+917030919545
+  live checkout token   NO
+  ⚠️ EVERY checkout message in this chat is dead. Send a fresh one.
+```
+
+A dead tap and a broken endpoint are the same sentence on the handset. This is
+the line that separates them.
+
+### Still true, still not the cause
+
+The WABA's `can_send_message` is still `BLOCKED` on error 141006, a failed
+payment method. It blocks business-initiated conversations; tapping "Place
+order" is a reply inside the service window. §116 quoted it as the answer and
+was wrong; it is recorded here so the next person does not quote it either.
