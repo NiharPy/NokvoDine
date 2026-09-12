@@ -349,7 +349,15 @@ async def _flow_health(db, accounts) -> None:
 
 
 async def _rung(db, account, restaurant, diner, v3, v2) -> str:
-    """What this diner would actually be sent, without sending it."""
+    """What this diner would be sent, WITHOUT sending or touching anything.
+
+    ⚠️ IT MUST NOT CALL `offer`. The first cut did, and `offer` is not a read:
+    it mints a single-use flow token and writes it over the session's slot. A
+    diner with a form open on their phone would have had it invalidated by
+    somebody running a diagnostic — and `diagnose.yml`'s whole contract is that
+    every task in it is read-only, which is what makes it safe to hand to
+    anyone who can dispatch a workflow.
+    """
     from app.chat.navigation import CartNavigation
 
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner)
@@ -358,18 +366,22 @@ async def _rung(db, account, restaurant, diner, v3, v2) -> str:
     if not totals.meets_minimum:
         return f"refusal — below the {totals.minimum_paise / 100:.0f} minimum"
 
-    offered = await v3.offer(db, account, restaurant, diner)
-    if offered is not None:
-        mode = offered["interactive"]["action"]["parameters"].get("mode", "published")
-        screen = offered["interactive"]["action"]["parameters"][
-            "flow_action_payload"
-        ]["screen"]
-        return f"v3 flow, opening on {screen} ({mode})"
+    # The same gates `order_flow_v3.offer` applies, read rather than run.
+    if not v3.enabled(restaurant.id):
+        v3_reason = "disabled by flag"
+    elif not account.cart_flow_v3_id:
+        v3_reason = "not provisioned"
+    elif len(lines) > v3.MAX_LINES:
+        v3_reason = f"cart has {len(lines)} lines, screen holds {v3.MAX_LINES}"
+    else:
+        return f"v3 flow, opening on {v3.CART} (the routing model's only root)"
 
-    offered = await v2.offer(db, account, restaurant, diner)
-    if offered is not None:
-        return "v2 flow (v3 declined — see the skip counters below)"
-    return "no endpoint-backed flow; fast checkout or the static flow will answer"
+    if v2.enabled(restaurant.id) and account.cart_flow_v2_id:
+        return f"v2 flow (v3 declined: {v3_reason})"
+    return (
+        f"no endpoint-backed flow (v3: {v3_reason}); fast checkout or the "
+        "static flow will answer"
+    )
 
 
 def _settings_report() -> int:
