@@ -14,11 +14,16 @@ const rupees = (paise: number) =>
  * discount nobody is offering, and the owner would find out on the first
  * invoice.
  *
- * ⚠️ AND THE CONTRACT VALUE IS LABELLED AS A COMMITMENT, NOT A BILL. Nothing is
- * collected upfront — the pricing sheet says so twice — so ₹90,000 on the
- * 12-month card is what they are agreeing to pay over a year, not what is about
- * to be charged. A number that large, unexplained, next to a payment step, is
- * how somebody walks away from a deal they had already agreed to.
+ * ⚠️ AND THE CONTRACT VALUE IS LABELLED AS A COMMITMENT, NOT A BILL. ₹90,000 on
+ * the 12-month card is what they are agreeing to pay over a year, not what is
+ * about to be charged — the charge is ₹7,500, twelve times. A number that
+ * large, unexplained, next to a payment step, is how somebody walks away from a
+ * deal they had already agreed to.
+ *
+ * ⚠️ THE COPY NO LONGER SAYS "NOTHING IS CHARGED UPFRONT", AND MUST NOT SAY IT
+ * AGAIN. It was true until §124 made payment a hard gate: the first month is
+ * now collected two steps after this card, before the restaurant can trade.
+ * `app/legal/terms/v2.md` was reissued for the same reason.
  */
 export default function PlanPicker({
   value,
@@ -32,9 +37,9 @@ export default function PlanPicker({
       <div>
         <h2 className="text-sm font-semibold">Choose a plan</h2>
         <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
-          Every plan is {rupees(MONTHLY_PAISE)} a month, billed monthly on the
-          1st. Nothing is charged upfront — a longer term unlocks more, it does
-          not cost more per month.
+          Every plan is {rupees(MONTHLY_PAISE)} a month. The first month is
+          charged when the owner sets up payment, and each later month on the
+          same day. A longer term unlocks more; it does not cost more per month.
         </p>
       </div>
 

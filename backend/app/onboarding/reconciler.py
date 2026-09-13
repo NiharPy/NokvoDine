@@ -35,6 +35,7 @@ from app.core.observability import (
     capture_loop_error,
     register_loop,
 )
+from app.models.restaurant import Restaurant
 from app.models.whatsapp import ACTIVE, POLLED, WhatsAppAccount
 from app.onboarding.provider import OnboardingProvider
 from app.onboarding.service import OnboardingService
@@ -74,6 +75,14 @@ MIN_INTERVAL = timedelta(seconds=20)
 # An hour still fixes a transient failure well within the day it happened, and
 # `nokvo_flows_missing` is what surfaces one that is not transient.
 REPAIR_INTERVAL = timedelta(hours=1)
+
+
+#: How long an unpaid, unconnected restaurant is left alone before it is
+#: deleted. ⚠️ LONG ENOUGH TO SURVIVE A LUNCH BREAK AND A FAILED CARD. A rep
+#: whose owner has to fetch a different card, or who comes back after a service
+#: call, must not find the restaurant gone and the slug still taken — which is
+#: the one outcome worse than the litter this exists to clear.
+ABANDONED_AFTER = timedelta(hours=24)
 
 
 class OnboardingReconciler:
@@ -330,4 +339,81 @@ class OnboardingReconciler:
                 db, service, datetime.now(UTC) - REPAIR_INTERVAL
             )
 
+            polled += await self._reap_abandoned(db)
+
             return polled
+
+    async def _reap_abandoned(self, db) -> int:
+        """Delete restaurants that were created, never paid and never connected.
+
+        ⚠️ THIS PASS IS THE PRICE OF §124's ORDERING, AND IT IS NOT OPTIONAL.
+        Onboarding used to be one atomic call, so an abandoned Embedded Signup
+        popup left nothing behind. Payment is now a hard gate BEFORE the popup,
+        which means the restaurant must exist before there is anything to
+        charge for — so a rep who gets as far as the pay step and stops leaves a
+        real row holding a UNIQUE, FROZEN SLUG. `restaurants.slug` cannot be
+        edited after creation, so "deccan-dum-house" would be taken forever by a
+        restaurant that never existed, and the second attempt would 409 on a
+        name collision nobody could explain.
+
+        ⚠️ THE CONDITIONS ARE DELIBERATELY NARROW, BECAUSE THIS DELETES.
+        All four must hold:
+
+            older than `ABANDONED_AFTER`
+            no `whatsapp_accounts` row at all  (never reached Meta)
+            a subscription that has collected NOTHING
+            `accepts_orders` false             (never traded)
+
+        A restaurant that paid and stalled at Meta is kept — that is a support
+        conversation, not litter. A restaurant that connected is kept whatever
+        its billing says, because §71.6. And a restaurant with any collected
+        charge is kept forever, because deleting something somebody paid for is
+        not a cleanup.
+
+        It reuses `delete_restaurant`'s cascade tally rather than issuing its
+        own DELETE, so there is one answer to "what does removing a restaurant
+        destroy" instead of two that can drift.
+        """
+        from app.models import Subscription
+
+        cutoff = datetime.now(UTC) - ABANDONED_AFTER
+        rows = (
+            (
+                await db.execute(
+                    select(Restaurant)
+                    .join(Subscription, Subscription.restaurant_id == Restaurant.id)
+                    .outerjoin(
+                        WhatsAppAccount,
+                        WhatsAppAccount.restaurant_id == Restaurant.id,
+                    )
+                    .where(
+                        Restaurant.created_at < cutoff,
+                        Restaurant.accepts_orders.is_(False),
+                        WhatsAppAccount.id.is_(None),
+                        Subscription.charges_collected == 0,
+                    )
+                    .limit(self._batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        reaped = 0
+        for restaurant in rows:
+            # Named in full at WARNING, because a delete nobody can reconstruct
+            # from the log is a delete nobody can argue with afterwards.
+            log.warning(
+                "reaping abandoned restaurant %s (%r, slug %r) created %s: "
+                "never paid, never connected",
+                restaurant.id,
+                restaurant.name,
+                restaurant.slug,
+                restaurant.created_at,
+            )
+            await db.delete(restaurant)
+            reaped += 1
+
+        if reaped:
+            await db.commit()
+        return reaped

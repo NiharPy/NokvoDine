@@ -99,14 +99,31 @@ export function load(): Saved | null {
     const staged = fresh ? (parsed.staged ?? {}) : {};
 
     const known = STEPS.some((step) => step.id === parsed.step);
+
+    // ⚠️ NEVER RESTORED PAST `documents`, AND THIS IS A CORRECTNESS RULE RATHER
+    // THAN A COURTESY. Everything after that step depends on SERVER state the
+    // draft does not carry: `pay` creates the restaurant and holds its id in
+    // React state, and `connect` needs that id to exist. Restoring straight
+    // onto `pay` would run the create again and leave a SECOND restaurant,
+    // with a second slug and a second subscription, for one visit. Coming back
+    // to `documents` costs the rep two clicks; the alternative costs a
+    // duplicate nobody notices until billing.
+    //
+    // A rep who got as far as paying does not need this page anyway — the
+    // restaurant exists, and its own console page is where it is finished.
+    const WRITES = new Set<StepId>(["pay", "connect"]);
+
     // Sent back to the documents step when the uploads were dropped: landing
     // on "Connect WhatsApp" with nothing staged would be a dead end, and the
     // Meta popup must not be opened when the server is going to refuse.
-    const step: StepId = !fresh && Object.keys(parsed.staged ?? {}).length
-      ? "documents"
-      : known
-        ? (parsed.step as StepId)
-        : "business";
+    const step: StepId =
+      !fresh && Object.keys(parsed.staged ?? {}).length
+        ? "documents"
+        : known && !WRITES.has(parsed.step as StepId)
+          ? (parsed.step as StepId)
+          : known
+            ? "documents"
+            : "business";
 
     const draft: Draft = { ...EMPTY_DRAFT, ...parsed.draft };
     if (!MODES.includes(draft.delivery_mode)) {

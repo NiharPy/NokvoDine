@@ -4,7 +4,11 @@ import Link from "next/link";
 
 import MenuImport from "@/components/menu/MenuImport";
 import { PageHeader } from "@/components/PageHeader";
-import { staffImports, type OnboardResult } from "@/lib/api";
+import {
+  staffImports,
+  type ConnectResult,
+  type CreatedRestaurant,
+} from "@/lib/api";
 
 import PidgeConnect from "./PidgeConnect";
 import type { Draft } from "./draft";
@@ -34,10 +38,18 @@ const REFUSALS: Record<string, string> = {
 
 export default function Finished({
   result,
+  created,
   draft,
   onAnother,
 }: {
-  result: OnboardResult;
+  result: ConnectResult;
+  /** The create step's response, which carries the terms link.
+   *
+   *  ⚠️ IT CANNOT COME FROM `result`. The terms token is stored only as a hash,
+   *  so its plaintext exists for exactly one moment — the response to
+   *  `POST /restaurants`, three steps earlier. Re-minting it here would
+   *  silently invalidate the link a rep may already have read out. */
+  created: CreatedRestaurant | null;
   /** ⚠️ THE DRAFT OUTLIVES THE CREATE, AND IT HAS TO. Pidge needs coverage —
    *  city, state, pincode, a centre and a radius — and Google returned all of
    *  it on the location step. Re-deriving it from `result.restaurant` would
@@ -50,7 +62,8 @@ export default function Finished({
    *  was actually meant. */
   onAnother: () => void;
 }) {
-  const { restaurant, whatsapp, owner, terms_url } = result;
+  const { restaurant, whatsapp, owner } = result;
+  const terms_url = created?.terms_url ?? null;
 
   return (
     <>
@@ -72,8 +85,9 @@ export default function Finished({
             </h2>
             <p className="mt-2 text-sm text-amber-900 dark:text-amber-100">
               <strong>{restaurant.name} cannot take orders yet.</strong> The
-              owner must accept the terms on their own phone. Send them this
-              link, or let them scan it — do not open it yourself.
+              first month is paid and WhatsApp is connected, but the owner must
+              still accept the terms on their own phone. Send them this link, or
+              let them scan it — do not open it yourself.
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <code className="min-w-0 flex-1 truncate rounded-lg bg-white/70 px-3 py-2 font-mono text-xs dark:bg-black/30">

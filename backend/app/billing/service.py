@@ -1,164 +1,454 @@
-"""Applying what Razorpay says to what we hold.
+"""Applying what PayU says to what we hold.
 
-⚠️ THE WEBHOOK IS THE AUTHORITY ON MONEY, NEVER THE BROWSER AND NEVER THE
-CREATE CALL. Everything in this module is driven by a signed event, for the same
-reason the wallet is: a client saying "payment succeeded" is a client claiming
-something only the payment provider can attest to.
+⚠️ A VERIFIED RESPONSE IS THE AUTHORITY ON MONEY, NEVER THE BROWSER AND NEVER
+THE CREATE CALL. Everything here is driven by a form that `payu.verify_response`
+has already accepted, for the same reason the wallet works this way: a client
+saying "payment succeeded" is a client claiming something only PayU can attest
+to. The checkout return POST and the server-to-server webhook both arrive
+carrying the same signed field set, so both converge here and neither is
+privileged over the other.
 
 ⚠️ AND A FAILED CHARGE DOES NOT SWITCH A KITCHEN OFF. `past_due` is a marker and
 a warning, not a shutdown. A charge fails for reasons that have nothing to do
 with willingness to pay — a bank outage, a daily limit, a mandate that lapsed
 when a card was reissued — and a kitchen discovering mid-dinner that its bot has
 stopped answering diners is a far worse outcome than a week of unpaid service.
-It is the DINERS who notice first, and they did nothing wrong.
+It is the DINERS who notice first, and they did nothing wrong. §71.6, intact.
+
+What §124 changed is the OTHER direction: nothing opens until a charge has
+landed. `app/billing/golive.py` holds that gate and explains why the two rules
+are not in tension.
+
+IDEMPOTENCE IS STRUCTURAL, NOT CLEVER
+
+Every money fact is written against a `subscription_charges` row, and that table
+carries `uq_charge_txnid`, `uq_charge_payment` and the partial `uq_charge_live`.
+So a webhook redelivered a day later, a return POST that overtook its own
+webhook, and a reconciler tick racing both of them cannot between them collect
+one cycle twice. The application lookup below handles the ordinary redelivery;
+the constraints win the race. `app/api/wallet.py:apply_capture` says the same
+thing about the wallet ledger.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing import subscriptions as api
-from app.models import Subscription, SubscriptionStatus
+from app.billing import golive, payu, schedule
+from app.models import (
+    ChargeStatus,
+    MandateInstrument,
+    Restaurant,
+    Subscription,
+    SubscriptionCharge,
+    SubscriptionStatus,
+)
+from app.models.plan import BY_CODE, MONTHLY_PAISE
 
 log = logging.getLogger("nokvo.billing")
 
-#: Razorpay's own vocabulary, mapped onto ours. Anything not listed leaves the
-#: status alone — see `read_event`, which already refuses to deliver events
-#: nobody has reasoned about.
-_STATUS = {
-    api.ACTIVATED: SubscriptionStatus.active,
-    api.CHARGED: SubscriptionStatus.active,
-    api.HALTED: SubscriptionStatus.halted,
-    api.CANCELLED: SubscriptionStatus.cancelled,
-    api.PENDING: SubscriptionStatus.past_due,
+#: PayU's verdicts, as they appear in `status` on a checkout response and in
+#: `status` on an `si_transaction` reply. Anything unlisted leaves the row
+#: alone rather than guessing — `pending` exists precisely so that "we do not
+#: know yet" is a state rather than an assumption.
+_SUCCESS = ("success", "captured")
+_PENDING = ("pending", "in progress", "initiated", "bounced")
+_FAILURE = ("failure", "failed", "cancelled", "usercancelled", "error")
+
+#: How PayU names the instrument, mapped onto ours. The value arrives in `mode`
+#: on a checkout response.
+_INSTRUMENTS = {
+    "CC": MandateInstrument.card,
+    "DC": MandateInstrument.card,
+    "UPI": MandateInstrument.upi,
+    "NB": MandateInstrument.netbanking,
+    "TPV": MandateInstrument.netbanking,
 }
 
 
-async def apply_event(
-    db: AsyncSession, event: str, entity: dict
-) -> Subscription | None:
-    """Move one subscription according to one signed event.
+def verdict(status: str | None) -> str:
+    """`"success"`, `"pending"` or `"failure"` from PayU's own word.
 
-    Returns the row it touched, or None if the event names a subscription this
-    deployment does not know about — which is normal when test and live keys
-    point at the same webhook, and is not an error.
+    Lower-cased and whitespace-stripped before comparison, because PayU is not
+    consistent about either and a casing difference is not a failed payment.
+    An unrecognised word reads as `pending`: the honest answer, and the one that
+    leaves the reconciler to ask again rather than recording a verdict nobody
+    checked.
     """
-    razorpay_id = entity.get("id")
-    row = await db.scalar(
-        select(Subscription).where(
-            Subscription.razorpay_subscription_id == razorpay_id
-        )
-    )
-    if row is None:
-        # ⚠️ NOT AN ERROR AND NOT A 4xx. Razorpay retries anything it is told
-        # failed, so returning an error for an id we simply do not have would
-        # produce a permanent retry loop over somebody else's subscription.
-        log.info("billing: ignoring %s for unknown subscription %s", event, razorpay_id)
+    word = (status or "").strip().lower()
+    if word in _SUCCESS:
+        return "success"
+    if word in _FAILURE:
+        return "failure"
+    if word not in _PENDING:
+        log.warning("billing: PayU said %r, which nothing here recognises", status)
+    return "pending"
+
+
+def instrument_of(fields: Mapping[str, str]) -> MandateInstrument | None:
+    raw = (fields.get("mode") or "").strip().upper()
+    return _INSTRUMENTS.get(raw)
+
+
+async def apply_response(
+    db: AsyncSession, fields: Mapping[str, str]
+) -> Subscription | None:
+    """Move one subscription according to one VERIFIED PayU response.
+
+    Returns the row it touched, or None when the response names a transaction
+    this deployment does not know about — which is normal when a test and a live
+    key point at the same endpoint, and is not an error.
+
+    ⚠️ THE CALLER MUST HAVE VERIFIED THE HASH ALREADY. This function trusts its
+    input completely, and the two routes that call it both run
+    `payu.verify_response` first. Nothing else may call it.
+    """
+    txnid = (fields.get("txnid") or "").strip()
+    if not txnid:
+        log.warning("billing: a verified PayU response carried no txnid")
         return None
 
-    before = row.status
-    target = _STATUS.get(event)
+    # The consent transaction is recorded on the subscription itself; a
+    # recurring debit is recorded on its charge row. One lookup each, in the
+    # order that makes the common case one query.
+    subscription = await db.scalar(
+        select(Subscription).where(Subscription.mandate_txnid == txnid)
+    )
+    if subscription is not None:
+        return await _apply_consent(db, subscription, fields)
 
-    if event == api.CHARGED:
-        # ⚠️ THE ONLY PLACE MONEY IS RECORDED AS COLLECTED. `charges_collected`
-        # is the honest answer to "have they paid?", and it is incremented here
-        # and nowhere else.
-        row.charges_collected += 1
-        row.last_charge_at = datetime.now(UTC)
-        amount = _amount(entity)
-        if amount is not None:
-            row.last_charge_paise = amount
-        # A success clears the marker, so `past_due_since` means "currently
-        # behind" rather than "was ever behind".
-        row.past_due_since = None
+    charge = await db.scalar(
+        select(SubscriptionCharge).where(SubscriptionCharge.txnid == txnid)
+    )
+    if charge is None:
+        # ⚠️ NOT AN ERROR AND NOT A 4xx. PayU retries anything it is told
+        # failed, so answering an error for a txnid we simply do not have would
+        # produce a permanent retry loop over somebody else's transaction.
+        log.info("billing: ignoring a PayU response for unknown txnid %s", txnid)
+        return None
 
-    if event == api.PENDING and row.past_due_since is None:
-        row.past_due_since = datetime.now(UTC)
+    subscription = await db.get(Subscription, charge.subscription_id)
+    if subscription is None:
+        log.warning("billing: charge %s has no subscription", charge.id)
+        return None
+    return await _apply_debit(db, subscription, charge, fields)
 
-    if target is not None:
-        # ⚠️ A CANCELLED OR HALTED SUBSCRIPTION IS NOT REVIVED BY A LATE
-        # `charged`. Razorpay can deliver events out of order, and a stale
-        # success arriving after a cancellation must not put a restaurant back
-        # on a plan somebody ended.
-        terminal = (SubscriptionStatus.cancelled, SubscriptionStatus.halted)
-        if before in terminal and target is SubscriptionStatus.active:
-            log.warning(
-                "billing: ignoring a late %s for subscription %s, which is %s",
-                event, razorpay_id, before.value,
-            )
-        else:
-            row.status = target
 
+async def _apply_consent(
+    db: AsyncSession, row: Subscription, fields: Mapping[str, str]
+) -> Subscription:
+    """The consent transaction: the mandate, and cycle 1's money, together."""
+    outcome = verdict(fields.get("status"))
+    payment_id = (fields.get("mihpayid") or "").strip() or None
     row.last_checked_at = datetime.now(UTC)
-    await db.commit()
 
-    if before is not row.status:
-        log.warning(
-            "billing: restaurant %s moved %s -> %s on %s",
-            row.restaurant_id, before.value, row.status.value, event,
+    if outcome == "pending":
+        # A UPI mandate awaiting approval on the owner's phone. Left in
+        # `pending_mandate`; the reconciler chases it with `verify_payment`.
+        log.info(
+            "billing: consent for restaurant %s is still pending", row.restaurant_id
         )
+        await db.commit()
+        return row
+
+    if outcome == "failure":
+        # ⚠️ NOT `halted`, AND NOT A DEAD END. The owner can try again with
+        # another card or another app; `halted` is for a mandate PayU itself has
+        # given up on. The restaurant stays shut because it never opened.
+        log.warning(
+            "billing: consent failed for restaurant %s: %s",
+            row.restaurant_id,
+            (fields.get("error_Message") or fields.get("error") or "no reason given"),
+        )
+        await db.commit()
+        return row
+
+    if row.status in (SubscriptionStatus.cancelled, SubscriptionStatus.halted):
+        # ⚠️ A LATE SUCCESS DOES NOT REVIVE AN ENDED SUBSCRIPTION. PayU can
+        # deliver a webhook long after the fact, and a stale consent arriving
+        # after a cancellation must not put a restaurant back on a plan somebody
+        # ended.
+        log.warning(
+            "billing: ignoring a late consent success for restaurant %s, which "
+            "is %s",
+            row.restaurant_id,
+            row.status.value,
+        )
+        await db.commit()
+        return row
+
+    if row.mandate_id and row.charges_collected >= 1:
+        # Already recorded. The ordinary redelivery — answered without writing.
+        log.info(
+            "billing: consent for restaurant %s was already recorded",
+            row.restaurant_id,
+        )
+        await db.commit()
+        return row
+
+    today = datetime.now(UTC).date()
+    row.mandate_id = payment_id or row.mandate_id
+    row.mandate_instrument = instrument_of(fields) or row.mandate_instrument
+    row.mandate_registered_at = datetime.now(UTC)
+    row.status = SubscriptionStatus.active
+    row.term_started_at = row.term_started_at or datetime.now(UTC)
+    row.term_ends_at = datetime.combine(
+        schedule.term_end(today, row.term_months), datetime.min.time(), tzinfo=UTC
+    )
+
+    await _record_cycle_one(db, row, fields, on=today)
+
+    row.next_debit_on = schedule.next_debit_date(today, row.charges_collected)
+    row.past_due_since = None
+
+    restaurant = await db.get(Restaurant, row.restaurant_id)
+    if restaurant is not None:
+        # ⚠️ IN THIS TRANSACTION. Whichever of payment and acceptance lands
+        # second opens the kitchen, and it must not be possible to observe a
+        # paid subscription beside a shut restaurant.
+        await golive.open_if_ready(db, restaurant, subscription=row)
+
+    await db.commit()
+    log.warning(
+        "billing: restaurant %s mandate registered on %s, term ends %s",
+        row.restaurant_id,
+        row.mandate_instrument.value if row.mandate_instrument else "?",
+        row.term_ends_at.date() if row.term_ends_at else "?",
+    )
     return row
 
 
-def _amount(entity: dict) -> int | None:
-    """What was charged, in paise, if the event says.
+async def _record_cycle_one(
+    db: AsyncSession, row: Subscription, fields: Mapping[str, str], *, on: date
+) -> None:
+    """Cycle 1's charge row, which the consent transaction collected in person.
 
-    Razorpay reports subscription amounts in a few shapes depending on the
-    event; this reads the ones that are actually present rather than assuming
-    one, and returns None instead of guessing.
+    ⚠️ IT GETS A LEDGER ROW LIKE EVERY OTHER CYCLE. The money moved, so there
+    has to be a row with the `mihpayid` on it — otherwise `charges_collected`
+    would be a number with nothing behind it, and `uq_charge_live` would happily
+    let the reconciler schedule cycle 1 all over again.
     """
-    for key in ("amount", "paid_amount"):
-        value = entity.get(key)
-        if isinstance(value, int) and value > 0:
-            return value
-    plan = entity.get("plan") or {}
-    item = plan.get("item") or {}
-    value = item.get("amount")
-    return value if isinstance(value, int) and value > 0 else None
+    existing = await db.scalar(
+        select(SubscriptionCharge).where(
+            SubscriptionCharge.subscription_id == row.id,
+            SubscriptionCharge.cycle_index == 1,
+        )
+    )
+    if existing is not None and existing.status is ChargeStatus.captured:
+        return
+
+    amount = _amount_paise(fields) or _plan_paise(row)
+    charge = existing or SubscriptionCharge(
+        subscription_id=row.id,
+        cycle_index=1,
+        attempt_no=1,
+        txnid=row.mandate_txnid or schedule.txnid_for(row.id, on),
+        debit_on=on,
+        amount_paise=amount,
+    )
+    charge.period_start = on
+    charge.period_end = schedule.add_months(on, 1)
+    charge.amount_paise = amount
+    charge.status = ChargeStatus.captured
+    charge.gateway_payment_id = (fields.get("mihpayid") or "").strip() or None
+    if existing is None:
+        db.add(charge)
+
+    row.charges_collected += 1
+    row.last_charge_at = datetime.now(UTC)
+    row.last_charge_paise = amount
 
 
-async def start(
-    db: AsyncSession, subscription: Subscription, *, notify_phone: str | None
+async def _apply_debit(
+    db: AsyncSession,
+    row: Subscription,
+    charge: SubscriptionCharge,
+    fields: Mapping[str, str],
 ) -> Subscription:
-    """Create the Razorpay subscription for a row we already hold.
+    """A recurring debit's verdict."""
+    outcome = verdict(fields.get("status"))
+    row.last_checked_at = datetime.now(UTC)
+    charge.attempts += 1
 
-    ⚠️ SEPARATE FROM ONBOARDING ON PURPOSE. Creating the restaurant and calling
-    Razorpay are two different failure modes: the first must be atomic, the
-    second is a network call to somebody else's API that can fail for a week
-    without anybody being at fault. Onboarding writes the row in
-    `pending_mandate` and this runs afterwards — so a Razorpay outage delays a
-    mandate rather than blocking a kitchen from opening.
+    if charge.status is ChargeStatus.captured:
+        # ⚠️ THE ORDINARY REDELIVERY, ANSWERED WITHOUT WRITING. Incrementing
+        # `charges_collected` here is how a restaurant's term silently shortens
+        # by however many times PayU felt like resending.
+        log.info("billing: charge %s was already captured", charge.txnid)
+        await db.commit()
+        return row
+
+    if outcome == "pending":
+        charge.status = ChargeStatus.pending
+        await db.commit()
+        return row
+
+    if outcome == "failure":
+        charge.status = ChargeStatus.failed
+        charge.last_error = (
+            fields.get("error_Message") or fields.get("field9") or fields.get("error")
+            or "PayU refused without a reason"
+        )[:500]
+        # ⚠️ `past_due`, NEVER `halted`, AND NEVER `accepts_orders = False`.
+        if row.status is SubscriptionStatus.active:
+            row.status = SubscriptionStatus.past_due
+        if row.past_due_since is None:
+            row.past_due_since = datetime.now(UTC)
+        await db.commit()
+        log.warning(
+            "billing: charge %s failed for restaurant %s: %s",
+            charge.txnid,
+            row.restaurant_id,
+            charge.last_error,
+        )
+        return row
+
+    charge.status = ChargeStatus.captured
+    charge.gateway_payment_id = (fields.get("mihpayid") or "").strip() or None
+    amount = _amount_paise(fields) or charge.amount_paise
+
+    # ⚠️ THE ONLY PLACE A RECURRING CHARGE IS RECORDED AS COLLECTED.
+    row.charges_collected += 1
+    row.last_charge_at = datetime.now(UTC)
+    row.last_charge_paise = amount
+    # A success clears the marker, so `past_due_since` means "currently behind"
+    # rather than "was ever behind".
+    row.past_due_since = None
+    if row.status is SubscriptionStatus.past_due:
+        row.status = SubscriptionStatus.active
+
+    anchor = (row.term_started_at or datetime.now(UTC)).date()
+    if row.charges_collected >= row.term_months:
+        # ⚠️ THE TERM IS DONE, SO THERE IS NO NEXT DEBIT. What happens next —
+        # renew, re-sign, lapse — is undecided (§124), and inventing a debit
+        # date here would quietly auto-renew a commitment that ended.
+        row.next_debit_on = None
+        log.warning(
+            "billing: restaurant %s has completed its %d-month term",
+            row.restaurant_id,
+            row.term_months,
+        )
+    else:
+        row.next_debit_on = schedule.next_debit_date(anchor, row.charges_collected)
+
+    await db.commit()
+    log.warning(
+        "billing: charge %s captured for restaurant %s (%d/%d)",
+        charge.txnid,
+        row.restaurant_id,
+        row.charges_collected,
+        row.term_months,
+    )
+    return row
+
+
+#: What PayU calls the amount, in the order we trust it.
+#:
+#: ⚠️ IT HAS A DIFFERENT NAME ON EACH SURFACE, AND THAT COST A BUG. The checkout
+#: response and the webhook send `amount`; `verify_payment` sends `amt` and
+#: `transaction_amount` and NO `amount` at all. A reader that knew only
+#: `amount` therefore returned None for every reconciler settlement, and the
+#: caller fell back to the amount we EXPECTED — so a debit PayU had varied would
+#: have been recorded at our own figure. Confirmed against `test.payu.in` on
+#: 2026-09-13; the real reply is pinned in `tests/billing/test_payu_hash.py`.
+#:
+#: ⚠️ `net_amount_debit` IS DELIBERATELY NOT ON THIS LIST. It is what actually
+#: moved after discounts, which sounds better and is wrong here: it reads
+#: `"0.00"` on a FAILED transaction, so trusting it first would record a
+#: successful-looking ₹0 charge the moment the two ever disagreed.
+_AMOUNT_FIELDS = ("amount", "amt", "transaction_amount")
+
+
+def _amount_paise(fields: Mapping[str, str]) -> int | None:
+    """PayU's rupee-decimal amount, back to integer paise, or None.
+
+    ⚠️ VIA `Decimal`, NEVER `float(x) * 100`. The float path loses a paisa on
+    values that were exact as text: `int(float("0.29") * 100)` is 28, and so are
+    `"0.57"`, `"1.13"` and a long tail of others. It is right for ₹7,500.00, so
+    a casual check passes and the error only appears on the amounts nobody
+    tested. README §5's rule, at the one boundary where money arrives as text.
     """
-    from app.models import PlanRow
-    from app.models.plan import BY_CODE
+    from decimal import Decimal, InvalidOperation
 
-    plan = BY_CODE.get(subscription.plan_code)
+    for key in _AMOUNT_FIELDS:
+        raw = (fields.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            return int(Decimal(raw) * 100)
+        except (InvalidOperation, ValueError):
+            log.warning("billing: PayU sent an unreadable %s %r", key, raw)
+            return None
+    return None
+
+
+def _plan_paise(row: Subscription) -> int:
+    """The plan's monthly price, for a response that did not quote an amount."""
+    plan = BY_CODE.get(row.plan_code)
+    return plan.monthly_paise if plan else MONTHLY_PAISE
+
+
+async def consent_form(
+    db: AsyncSession,
+    row: Subscription,
+    restaurant: Restaurant,
+    *,
+    surl: str,
+    furl: str,
+) -> dict[str, str]:
+    """The signed field set the browser POSTs to register the mandate.
+
+    ⚠️ NO NETWORK CALL, SO A PayU OUTAGE CANNOT FAIL AN ONBOARDING. Hosted
+    checkout means the browser is the client; we only sign. This is strictly
+    better than the Razorpay design it replaces, which needed a round trip to
+    mint a `short_url` before an owner could be sent anywhere.
+
+    ⚠️ THE TXNID IS MINTED ONCE AND THEN REUSED, WHICH IS THE WHOLE REASON THIS
+    IS NOT A PURE FUNCTION. The pay step can be rendered many times — a refresh,
+    a back button, a rep who clicked away — and a fresh txnid each time would
+    leave a trail of in-flight registration attempts, any of which could later
+    complete and none of which the others know about. One subscription has ONE
+    consent transaction until that one fails; `mandate_txnid` is unique, so the
+    database agrees.
+    """
+    plan = BY_CODE.get(row.plan_code)
     if plan is None:
-        raise api.RazorpayError(f"{subscription.plan_code!r} is not a known plan")
-
-    row = await db.get(PlanRow, subscription.plan_code)
-    if row is None or not row.razorpay_plan_id:
-        raise api.RazorpayError(
-            f"{subscription.plan_code!r} has no Razorpay plan id in this "
-            f"environment. Run `python -m app.billing.sync_plans`."
+        raise payu.PayUError(f"{row.plan_code!r} is not a known plan")
+    if row.status is not SubscriptionStatus.pending_mandate:
+        # Re-signing a registered mandate would take a second ₹7,500 and leave
+        # two mandates, where cancelling one would cancel nothing.
+        raise payu.PayUError(
+            f"this subscription is {row.status.value}, not awaiting a mandate"
         )
 
-    created = await api.create_subscription(
-        plan_id=row.razorpay_plan_id,
-        months=plan.months,
-        restaurant_id=subscription.restaurant_id,
-        notify_phone=notify_phone,
+    today = datetime.now(UTC).date()
+    if not row.mandate_txnid:
+        row.mandate_txnid = schedule.txnid_for(row.id, today)
+        await db.commit()
+
+    details = payu.si_details(
+        amount_paise=plan.monthly_paise,
+        start=schedule.payment_start_date(today),
+        end=schedule.term_end(today, row.term_months),
     )
-    subscription.razorpay_subscription_id = created.get("id")
-    subscription.razorpay_short_url = created.get("short_url")
-    subscription.last_checked_at = datetime.now(UTC)
-    await db.commit()
-    log.info(
-        "billing: subscription %s created for restaurant %s",
-        subscription.razorpay_subscription_id, subscription.restaurant_id,
+    return payu.checkout_params(
+        txnid=row.mandate_txnid,
+        # ⚠️ THE AMOUNT COMES FROM THE PLAN TABLE IN CODE, NEVER FROM A REQUEST.
+        # The same rule `app/wallet/razorpay.py:create_order` states: what the
+        # restaurant is charged is what we set, not what a page proposed.
+        amount_paise=plan.monthly_paise,
+        productinfo=f"NOKVO Dine {plan.label} — {plan.unlock}",
+        # PayU requires a name and an email on a checkout. The restaurant's own
+        # name is the truthful answer to "who is paying".
+        firstname=restaurant.name,
+        email=restaurant.support_email or "billing@nokvo.in",
+        phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
+        surl=surl,
+        furl=furl,
+        details=details,
     )
-    return subscription

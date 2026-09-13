@@ -20,7 +20,7 @@ from app.models import (
     TermsAcceptance,
     UserRole,
 )
-from tests.api.conftest import onboard_body, staged_documents
+from tests.api.conftest import onboard, onboard_body, pay, staged_documents
 
 pytestmark = pytest.mark.asyncio
 
@@ -32,10 +32,26 @@ async def staff(client, make_user, sign_in):
     return client, user
 
 
-async def _post(client, **over):
-    return await client.post(
-        "/api/admin/restaurants/onboard", json=onboard_body(**over)
-    )
+async def _post(client, db, **over):
+    return await onboard(client, db, **over)
+
+
+async def _create(client, **over):
+    """Just the create call — no payment, no Meta.
+
+    ⚠️ THE REFUSAL TESTS BELOW MUST USE THIS, NOT THE WHOLE FLOW. `onboard`
+    rebuilds its body through `onboard_body`, so a test that deletes a required
+    field would have it helpfully put back. More importantly, a refusal from
+    the create route is the subject here — running two further legs afterwards
+    would be asserting against whichever of the three answered last.
+    """
+    from tests.api.conftest import onboard_body
+
+    body = onboard_body(**over)
+    body.pop("code", None)
+    body.pop("waba_id", None)
+    body.pop("phone_number_id", None)
+    return await client.post("/api/admin/restaurants", json=body)
 
 
 @pytest.fixture(autouse=True)
@@ -60,8 +76,9 @@ async def test_a_plan_is_required(staff, db, graph):
     client, _ = staff
     body = onboard_body()
     del body["plan_code"]
+    body.pop("code", None)
 
-    r = await client.post("/api/admin/restaurants/onboard", json=body)
+    r = await client.post("/api/admin/restaurants", json=body)
 
     assert r.status_code == 422
     assert not await _restaurants(db)
@@ -70,7 +87,7 @@ async def test_a_plan_is_required(staff, db, graph):
 async def test_an_unknown_plan_names_the_real_ones(staff, db, graph):
     client, _ = staff
 
-    r = await _post(client, plan_code="platinum_99")
+    r = await _post(client, db, plan_code="platinum_99")
 
     assert r.status_code == 422
     assert "basic_1" in r.json()["detail"]
@@ -80,7 +97,7 @@ async def test_an_unknown_plan_names_the_real_ones(staff, db, graph):
 async def test_the_incorporation_certificate_is_required(staff, db, graph):
     client, _ = staff
 
-    r = await _post(client, documents=staged_documents(DocumentKind.business_pan))
+    r = await _post(client, db, documents=staged_documents(DocumentKind.business_pan))
 
     assert r.status_code == 422
     assert "incorporation" in r.json()["detail"]
@@ -91,7 +108,7 @@ async def test_a_sole_proprietor_does_not_need_incorporation(staff, db, graph):
     client, _ = staff
 
     r = await _post(
-        client,
+        client, db,
         business_type="sole_proprietor",
         documents=staged_documents(DocumentKind.business_pan),
     )
@@ -108,7 +125,7 @@ async def test_a_sole_proprietor_still_needs_pan(staff, db, graph):
     client, _ = staff
 
     r = await _post(
-        client,
+        client, db,
         business_type="sole_proprietor",
         documents=staged_documents(DocumentKind.incorporation),
     )
@@ -121,7 +138,7 @@ async def test_a_sole_proprietor_still_needs_pan(staff, db, graph):
 async def test_the_business_pan_is_required(staff, db, graph):
     client, _ = staff
 
-    r = await _post(client, documents=staged_documents(DocumentKind.incorporation))
+    r = await _post(client, db, documents=staged_documents(DocumentKind.incorporation))
 
     assert r.status_code == 422
     assert "business pan" in r.json()["detail"].lower()
@@ -131,7 +148,7 @@ async def test_the_business_pan_is_required(staff, db, graph):
 async def test_no_documents_at_all_is_refused(staff, db, graph):
     client, _ = staff
 
-    r = await _post(client, documents=[])
+    r = await _post(client, db, documents=[])
 
     assert r.status_code == 422
     assert not await _restaurants(db)
@@ -140,7 +157,7 @@ async def test_no_documents_at_all_is_refused(staff, db, graph):
 async def test_unknown_business_type_is_refused(staff, db, graph):
     client, _ = staff
 
-    r = await _post(client, business_type="partnership")
+    r = await _post(client, db, business_type="partnership")
 
     assert r.status_code == 422
     assert not await _restaurants(db)
@@ -150,7 +167,7 @@ async def test_a_tampered_handle_is_refused(staff, db, graph):
     """⚠️ THE HANDLE IS SIGNED, so a hand-written one names nothing."""
     client, _ = staff
 
-    r = await _post(client, documents=["not-a-real-handle", *staged_documents()])
+    r = await _post(client, db, documents=["not-a-real-handle", *staged_documents()])
 
     assert r.status_code == 422
     assert not await _restaurants(db)
@@ -164,7 +181,7 @@ async def test_the_refusals_happen_before_meta_is_called(staff, db, graph):
     """
     client, _ = staff
 
-    await _post(client, plan_code="nonsense")
+    await _post(client, db, plan_code="nonsense")
 
     assert graph.requests == [], (
         "Meta was called before the payload was checked; the owner's "
@@ -179,7 +196,7 @@ async def test_a_gstin_certificate_is_optional(staff, db, graph):
     """§65 already treats a missing GSTIN as "receipts, not tax invoices"."""
     client, _ = staff
 
-    r = await _post(client)
+    r = await _post(client, db)
 
     assert r.status_code == 201, r.text
     kinds = {
@@ -196,7 +213,7 @@ async def test_a_gstin_certificate_is_stored_when_given(staff, db, graph):
     client, _ = staff
 
     r = await _post(
-        client,
+        client, db,
         documents=staged_documents(
             DocumentKind.incorporation,
             DocumentKind.business_pan,
@@ -212,7 +229,7 @@ async def test_a_gstin_certificate_is_stored_when_given(staff, db, graph):
 async def test_documents_arrive_unverified(staff, db, graph):
     """⚠️ THE REP WHO UPLOADED THEM IS NOT THE CHECK."""
     client, _ = staff
-    await _post(client)
+    await _post(client, db)
 
     rows = (await db.execute(select(RestaurantDocument))).scalars().all()
     assert rows
@@ -221,11 +238,17 @@ async def test_documents_arrive_unverified(staff, db, graph):
 
 
 async def test_the_plan_becomes_a_pending_subscription(staff, db, graph):
-    """⚠️ `pending_mandate` IS NORMAL. UPI Autopay is approved on the owner's
-    phone later, and blocking go-live on it would strand a working kitchen."""
+    """⚠️ `pending_mandate` IS WHERE A NEW SUBSCRIPTION STARTS, AND IT NO LONGER
+    SERVES. This docstring used to say the opposite — that `pending_mandate` was
+    normal and a restaurant traded in it, because UPI Autopay is approved on the
+    owner's phone later and blocking go-live would strand a working kitchen.
+    §124 reversed that: payment is a hard gate, so the state is now the waiting
+    room rather than a place to trade from. `app/models/subscription.py` records
+    the reversal and what it cost.
+    """
     client, _ = staff
 
-    r = await _post(client, plan_code="growth_12")
+    r = await _create(client, plan_code="growth_12")
 
     assert r.status_code == 201, r.text
     sub = await db.scalar(select(Subscription))
@@ -233,6 +256,7 @@ async def test_the_plan_becomes_a_pending_subscription(staff, db, graph):
     assert sub.term_months == 12
     assert sub.status is SubscriptionStatus.pending_mandate
     assert sub.charges_collected == 0
+    assert sub.serving is False
 
 
 # ------------------------------------------------------------- the kitchen shut
@@ -243,7 +267,7 @@ async def test_a_new_restaurant_cannot_take_orders_yet(staff, db, graph):
     money under an unaccepted agreement is what the agreement is for."""
     client, _ = staff
 
-    r = await _post(client)
+    r = await _post(client, db)
 
     assert r.status_code == 201, r.text
     restaurant = (await _restaurants(db))[0]
@@ -254,7 +278,7 @@ async def test_the_response_carries_the_owners_terms_link(staff, db, graph):
     """The rep reads it out or shows the QR; they do not click it."""
     client, _ = staff
 
-    body = (await _post(client)).json()
+    body = (await _post(client, db)).json()
 
     assert body["terms_url"], body
     assert "/a/" in body["terms_url"]
@@ -264,7 +288,7 @@ async def test_the_response_carries_the_owners_terms_link(staff, db, graph):
 async def test_accepting_the_terms_opens_the_kitchen(staff, db, graph):
     """The one transition that turns a created restaurant into a trading one."""
     client, _ = staff
-    url = (await _post(client)).json()["terms_url"]
+    url = (await _post(client, db)).json()["terms_url"]
     token = url.rsplit("/", 1)[-1]
 
     restaurant = (await _restaurants(db))[0]
@@ -290,11 +314,11 @@ async def test_the_audit_row_names_the_plan_and_the_document_kinds(
     from app.models import AdminAuditEvent
 
     client, _ = staff
-    await _post(client, plan_code="visibility_9")
+    await _post(client, db, plan_code="visibility_9")
 
     row = await db.scalar(
         select(AdminAuditEvent).where(
-            AdminAuditEvent.action == "restaurant.onboarded"
+            AdminAuditEvent.action == "restaurant.created"
         )
     )
     assert row.detail["plan"] == "visibility_9"

@@ -54,6 +54,13 @@ _TABLES = [
         "restaurants",
         "whatsapp_accounts",
         "whatsapp_account_events",
+        # ⚠️ `OnboardingReconciler.drain_once` SWEEPS FOR ABANDONED RESTAURANTS
+        # ON EVERY TICK (§124), and that pass joins `subscriptions` to find the
+        # ones that never paid. The reconciler tests here drive `drain_once`
+        # directly, so omitting these makes every one of them fail on a missing
+        # table rather than on the polling behaviour under test.
+        "subscriptions",
+        "subscription_charges",
         "processed_messages",
         # `diner_sessions.last_added_menu_item_id` / `last_referenced_menu
         # _item_id` are FKs to these. SQLite with `PRAGMA foreign_keys=ON`

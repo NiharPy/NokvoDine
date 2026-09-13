@@ -14803,3 +14803,357 @@ Once a fresh message was sent to a live session, the requests arrived
 immediately and the endpoint answered CART and ADDRESS correctly before dying
 on the submit. ⚠️ **An absence of traffic is a fact about the messages that
 were tapped, never about the system.**
+
+## 124. Payment before anything (2026-09-13)
+
+Subscription billing moved from Razorpay to **PayU**, and two decisions that
+were already written down were reversed to do it. Both reversals are recorded
+here because the arguments they overturn are good ones, and the next person to
+read `app/models/subscription.py` will otherwise re-derive them.
+
+### What was already built
+
+Most of the pricing surface existed. `app/models/plan.py` held the closed
+five-plan catalog; `PlanPicker.tsx` was already step 4 of the wizard;
+`POST /restaurants/onboard` already wrote a `Subscription`. What did not exist
+was anything that touched money: **no checkout surface at all** — the mandate
+endpoint had zero frontend callers — and no `BillingReconciler`, which was named
+in two docstrings and nowhere else.
+
+⚠️ **Razorpay had never processed a rupee**, which is the only reason this
+change could drop columns and a table instead of carrying them. No account, no
+keys, no charge, `plans` empty everywhere. `e41a7c9b8d35` states the two
+`SELECT count(*)` queries that must return 0 before it is run anywhere that was
+not covered by that.
+
+### PayU does not debit for you, and that is the whole design
+
+Razorpay Subscriptions ran its own timetable and told us afterwards. PayU's
+standing-instruction model does nothing unless asked, **twice, in the right
+order**: `pre_debit_SI` at least 48 hours ahead (30 days at most), then
+`si_transaction` on the day. A subscription with no runner behind it collects
+the consent transaction and then silently nothing, for the length of the term.
+
+So `BillingReconciler` is finally real (`app/billing/reconciler.py`), on
+`wallet/warn.py`'s skeleton, advisory-lock namespace `0x4E4B5307`, five passes:
+chase a mandate the owner approved after closing the browser, schedule a due
+cycle, notify, debit, settle. It is the tenth loop and the slowest at 15
+minutes, because nothing behind a 48-hour notice is urgent to the minute.
+
+⚠️ **PayU HAS NO REMOTE PLAN OBJECT.** `si_details` carries the amount and the
+cycle inline on the mandate, so `plans`, `app/billing/sync_plans.py` and
+`app/billing/plans.py` were all deleted. The risk they guarded — a test
+credential in production — did not go with them: it moved to `PAYU_MODE` in
+`deployment.check_settings()`, where it is **fatal** rather than advisory,
+because answering it needs no network call. It refuses **both** directions, and
+the second is the worse one: production on `test` puts a real restaurant through
+a checkout that collects nothing, and development on `live` lets a laptop charge
+a real card.
+
+### Reversal 1: `pending_mandate` no longer serves
+
+`app/models/subscription.py` argued at length that a restaurant should trade
+while its mandate was unapproved — UPI Autopay is confirmed on the owner's phone
+minutes or a day later, and refusing to finish onboarding would strand a kitchen
+whose owner was standing right there. §71.6 said the same.
+
+Plan choice and a successful payment are now a **required onboarding step**.
+`SERVING` drops `pending_mandate`, and the one line of code that implements the
+gate is that tuple.
+
+⚠️ **BUT `past_due` STAYED IN `SERVING`, AND THE TWO HALVES OF §71.6 HAVE COME
+APART.** A charge that fails later still does not switch a live kitchen off: a
+bank outage is not a decision to stop paying, and it is the diners who would
+notice first. The distinction worth holding is **entry is gated, continuation is
+not** — and they are different questions, asked at different moments:
+
+| question | answered by |
+|---|---|
+| may a kitchen KEEP working? | `Subscription.serving` / `SERVING` |
+| may a kitchen OPEN, first time? | `app/billing/golive.py:ready_to_open` |
+
+Conflating them is what made the two decisions look incompatible.
+`golive.open_if_ready` is **one-way**: nothing in `app/billing/` ever writes
+`accepts_orders = False`, which is the mechanism by which §71.6 survives. Two
+writers call it — terms acceptance and a captured charge — so whichever fact
+lands second opens the kitchen and neither opens it alone.
+
+⚠️ And it is keyed on a **collected charge**, not on `status == active`. A
+status is a summary somebody could set; `charges_collected` only ever moves on a
+verified PayU capture with a `mihpayid` behind it.
+
+### Reversal 2: the restaurant is created before Meta
+
+`app/api/admin.py` had deleted the plain-create route because it let a rep make
+a restaurant with no WhatsApp connection — one that cannot take an order,
+occupying a slug, appearing in the list as though it were real. Onboarding
+became a single atomic call so an abandoned popup left nothing behind.
+
+A payment needs something to be paid for. `POST /api/admin/restaurants` is back,
+and `POST /restaurants/{id}/whatsapp/connect` is the other half, refusing with
+409 until `golive.paid`. ⚠️ **The gate is server-side; the wizard's own check is
+a convenience.** Meta is not called for an unpaid restaurant, so a single-use
+code is never spent on one that cannot then be opened.
+
+⚠️ **THE OLD OBJECTION WAS TRADED, NOT ANSWERED, AND THE BILL COMES AS SQUATTED
+SLUGS.** `restaurants.slug` is unique and frozen after creation, so a rep who
+stops at the pay step takes "deccan-dum-house" forever and the second attempt
+409s on a collision nobody can explain. `OnboardingReconciler._reap_abandoned`
+deletes rows older than 24 hours with no WABA, no collected charge and
+`accepts_orders` false. All four conditions, because it deletes: a restaurant
+that paid and stalled at Meta is a support conversation, not litter.
+
+⚠️ **One consequence is not mitigated and should be known: money is collected
+before Meta's grant is known.** If the popup then fails, that is a refund
+conversation on day one, and there is no refund code. The window is minutes and
+the rep is present, and every cheap refusal now runs before the money rather
+than merely before Meta — but PayU's `cancel_refund_transaction` is what a
+future fix would use.
+
+### The billing anchor moved, so the terms were reissued
+
+The pricing sheet said "billed monthly on the 1st", and `terms/v1.md` said it to
+the owner. Anchoring on a calendar date forces either proration — which would
+make ₹7,500 stop being the only number in the system — or a part-month for
+whoever joins on the 28th. The anchor is now the **consent date**, and the
+invariant is one line: cycle *n* debits on `consent_date + n months`, clamped to
+the end of a short month and not un-clamped afterwards.
+
+⚠️ **`CURRENT_VERSION` WAS BUMPED TO `v2` RATHER THAN EDITING `v1` IN PLACE.**
+Three sentences stopped being true: "nothing is collected upfront" (the first
+month is taken at signup), "billed on the 1st", and the absence of any statement
+that service starts on payment. Editing the old text would have changed what a
+past accepter agreed to, which is the one thing a versioned agreement exists to
+prevent.
+
+### The traps this cost
+
+1. ⚠️ **PayU speaks rupee decimal strings and the hash covers the STRING.**
+   `str(paise / 100)` gives `"7500.0"`, which is a different string from
+   `"7500.00"`, hashes differently, and is refused with a message that names no
+   field. `payu.amount_field` does it with `divmod` and nothing else may.
+   Reading back, `int(float("0.29") * 100)` is **28** — right for ₹7,500.00, so
+   a casual check passes and only the untested amounts are wrong. `Decimal`, at
+   the one boundary where money arrives as text.
+
+2. ⚠️ **The pipe count.** The SI chain is
+   `key|txnid|amount|productinfo|firstname|email|udf1..udf5||||||si_details|SALT`
+   — ten consecutive empty fields between `email` and `si_details`, which is
+   **eleven separators, not twelve**. The first draft of
+   `tests/billing/test_payu_hash.py` wrote twelve and disagreed with correct
+   code. The vectors are built from `"|" * 11` now, because a literal run of
+   pipes cannot be counted by eye.
+
+3. ⚠️ **`unique=True` on an `add_column` inside `batch_alter_table` emits an
+   unnamed constraint**, which alembic refuses outright — and which could not be
+   dropped again in `downgrade()` anyway. Uniqueness arrives as a named index.
+   Caught by the migration test, which is the reason to have one.
+
+4. ⚠️ **The partial index had to cover every pre-capture status, not just
+   `captured`.** An earlier draft guarded only captured rows. That would have
+   permitted two attempts to be SUBMITTED to PayU — PayU debits twice, the
+   second capture merely fails to RECORD, and the database looks serene beside a
+   statement showing the money gone twice. The row must be claimed **before** the
+   money moves.
+
+5. ⚠️ **`in_quiet_window` converts to IST before comparing.** NPCI's peak-hour
+   windows are Indian local times; comparing them against a UTC clock is wrong by
+   5h30 and accidentally right for part of the day, so it passes a casual test
+   and fails in production twice a day. The windows **defer** a UPI debit, never
+   fail it — NPCI asks, it does not refuse — and `quiet_windows_leave_room()`
+   asserts the constants can never grow to starve a debit.
+
+6. ⚠️ **The 48 hours is measured from our own `notified_at`, never from the
+   schedule.** A notice sent late must move the debit date, not let it run on
+   time; the bank counts from the notice it received.
+
+### Verified against live PayU test credentials (2026-09-13)
+
+Test key `AaVnpi` was wired into `backend/.env.dev` and both hash chains were
+put to PayU itself. **Every result below has a negative control**, because "PayU
+accepted it" proves nothing unless PayU also refuses what it should.
+
+| probe | result |
+|---|---|
+| `verify_payment`, correct salt | `0 out of 1 Transactions Fetched Successfully` |
+| `verify_payment`, one character of the salt changed | **`Invalid Hash.`** |
+| `_payment` consent form, untouched | **302 → `apitest.payu.in/public/#/…`** |
+| same form, `amount` edited after signing | refused |
+| same form, `si_details` edited `MONTHLY`→`DAILY` | refused |
+| same form, `hash` replaced with zeroes | refused |
+
+So: **the salt is right — there is no v2 problem** — and both chains are
+correct, including the 17-pipe SI request chain and `si_details` byte-identity
+between the hash and the form field. The two tamper refusals are the ones worth
+keeping: a browser cannot edit the price or the recurrence of a mandate.
+
+#### Driving a real consent transaction
+
+A signed form was POSTed and the browser followed PayU's redirect to the hosted
+checkout. PayU rendered our `si_details` back to the payer exactly as intended:
+
+```
+Total Payable            ₹ 7500
+Maximum Mandate Amount   ₹ 7500
+Mandate Frequency        every month
+Start Date               13 Oct 2026
+End Date                 13 Sep 2027
+```
+
+⚠️ **`Total Payable` AND `Maximum Mandate Amount` ARE SHOWN AS SEPARATE LINES,
+AND BOTH SAY ₹7,500.** That is the strongest evidence yet that a consent
+transaction debits the full amount rather than authorising zero — PayU is
+presenting a charge now AND a recurring ceiling, not a ceiling alone. The
+recurrence starts a month later, which is what `payment_start_date` computes.
+
+A UPI attempt against the sandbox VPA `anything@payu` failed at the bank leg —
+expected, since a real Autopay mandate is approved in the payer's app and a test
+VPA has no app behind it. **The failure was worth more than a success would have
+been**, because `verify_payment` on it returned a complete real payload, and two
+of its fields were not what the code assumed.
+
+⚠️ **THE PROBE FOUND TWO BUGS THAT NO OFFLINE TEST WOULD HAVE.**
+
+**One — PayU reports "I have never heard of this transaction" as a VALUE**, not
+as an absent key:
+
+```json
+{"transaction_details": {"nokvo-probe-0001":
+   {"mihpayid": "Not Found", "status": "Not Found"}}}
+```
+
+`read_transaction` checked only whether the key was present, so it returned a
+truthy dict and the reconciler concluded a transaction existed. That made the
+`found is None` branch in `_settle_pending` **unreachable** — its comment says
+"PayU has no record, so the debit never landed. Safe to fail and retry", and it
+could never run. A charge PayU never received would have sat `pending` forever,
+re-queried on every tick, never retried, and that cycle never collected.
+
+**Two — the amount has a different name on each surface.** The checkout response
+and the webhook send `amount`; `verify_payment` sends `amt` and
+`transaction_amount` and **no `amount` at all**. `_amount_paise` knew only
+`amount`, so every reconciler settlement returned None and the caller fell back
+to the figure we EXPECTED — recording our own hope rather than what PayU moved.
+For a money ledger that is precisely the wrong way to be wrong.
+
+⚠️ And `net_amount_debit`, which sounds like the most truthful field, is
+deliberately **not** trusted first: it reads `"0.00"` on a FAILED transaction, so
+preferring it would record a successful-looking ₹0 charge the moment the two
+disagreed.
+
+⚠️ **A THIRD BUG CAME OUT OF DRIVING THE CHAIN RATHER THAN THE PASSES.**
+`tests/billing/test_lifecycle.py` walks one cycle end to end — schedule →
+notify → debit → captured — and it immediately raised
+
+```
+TypeError: can't subtract offset-naive and offset-aware datetimes
+```
+
+from `may_debit(charge.predebit_sent_at)`. `DateTime(timezone=True)` describes
+the COLUMN, not what the driver returns: asyncpg hands back aware datetimes and
+SQLite naive ones. `app/core/db.py:as_utc` exists because this had already
+landed three times; this was the fourth, and the worst-shaped of them —
+`_debit_due` would have thrown on EVERY tick the moment any charge reached
+`notified`, so **no recurring debit would ever have been collected** and the
+only symptom would have been a loop logging an exception every fifteen minutes.
+
+⚠️ **NO SINGLE-PASS TEST COULD HAVE FOUND IT.** Every other billing test
+exercises one pass; the passes hand rows to each other through STATUS, and this
+failure lives only where one pass reads a timestamp another pass wrote and the
+database round-tripped. Chains need a chain test.
+
+Both real replies are pinned as fixtures — in `tests/billing/test_payu_hash.py`
+for the parser and `tests/billing/test_billing_events.py` for the state machine,
+which now runs PayU's own words end to end and asserts the restaurant stays
+shut. The live payload also confirmed three mappings that were guesses:
+`payment_source: "sist"` marks a consent transaction, `mode: "UPI"` maps to the
+instrument, and `error_Message` / `field9` carry the reason.
+
+⚠️ **This is the argument for probing a sandbox rather than trusting a schema.**
+The bug was not in the cryptography, which is the part everyone checks — it was
+in believing an absent thing would be absent.
+
+### Still open
+
+* ⚠️ **Does a `si=1` consent transaction actually debit `amount`**, or is it a
+  zero-value authorisation on some instruments? The checkout page says ₹7,500 is
+  payable now and `verify_payment` booked the attempt at `amt: "7500.00"`, so
+  the answer is almost certainly yes — but `net_amount_debit` is the field that
+  settles it and it only carries a figure on a SUCCESSFUL transaction, which
+  needs a card entered on PayU's page. The code assumes the first month is collected at
+  consent and `paymentStartDate` is one cycle out — a 12-month plan is 1 consent
+  charge + 11 debits. `schedule.payment_start_date` is one function precisely so
+  shifting the whole schedule back a cycle is one line. **Settle this before the
+  first real restaurant**, because getting it wrong means either a free first
+  month or a double charge.
+* `invoiceDisplayNumber` is minted fresh per attempt; PayU support should
+  confirm a retry may carry a new one.
+* **What happens at term end** — renew, re-sign, or lapse — is undecided, so
+  `next_debit_on` is set to NULL and nothing auto-renews.
+
+⚠️ The OAuth `client_id` / `client_secret` PayU issued alongside the key are
+**not used by any of this**. They authenticate PayU's newer REST surface and the
+Zion subscription platform; §124 is built on the classic surface — `_payment`
+plus `postservice.php` — which carries a per-call hash and no bearer token. They
+are parked in `.env.dev` with a comment saying nothing reads them.
+
+### Deliberately not done
+
+* **The delivery wallet stays on Razorpay** (`app/wallet/razorpay.py`), equally
+  un-live. Two gateways, one dormant, is the stated cost of scoping this to
+  subscriptions. The wallet should follow.
+* **No tax invoice for a subscription.** NOKVO has no GSTIN. ⚠️
+  `subscription_charges.invoice_display_number` is a PayU and bank reference and
+  **must never be surfaced to a restaurant as a tax invoice number** — the day a
+  GSTIN arrives, `app/invoicing/numbering.py`'s savepoint-retry loop is what a
+  gap-free series wants, not this column.
+
+### Verified
+
+```
+alembic heads
+c58d3f0a6b17 (head)
+```
+
+```
+3369 passed, 4 failed, 22 skipped
+```
+
+`tests/billing/` is 179 of those, across seven files, plus `test_payu_checkout.py`
+and `test_abandoned_reaper.py` on the API side. The hash vectors are computed by
+hand rather than by calling the function under test, because a test asserting
+`request_hash(x) == request_hash(x)` passes with every pipe count.
+
+⚠️ Four failures in `tests/delivery/test_registry.py` predate this work and are
+not a regression — confirmed by running them against a stashed clean tree. They
+need `WHATSAPP_CREDENTIALS_KEY`, and the cause is worth writing down because it
+is a trap of the same family as §2:
+
+**`backend/.env` is not read by anything.** `app/core/config.py` defaults
+`ENV_FILE` to `.env.dev`, nothing in the repo sets `ENV_FILE`, and until §124
+no `.env.dev` existed — so a file full of correct local credentials sat beside
+the application being ignored, and the only symptom was four tests failing for a
+reason that looked like a missing secret rather than a missing FILE. Either
+rename it, copy the keys across, or run with `ENV_FILE=.env`.
+
+### Operational
+
+```
+# Before a deploy that sells anything:
+#   PAYU_KEY, PAYU_SALT, PAYU_MODE=live, PAYU_CALLBACK_TOKEN, PUBLIC_BASE_URL
+# All four, or every onboarding stops at the pay step.
+
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # PAYU_CALLBACK_TOKEN
+
+# Register BOTH URLs with PayU — the webhook and the checkout return:
+#   POST {PUBLIC_BASE_URL}/api/webhooks/billing/payu/{PAYU_CALLBACK_TOKEN}
+#   POST {PUBLIC_BASE_URL}/api/webhooks/billing/payu/return/{PAYU_CALLBACK_TOKEN}
+
+# Drive one reconciler tick by hand, without the loop:
+python -c "
+import asyncio
+from app.core.db import SessionLocal
+from app.billing.reconciler import BillingReconciler
+print(asyncio.run(BillingReconciler(SessionLocal).drain_once()))
+"
+```

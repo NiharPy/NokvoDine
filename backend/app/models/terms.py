@@ -41,7 +41,14 @@ from app.core.db import Base, as_utc
 #: The version a new restaurant must accept. Bumping this makes every existing
 #: acceptance historical rather than invalid — see `app/api/terms.py`, which
 #: decides what an out-of-date acceptance means.
-CURRENT_VERSION = "v1"
+#:
+#: ⚠️ BUMPED TO v2 BY §124, AND THE OLD TEXT WAS NOT EDITED IN PLACE. Three
+#: sentences in §4 stopped being true: "nothing is collected upfront" (the
+#: first month is now taken at signup), "billed on the 1st" (the anchor is the
+#: consent date), and the absence of any statement that service starts on
+#: payment. Editing v1 would have changed what a past accepter agreed to, which
+#: is the one thing a versioned agreement exists to prevent.
+CURRENT_VERSION = "v2"
 
 
 class TermsAcceptance(Base):

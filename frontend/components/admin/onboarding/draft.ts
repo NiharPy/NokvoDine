@@ -142,6 +142,13 @@ export const STEPS = [
   { id: "money", title: "Delivery", short: "Delivery" },
   { id: "plan", title: "Plan", short: "Plan" },
   { id: "documents", title: "Documents", short: "Documents" },
+  // ⚠️ PAY SITS BEFORE CONNECT, AND THE ORDER IS THE §124 DECISION. Payment is
+  // a hard gate: nothing trades until the first ₹7,500 has been collected, and
+  // Meta's single-use code must not be spent on a restaurant that cannot then
+  // be opened. This is also the step where the restaurant stops being a draft —
+  // it is created server-side on entry, because a payment needs something to
+  // be paid for.
+  { id: "pay", title: "Payment", short: "Pay" },
   { id: "connect", title: "Connect WhatsApp", short: "Connect" },
 ] as const;
 

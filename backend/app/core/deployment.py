@@ -155,6 +155,19 @@ def _unsafe(settings) -> list[str]:
             "reports success, which is worse than failing."
         )
 
+    if settings.payu_mode != "live" and settings.payu_key:
+        # ⚠️ A REAL RESTAURANT THROUGH A TEST CHECKOUT. The owner completes a
+        # payment that never happened, the mandate registers against
+        # `test.payu.in`, and every debit for the next twelve months silently
+        # collects nothing. This is the failure the deleted `billing/plans.py`
+        # existed to catch — a test credential in production — and the reason it
+        # can be fatal now is that answering it needs no network call.
+        problems.append(
+            "PAYU_MODE is 'test' with PAYU_KEY set. Mandates would register "
+            "against test.payu.in and collect no money, which looks exactly "
+            "like success to the restaurant."
+        )
+
     if not settings.secret_key:
         # Generated per process when unset — so every replica signs with a
         # different key and every restart invalidates every session.
@@ -173,6 +186,25 @@ def check_settings() -> None:
     every one of these is silent. Nothing fails, nothing alerts, and the first
     evidence is a forged order or a delivery nobody made.
     """
+    # ⚠️ CHECKED BEFORE THE PRODUCTION GATE, BECAUSE THIS ONE IS THE WRONG WAY
+    # ROUND AND IS WORSE. Everything else here is "production with a
+    # development affordance"; a live PayU key on a laptop is a DEVELOPMENT
+    # process that can charge a real card. A test run, a stray pytest, or one
+    # wizard click debits somebody ₹7,500 and registers a twelve-month mandate
+    # against them. Nothing about that is recoverable from this side.
+    if not settings.is_production and settings.payu_mode == "live":
+        raise UnsafeSettings(
+            "\n"
+            "\n  REFUSING TO START"
+            "\n  PAYU_MODE is 'live' on a process configured as"
+            "\n  'development'. This process could charge a real card and"
+            "\n  register a real twelve-month mandate against a real owner."
+            "\n"
+            "\n  Nothing has been read or written. Set PAYU_MODE=test, or run"
+            "\n  this process with ENVIRONMENT=production if that is what it is."
+            "\n"
+        )
+
     if not settings.is_production:
         return
     problems = _unsafe(settings)

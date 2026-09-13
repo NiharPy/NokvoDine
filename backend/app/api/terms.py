@@ -39,6 +39,7 @@ from app.core.config import settings
 from app.core.db import as_utc, get_session
 from app.core.ratelimit import SlidingWindow, client_key, limiter
 from app.models import Restaurant, TermsAcceptance
+from app.billing import golive
 from app.models.terms import CURRENT_VERSION
 from app.self_delivery import tokens
 
@@ -271,18 +272,19 @@ async def accept(
     row.accepted_user_agent = (request.headers.get("user-agent") or "")[:300]
     row.accepted_name = body.name.strip()
 
-    # ⚠️ THIS IS THE MOMENT THE KITCHEN OPENS. `onboard` creates every
-    # restaurant with `accepts_orders = False`, because until now nobody had
-    # agreed to anything — a kitchen taking money under an unaccepted agreement
-    # is precisely what the agreement exists to prevent. Flipping it here, in
-    # the same transaction as the acceptance, means the two facts cannot drift:
-    # there is no state where a restaurant is serving and has not agreed.
-    if row.version == CURRENT_VERSION and not restaurant.accepts_orders:
-        restaurant.accepts_orders = True
-        log.info(
-            "restaurant %s now accepts orders — terms %s accepted",
-            restaurant.id, row.version,
-        )
+    # ⚠️ THIS IS ONE OF THE TWO MOMENTS THE KITCHEN CAN OPEN, AND IT IS NO
+    # LONGER SUFFICIENT ON ITS OWN. Acceptance used to be the whole gate.
+    # Since §124 a restaurant must ALSO have paid once, so the condition lives
+    # in `app/billing/golive.py` and both writers ask it rather than each
+    # holding half of a two-term rule — which is how one of them ends up with
+    # one term.
+    #
+    # Still flipped HERE, in the same transaction as the acceptance, so the
+    # original guarantee survives intact: there is no state where a restaurant
+    # is serving and has not agreed. `golive.open_if_ready` never writes False,
+    # so nothing on this path can shut a kitchen either.
+    if row.version == CURRENT_VERSION:
+        await golive.open_if_ready(db, restaurant, accepted=True)
 
     await db.commit()
 

@@ -1,199 +1,149 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-
 import { NokvoLockup } from "@/components/Logo";
+import { ChevronDownIcon, MapPinIcon } from "@/components/dine/Icons";
 import { ChatDock } from "@/components/dine/market/ChatDock";
 import { LocationGate } from "@/components/dine/market/LocationGate";
+import { MarketCard } from "@/components/dine/market/MarketCard";
 import { Rail } from "@/components/dine/market/Rail";
 import { fetchMarket, type Coords, type Market } from "@/lib/dine/market";
 
-/**
- * The marketplace — the central discovery surface.
- *
- * ⚠️ THIS WAS `app/dine/page.tsx` AND IS NOW A CLIENT ISLAND UNDER IT. The
- * page is a SERVER component again, for the reason `app/(kitchens)/page.tsx`
- * states about itself: static copy has no business crossing the
- * server/client boundary. Nothing in the logic below changed in the move —
- * gate, rails, dock and coords state are as they were.
- *
- * `children` is where the page's server-rendered copy lands, INSIDE this
- * `<main>` so the document has one main landmark rather than two. It is
- * ordinary React children, so it stays server-rendered even though this file
- * is `"use client"` — a client component may render server children it was
- * handed; it just cannot import them.
- *
- * ⚠️ THIS PAGE USED TO BE THE CHAT, and the inversion is the whole change. A
- * diner arriving with no idea what they wanted was shown a blank prompt and
- * four suggestion chips, which asks them to do the hard part first. Now they
- * arrive at kitchens near them, and the concierge is a dock they reach for when
- * browsing runs out — `components/dine/market/ChatDock.tsx` holds every rule
- * the thread had already learned.
- *
- * This file owns orchestration only: which of the three states is on screen,
- * and where the coordinates live. How anything looks belongs to
- * `components/dine/`.
- *
- * WHERE THE DINER IS lives here rather than inside the gate, so it survives the
- * gate unmounting and so every LATER chat turn is searched with coordinates on
- * the server rather than asking again.
- */
-export default function MarketShell({
-  children,
-}: {
-  children?: React.ReactNode;
-}) {
-  const [coords, setCoords] = useState<Coords | undefined>(undefined);
-  // ⚠️ SEPARATE FROM `coords`, because "has not decided yet" and "said no" are
-  // different screens. Without this, declining would return the diner to the
-  // gate on the next render, forever.
-  const [declined, setDeclined] = useState(false);
-  const [market, setMarket] = useState<Market | null>(null);
-  const [failed, setFailed] = useState(false);
-
-  const decided = coords !== undefined || declined;
-
-  useEffect(() => {
-    if (!decided) return;
-    const controller = new AbortController();
-    setFailed(false);
-    fetchMarket(coords, controller.signal)
-      .then(setMarket)
-      .catch((error) => {
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        setFailed(true);
-      });
-    return () => controller.abort();
-  }, [decided, coords]);
-
-  const grantCoords = useCallback((next: Coords) => setCoords(next), []);
+/** A missing decision is different from an explicit city-wide browse. */
+export default function MarketShell({ children }: { children?: React.ReactNode }) {
+  const [location, setLocation] = useState<{ coords?: Coords } | null>(null);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const grantCoords = useCallback((coords: Coords) => setLocation({ coords }), []);
 
   return (
-    <main className="relative flex min-h-dvh flex-col">
-      <header className="sticky top-0 z-20 border-b border-dine-line/70 bg-dine-panel/85 backdrop-blur-md">
-        <div className="mx-auto flex w-full max-w-[80rem] items-center gap-3 px-4 py-3 sm:px-6">
-        <div className="min-w-0 flex-1">
-          {/* ⚠️ THE PAGE'S ONLY `<h1>`, AND IT HAS TEXT IN IT NOW. It used to
-              wrap the lockup alone, which gave the document an `<h1>` whose
-              entire content was an image — nothing for a search result to
-              show and nothing for a screen reader to announce beyond the alt
-              text. The visible artwork is unchanged; the heading now also
-              says what the page is. `LocationGate` below was the second
-              `<h1>` and is an `<h2>` for the same reason. */}
-          <h1>
-            <span className="sr-only">
-              Order from kitchens near you in Hyderabad — NOKVO Dine
-            </span>
-            <NokvoLockup style={{ height: 19 }} aria-hidden="true" />
-          </h1>
-          <p className="mt-1.5 text-[11.5px] leading-none text-dine-ink-3">
-            {market?.located
-              ? `Kitchens within ${market.radius_km} km of you`
-              : "Every kitchen in the city"}
-          </p>
-        </div>
-        {coords && (
-          <span className="shrink-0 rounded-dine-pill border border-dine-line px-2.5 py-1 text-[11.5px] text-dine-ink-3">
-            Near you
-          </span>
-        )}
+    <main className="dine-market">
+      <header className="dine-header">
+        <div className="dine-container dine-header-inner">
+          <a href="/dine" aria-label="NOKVO Dine home" className="dine-focus dine-wordmark">
+            <NokvoLockup style={{ height: 22 }} />
+          </a>
+          {location ? (
+            <div className="dine-header-actions">
+              <button type="button" className="dine-location-switch dine-focus" onClick={() => { setLocation(null); setAssistantOpen(false); }}>
+                <MapPinIcon className="size-4" />
+                <span>{location.coords ? "Near me" : "Hyderabad"}</span>
+                <ChevronDownIcon className="size-3.5" />
+                <span className="sr-only"> — change location</span>
+              </button>
+              <button type="button" className="dine-header-ask dine-focus" onClick={() => setAssistantOpen(true)}>Ask NOKVO <span aria-hidden="true">↗</span></button>
+            </div>
+          ) : <span className="dine-header-city">Hyderabad, India</span>}
         </div>
       </header>
-
-      {!decided ? (
-        <LocationGate
-          // The gate quotes the radius before any request has been made, so it
-          // cannot read it off the response. 3 is the launch default in
-          // `app/core/config.py`; if that changes and this does not, the gate
-          // overstates the promise — which is why the header above reads the
-          // real number back off the payload.
-          radiusKm={3}
-          onLocated={grantCoords}
-          onDeclined={() => setDeclined(true)}
-        />
+      {location === null ? (
+        <LocationGate radiusKm={3} onLocated={grantCoords} onDeclined={() => setLocation({})} />
       ) : (
-        <Marketplace market={market} failed={failed} />
+        <>
+          <Marketplace key={location.coords ? `${location.coords.lat},${location.coords.lng}` : "city"} coords={location.coords} onAsk={() => setAssistantOpen(true)} />
+          {children}
+          <ChatDock coords={location.coords} onGrantCoords={grantCoords} open={assistantOpen} onOpenChange={setAssistantOpen} />
+        </>
       )}
-
-      {children}
-
-      {/* Room for the dock, so the last rail is never trapped underneath it. */}
-      <div className="h-28 shrink-0" aria-hidden="true" />
-
-      <ChatDock coords={coords} onGrantCoords={grantCoords} />
     </main>
   );
 }
 
-function Marketplace({
-  market,
-  failed,
-}: {
-  market: Market | null;
-  failed: boolean;
-}) {
-  if (failed) {
-    return (
-      <Notice>
-        We couldn&rsquo;t load the kitchens just now. Reload the page, or ask
-        the assistant below what you feel like eating.
-      </Notice>
-    );
-  }
-  if (!market) {
-    return <Skeleton />;
-  }
-  if (market.rails.length === 0) {
-    return (
-      <Notice>
-        {market.located
-          ? `Nothing on NOKVO within ${market.browse_km} km of you yet. Ask the assistant below — it searches the whole city.`
-          : "No kitchens on NOKVO yet."}
-      </Notice>
-    );
-  }
+type Filter = "all" | "open" | "veg" | "new";
+const FILTERS: { value: Filter; label: string }[] = [
+  { value: "all", label: "All kitchens" },
+  { value: "open", label: "Open now" },
+  { value: "veg", label: "Pure veg" },
+  { value: "new", label: "New arrivals" },
+];
+
+function Marketplace({ coords, onAsk }: { coords?: Coords; onAsk: () => void }) {
+  const [market, setMarket] = useState<Market | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchMarket(coords, controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setMarket(result); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [coords, attempt]);
+
+  const featuredRail = market?.rails.find((rail) => rail.cards.some((card) => !card.is_demo && card.open_now !== false && card.whatsapp_phone));
+  const featured = featuredRail?.cards.find((card) => !card.is_demo && card.open_now !== false && card.whatsapp_phone);
+  const normalized = query.trim().toLocaleLowerCase();
+  const filtering = normalized !== "" || filter !== "all";
+  const rails = (market?.rails ?? []).map((rail) => ({
+    ...rail,
+    cards: rail.cards.filter((card) => {
+      const matches = [card.name, card.cuisine, card.locality].filter(Boolean).join(" ").toLocaleLowerCase().includes(normalized);
+      return matches && (filter === "all" || (filter === "open" && card.open_now === true) || (filter === "veg" && card.veg_only) || (filter === "new" && card.is_new));
+    }),
+  })).filter((rail) => rail.cards.length > 0);
 
   return (
-    <div className="mx-auto flex w-full max-w-[80rem] flex-col gap-9 py-6">
-      {market.rails.map((rail) => (
-        <Rail key={rail.key} rail={rail} />
-      ))}
-    </div>
-  );
-}
-
-function Notice({ children }: { children: React.ReactNode }) {
-  return (
-    <p className="mx-auto max-w-[32rem] px-6 py-20 text-center text-[15px] leading-relaxed text-dine-ink-2">
-      {children}
-    </p>
-  );
-}
-
-/**
- * Two rails of card-shaped blocks.
- *
- * Shaped like the real thing rather than a spinner, because the marketplace is
- * a layout the eye can settle into before the data lands — and a spinner
- * teaches it nothing while it waits.
- */
-function Skeleton() {
-  return (
-    <div className="mx-auto flex w-full max-w-[80rem] flex-col gap-9 py-6" aria-hidden="true">
-      {[0, 1].map((rail) => (
-        <div key={rail}>
-          <div className="mb-2.5 h-5 w-40 rounded bg-dine-surface-2 px-4 sm:mx-6" />
-          <div className="flex gap-3 overflow-hidden px-4 sm:px-6">
-            {[0, 1, 2, 3].map((card) => (
-              <div
-                key={card}
-                className="h-[15.5rem] w-[15.5rem] shrink-0 animate-pulse rounded-dine-card border border-dine-line bg-dine-surface"
-                style={{ animationDelay: `${card * 90}ms` }}
-              />
-            ))}
+    <div className="dine-container dine-discovery dine-rise">
+      <section id="kitchens" className="dine-browse" aria-label="Browse kitchens">
+        <div className="dine-browse-top">
+          <div>
+            <p className="dine-eyebrow">Find your next favourite</p>
+            <h1 className="dine-display">{coords ? "Good things, close by." : "A taste of the city."}</h1>
           </div>
+          <label className="dine-market-search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="size-5" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
+            <span className="sr-only">Search these kitchens by name, cuisine or area</span>
+            <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search kitchens or cuisines" />
+          </label>
         </div>
-      ))}
+        <div className="dine-filter-row" role="group" aria-label="Filter kitchens">
+          {FILTERS.map((item) => <button key={item.value} type="button" aria-pressed={filter === item.value} onClick={() => setFilter(item.value)} className="dine-filter dine-focus">{item.label}</button>)}
+          <span className="dine-browse-area">{market?.located ? `Recommendations within ${market.radius_km} km` : "Browsing Hyderabad"}</span>
+        </div>
+        {failed ? (
+          <Notice title="The kitchens are taking a moment.">
+            <p>We couldn&rsquo;t load them just now. Give it another try.</p>
+            <button type="button" className="dine-editorial-link dine-focus" onClick={() => { setFailed(false); setAttempt((value) => value + 1); }}>Try again <span aria-hidden="true">↻</span></button>
+          </Notice>
+        ) : !market ? <Skeleton /> : rails.length === 0 ? (
+          <Notice title={filtering ? "A different craving, perhaps?" : "We’re still getting to know this neighbourhood."}>
+            <p>{filtering ? "No kitchens in this selection match those filters." : market.located ? `No kitchens on NOKVO within ${market.browse_km} km yet. The assistant can help you explore the city.` : "More kitchens will be joining NOKVO soon."}</p>
+            {filtering ? <button type="button" className="dine-editorial-link dine-focus" onClick={() => { setQuery(""); setFilter("all"); }}>Clear filters <span aria-hidden="true">↗</span></button> : <button type="button" className="dine-editorial-link dine-focus" onClick={onAsk}>Ask NOKVO <span aria-hidden="true">↗</span></button>}
+          </Notice>
+        ) : (
+          <div className="dine-collections">
+            <p className="sr-only" role="status">{rails.reduce((count, rail) => count + rail.cards.length, 0)} kitchen listings in this selection.</p>
+            {rails.map((rail, index) => <Rail key={rail.key} rail={rail} index={index} />)}
+          </div>
+        )}
+      </section>
+      <section className={`dine-hero ${featured ? "dine-hero-with-kitchen" : ""}`} aria-labelledby="discovery-heading">
+        <div className="dine-hero-copy">
+          <p className="dine-eyebrow">Hyderabad, served your way</p>
+          <h2 id="discovery-heading" className="dine-display">Something worth<br /><em>staying in for.</em></h2>
+          <p className="dine-hero-description">Find a kitchen you&rsquo;ll come back to.<br />Order directly on WhatsApp. Make yourself at home.</p>
+          <a href="#kitchens" className="dine-editorial-link dine-focus">Back to the kitchens <span aria-hidden="true">↑</span></a>
+          <div className="dine-hero-note"><span aria-hidden="true">01 — 02 — 03</span> Find it. Message. Enjoy.</div>
+        </div>
+        {featured && (
+          <div className="dine-hero-feature">
+            <p className="dine-eyebrow">{featuredRail?.is_recommendation ? "A kitchen near you" : "Meet a Hyderabad kitchen"}</p>
+            <MarketCard card={featured} featured />
+          </div>
+        )}
+      </section>
+      <aside className="dine-concierge-invite">
+        <div><p className="dine-eyebrow">A little help choosing</p><h2 className="dine-display">Good taste. Yours.</h2><p>A craving, a budget, a dinner for two. Tell NOKVO what you have in mind.</p></div>
+        <button type="button" className="dine-primary dine-focus" onClick={onAsk}>Help me choose <span aria-hidden="true">↗</span></button>
+      </aside>
     </div>
   );
+}
+
+function Notice({ title, children }: { title: string; children: React.ReactNode }) {
+  return <div className="dine-market-notice" role="status"><h3 className="dine-display">{title}</h3>{children}</div>;
+}
+function Skeleton() {
+  return <div className="dine-kitchen-grid dine-market-skeleton" role="status"><span className="sr-only">Finding kitchens…</span>{[0, 1, 2].map((card) => <div key={card} aria-hidden="true"><div className="dine-skeleton aspect-[4/3]" /><div className="dine-skeleton mt-5 h-6 w-3/4" /><div className="dine-skeleton mt-3 h-3 w-1/2" /></div>)}</div>;
 }

@@ -55,6 +55,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.billing import golive
 from app.core.admin import SuperAdmin, require_superadmin
 from app.core.audit import changed_fields, record
 from app.core.money import rupees
@@ -85,9 +86,11 @@ from app.models.whatsapp import ConnectionStatus, WhatsAppAccount
 from app.core.config import settings
 from app.onboarding.service import OnboardingError, OnboardingService, PhoneNumberTaken
 from app.schemas.admin import (
-    OnboardIn,
-    OnboardOut,
+    ConnectIn,
+    ConnectOut,
     OwnerAccountOut,
+    RestaurantCreateIn,
+    RestaurantCreatedOut,
     RestaurantCreate,
     RestaurantDeleted,
     RestaurantDetail,
@@ -186,15 +189,21 @@ async def list_restaurants(
     ]
 
 
-# THERE IS NO PLAIN "CREATE RESTAURANT" ROUTE, DELIBERATELY.
+# CREATION AND CONNECTION ARE TWO ROUTES AGAIN (§124), AND THE OLD OBJECTION
+# TO THAT STILL STANDS — IT WAS TRADED, NOT ANSWERED.
 #
-# It existed until Embedded Signup landed, and it let a rep create a restaurant
-# that had no WhatsApp connection — which is a restaurant that cannot take an
-# order, occupying a slug and appearing in the list as though it were real.
+# A plain create existed until Embedded Signup landed, and it was deleted
+# because it let a rep make a restaurant with no WhatsApp connection: one that
+# cannot take an order, occupying a slug, appearing in the list as though it
+# were real. Onboarding then became a single atomic call, so an abandoned popup
+# left nothing behind.
 #
-# Creation now happens only through `POST /restaurants/onboard`, in the same
-# call that links the WABA. See that route for why the ordering makes an
-# abandoned popup leave nothing behind.
+# §124 made payment a hard gate BEFORE Meta's popup, and a payment needs
+# something to be paid for. So the half-restaurant is back by choice. What pays
+# for it: the row is created shut, it is invisible to diners, and
+# `OnboardingReconciler` reaps the ones that never reach `connect`.
+#
+# See `create_restaurant` and `connect_whatsapp` below.
 
 @router.get("/restaurants/{restaurant_id}", response_model=RestaurantDetail)
 async def get_restaurant(restaurant_id: int, db: SessionDep) -> Restaurant:
@@ -325,35 +334,38 @@ async def signup_config() -> SignupConfig:
 
 
 @router.post(
-    "/restaurants/onboard",
-    response_model=OnboardOut,
+    "/restaurants",
+    response_model=RestaurantCreatedOut,
     status_code=status.HTTP_201_CREATED,
 )
-async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> OnboardOut:
-    """Create a restaurant and link its WhatsApp, or create nothing at all.
+async def create_restaurant(
+    body: RestaurantCreateIn, db: SessionDep, actor: SuperAdmin
+) -> RestaurantCreatedOut:
+    """Create a restaurant, shut, with a plan it has not paid for yet.
 
-    THE ORDER IS THE DESIGN. Meta is called BEFORE anything is written, so an
-    abandoned popup or a refused grant leaves no half-restaurant behind. The
-    token is then committed BEFORE the subscribe and register calls, so a
-    failure after that point leaves a restaurant that can be finished with
-    `retry` rather than a spent, single-use code and nothing to show for it.
+    ⚠️ THIS ROUTE EXISTED, WAS DELETED, AND IS BACK FOR A DIFFERENT REASON.
+    The original plain-create let a rep make a restaurant with no WhatsApp
+    connection — a restaurant that cannot take an order, occupying a slug and
+    appearing in the list as though it were real. That objection has not gone
+    away; §124 accepted it in exchange for a hard payment gate, which needs a
+    restaurant to exist before there is anything to charge for.
 
-    IT ALSO CREATES THE OWNER'S CONSOLE ACCOUNT, and this is the only place
-    that can. Owners cannot sign up — they sign in with Facebook or not at all
-    (README §40) — so the single moment NOKVO holds proof of who the owner is
-    is the popup they just completed on the rep's laptop. `provision_owner`
-    reports rather than raises: a restaurant whose owner account could not be
-    made is still connected and still takes orders, and throwing away a working
-    WABA and a spent code over it would be the worse outcome.
+    So the cost is paid explicitly: this creates a row that is shut, unpaid and
+    unconnected, and `OnboardingReconciler` reaps the ones that never get
+    further. `POST /restaurants/{id}/whatsapp/connect` is the other half.
+
+    ⚠️ NO PAYMENT IS TAKEN HERE AND NO PayU CALL IS MADE. Hosted checkout is
+    signed by `POST .../subscription/checkout` and posted by the browser, so a
+    payments outage delays a payment rather than failing a creation.
     """
-    service = OnboardingService(db)
-
-    # 0. THE CHEAP REFUSALS FIRST, BEFORE META IS CALLED AT ALL.
+    # 0. THE CHEAP REFUSALS FIRST.
     #
-    # ⚠️ ORDER MATTERS HERE FOR A REASON THAT COSTS REAL MONEY. Meta's `code` is
-    # SINGLE-USE. Spending it and then discovering the rep forgot a PAN card
-    # means the owner has to walk back through the Embedded Signup popup — so
-    # everything answerable without a network call is answered first.
+    # ⚠️ THEY LAND BETTER HERE THAN THEY DID ON THE OLD ROUTE. They used to run
+    # before Meta was called, because Meta's `code` is single-use and spending
+    # it on an answerable request costs the owner another trip through the
+    # popup. They now run before MONEY MOVES, which is the same argument with
+    # more at stake: a refusal after ₹7,500 has been collected is a refund
+    # conversation, and there is no refund surface.
     plan = plan_catalog.get(body.plan_code)
     if plan is None:
         raise HTTPException(
@@ -386,19 +398,10 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             + " before creating this restaurant.",
         )
 
-    # ⚠️ THE SAME RULE `update_restaurant` ENFORCES, NOW THAT THIS ROUTE CAN
-    # REACH IT. `self_delivery` was not settable at creation until the onboarding
-    # wizard started asking the delivery question, so a restaurant could only
-    # ever arrive at the switch through a PATCH — where the check already lives.
-    # It can now arrive here, and a row created with the switch on and the fee
-    # NULL is exactly the state that rule exists to prevent: nullable means
-    # "never configured", so nothing would ever re-ask, and the kitchen would
+    # NULL is the unconfigured state; 0 is a real choice (free delivery). A row
+    # created with the switch on and the fee NULL is exactly the state this
+    # exists to prevent — nothing would ever re-ask, and the kitchen would
     # deliver for an amount nobody agreed.
-    #
-    # Among the cheap refusals, before Meta is called, for this route's stated
-    # reason — the code is single-use, and spending it on a request that was
-    # answerable without a network call costs the owner another trip through the
-    # popup.
     if (
         body.restaurant.self_delivery
         and body.restaurant.self_delivery_fee_paise is None
@@ -410,17 +413,6 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
         )
 
-    # 1-3. No database. Nothing exists yet if this refuses.
-    try:
-        grant = await service.exchange(
-            body.code,
-            waba_hint=body.waba_id,
-            phone_hint=body.phone_number_id,
-        )
-    except OnboardingError as exc:
-        raise _fail(exc) from None
-
-    # 4. The restaurant and its connection, one transaction.
     fields = body.restaurant.model_dump(exclude_unset=True, exclude={"name", "slug"})
     restaurant = Restaurant(
         name=body.restaurant.name,
@@ -429,18 +421,15 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
         **{k: v for k, v in fields.items() if v is not None},
     )
     _derive_state_code(restaurant)
-    # ⚠️ CREATED SHUT. The owner has not agreed to anything yet — the terms link
-    # below goes to their phone and the restaurant starts serving only when they
-    # use it. Creating it open would mean a kitchen taking money under an
-    # agreement nobody had accepted, which is the thing the agreement is for.
+    # ⚠️ CREATED SHUT, AND NOW FOR TWO REASONS. The owner has not agreed to
+    # anything — the terms link below goes to their phone — and nobody has paid.
+    # `app/billing/golive.py` holds both conditions and opens the kitchen when
+    # whichever of them arrives second lands.
     restaurant.accepts_orders = False
     db.add(restaurant)
     try:
         await db.flush()
 
-        # The plan, unpaid and unmandated so far. `pending_mandate` is a normal
-        # state: UPI Autopay is approved on the owner's phone, minutes or a day
-        # from now, and blocking go-live on it would strand a working kitchen.
         db.add(
             Subscription(
                 restaurant_id=restaurant.id,
@@ -460,34 +449,20 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
                     size_bytes=item["size_bytes"],
                     uploaded_by_user_id=item["uploaded_by"],
                     # ⚠️ NOT VERIFIED. Nobody has looked at these yet, and the
-                    # rep who uploaded them is not the check — see
-                    # `app/models/document.py`.
+                    # rep who uploaded them is not the check.
                 )
             )
 
-        terms_token, _ = await terms_api.mint(
-            db, restaurant, sent_by_user_id=actor.id
-        )
+        terms_token, _ = await terms_api.mint(db, restaurant, sent_by_user_id=actor.id)
 
-        account = await service.attach(restaurant, grant, actor=f"admin:{actor.id}")
-        outcome, owner = await provision_owner(
-            db, restaurant, grant.owner_facebook_user_id
-        )
         record(
             db,
             actor=actor,
-            action="restaurant.onboarded",
+            action="restaurant.created",
             target_type="restaurant",
             target_id=restaurant.id,
             detail={
                 "slug": restaurant.slug,
-                "waba_id": grant.waba_id,
-                # WHICH account, never the Facebook id behind it. The audit log
-                # is read during incidents by people who need to know that an
-                # owner account was made and which one — not to be handed a
-                # durable identifier for a third party's Meta profile.
-                "owner_account": outcome.value,
-                "owner_user_id": owner.id if owner else None,
                 "plan": plan.code,
                 # Kinds, never blob names: the audit log is read during
                 # incidents and should not be a directory of object keys.
@@ -495,10 +470,6 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             },
         )
         await db.commit()
-    except PhoneNumberTaken as exc:
-        await db.rollback()
-        await _discard_staged(staged)
-        raise _fail(exc) from None
     except IntegrityError:
         await db.rollback()
         await _discard_staged(staged)
@@ -507,36 +478,129 @@ async def onboard(body: OnboardIn, db: SessionDep, actor: SuperAdmin) -> Onboard
             f"A restaurant already uses the slug "
             f"{body.restaurant.slug or derive_slug(body.restaurant.name)!r}.",
         ) from None
+
+    await db.refresh(restaurant)
+    return RestaurantCreatedOut(
+        restaurant=RestaurantDetail.model_validate(restaurant),
+        terms_url=terms_api.link_for(terms_token) if terms_token else None,
+        plan_code=plan.code,
+        monthly_paise=plan.monthly_paise,
+        term_months=plan.months,
+    )
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/whatsapp/connect", response_model=ConnectOut
+)
+async def connect_whatsapp(
+    restaurant_id: int, body: ConnectIn, db: SessionDep, actor: SuperAdmin
+) -> ConnectOut:
+    """Link the WABA to a restaurant that already exists and has paid.
+
+    THE ORDER IS STILL THE DESIGN, JUST ACROSS TWO CALLS. Meta is called only
+    after the payment gate has been satisfied, so a single-use `code` is never
+    spent on a restaurant that cannot trade. The token is then committed BEFORE
+    the subscribe and register calls, so a failure after that point leaves a
+    connection that can be finished with `retry` rather than a spent code and
+    nothing to show for it.
+
+    IT ALSO CREATES THE OWNER'S CONSOLE ACCOUNT, and this is the only place
+    that can. Owners cannot sign up — they sign in with Facebook or not at all
+    (README §40) — so the single moment NOKVO holds proof of who the owner is is
+    the popup they just completed. `provision_owner` reports rather than raises:
+    a restaurant whose owner account could not be made is still connected and
+    still takes orders, and throwing away a working WABA and a spent code over
+    it would be the worse outcome.
+    """
+    restaurant = await _restaurant(db, restaurant_id)
+    service = OnboardingService(db)
+
+    # ⚠️ THE HARD GATE, AND IT LIVES HERE RATHER THAN IN THE WIZARD. A frontend
+    # check is a convenience; this is the one that holds when somebody calls the
+    # API directly. §124 made plan choice and a collected payment a required
+    # onboarding step, and Meta's popup is the step that would otherwise make a
+    # restaurant real.
+    subscription = await db.scalar(
+        select(Subscription).where(Subscription.restaurant_id == restaurant_id)
+    )
+    if not golive.paid(subscription):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This restaurant has not paid yet, so its WhatsApp cannot be "
+            "connected. "
+            + (
+                golive.why_not(terms_accepted=True, subscription=subscription)
+                or "Complete the subscription payment first."
+            ),
+        )
+
+    existing = await db.scalar(
+        select(WhatsAppAccount).where(WhatsAppAccount.restaurant_id == restaurant_id)
+    )
+    if existing is not None:
+        # Re-running the popup against a connected restaurant would attach a
+        # second WABA; `retry` is the route for finishing a stalled activation.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This restaurant already has a WhatsApp connection. Use retry to "
+            "finish a stalled activation, or disconnect it first.",
+        )
+
+    # No database writes yet. Nothing changes if this refuses.
+    try:
+        grant = await service.exchange(
+            body.code, waba_hint=body.waba_id, phone_hint=body.phone_number_id
+        )
     except OnboardingError as exc:
-        await db.rollback()
-        await _discard_staged(staged)
         raise _fail(exc) from None
 
-    # 5-8. The grant is durable now; a failure here is recoverable via retry.
+    try:
+        account = await service.attach(restaurant, grant, actor=f"admin:{actor.id}")
+        outcome, owner = await provision_owner(
+            db, restaurant, grant.owner_facebook_user_id
+        )
+        record(
+            db,
+            actor=actor,
+            action="restaurant.connected",
+            target_type="restaurant",
+            target_id=restaurant.id,
+            detail={
+                "slug": restaurant.slug,
+                "waba_id": grant.waba_id,
+                # WHICH account, never the Facebook id behind it.
+                "owner_account": outcome.value,
+                "owner_user_id": owner.id if owner else None,
+            },
+        )
+        await db.commit()
+    except PhoneNumberTaken as exc:
+        await db.rollback()
+        raise _fail(exc) from None
+    except OnboardingError as exc:
+        await db.rollback()
+        raise _fail(exc) from None
+
+    # The grant is durable now; a failure here is recoverable via retry.
     try:
         await service.activate(account, actor=f"admin:{actor.id}")
     except OnboardingError as exc:
-        log.warning(
-            "restaurant %s onboarded but not activated: %s", restaurant.id, exc
-        )
+        log.warning("restaurant %s connected but not activated: %s", restaurant.id, exc)
 
     await db.refresh(restaurant)
     await db.refresh(account)
     if owner is not None:
         await db.refresh(owner)
-    return OnboardOut(
+
+    return ConnectOut(
         restaurant=RestaurantDetail.model_validate(restaurant),
         whatsapp=connection_out(account),
         owner=OwnerAccountOut(
             outcome=outcome.value,
             can_sign_in=outcome in SIGNS_IN,
-            # Named only when the owner can actually use it. Reading out the
-            # name of a staff account, or of the account that runs somebody
-            # else's restaurant, would be worse than saying nothing.
+            # Named only when the owner can actually use it.
             name=owner.name if (owner is not None and outcome in SIGNS_IN) else None,
         ),
-        terms_url=terms_api.link_for(terms_token) if terms_token else None,
-        plan_code=plan.code,
     )
 
 

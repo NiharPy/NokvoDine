@@ -15,7 +15,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST
 from sqlalchemy import text
 
-from app.billing import plans as billing_plans
 from app.api import (
     admin,
     flows,
@@ -53,6 +52,7 @@ from app.catalog.syncer import CatalogSyncer
 from app.delivery.dispatcher import DeliveryDispatcher
 from app.delivery.wallet import PidgeWalletMonitor
 from app.self_delivery.notify import RiderNotifier
+from app.billing.reconciler import BillingReconciler
 from app.wallet.warn import WalletWarner
 from app.onboarding.reconciler import OnboardingReconciler
 from app.orders.sla import SLASweeper
@@ -101,17 +101,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.inbox = inbox
     await inbox.start()
 
-    # ⚠️ AFTER the deployment check and DELIBERATELY NON-FATAL. A Test-mode
-    # Razorpay plan id in production misbills one monthly charge, which is
-    # recoverable; an application that refuses to boot because somebody else's
-    # API is unreachable takes ordering, WhatsApp and delivery down with it.
-    # `app/billing/plans.py` explains the asymmetry. The blocking gate is
-    # `python -m app.billing.sync_plans --check`, in a deploy step.
-    try:
-        async with SessionLocal() as db:
-            await billing_plans.verify(db)
-    except Exception:  # noqa: BLE001 — see above
-        log.exception("billing: plan verification failed; continuing")
+    # ⚠️ THE BILLING PRE-FLIGHT MOVED AND BECAME FATAL, WHICH IS AN IMPROVEMENT.
+    # There used to be a non-blocking Razorpay plan check here, non-blocking
+    # because it made a NETWORK CALL and an application that refuses to boot on
+    # somebody else's API takes ordering, WhatsApp and delivery down with it.
+    #
+    # PayU has no remote plan object, so the thing that check was really
+    # guarding — a test credential in production, or a live one on a laptop —
+    # is now answerable offline from `PAYU_MODE`. It is asserted in
+    # `deployment.check_settings()` above, before a single loop starts, and it
+    # refuses rather than logs. See §124 and `app/models/plan.py`.
 
     if settings.secret_key_is_ephemeral:
         # ⚠️ AND `/ready` REFUSES TO GO GREEN ON THIS. It was a warning when the
@@ -265,10 +264,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("pidge wallet monitor failed to start; provider wallets may drift")
 
+    # Subscriptions. ⚠️ THE TENTH LOOP, AND THE ONLY ONE WHOSE ABSENCE COSTS
+    # MONEY RATHER THAN LATENCY: PayU does not debit on its own, so a
+    # deployment running without this collects the consent transaction and then
+    # nothing for the rest of every term. Started unconditionally, like the
+    # others — a deployment with no PayU credentials finds no work and costs
+    # nothing, while a conditional start would leave one that gained
+    # credentials later billing nobody until somebody restarted it.
+    billing_reconciler = BillingReconciler(SessionLocal)
+    app.state.billing_reconciler = billing_reconciler
+    try:
+        await billing_reconciler.start()
+    except Exception:  # noqa: BLE001
+        log.exception("billing reconciler failed to start; NO SUBSCRIPTION WILL "
+                      "BE COLLECTED until this process is restarted")
+
     try:
         yield
     finally:
         await inbox.stop()
+        # Writes no orders, so it stops early — reverse start order.
+        await billing_reconciler.stop()
         await pidge_wallet_monitor.stop()
         await wallet_warner.stop()
         await rider_notifier.stop()

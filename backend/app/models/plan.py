@@ -12,22 +12,28 @@ carried here for the one thing it is good for — showing the owner the number
 they are agreeing to — and is never a receivable, never a balance, and never
 charged.
 
-⚠️ THE DEFINITIONS ARE A CLOSED TABLE, THE RAZORPAY ID IS NOT. Same discipline
-as the taste vocabulary and the meal windows: what a plan IS lives here, in code
-somebody can read and argue with. What a plan is CALLED AT RAZORPAY is
-environment state and lives in the database — see `PlanRow` below, and the
-warning on it, which is the whole reason these are two different things.
+⚠️ THE DEFINITIONS ARE A CLOSED TABLE, AND UNDER PayU THEY ARE THE WHOLE TRUTH.
+Same discipline as the taste vocabulary and the meal windows: what a plan IS
+lives here, in code somebody can read and argue with.
+
+There used to be a second half — a `plans` table holding what each plan was
+CALLED AT RAZORPAY, because a Razorpay plan id is issued per account and the
+test-mode id is meaningless in live. PayU's standing-instruction model has no
+remote plan object at all: `si_details` carries the billing amount and the cycle
+inline on the mandate itself, so there is nothing to name, nothing to sync and
+nothing to drift. The table, `app/billing/sync_plans.py` and the startup
+verification in `app/billing/plans.py` all went with it (README §124).
+
+⚠️ THE RISK THEY GUARDED DID NOT GO WITH THEM. A test-mode credential reaching
+production is still the failure that shows up first as a failed charge on a real
+restaurant, so the check moved rather than vanished: `PAYU_MODE` is asserted
+against the deployment in `app/core/deployment.py:check_settings()`, which
+refuses to boot at all rather than logging and continuing.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
-
-from sqlalchemy import BigInteger, DateTime, Integer, String
-from sqlalchemy.orm import Mapped, mapped_column
-
-from app.core.db import Base
 
 #: Every plan, every term. The monthly price does not vary and is not a field
 #: per plan for that reason — a column that is the same on every row invites
@@ -137,48 +143,3 @@ BY_CODE: dict[str, Plan] = {plan.code: plan for plan in PLANS}
 
 def get(code: str) -> Plan | None:
     return BY_CODE.get(code)
-
-
-class PlanRow(Base):
-    """The per-environment half of a plan: what Razorpay calls it.
-
-    ⚠️ A RAZORPAY PLAN ID IS ISSUED PER RAZORPAY ACCOUNT, SO TEST MODE AND LIVE
-    MODE PRODUCE DIFFERENT IDS FOR THE SAME PLAN. `plan_Lskd8392jf` in test is
-    meaningless in live. Hardcoding one beside the definitions above would mean
-    whichever environment it did not come from charges against a plan that does
-    not exist there — and the first evidence of that is a FAILED CHARGE ON A
-    REAL RESTAURANT, not a failing test.
-
-    So it lives in a table instead. §69 already gives `nokvo_dev` and
-    `nokvo_prod` separate databases, so the test id and the live id are never in
-    the same place and no mapping has to be maintained by hand.
-
-    `python -m app.billing.sync_plans` writes these rows. `app/billing/plans.py`
-    verifies them at startup rather than trusting them.
-    """
-
-    __tablename__ = "plans"
-
-    #: The code from `PLANS`. The join key between the definition and the id.
-    code: Mapped[str] = mapped_column(String(32), primary_key=True)
-
-    #: What Razorpay calls this plan IN THIS ENVIRONMENT. Null until
-    #: `sync_plans` has run, which is also what "billing is not set up yet"
-    #: looks like to every caller.
-    razorpay_plan_id: Mapped[str | None] = mapped_column(String(64))
-
-    #: Copied at sync time so a mismatch between what we think we sell and what
-    #: Razorpay will charge is visible without a round trip. Compared, never
-    #: used to charge.
-    razorpay_amount_paise: Mapped[int | None] = mapped_column(BigInteger)
-
-    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC)
-    )
-
-    @property
-    def plan(self) -> Plan | None:
-        """The definition this row carries an id for."""
-        return BY_CODE.get(self.code)

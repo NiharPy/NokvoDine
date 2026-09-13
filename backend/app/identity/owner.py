@@ -25,7 +25,7 @@ account got changed because a popup was completed":
 
 Each of those returns an outcome rather than raising. A restaurant whose owner
 account could not be made is still a connected, working restaurant — the rep
-just has to be told, which is why `OnboardOut` carries this back to the screen.
+just has to be told, which is why `ConnectOut` carries this back to the screen.
 """
 
 from __future__ import annotations

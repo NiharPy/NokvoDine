@@ -66,6 +66,18 @@ CONFIG_NOT_CREDENTIAL = {
     # README §76. A domain list, the same shape as CORS_ORIGINS above
     # and equally not a secret — NOKVO's own domain, not a credential.
     "STAFF_EMAIL_DOMAINS",
+    # README §124. Names a MODE, not a secret: `test` or `live`, the same
+    # category as ENVIRONMENT above. It is on this list precisely so the
+    # templates can ship it FILLED IN — `.env.dev.example` carries `test` and
+    # `.env.prod.example` carries `live`, which is the one place a reader is
+    # told which way round it goes before they copy the file. Leaving it blank
+    # would make the safest value invisible.
+    #
+    # ⚠️ AND IT IS SAFE TO SHIP EITHER WAY, WHICH IS WHY IT QUALIFIES. Both
+    # wrong combinations are refused at boot by `app/core/deployment.py`, so a
+    # template value cannot become a running misconfiguration the way a
+    # credential can.
+    "PAYU_MODE",
 }
 
 #: What each template may carry ON TOP of the shared set above.

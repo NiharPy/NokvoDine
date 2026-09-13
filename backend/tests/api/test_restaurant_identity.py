@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Restaurant, UserRole
-from tests.api.conftest import onboard_body
+from tests.api.conftest import onboard, onboard_body, pay
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,10 +43,10 @@ def _meta_says_yes(graph):
     return graph
 
 
-async def _onboard(client, **restaurant):
+async def _onboard(client, db, **restaurant):
     body = onboard_body()
     body["restaurant"].update(restaurant)
-    return await client.post("/api/admin/restaurants/onboard", json=body)
+    return await onboard(client, db, **body)
 
 
 async def _only(db) -> Restaurant:
@@ -59,7 +59,7 @@ async def _only(db) -> Restaurant:
 async def test_the_pan_is_stored_at_onboarding(staff, db):
     """The column stops being dead."""
     client, _ = staff
-    response = await _onboard(client, business_pan=PAN)
+    response = await _onboard(client, db, business_pan=PAN)
 
     assert response.status_code == 201, response.text
     assert (await _only(db)).business_pan == PAN
@@ -68,13 +68,13 @@ async def test_the_pan_is_stored_at_onboarding(staff, db):
 async def test_the_pan_is_upper_cased(staff, db):
     """A rep typing off a laminated card in lower case has not made a mistake."""
     client, _ = staff
-    assert (await _onboard(client, business_pan=PAN.lower())).status_code == 201
+    assert (await _onboard(client, db, business_pan=PAN.lower())).status_code == 201
     assert (await _only(db)).business_pan == PAN
 
 
-async def test_the_pan_is_returned_to_the_console(staff):
+async def test_the_pan_is_returned_to_the_console(staff, db):
     client, _ = staff
-    response = await _onboard(client, business_pan=PAN)
+    response = await _onboard(client, db, business_pan=PAN)
     assert response.json()["restaurant"]["business_pan"] == PAN
 
 
@@ -87,7 +87,7 @@ async def test_a_restaurant_without_a_pan_still_onboards(staff, db):
     refuse a visit over a card that is already in the bucket.
     """
     client, _ = staff
-    assert (await _onboard(client)).status_code == 201
+    assert (await _onboard(client, db)).status_code == 201
     assert (await _only(db)).business_pan is None
 
 
@@ -97,7 +97,7 @@ async def test_a_restaurant_without_a_pan_still_onboards(staff, db):
 async def test_a_pan_that_matches_its_gstin_is_accepted(staff, db):
     client, _ = staff
     assert (
-        await _onboard(client, business_pan=PAN, gstin=GSTIN)
+        await _onboard(client, db, business_pan=PAN, gstin=GSTIN)
     ).status_code == 201
 
     restaurant = await _only(db)
@@ -113,26 +113,26 @@ async def test_a_pan_that_contradicts_its_gstin_creates_nothing(staff, db):
     created and no single-use code is spent.
     """
     client, _ = staff
-    response = await _onboard(client, business_pan="AAACA0000A", gstin=GSTIN)
+    response = await _onboard(client, db, business_pan="AAACA0000A", gstin=GSTIN)
 
     assert response.status_code == 422
     assert "disagree" in response.text
     assert (await db.execute(select(Restaurant))).scalars().all() == []
 
 
-async def test_the_refusal_happens_before_meta_is_called(staff, graph):
+async def test_the_refusal_happens_before_meta_is_called(staff, graph, db):
     """A single-use code must not be spent on something answerable offline."""
     client, _ = staff
-    await _onboard(client, business_pan="AAACA0000A", gstin=GSTIN)
+    await _onboard(client, db, business_pan="AAACA0000A", gstin=GSTIN)
     assert graph.requests == [], (
         "Meta was called before the payload was checked; the owner's "
         "single-use code would have been spent on a refusal."
     )
 
 
-async def test_a_malformed_pan_is_refused(staff):
+async def test_a_malformed_pan_is_refused(staff, db):
     client, _ = staff
-    response = await _onboard(client, business_pan="AAACA000")
+    response = await _onboard(client, db, business_pan="AAACA000")
     assert response.status_code == 422
     assert "10 characters" in response.text
 
@@ -141,7 +141,7 @@ async def test_either_number_alone_is_fine(staff, db):
     """The cross-check is about a PAIR. One number cannot contradict a number
     that was never given."""
     client, _ = staff
-    assert (await _onboard(client, gstin=GSTIN)).status_code == 201
+    assert (await _onboard(client, db, gstin=GSTIN)).status_code == 201
     restaurant = await _only(db)
     assert restaurant.gstin == GSTIN and restaurant.business_pan is None
 
@@ -151,7 +151,7 @@ async def test_either_number_alone_is_fine(staff, db):
 
 async def test_the_pan_can_be_corrected_afterwards(staff, db):
     client, _ = staff
-    created = await _onboard(client, business_pan=PAN)
+    created = await _onboard(client, db, business_pan=PAN)
     restaurant_id = created.json()["restaurant"]["id"]
 
     response = await client.patch(
@@ -163,9 +163,9 @@ async def test_the_pan_can_be_corrected_afterwards(staff, db):
     assert (await _only(db)).business_pan == "AAACA0000A"
 
 
-async def test_a_contradicting_pair_is_refused_on_update_too(staff):
+async def test_a_contradicting_pair_is_refused_on_update_too(staff, db):
     client, _ = staff
-    created = await _onboard(client)
+    created = await _onboard(client, db)
     restaurant_id = created.json()["restaurant"]["id"]
 
     response = await client.patch(
@@ -189,7 +189,7 @@ async def test_a_flat_delivery_fee_can_be_agreed_at_onboarding(staff, db):
     """The restaurant absorbs the gap to the courier's real quote. Recorded as
     the deliberate choice it is rather than left at the column's default."""
     client, _ = staff
-    assert (await _onboard(client, flat_delivery_fee=True)).status_code == 201
+    assert (await _onboard(client, db, flat_delivery_fee=True)).status_code == 201
     assert (await _only(db)).flat_delivery_fee is True
 
 
@@ -197,7 +197,7 @@ async def test_the_default_is_still_the_metered_fee(staff, db):
     """A rep who says nothing must not accidentally commit a kitchen to a
     subsidy. §51's rule is that the diner pays what the courier quoted."""
     client, _ = staff
-    assert (await _onboard(client)).status_code == 201
+    assert (await _onboard(client, db)).status_code == 201
     assert (await _only(db)).flat_delivery_fee is False
 
 
@@ -210,7 +210,7 @@ async def test_self_delivery_at_onboarding_needs_a_fee(staff, db):
     for an amount nobody ever agreed — and nothing would re-ask.
     """
     client, _ = staff
-    response = await _onboard(client, self_delivery=True)
+    response = await _onboard(client, db, self_delivery=True)
 
     assert response.status_code == 422
     assert "Set a delivery fee" in response.text
@@ -220,7 +220,7 @@ async def test_self_delivery_at_onboarding_needs_a_fee(staff, db):
 async def test_self_delivery_with_a_fee_in_the_same_call_works(staff, db):
     client, _ = staff
     response = await _onboard(
-        client, self_delivery=True, self_delivery_fee_paise=2000
+        client, db, self_delivery=True, self_delivery_fee_paise=2000
     )
 
     assert response.status_code == 201
@@ -234,16 +234,16 @@ async def test_free_self_delivery_is_a_real_answer(staff, db):
     exists to hold."""
     client, _ = staff
     response = await _onboard(
-        client, self_delivery=True, self_delivery_fee_paise=0
+        client, db, self_delivery=True, self_delivery_fee_paise=0
     )
 
     assert response.status_code == 201
     assert (await _only(db)).self_delivery_fee_paise == 0
 
 
-async def test_the_self_delivery_refusal_happens_before_meta_is_called(staff, graph):
+async def test_the_self_delivery_refusal_happens_before_meta_is_called(staff, graph, db):
     client, _ = staff
-    await _onboard(client, self_delivery=True)
+    await _onboard(client, db, self_delivery=True)
     assert graph.requests == [], (
         "Meta was called before the payload was checked; the owner's "
         "single-use code would have been spent on a refusal."

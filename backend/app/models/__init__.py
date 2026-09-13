@@ -60,8 +60,16 @@ from app.core.deployment import Deployment
 from app.models.invoice import Invoice, InvoiceLine
 from app.models.mfa import MFACredential, RecoveryCode
 from app.models.document import REQUIRED_KINDS, DocumentKind, RestaurantDocument
-from app.models.plan import BY_CODE, MONTHLY_PAISE, PLANS, Plan, PlanRow
-from app.models.subscription import SERVING, Subscription, SubscriptionStatus
+from app.models.plan import BY_CODE, MONTHLY_PAISE, PLANS, Plan
+from app.models.subscription import (
+    CHARGE_TERMINAL,
+    SERVING,
+    ChargeStatus,
+    MandateInstrument,
+    Subscription,
+    SubscriptionCharge,
+    SubscriptionStatus,
+)
 from app.models.terms import CURRENT_VERSION, TermsAcceptance
 from app.models.llm_call import LLMCall
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
@@ -206,7 +214,6 @@ __all__ = [
     "PartnerLead",
     "PENALTY_STEP",
     "Plan",
-    "PlanRow",
     "PLANS",
     "Polarity",
     "POLLED",
@@ -221,10 +228,14 @@ __all__ = [
     "RestaurantDocument",
     "RunStatus",
     "SERVING",
+    "CHARGE_TERMINAL",
+    "ChargeStatus",
+    "MandateInstrument",
     "SignalStatus",
     "SLA_HOURS",
     "STATUS_LABELS",
     "Subscription",
+    "SubscriptionCharge",
     "SubscriptionStatus",
     "SupportTicket",
     "TasteNode",

@@ -539,51 +539,70 @@ def required_document_kinds(business_type: str) -> tuple[DocumentKind, ...]:
     return (DocumentKind.incorporation, DocumentKind.business_pan)
 
 
-class OnboardIn(BaseModel):
-    """Create a restaurant and link its WABA, in one call.
+class RestaurantCreateIn(BaseModel):
+    """Everything about a restaurant EXCEPT its WhatsApp connection.
 
-    ONE CALL BECAUSE IT IS ONE ACT. A restaurant with no WhatsApp connection
-    cannot take an order, and the rep is standing in the shop with the owner —
-    there is no useful state between "nothing" and "connected".
+    ⚠️ ONBOARDING IS TWO CALLS NOW, AND THE SPLIT IS THE §124 DECISION. It used
+    to be one — a single `OnboardIn`, retired with the route that took it — because
+    a restaurant with no WABA cannot take an order and there was no useful state
+    between "nothing" and "connected". Making payment a hard gate BEFORE the
+    Meta popup created exactly such a state: a restaurant that exists, is shut,
+    has a plan, and is waiting for its owner to pay.
+
+    The cost is stated rather than hidden. An abandoned wizard now leaves a row
+    holding a unique, frozen slug — which is precisely what deleting the old
+    plain-create route was meant to prevent. `OnboardingReconciler` reaps them.
     """
 
     restaurant: RestaurantCreate
 
-    # Meta's authorization code from the popup. Single-use and short-lived:
-    # never logged, never put in a query string, never persisted.
-    code: str = Field(min_length=1, max_length=1024)
-
     #: Which plan the owner chose. One of `app/models/plan.py:PLANS`.
     #:
-    #: ⚠️ REQUIRED. A restaurant on the platform without a plan is one nobody
-    #: agreed a price with, and the gap only surfaces when somebody tries to
-    #: bill it. The five plans differ only in term length, so this is a real
-    #: choice the owner makes rather than a field with an obvious default.
+    #: ⚠️ REQUIRED, AND NOW LOAD-BEARING RATHER THAN ADMINISTRATIVE. It used to
+    #: record what price was agreed; since §124 it decides what is charged
+    #: minutes later, on the same screen.
     plan_code: str = Field(min_length=1, max_length=32)
 
     #: Determines which business documents are required. A sole proprietor is
     #: not incorporated, so requiring a certificate of incorporation there makes
-    #: the form ask for a document that may not exist. The PAN remains required:
-    #: for a proprietor, the proprietor's PAN is the business PAN.
+    #: the form ask for a document that may not exist.
     business_type: str = Field(default=BUSINESS_TYPE_COMPANY)
 
     @field_validator("business_type")
     @classmethod
     def _known_business_type(cls, value: str) -> str:
         if value not in BUSINESS_TYPES:
-            raise ValueError(
-                "business_type must be company or sole_proprietor"
-            )
+            raise ValueError("business_type must be company or sole_proprietor")
         return value
 
     #: Handles from `POST /api/admin/documents/stage`, one per document.
-    #:
-    #: ⚠️ REQUIRED DOCUMENTS DEPEND ON `business_type`, and the route refuses
-    #: without them rather than creating a restaurant that owes them. GSTIN is
-    #: accepted and optional — §65 already treats a missing GSTIN as "issue
-    #: receipts, not tax invoices", so a restaurant without one is a supported
-    #: case rather than an incomplete one.
     documents: list[str] = Field(default_factory=list, max_length=8)
+
+
+class RestaurantCreatedOut(BaseModel):
+    """What the wizard needs to move on to payment."""
+
+    restaurant: RestaurantDetail
+
+    #: The link the OWNER opens on their OWN phone to accept the terms.
+    #:
+    #: ⚠️ THE REP READS THIS OUT OR SHOWS THE QR; THEY DO NOT CLICK IT. The
+    #: whole design of `app/api/terms.py` is that the counterparty agrees, not
+    #: that NOKVO's employee asserts they did.
+    terms_url: str | None = None
+    plan_code: str
+    #: What the first payment will be, so the pay step can show it without
+    #: mirroring the price table a second time.
+    monthly_paise: int
+    term_months: int
+
+
+class ConnectIn(BaseModel):
+    """Meta's half, against a restaurant that already exists and has paid."""
+
+    # Meta's authorization code from the popup. Single-use and short-lived:
+    # never logged, never put in a query string, never persisted.
+    code: str = Field(min_length=1, max_length=1024)
 
     # HINTS, NOT INPUTS. The popup hands the browser these alongside the code
     # and they are only ever cross-checked against what the token itself
@@ -591,6 +610,18 @@ class OnboardIn(BaseModel):
     # let a rep's machine claim a WABA the owner never consented to share.
     waba_id: str | None = Field(default=None, max_length=64)
     phone_number_id: str | None = Field(default=None, max_length=64)
+
+
+class ConnectOut(BaseModel):
+    restaurant: RestaurantDetail
+    whatsapp: ConnectionOut
+    owner: OwnerAccountOut
+
+    # ⚠️ NO `terms_url` HERE, AND IT CANNOT BE ADDED. The token is stored only
+    # as a hash (`terms_acceptances.token_hash`), so the plaintext exists for
+    # exactly one moment — the response to `POST /restaurants`. The wizard
+    # carries it forward from there. Re-minting on this route would silently
+    # invalidate the link the rep had already read out to the owner.
 
 
 class OwnerAccountOut(BaseModel):
@@ -612,16 +643,3 @@ class OwnerAccountOut(BaseModel):
     name: str | None = None
 
 
-class OnboardOut(BaseModel):
-    restaurant: RestaurantDetail
-    whatsapp: ConnectionOut
-    owner: OwnerAccountOut
-
-    #: The link the OWNER opens on their OWN phone to accept the terms.
-    #:
-    #: ⚠️ THE REP READS THIS OUT OR SHOWS THE QR; THEY DO NOT CLICK IT. The whole
-    #: design of `app/api/terms.py` is that the counterparty agrees, not that
-    #: NOKVO's employee asserts they did. The restaurant exists at this point
-    #: and CANNOT TAKE AN ORDER until the link is used.
-    terms_url: str | None = None
-    plan_code: str | None = None

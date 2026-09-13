@@ -1072,11 +1072,13 @@ export const listRestaurants = (filters: AdminListFilters = {}) => {
 export const getRestaurant = (restaurantId: number) =>
   request<AdminRestaurantDetail>(`/api/admin/restaurants/${restaurantId}`);
 
-export const createRestaurant = (body: AdminRestaurantInput) =>
-  request<AdminRestaurantDetail>("/api/admin/restaurants", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+// ⚠️ THE OLD `createRestaurant` WAS DELETED HERE, NOT MOVED. It was a stale
+// client for the plain-create route that went away when Embedded Signup landed
+// — it had no callers, and it posted `AdminRestaurantInput` to
+// `/api/admin/restaurants`. That URL is live again under §124 with a different
+// body, so leaving it would have been worse than dead code: a plausible
+// function pointing at a real endpoint that would 422 on every call. The
+// replacement is further down, beside `connectWhatsApp`.
 
 export const updateRestaurant = (
   restaurantId: number,
@@ -1832,9 +1834,15 @@ export const getSignupConfig = () =>
 /** The code Meta's popup hands back, plus the restaurant to create with it.
  *  `waba_id` and `phone_number_id` are HINTS — the server derives the real
  *  values from the token and only cross-checks these. */
-export type OnboardInput = {
+/** Everything about a restaurant EXCEPT its WhatsApp connection.
+ *
+ *  ⚠️ ONBOARDING IS TWO CALLS NOW (§124). Payment is a hard gate before Meta's
+ *  popup, so the restaurant is created first — shut, with a plan it has not
+ *  paid for — then paid for, then connected. `code` is deliberately absent
+ *  here; it belongs to `connectWhatsApp`.
+ */
+export type CreateRestaurantInput = {
   restaurant: AdminRestaurantInput & { name: string };
-  code: string;
   /** One of `PLANS`. Required — a restaurant nobody agreed a price with is a
    *  gap that only surfaces when somebody tries to bill it. */
   plan_code: string;
@@ -1842,11 +1850,29 @@ export type OnboardInput = {
   /** Signed handles from `stageDocument`. Required business documents depend on
    *  `business_type`; GSTIN is accepted and optional. */
   documents: string[];
-  waba_id?: string;
-  phone_number_id?: string;
 };
 
-/** What became of the owner's console account, created by this same call.
+export type CreatedRestaurant = {
+  restaurant: AdminRestaurantDetail;
+  /** The link the OWNER opens on their OWN phone. The rep shows it; they do
+   *  not click it.
+   *
+   *  ⚠️ THIS IS THE ONLY MOMENT IT EXISTS. The server stores only a hash, so a
+   *  caller that drops it cannot ask for it again — it has to be re-minted,
+   *  which invalidates the one already read out. */
+  terms_url: string | null;
+  plan_code: string;
+  monthly_paise: number;
+  term_months: number;
+};
+
+export const createRestaurant = (body: CreateRestaurantInput) =>
+  request<CreatedRestaurant>("/api/admin/restaurants", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+/** What became of the owner's console account, created when the WABA is linked.
  *
  *  `can_sign_in` is the only thing to branch on — the outcome strings exist so
  *  a rep can be told WHY when the answer is no, not so the UI can re-derive
@@ -1863,21 +1889,70 @@ export type OwnerAccount = {
   name: string | null;
 };
 
-export type OnboardResult = {
+export type ConnectInput = {
+  code: string;
+  waba_id?: string;
+  phone_number_id?: string;
+};
+
+export type ConnectResult = {
   restaurant: AdminRestaurantDetail;
   whatsapp: WhatsAppConnection;
   owner: OwnerAccount;
-  /** The link the OWNER opens on their OWN phone. The rep shows it; they do
-   *  not click it. The restaurant cannot take an order until it is used. */
-  terms_url: string | null;
-  plan_code: string | null;
 };
 
-export const onboardRestaurant = (body: OnboardInput) =>
-  request<OnboardResult>("/api/admin/restaurants/onboard", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+/** ⚠️ REFUSES WITH 409 UNTIL THE RESTAURANT HAS PAID. The wizard's own gate is
+ *  a convenience; this is the one that holds. */
+export const connectWhatsApp = (restaurantId: number, body: ConnectInput) =>
+  request<ConnectResult>(
+    `/api/admin/restaurants/${restaurantId}/whatsapp/connect`,
+    { method: "POST", body: JSON.stringify(body) },
+  );
+
+// ------------------------------------------------------------- subscriptions
+
+/** The signed field set the browser POSTs to PayU.
+ *
+ *  ⚠️ POST `fields` VERBATIM — every key, no extras, no reordering of values.
+ *  The hash covers those values, so a page that adds a helpful attribute or
+ *  rewrites one invalidates it, and PayU's refusal will not say which. */
+export type PayUCheckout = {
+  action: string;
+  fields: Record<string, string>;
+};
+
+export const startCheckout = (restaurantId: number) =>
+  request<PayUCheckout>(
+    `/api/admin/restaurants/${restaurantId}/subscription/checkout`,
+    { method: "POST" },
+  );
+
+export type SubscriptionView = {
+  plan_code: string;
+  plan_label: string;
+  status:
+    | "pending_mandate"
+    | "active"
+    | "past_due"
+    | "cancelled"
+    | "halted";
+  term_months: number;
+  charges_collected: number;
+  monthly_paise: number;
+  last_charge_at: string | null;
+  last_charge_paise: number | null;
+  next_debit_on: string | null;
+  term_ends_at: string | null;
+  mandate_instrument: string | null;
+  /** What is still stopping the kitchen opening, in words a rep can act on.
+   *  Null when nothing is. */
+  blocking: string | null;
+};
+
+export const getSubscription = (restaurantId: number) =>
+  request<SubscriptionView>(
+    `/api/admin/restaurants/${restaurantId}/subscription`,
+  );
 
 // ------------------------------------------------------- menu PDF import
 

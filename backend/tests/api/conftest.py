@@ -58,6 +58,9 @@ _TABLES = [
         # omitting one makes every delete test fail on a missing table rather
         # than on anything under test.
         "subscriptions",
+        # Cascades off `subscriptions`, so the table must exist for the delete
+        # route's cascade to run at all.
+        "subscription_charges",
         "restaurant_documents",
         "terms_acceptances",
         # The admin list outer-joins it, so the table has to exist even when
@@ -247,6 +250,13 @@ async def app(db: AsyncSession):
     from app.api.legal import router as legal_router
     from app.api.partners import public_router as join_router
     from app.api.partners import router as leads_router
+    # Subscription billing: the staff half and BOTH webhook entry points.
+    # Mounted together because the tests that matter cross them — a
+    # checkout form signed by the admin route is what the return POST then
+    # has to verify, and a suite that mocked either half would prove
+    # nothing about the pair.
+    from app.api.billing import hooks as billing_hooks
+    from app.api.billing import router as billing_router
 
     application = FastAPI()
     application.include_router(auth_router)
@@ -260,6 +270,8 @@ async def app(db: AsyncSession):
     application.include_router(join_router)
     application.include_router(leads_router)
     application.include_router(courier_router)
+    application.include_router(billing_router)
+    application.include_router(billing_hooks)
     application.dependency_overrides[get_session] = lambda: db
     return application
 
@@ -595,3 +607,120 @@ def onboard_body(**over) -> dict:
     }
     body.update(over)
     return body
+
+
+# ------------------------------------------------- the two-call onboarding flow
+#
+# ⚠️ ONBOARDING BECAME TWO CALLS IN §124, AND MOST TESTS SHOULD NOT CARE.
+# Payment is a hard gate before Meta's popup, so creating a restaurant and
+# connecting its WABA are now separate routes with a charge in between. The
+# tests that are ABOUT that split call the routes directly; everything else —
+# PAN validation, the audit log, owner provisioning — is about something the
+# split did not change, and would only be made worse by spelling out three
+# steps. `onboard` below is the whole flow, so those tests keep saying what
+# they mean.
+
+
+async def pay(db, restaurant_id: int) -> None:
+    """Collect the first charge, through the real state machine.
+
+    ⚠️ NOT `status = active` BY HAND. `golive.paid` is keyed on a COLLECTED
+    CHARGE with a `mihpayid` behind it, so a test that set the status directly
+    would be asserting against a state the application cannot actually produce —
+    and would keep passing if the gate were later keyed on something else.
+    """
+    from sqlalchemy import select
+
+    from app.billing import service
+    from app.models import Subscription
+
+    row = await db.scalar(
+        select(Subscription).where(Subscription.restaurant_id == restaurant_id)
+    )
+    assert row is not None, "no subscription to pay for"
+    if not row.mandate_txnid:
+        row.mandate_txnid = f"nk{row.id}-test-{restaurant_id}"
+        await db.commit()
+
+    await service.apply_response(
+        db,
+        {
+            "txnid": row.mandate_txnid,
+            "status": "success",
+            "mihpayid": f"payu-{restaurant_id}",
+            "amount": "7500.00",
+            "mode": "UPI",
+        },
+    )
+
+
+class _Onboarded:
+    """The two responses, readable as though they were one.
+
+    Exposes whichever response actually decided the outcome: a refusal from
+    either call is returned as-is, so a test asserting 422 still sees its own
+    message rather than a helper's summary.
+    """
+
+    def __init__(self, created, connected=None):
+        self._created = created
+        self._connected = connected
+
+    @property
+    def status_code(self) -> int:
+        if self._connected is None or self._connected.status_code >= 400:
+            return (
+                self._created.status_code
+                if self._connected is None
+                else self._connected.status_code
+            )
+        return 201
+
+    def json(self) -> dict:
+        if self._connected is None or self._connected.status_code >= 400:
+            return (
+                self._created.json()
+                if self._connected is None
+                else self._connected.json()
+            )
+        return {**self._created.json(), **self._connected.json()}
+
+    @property
+    def text(self) -> str:
+        if self._connected is None or self._connected.status_code >= 400:
+            return (
+                self._created.text
+                if self._connected is None
+                else self._connected.text
+            )
+        return self._connected.text
+
+    @property
+    def created(self):
+        return self._created
+
+    @property
+    def connected(self):
+        return self._connected
+
+
+async def onboard(client, db, **over):
+    """Create, pay and connect. Returns the call that decided the outcome."""
+    body = onboard_body(**over)
+    connect = {
+        "code": body.pop("code", "the-code"),
+        "waba_id": body.pop("waba_id", None),
+        "phone_number_id": body.pop("phone_number_id", None),
+    }
+
+    created = await client.post("/api/admin/restaurants", json=body)
+    if created.status_code >= 400:
+        return _Onboarded(created)
+
+    restaurant_id = created.json()["restaurant"]["id"]
+    await pay(db, restaurant_id)
+
+    connected = await client.post(
+        f"/api/admin/restaurants/{restaurant_id}/whatsapp/connect", json=connect
+    )
+    return _Onboarded(created, connected)

@@ -8,6 +8,7 @@ import DeleteRestaurantButton from "@/components/admin/DeleteRestaurantButton";
 import DeliveryPartners from "@/components/admin/DeliveryPartners";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import SelfDeliveryCard from "@/components/admin/SelfDeliveryCard";
+import SubscriptionCard from "@/components/admin/SubscriptionCard";
 import WalletCard from "@/components/admin/WalletCard";
 import MenuJSONPaste from "@/components/menu/MenuJSONPaste";
 import WhatsAppCard from "@/components/admin/WhatsAppCard";
@@ -163,6 +164,15 @@ export default function RestaurantDetailPage() {
           <Field label="Owner's number" value={restaurant.owner_phone} />
         </dl>
       </section>
+
+      {/* ⚠️ FIRST OF THE CARDS, BECAUSE IT IS THE ONE THAT DECIDES WHETHER
+          ANYTHING ELSE ON THIS PAGE MATTERS. A restaurant that has not paid
+          does not trade at all (§124), so its delivery settings and menu are
+          arrangements for a kitchen nobody can order from. It is also the only
+          card that can be acted on from here — the payment can be taken. */}
+      <div className="mt-6">
+        <SubscriptionCard restaurantId={id} />
+      </div>
 
       {/* Above the WhatsApp card because it is the setting most likely to
           change on a given day — a driver is on shift or they are not. */}

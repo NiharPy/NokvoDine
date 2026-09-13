@@ -57,6 +57,8 @@ export function Composer({
   onStop,
   busy,
   autoFocus = false,
+  onFocus,
+  placeholder = "Something light, not too spicy, under ₹300…",
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -64,6 +66,8 @@ export function Composer({
   onStop: () => void;
   busy: boolean;
   autoFocus?: boolean;
+  onFocus?: () => void;
+  placeholder?: string;
 }) {
   const field = useRef<HTMLTextAreaElement | null>(null);
   const [composing, setComposing] = useState(false);
@@ -79,8 +83,24 @@ export function Composer({
   useEffect(() => {
     const el = field.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, MAX_ROWS_PX)}px`;
+    const resize = () => {
+      el.style.height = "auto";
+      el.style.height = `${Math.min(Math.max(el.scrollHeight, 40), MAX_ROWS_PX)}px`;
+    };
+    // Measure after layout, and remeasure as the floating dock expands or a
+    // phone changes width or orientation.
+    const frame = requestAnimationFrame(resize);
+    let width = el.getBoundingClientRect().width;
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      resize();
+    });
+    observer.observe(el);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [value]);
 
   // A new query invalidates the old highlight. Without this, ↓↓ then typing
@@ -164,6 +184,10 @@ export function Composer({
           onChange={(event) => onChange(event.target.value)}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
+          onFocus={() => {
+            setDismissed(false);
+            onFocus?.();
+          }}
           onBlur={() => setDismissed(true)}
           onKeyDown={(event) => {
             // An IME owns every key while it is composing — arrows move
@@ -201,7 +225,7 @@ export function Composer({
             }
             if (canSend) onSubmit(value);
           }}
-          placeholder="Something light, not too spicy, under ₹300…"
+          placeholder={placeholder}
           aria-label="Tell NOKVO Dine what you feel like eating, or search for a restaurant or dish"
           role="combobox"
           aria-expanded={open}

@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import pytest
 
+from sqlalchemy import select
+
 from app.identity.owner import OwnerOutcome
 from app.models import Restaurant, User, UserRole
+from app.models.whatsapp import WhatsAppAccount
 
 pytestmark = pytest.mark.asyncio
 
@@ -35,13 +38,14 @@ async def staff(client, make_user, sign_in, graph):
     return client
 
 
-async def onboard(staff, name: str = "Paradise Biryani", **extra):
+async def run_onboarding(staff, db, name: str = "Paradise Biryani", **extra):
+    """Create, pay and connect. Named so it cannot shadow the conftest helper
+    it delegates to — an earlier draft called this `onboard` and recursed."""
+    from tests.api.conftest import onboard as _flow
     from tests.api.conftest import onboard_body
 
-    body = onboard_body(
-        restaurant={"name": name, **extra}, code="signup-code"
-    )
-    return await staff.post("/api/admin/restaurants/onboard", json=body)
+    body = onboard_body(restaurant={"name": name, **extra}, code="signup-code")
+    return await _flow(staff, db, **body)
 
 
 async def user_by_facebook(db, facebook_user_id: str) -> User | None:
@@ -58,7 +62,7 @@ async def user_by_facebook(db, facebook_user_id: str) -> User | None:
 
 
 async def test_onboarding_creates_the_owners_account(staff, graph, db):
-    response = await onboard(staff)
+    response = await run_onboarding(staff, db)
 
     assert response.status_code == 201
     body = response.json()
@@ -74,16 +78,16 @@ async def test_onboarding_creates_the_owners_account(staff, graph, db):
 async def test_the_owner_has_no_staff_credential(staff, graph, db):
     """No password anywhere (README §76), and no Google credential either.
     Facebook — asserted elsewhere — is the whole of what an owner proves."""
-    await onboard(staff)
+    await run_onboarding(staff, db)
 
     owner = await user_by_facebook(db, graph.fb_user_id)
     assert owner.google_sub is None
     assert owner.google_email is None
 
 
-async def test_the_name_comes_from_the_restaurant(staff, graph):
+async def test_the_name_comes_from_the_restaurant(staff, graph, db):
     """Not from Facebook — a rep reading `users` wants to see the restaurant."""
-    body = (await onboard(staff, name="Paradise Biryani Secunderabad")).json()
+    body = (await run_onboarding(staff, db, name="Paradise Biryani Secunderabad")).json()
 
     assert body["owner"]["name"] == body["restaurant"]["slug"][:27]
 
@@ -93,22 +97,20 @@ async def test_a_taken_name_gets_a_suffix_rather_than_failing(
 ):
     await make_user("paradise-biryani")
 
-    body = (await onboard(staff, name="Paradise Biryani")).json()
+    body = (await run_onboarding(staff, db, name="Paradise Biryani")).json()
 
     assert body["owner"]["outcome"] == OwnerOutcome.created.value
     assert body["owner"]["name"].startswith("paradise-biryani.")
 
 
-async def test_the_owner_can_then_sign_in_and_sees_their_restaurant(
-    staff, graph, client
-):
+async def test_the_owner_can_then_sign_in_and_sees_their_restaurant(staff, graph, client, db):
     """THE WHOLE POINT, end to end.
 
     The rep onboards; the owner walks away; later, on their own machine, they
     press "Continue with Facebook" and land in their own console. Nothing was
     typed, mailed, or shared in between.
     """
-    created = (await onboard(staff)).json()
+    created = (await run_onboarding(staff, db)).json()
 
     client.cookies.clear()
     signed_in = await client.post("/api/auth/facebook", json={"code": "login-code"})
@@ -134,7 +136,7 @@ async def test_a_staff_facebook_account_is_never_made_a_merchant(
         "the-rep", role=UserRole.superadmin, facebook_user_id=graph.fb_user_id
     )
 
-    body = (await onboard(staff)).json()
+    body = (await run_onboarding(staff, db)).json()
 
     assert body["owner"]["outcome"] == OwnerOutcome.is_staff.value
     assert body["owner"]["can_sign_in"] is False
@@ -156,7 +158,7 @@ async def test_an_owner_of_another_restaurant_is_not_moved(
         "victim", facebook_user_id=graph.fb_user_id, restaurant=restaurant
     )
 
-    body = (await onboard(staff)).json()
+    body = (await run_onboarding(staff, db)).json()
 
     assert body["owner"]["outcome"] == OwnerOutcome.runs_another.value
     assert body["owner"]["can_sign_in"] is False
@@ -170,7 +172,7 @@ async def test_an_unattached_account_is_attached_rather_than_duplicated(
 ):
     orphan = await make_user("already-here", facebook_user_id=graph.fb_user_id)
 
-    body = (await onboard(staff)).json()
+    body = (await run_onboarding(staff, db)).json()
 
     assert body["owner"]["outcome"] == OwnerOutcome.attached.value
     await db.refresh(orphan)
@@ -187,7 +189,7 @@ async def test_a_grant_naming_no_user_still_produces_a_restaurant(staff, graph, 
     """
     graph.fb_user_id = ""
 
-    response = await onboard(staff)
+    response = await run_onboarding(staff, db)
 
     assert response.status_code == 201
     body = response.json()
@@ -196,24 +198,45 @@ async def test_a_grant_naming_no_user_still_produces_a_restaurant(staff, graph, 
     assert body["whatsapp"]["status"] == "live"
 
 
-async def test_a_refused_onboarding_creates_no_owner(staff, graph, db):
-    """Nothing at all is written, the owner account included."""
+async def test_a_refused_connection_creates_no_owner(staff, graph, db):
+    """No owner account, and the restaurant that exists cannot trade.
+
+    ⚠️ THIS USED TO ASSERT THAT NOTHING AT ALL WAS WRITTEN, AND §124 TRADED THAT
+    AWAY. Payment is now a hard gate before Meta's popup, so the restaurant has
+    to exist before there is anything to charge for — a Meta refusal therefore
+    leaves a row behind where it once left none.
+
+    What still holds is the part that mattered: the owner account comes only
+    from the grant, so a refusal produces none. And the restaurant is shut,
+    unconnected and invisible to diners; `OnboardingReconciler._reap_abandoned`
+    removes it.
+    """
     import httpx
 
     graph.respond(lambda request: httpx.Response(400, json={"error": {"message": "no"}}))
 
-    await onboard(staff)
+    await run_onboarding(staff, db)
 
     assert (await user_by_facebook(db, graph.fb_user_id)) is None
-    assert (await db.execute(Restaurant.__table__.select())).all() == []
+    rows = (await db.execute(Restaurant.__table__.select())).all()
+    assert len(rows) == 1
+    restaurant = await db.scalar(select(Restaurant))
+    assert restaurant.accepts_orders is False
+    assert (
+        await db.scalar(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.restaurant_id == restaurant.id
+            )
+        )
+    ) is None
 
 
 async def test_a_duplicate_slug_rolls_back_the_owner_too(staff, graph, db):
     """The savepoint inside `provision_owner` must not survive the outer abort."""
-    await onboard(staff, name="Bawarchi")
+    await run_onboarding(staff, db, name="Bawarchi")
     before = len((await db.execute(User.__table__.select())).all())
 
-    second = await onboard(staff, name="Bawarchi")
+    second = await run_onboarding(staff, db, name="Bawarchi")
 
     assert second.status_code == 409
     assert len((await db.execute(User.__table__.select())).all()) == before
@@ -234,11 +257,16 @@ async def test_the_audit_row_names_the_outcome_but_not_the_facebook_id(
     from app.models.audit import AdminAuditEvent
     from sqlalchemy import select
 
-    body = (await onboard(staff)).json()
+    body = (await run_onboarding(staff, db)).json()
 
     row = (
         await db.execute(
-            select(AdminAuditEvent).where(AdminAuditEvent.action == "restaurant.onboarded")
+            # The owner account is made when the WABA is linked, so the
+            # outcome is recorded on `restaurant.connected` — the second of the
+            # two rows onboarding now writes (§124).
+            select(AdminAuditEvent).where(
+                AdminAuditEvent.action == "restaurant.connected"
+            )
         )
     ).scalar_one()
 

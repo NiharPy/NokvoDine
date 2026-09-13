@@ -33,7 +33,13 @@ async def staff(client, make_user, sign_in):
     return client, user
 
 
+from tests.api.conftest import onboard, pay  # noqa: E402
 from tests.api.conftest import onboard_body as _body  # noqa: E402
+
+
+async def _connections(db) -> list[WhatsAppAccount]:
+    """Every linked WABA. The thing a refused popup must not produce."""
+    return list((await db.execute(select(WhatsAppAccount))).scalars().all())
 
 
 async def _accounts(db) -> list[WhatsAppAccount]:
@@ -73,7 +79,7 @@ async def test_onboarding_creates_the_restaurant_and_takes_it_live(staff, graph,
     client, _ = staff
     graph.happy()
 
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+    response = await onboard(client, db)
 
     assert response.status_code == 201
     payload = response.json()
@@ -83,25 +89,25 @@ async def test_onboarding_creates_the_restaurant_and_takes_it_live(staff, graph,
     assert payload["whatsapp"]["subscription_verified"] is True
 
 
-async def test_the_waba_is_subscribed_and_read_back(staff, graph):
+async def test_the_waba_is_subscribed_and_read_back(staff, graph, db):
     """README §2's trap: a POST returning success is not evidence of delivery."""
     client, _ = staff
     graph.happy()
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     subs = [r for r in graph.requests if "subscribed_apps" in str(r.url)]
     # Read, write, re-read — the last one is the assertion that it took.
     assert [r.method for r in subs] == ["GET", "POST", "GET"]
 
 
-async def test_the_number_is_subscribed_before_it_is_registered(staff, graph):
+async def test_the_number_is_subscribed_before_it_is_registered(staff, graph, db):
     """A registered number receives immediately, and Meta does not replay
     messages delivered while nobody was subscribed."""
     client, _ = staff
     graph.happy()
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     order = [
         "subscribe" if "subscribed_apps" in str(r.url) else "register"
@@ -115,7 +121,7 @@ async def test_the_token_is_stored_encrypted_and_never_returned(staff, graph, db
     client, _ = staff
     graph.happy()
 
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+    response = await onboard(client, db)
 
     assert "business-token" not in response.text
     assert "access_token" not in response.text
@@ -140,14 +146,17 @@ async def test_a_waba_the_grant_does_not_cover_creates_nothing(staff, graph, db)
     client, _ = staff
     graph.happy()
 
-    response = await client.post(
-        "/api/admin/restaurants/onboard",
-        json=_body(waba_id="waba-someone-else"),
-    )
+    response = await onboard(client, db, waba_id="waba-someone-else")
 
     assert response.status_code == 503
     assert "not granted" in response.json()["detail"]
-    assert await _restaurants(db) == []
+    # ⚠️ A META REFUSAL NOW LEAVES A SHUT RESTAURANT, NOT NOTHING (§124).
+    # Payment is a hard gate before the popup, so the row has to exist before
+    # there is anything to charge for. What still holds is that it cannot
+    # trade and has no WABA; `OnboardingReconciler._reap_abandoned` removes it
+    # after a day.
+    assert await _connections(db) == []
+    assert all(r.accepts_orders is False for r in await _restaurants(db))
     assert await _accounts(db) == []
 
 
@@ -171,11 +180,17 @@ async def test_an_empty_grant_names_the_missing_permission(staff, graph, db):
         }})
 
     graph.respond(handle)
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+    response = await onboard(client, db)
 
     assert response.status_code == 503
     assert "ADVANCED whatsapp_business_management" in response.json()["detail"]
-    assert await _restaurants(db) == []
+    # ⚠️ A META REFUSAL NOW LEAVES A SHUT RESTAURANT, NOT NOTHING (§124).
+    # Payment is a hard gate before the popup, so the row has to exist before
+    # there is anything to charge for. What still holds is that it cannot
+    # trade and has no WABA; `OnboardingReconciler._reap_abandoned` removes it
+    # after a day.
+    assert await _connections(db) == []
+    assert all(r.accepts_orders is False for r in await _restaurants(db))
 
 
 async def test_a_refused_code_creates_nothing(staff, graph, db):
@@ -184,10 +199,16 @@ async def test_a_refused_code_creates_nothing(staff, graph, db):
         "error": {"message": "This authorization code has expired."}
     }))
 
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+    response = await onboard(client, db)
 
     assert response.status_code == 503
-    assert await _restaurants(db) == []
+    # ⚠️ A META REFUSAL NOW LEAVES A SHUT RESTAURANT, NOT NOTHING (§124).
+    # Payment is a hard gate before the popup, so the row has to exist before
+    # there is anything to charge for. What still holds is that it cannot
+    # trade and has no WABA; `OnboardingReconciler._reap_abandoned` removes it
+    # after a day.
+    assert await _connections(db) == []
+    assert all(r.accepts_orders is False for r in await _restaurants(db))
 
 
 async def test_a_number_already_connected_elsewhere_is_a_409(staff, graph, db):
@@ -198,16 +219,18 @@ async def test_a_number_already_connected_elsewhere_is_a_409(staff, graph, db):
     """
     client, _ = staff
     graph.happy()
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
-    second = await client.post(
-        "/api/admin/restaurants/onboard",
-        json=_body(restaurant={"name": "Copycat"}),
-    )
+    second = await onboard(client, db, restaurant={"name": "Copycat"})
 
     assert second.status_code == 409
     assert "already connected" in second.json()["detail"]
-    assert len(await _restaurants(db)) == 1
+    # ⚠️ THE INVARIANT IS ONE CONNECTION, NOT ONE RESTAURANT. Since §124 the
+    # second restaurant row exists — it was created and paid for before Meta
+    # was called — but the number it tried to claim is already routing to the
+    # first, which is the thing that must never be true twice.
+    assert len(await _connections(db)) == 1
+    assert len(await _restaurants(db)) == 2
 
 
 # ------------------------------------------------------- resumable, not lost
@@ -225,7 +248,7 @@ async def test_a_failure_after_the_grant_leaves_a_resumable_restaurant(
     graph.happy()
     graph.subscribed = False  # the read-back never lists us
 
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+    response = await onboard(client, db)
 
     # Created, and honestly NOT live.
     assert response.status_code == 201
@@ -274,7 +297,7 @@ async def test_the_connection_event_names_the_rep_not_the_console(staff, graph, 
 
     client, user = staff
     graph.happy()
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     events = list(
         (await db.execute(select(WhatsAppAccountEvent))).scalars().all()
@@ -285,14 +308,14 @@ async def test_the_connection_event_names_the_rep_not_the_console(staff, graph, 
     assert all(e.actor == f"admin:{user.id}" for e in events)
 
 
-async def test_an_owner_cannot_onboard(client, make_user, sign_in, graph):
+async def test_an_owner_cannot_onboard(client, make_user, sign_in, graph, db):
     sign_in(client, await make_user("owner", role=UserRole.owner))
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+    response = await onboard(client, db)
     assert response.status_code == 403
 
 
-async def test_anonymous_cannot_onboard(client, graph):
-    response = await client.post("/api/admin/restaurants/onboard", json=_body())
+async def test_anonymous_cannot_onboard(client, graph, db):
+    response = await onboard(client, db)
     assert response.status_code == 401
 
 
@@ -311,7 +334,7 @@ async def test_going_live_gives_the_restaurant_a_handoff_number(staff, graph, db
     client, _ = staff
     graph.happy()
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     restaurant = (await _restaurants(db))[0]
     # `+91 90000 00001` from the provider, as `wa.me/<number>` needs it.
@@ -332,10 +355,7 @@ async def test_the_handoff_number_is_the_connected_one_not_the_owners(
     graph.happy()
     graph.pnid = "pnid-1"
 
-    await client.post(
-        "/api/admin/restaurants/onboard",
-        json=_body(restaurant={"name": "Paradise", "owner_phone": "917569672503"}),
-    )
+    await onboard(client, db, restaurant={"name": "Paradise", "owner_phone": "917569672503"})
 
     restaurant = (await _restaurants(db))[0]
     assert restaurant.owner_phone == "917569672503"
@@ -351,12 +371,7 @@ async def test_the_connected_number_replaces_one_a_human_typed(staff, graph, db)
     client, _ = staff
     graph.happy()
 
-    await client.post(
-        "/api/admin/restaurants/onboard",
-        json=_body(
-            restaurant={"name": "Paradise", "whatsapp_phone": "911111111111"}
-        ),
-    )
+    await onboard(client, db, restaurant={"name": "Paradise", "whatsapp_phone": "911111111111"})
 
     assert (await _restaurants(db))[0].whatsapp_phone == "919000000001"
 
@@ -372,7 +387,7 @@ async def test_retry_also_sets_it(staff, graph, db):
     # Subscribe never reads back as ours, so the first attempt cannot promote.
     graph.happy()
     graph.subscribed = False
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     restaurant = (await _restaurants(db))[0]
     restaurant.whatsapp_phone = None
@@ -429,7 +444,7 @@ async def test_an_unparseable_number_leaves_the_column_null(staff, graph, db):
 
     graph.respond(junk)
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     assert (await _restaurants(db))[0].whatsapp_phone is None
 
@@ -454,7 +469,7 @@ async def test_a_cloud_api_number_is_registered(staff, graph, db):
     client, _ = staff
     graph.happy()
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     assert _registers(graph), "a Meta-hosted number must still be registered"
     assert (await _accounts(db))[0].platform_type == "CLOUD_API"
@@ -479,7 +494,7 @@ async def test_a_business_app_number_is_never_registered(staff, graph, db):
 
     graph.respond(smb)
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     assert _registers(graph) == [], "coexistence numbers must not be registered"
 
@@ -502,7 +517,7 @@ async def test_a_business_app_number_still_reaches_live(staff, graph, db):
 
     graph.respond(smb)
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     account = (await _accounts(db))[0]
     assert account.status is ConnectionStatus.live
@@ -519,10 +534,7 @@ async def test_the_platform_is_taken_from_meta_not_the_browser(staff, graph, db)
     client, _ = staff
     graph.happy()
 
-    await client.post(
-        "/api/admin/restaurants/onboard",
-        json=_body(waba_id=graph.waba, phone_number_id=graph.pnid),
-    )
+    await onboard(client, db, waba_id=graph.waba, phone_number_id=graph.pnid)
 
     account = (await _accounts(db))[0]
     assert account.platform_type == "CLOUD_API"
@@ -549,7 +561,7 @@ async def test_an_unknown_platform_is_treated_as_cloud_api(staff, graph, db):
 
     graph.respond(bare)
 
-    await client.post("/api/admin/restaurants/onboard", json=_body())
+    await onboard(client, db)
 
     account = (await _accounts(db))[0]
     assert account.on_business_app is False

@@ -24,21 +24,28 @@ import {
 } from "@/components/admin/onboarding/draft";
 import * as persist from "@/components/admin/onboarding/persist";
 import { PageHeader } from "@/components/PageHeader";
+import PayStep from "@/components/admin/onboarding/PayStep";
 import {
   ApiError,
-  onboardRestaurant,
-  type OnboardResult,
+  connectWhatsApp,
+  type ConnectResult,
+  type CreatedRestaurant,
   type StagedDocument,
 } from "@/lib/api";
 
 /**
- * Onboarding a restaurant: six short steps, in one visit.
+ * Onboarding a restaurant: seven short steps, in one visit.
  *
- * ⚠️ STILL ONE ACT, DESPITE BEING SIX SCREENS. Nothing is written until Meta
- * returns a code on the last step — a restaurant with no WhatsApp connection
- * cannot take an order and would sit in the list looking real, holding a slug,
- * doing nothing. So the whole draft is held here and posted once. The steps are
- * a way of ASKING; they are not stages of a save.
+ * ⚠️ NO LONGER ONE ATOMIC ACT, AND §124 TRADED THAT AWAY DELIBERATELY. This
+ * used to write nothing until Meta returned a code on the last step, so an
+ * abandoned popup left no half-restaurant behind — no row in the list looking
+ * real, holding a slug, doing nothing.
+ *
+ * Payment is now a hard gate BEFORE the popup, and a payment needs something to
+ * be paid for. So the first six steps are still held here and written nowhere,
+ * and the PAY step creates the restaurant. What pays for the half-restaurant
+ * that reintroduces: it is created shut, invisible to diners, and
+ * `OnboardingReconciler` deletes it after a day if it never gets further.
  *
  * ⚠️ WHICH IS WHY THE DRAFT IS MIRRORED INTO sessionStorage. Holding twenty
  * minutes of a restaurant visit in React state alone was survivable as one
@@ -46,11 +53,12 @@ import {
  * for the rep; it is never the source of truth, and the server still sees a
  * single request.
  *
- * ⚠️ AND THE SIGNUP IS THE LAST STEP FOR A REASON THAT COSTS MONEY. Meta's code
+ * ⚠️ AND THE SIGNUP IS STILL LAST, FOR A REASON THAT COSTS MONEY. Meta's code
  * is single-use: completing the popup with a plan or a PAN card missing spends
  * it on a request the server will refuse, and the owner has to walk back
  * through the whole popup. Everything answerable without Meta is answered
- * first, and the popup is disabled until it is.
+ * first — which now includes the payment — and the popup is disabled until it
+ * is.
  */
 export default function NewRestaurantPage() {
   const router = useRouter();
@@ -65,7 +73,8 @@ export default function NewRestaurantPage() {
   const [furthest, setFurthest] = useState<StepId>("business");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState<OnboardResult | null>(null);
+  const [created, setCreated] = useState<CreatedRestaurant | null>(null);
+  const [done, setDone] = useState<ConnectResult | null>(null);
   const [restored, setRestored] = useState(false);
 
   // ⚠️ RESTORE IN AN EFFECT, NEVER IN `useState`'s INITIALISER. sessionStorage
@@ -148,29 +157,27 @@ export default function NewRestaurantPage() {
     code: string,
     hints: { waba_id?: string; phone_number_id?: string },
   ) {
+    if (!created) return;
     setBusy(true);
     setProblem(null);
     try {
-      const result = await onboardRestaurant({
-        restaurant: draftToInput(draft),
+      const result = await connectWhatsApp(created.restaurant.id, {
         code,
-        plan_code: plan!,
-        business_type: draft.business_type,
-        documents: Object.values(staged).map((document) => document.handle),
         // Hints only. The server derives the real WABA from the token and
         // refuses one these name but the grant does not cover.
         waba_id: hints.waba_id,
         phone_number_id: hints.phone_number_id,
       });
-      // ⚠️ CLEARED ONLY ONCE THE RESTAURANT EXISTS. A draft dropped on any
-      // earlier failure is a visit thrown away.
+      // ⚠️ CLEARED ONLY ONCE THE CONNECTION EXISTS. A draft dropped on any
+      // earlier failure is a visit thrown away — and the restaurant itself is
+      // already saved by this point, so the draft is all there is to lose.
       persist.clear();
       setDone(result);
     } catch (err) {
       setProblem(
         err instanceof ApiError
           ? err.message
-          : "Could not finish onboarding this restaurant.",
+          : "Could not connect this restaurant's WhatsApp.",
       );
     } finally {
       setBusy(false);
@@ -186,19 +193,27 @@ export default function NewRestaurantPage() {
     setStep("business");
     setFurthest("business");
     setProblem(null);
+    setCreated(null);
     setDone(null);
     window.scrollTo({ top: 0 });
   }
 
   if (done) {
-    return <Finished result={done} draft={draft} onAnother={startAnother} />;
+    return (
+      <Finished
+        result={done}
+        created={created}
+        draft={draft}
+        onAnother={startAnother}
+      />
+    );
   }
 
   return (
     <>
       <PageHeader
         title="Onboard a restaurant"
-        subtitle="Nothing is saved until the owner connects their WhatsApp on the last step."
+        subtitle="Nothing is saved until the payment step. The first month is charged there."
       />
 
       {restored && (
@@ -254,7 +269,7 @@ export default function NewRestaurantPage() {
       {step === "plan" && (
         <StepShell
           step={step}
-          subtitle="The term the owner is agreeing to. Nothing is charged today."
+          subtitle="The term the owner is agreeing to. The first month is charged two steps from here."
           problem={problem}
           onBack={back}
           onNext={next}
@@ -289,10 +304,38 @@ export default function NewRestaurantPage() {
         </StepShell>
       )}
 
+      {step === "pay" && (
+        <StepShell
+          step={step}
+          subtitle="The first month, collected now. The owner enters their own card or UPI ID."
+          problem={problem}
+          // ⚠️ NO WAY BACK ONCE THE RESTAURANT EXISTS. Every earlier step is a
+          // question about a draft; this one has written a row with a frozen
+          // slug, and re-answering "what is it called" would silently do
+          // nothing. Corrections after this point are made on the restaurant's
+          // own page.
+          onBack={created ? undefined : back}
+          onNext={next}
+          nextDisabled={!created}
+          nextLabel={created ? "Skip for now" : "Setting up…"}
+        >
+          <PayStep
+            input={{
+              restaurant: draftToInput(draft),
+              plan_code: plan!,
+              business_type: draft.business_type,
+              documents: Object.values(staged).map((d) => d.handle),
+            }}
+            created={created}
+            onCreated={setCreated}
+          />
+        </StepShell>
+      )}
+
       {step === "connect" && (
         <StepShell
           step={step}
-          subtitle={`Hand the laptop to the owner. They sign in to Facebook as themselves, and ${draft.name.trim() || "the restaurant"} is created the moment they finish.`}
+          subtitle={`Hand the laptop to the owner. They sign in to Facebook as themselves, and ${draft.name.trim() || "the restaurant"} goes live the moment they finish.`}
           problem={problem}
           onBack={busy ? undefined : back}
           footer={
@@ -308,11 +351,13 @@ export default function NewRestaurantPage() {
               a plan or a PAN card missing spends it on a request the server
               will refuse, and the owner has to walk back through the whole
               popup. Reachable only because the rail allows jumping back. */}
-          {!ready && (
+          {(!ready || !created) && (
             <p className="mb-4 rounded-lg border border-amber-500/40 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
               {!plan
                 ? "Choose a plan first."
-                : `Still needed: ${missing.join(", ")}.`}{" "}
+                : missing.length > 0
+                  ? `Still needed: ${missing.join(", ")}.`
+                  : "Take the payment first — WhatsApp cannot be connected until the first month is collected."}{" "}
               The WhatsApp signup can only be used once, so finish that before
               starting it.
             </p>
@@ -320,7 +365,7 @@ export default function NewRestaurantPage() {
           <EmbeddedSignup
             restaurantName={draft.name.trim() || "this restaurant"}
             onCode={onCode}
-            disabled={busy || !ready}
+            disabled={busy || !ready || !created}
           />
         </StepShell>
       )}

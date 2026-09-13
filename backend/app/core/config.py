@@ -373,6 +373,62 @@ class Settings(BaseSettings):
     # webhook accepting forged payloads.
     razorpay_webhook_secret: str = ""
 
+    # ------------------------------------------ subscriptions (PayU, §124)
+    #
+    # ⚠️ A DIFFERENT PROVIDER FROM THE WALLET ABOVE, AND DELIBERATELY SO FOR NOW.
+    # Restaurant subscriptions moved to PayU; the delivery wallet's top-up path
+    # is still written against Razorpay and is equally un-live. Carrying two is
+    # the stated cost of scoping §124 to subscriptions, not an accident — see
+    # the README section, which also says the wallet should follow.
+    #
+    # ⚠️ ONE NOKVO MERCHANT ACCOUNT, NOT ONE PER RESTAURANT, for the same reason
+    # the Razorpay block above gives: restaurants are paying NOKVO, so these are
+    # platform credentials and belong here rather than in an encrypted per-tenant
+    # blob like `courier_accounts.credentials_encrypted`.
+    #
+    # Unset means subscriptions are INERT — no mandate can be registered and no
+    # debit can be attempted. There is no sensible fallback for taking money, and
+    # `app/billing/payu.py` refuses rather than degrading.
+    payu_key: str = ""
+
+    # ⚠️ THE SALT IS THE ENTIRE SECURITY SURFACE. PayU does not sign with an
+    # HMAC over the request body the way Razorpay does; it hashes a
+    # pipe-delimited field list with this salt, and the SAME salt verifies what
+    # comes back. So an unset salt does not mean "checking is off" — it means
+    # this deployment would accept any party's claim that a restaurant has paid.
+    # `payu.verify_response` fails closed on it, loudly.
+    #
+    # ⚠️ IF PayU ISSUED THE ACCOUNT A SECOND SALT (v2), THE WRONG ONE HERE IS A
+    # SILENT FAILURE: every hash simply mismatches, and PayU's error says
+    # nothing about which salt it expected. Confirm which the merchant key is
+    # paired with before the first live transaction.
+    payu_salt: str = ""
+
+    # ⚠️ EXPLICIT, AND NEVER INFERRED FROM THE KEY. Sniffing a key prefix to
+    # pick a host is how a live key ends up posting to `test.payu.in` and
+    # looking like it worked. Both directions are refused at boot by
+    # `app/core/deployment.py:check_settings()` — production on `test` would put
+    # a real restaurant through a test checkout, and development on `live` would
+    # let a laptop charge a real card, which is the worse of the two.
+    #
+    # This is the check the deleted `app/billing/plans.py` used to make with a
+    # network call, and the reason it can now be fatal instead of advisory.
+    payu_mode: Literal["test", "live"] = "test"
+
+    # The path token on PayU's webhook and on the checkout return URL, compared
+    # in constant time, exactly as Gupshup's and Uber's are.
+    #
+    # ⚠️ ITS OWN TOKEN, NOT `delivery_callback_token`. That one already guards
+    # Uber's callbacks, the wallet webhook and — until §124 — the billing
+    # webhook: three unrelated endpoints, so rotating it after a leak on any one
+    # of them rotates all three. This endpoint decides whether a restaurant is
+    # paid up and serving, which makes it the last one that should share.
+    #
+    # Unset REFUSES every request with 503 rather than degrading to the body
+    # hash alone. Two credentials on the money route, the same bar
+    # `app/api/billing.py` already set.
+    payu_callback_token: str = ""
+
 
     # Uber signs each callback with `X-Postmates-Signature`, an HMAC-SHA256 of
     # the raw body. Verified WHEN SET, in addition to the path token — never

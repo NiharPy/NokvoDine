@@ -127,6 +127,15 @@ _TABLES = [
         # `app/discovery/market.py` reads a restaurant's subscription on every
         # search, to decide whether it bought a promoted placement.
         "subscriptions",
+        # The billing state machine and `BillingReconciler` both read the
+        # charge ledger on every call, and `app/billing/golive.py` reads it to
+        # decide whether a kitchen may open at all. Omitting it makes those
+        # fail on a missing table rather than on anything under test.
+        "subscription_charges",
+        # ⚠️ `app/billing/golive.py` READS THIS ON EVERY GATE CHECK, and the
+        # gate runs whenever a charge captures. Omitting it makes a successful
+        # payment fail on a missing table rather than on anything under test.
+        "terms_acceptances",
     )
 ]
 
