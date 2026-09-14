@@ -1911,18 +1911,25 @@ export const connectWhatsApp = (restaurantId: number, body: ConnectInput) =>
 
 // ------------------------------------------------------------- subscriptions
 
-/** The signed field set the browser POSTs to PayU.
+/** What the browser needs to open Cashfree's checkout.
  *
- *  ⚠️ POST `fields` VERBATIM — every key, no extras, no reordering of values.
- *  The hash covers those values, so a page that adds a helpful attribute or
- *  rewrites one invalidates it, and PayU's refusal will not say which. */
-export type PayUCheckout = {
-  action: string;
-  fields: Record<string, string>;
+ *  ⚠️ NO SIGNED FIELDS ANY MORE. PayU's hosted checkout was a form whose hash
+ *  covered every value, so a page had to post them verbatim and a helpful extra
+ *  attribute invalidated the signature. Cashfree mints a session server-side,
+ *  so what crosses is an opaque id — nothing here to get subtly wrong. */
+export type CashfreeCheckout = {
+  /** Ours — the `nk…` id, so the console can say what is being paid for. */
+  subscription_id: string;
+  /** Cashfree's, short-lived, and the only thing their SDK needs. */
+  session_id: string;
+  /** `sandbox` or `production`. ⚠️ SENT RATHER THAN COMPILED IN: a build that
+   *  hardcoded it would hand a sandbox session to the live gateway and fail
+   *  with nothing useful said. */
+  mode: string;
 };
 
 export const startCheckout = (restaurantId: number) =>
-  request<PayUCheckout>(
+  request<CashfreeCheckout>(
     `/api/admin/restaurants/${restaurantId}/subscription/checkout`,
     { method: "POST" },
   );
@@ -2315,9 +2322,11 @@ export type MarketingCampaign = {
 
 export type MarketingPayment = {
   campaign: MarketingCampaign;
-  /** Absent when credit covered the whole amount — there is nothing to pay. */
-  checkout_url: string | null;
-  fields: Record<string, string>;
+  /** Ours. All three are absent when credit covered the whole amount. */
+  order_id: string | null;
+  /** Cashfree's, short-lived, and the only thing their SDK needs. */
+  session_id: string | null;
+  mode: string | null;
 };
 
 export type AuditRow = {
@@ -2414,7 +2423,7 @@ export const marketingCreate = (
     body: JSON.stringify(body),
   });
 
-/** Fixes the audience and the price, and returns a signed PayU form. */
+/** Fixes the audience and the price, and returns a Cashfree session. */
 export const marketingFreeze = (id: number) =>
   request<MarketingPayment>(`/api/marketing/campaigns/${id}/freeze`, {
     method: "POST",

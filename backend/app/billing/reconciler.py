@@ -45,7 +45,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.billing import payu, schedule, service
+from app.billing import cashfree, schedule, service
 from app.core.db import as_utc
 from app.core.observability import beat, capture_loop_error, register_loop
 from app.models import (
@@ -71,6 +71,53 @@ LOCK_NAMESPACE = 0x4E4B5307
 #: within fifteen minutes of it closing.
 IDLE_SECONDS = 900.0
 BATCH = 20
+
+
+def _as_verdict(payment: dict, txnid: str) -> dict:
+    """One Cashfree payment, in the shape `service.apply_response` reads.
+
+    ⚠️ **THE TRANSLATION LIVES AT THE EDGES, NOT IN THE STATE MACHINE.** There
+    are two ways a verdict arrives — this poll and the webhook — and
+    `service.py` must see one shape from both, or there are two sets of rules to
+    keep in step and the untested one is whichever a reader forgets. The same
+    argument `_chase_mandates` already makes for applying a verdict through the
+    same function the webhook uses.
+    """
+    return {
+        "txnid": txnid,
+        "status": str(payment.get("payment_status") or ""),
+        "payment_id": str(payment.get("cf_payment_id") or ""),
+        "amount": str(payment.get("payment_amount") or ""),
+        "instrument": str(
+            (payment.get("payment_method") or {}).get("type")
+            if isinstance(payment.get("payment_method"), dict)
+            else payment.get("payment_method") or ""
+        ),
+        "reason": str(payment.get("failure_reason") or payment.get("error_details") or ""),
+    }
+
+
+def _mandate_verdict(body: dict, subscription_id: str) -> dict | None:
+    """A subscription's own status as a verdict, or None if there is nothing yet.
+
+    ⚠️ `INITIALIZED` IS NOT A VERDICT AND MUST NOT BE APPLIED. It means the
+    owner was shown a checkout and has not finished — which is the ordinary
+    state of a mandate nobody completed, and recording it as `pending` would be
+    truthful but useless. Returning None leaves `last_checked_at` stamped and
+    the row untouched, which is what makes chasing idempotent.
+    """
+    status = str(body.get("subscription_status") or "").strip()
+    if not status or status.upper() == "INITIALIZED":
+        return None
+    return {
+        "txnid": subscription_id,
+        "status": status,
+        "payment_id": str(body.get("cf_subscription_id") or ""),
+        "instrument": str(
+            (body.get("authorization_details") or {}).get("authorization_mode") or ""
+        ),
+        "reason": str(body.get("subscription_status_reason") or ""),
+    }
 
 
 class BillingReconciler:
@@ -142,18 +189,17 @@ class BillingReconciler:
         counts = {
             "chased": 0,
             "scheduled": 0,
-            "notified": 0,
-            "debited": 0,
+            "submitted": 0,
             "settled": 0,
         }
 
-        if not payu.configured():
+        if not cashfree.configured():
             # ⚠️ NOT AN ERROR, AND NOT A REASON NOT TO RUN. A deployment with no
-            # PayU credentials has no subscriptions to collect; saying so once
-            # per tick at DEBUG is the right volume for a supported state. The
-            # loop still starts, so a deployment that gains credentials later
-            # begins billing without a restart.
-            log.debug("billing reconciler: PayU is not configured; nothing to do")
+            # Cashfree credentials has no subscriptions to collect; saying so
+            # once per tick at DEBUG is the right volume for a supported state.
+            # The loop still starts, so a deployment that gains credentials
+            # later begins billing without a restart.
+            log.debug("billing reconciler: Cashfree is not configured; nothing to do")
             return counts
 
         async with self._sessions() as db:
@@ -162,8 +208,7 @@ class BillingReconciler:
 
             counts["chased"] = await self._chase_mandates(db)
             counts["scheduled"] = await self._schedule_due(db)
-            counts["notified"] = await self._notify_due(db)
-            counts["debited"] = await self._debit_due(db)
+            counts["submitted"] = await self._submit_due(db)
             counts["settled"] = await self._settle_pending(db)
 
         return counts
@@ -196,8 +241,8 @@ class BillingReconciler:
         chased = 0
         for row in rows:
             try:
-                body = await payu.verify_payment(row.mandate_txnid)
-            except payu.PayUError as exc:
+                body = await cashfree.get_subscription(row.mandate_txnid)
+            except cashfree.CashfreeError as exc:
                 log.warning(
                     "billing: could not verify mandate for restaurant %s: %s",
                     row.restaurant_id,
@@ -207,9 +252,10 @@ class BillingReconciler:
                 await db.commit()
                 continue
 
-            found = payu.read_transaction(body, row.mandate_txnid)
+            found = _mandate_verdict(body, row.mandate_txnid)
             if found is None:
-                # PayU has never heard of it — the owner never reached checkout.
+                # Cashfree has never heard of it, or the owner never finished
+                # authorizing — neither is a verdict, so nothing is applied.
                 row.last_checked_at = datetime.now(UTC)
                 await db.commit()
                 continue
@@ -217,7 +263,7 @@ class BillingReconciler:
             # ⚠️ THROUGH THE SAME STATE MACHINE AS THE WEBHOOK. A second way of
             # applying a verdict is a second set of rules to keep in step, and
             # this one would be the one nobody tested.
-            await service.apply_response(db, {**found, "txnid": row.mandate_txnid})
+            await service.apply_response(db, found)
             chased += 1
 
         return chased
@@ -226,7 +272,7 @@ class BillingReconciler:
 
     async def _schedule_due(self, db: AsyncSession) -> int:
         """Open a charge row for every cycle that has come due."""
-        horizon = datetime.now(UTC).date() + schedule.PRE_DEBIT_MAX
+        horizon = datetime.now(UTC).date() + schedule.SUBMIT_MAX
         rows = (
             await db.scalars(
                 select(Subscription)
@@ -283,11 +329,9 @@ class BillingReconciler:
                 period_end=schedule.add_months(debit_on, 1),
                 amount_paise=plan.monthly_paise if plan else MONTHLY_PAISE,
                 txnid=schedule.txnid_for(row.id, debit_on),
-                invoice_display_number=schedule.invoice_for(row.id, debit_on, attempt),
                 debit_on=debit_on,
                 status=ChargeStatus.scheduled,
             )
-            charge.request_id = schedule.request_id_for(charge.txnid)
             db.add(charge)
             try:
                 await db.commit()
@@ -300,43 +344,57 @@ class BillingReconciler:
 
         return opened
 
-    # ------------------------------------------------------------ 3. notify
+    # ------------------------------------------------------------- 3. submit
 
-    async def _notify_due(self, db: AsyncSession) -> int:
-        """`pre_debit_SI` for every scheduled cycle inside the window."""
+    async def _submit_due(self, db: AsyncSession) -> int:
+        """Hand every ripe cycle to Cashfree with the date it should run.
+
+        ⚠️ **THIS STAGE USED TO BE TWO, AND LOSING ONE IS THE POINT OF §131.**
+        PayU needed `pre_debit_SI` and then `si_transaction`, in that order, at
+        least 48 hours apart, with us owning both calls and the gap between
+        them. Cashfree takes one call carrying a `payment_schedule_date` and
+        sends the pre-debit notification itself. What survives is the LEAD TIME
+        — `schedule.NOTICE_MIN` — because their notice still has to land before
+        the date we name.
+
+        ⚠️ AND THE MONEY MOVES LATER, WHICH IS THE OTHER HALF OF THE CHANGE.
+        PayU's debit answered with a verdict; this answers `PENDING` and
+        executes on the scheduled day. So a charge leaves here `submitted` and
+        `_settle_pending` is what learns the outcome — the stage that used to be
+        a safety net is now the ordinary path.
+        """
         now = datetime.now(UTC)
         rows = (
             await db.scalars(
                 select(SubscriptionCharge)
-                .where(SubscriptionCharge.status == ChargeStatus.scheduled)
+                .where(
+                    SubscriptionCharge.status == ChargeStatus.scheduled,
+                    SubscriptionCharge.debit_on
+                    <= (now + schedule.SUBMIT_LEAD).date(),
+                )
                 .order_by(SubscriptionCharge.debit_on.asc())
                 .limit(self._batch)
             )
         ).all()
 
-        notified = 0
+        submitted = 0
         for charge in rows:
             row = await db.get(Subscription, charge.subscription_id)
-            if row is None or not row.mandate_id:
+            if row is None or not row.mandate_txnid:
                 continue
             instrument = (
                 row.mandate_instrument.value if row.mandate_instrument else None
             )
 
-            if not schedule.needs_predebit(instrument):
-                # Net banking needs no notice; `_debit_due` takes it straight
-                # from `scheduled`.
-                continue
-
-            if schedule.too_late_to_notify(charge.debit_on, now=now):
+            if schedule.too_late_to_submit(charge.debit_on, now=now):
                 # ⚠️ THE NOTICE CAN NO LONGER MAKE THIS DATE LEGAL, so the DATE
                 # moves rather than the rule bending. A loop that was down for a
-                # day arrives here, and charging on the original date would be an
-                # under-notified debit the bank counts against the mandate.
+                # day arrives here, and charging on the original date would be
+                # an under-notified debit the bank counts against the mandate.
                 moved = schedule.earliest_debit_after(now)
                 log.warning(
-                    "billing: cycle %d for restaurant %s was due %s with no "
-                    "notice sent; moving the debit to %s",
+                    "billing: cycle %d for restaurant %s was due %s with too "
+                    "little notice; moving the debit to %s",
                     charge.cycle_index,
                     row.restaurant_id,
                     charge.debit_on,
@@ -346,10 +404,13 @@ class BillingReconciler:
                 await db.commit()
                 continue
 
-            if not schedule.should_notify(charge.debit_on, now=now):
+            if not schedule.should_submit(charge.debit_on, now=now):
+                # Further out than `SUBMIT_MAX`. Left alone, not clamped.
                 continue
 
-            # Claim it, so a second tick cannot send a second notice.
+            # ⚠️ CLAIMED BEFORE THE CALL, so a second replica cannot submit the
+            # same charge. The same compare-and-swap the old debit stage used,
+            # and the one §130 made the marketing sender use for the same reason.
             claimed = await db.execute(
                 update(SubscriptionCharge)
                 .where(
@@ -363,164 +424,41 @@ class BillingReconciler:
                 continue
 
             try:
-                body = await payu.pre_debit(
-                    authpayuid=row.mandate_id,
-                    request_id=charge.request_id
-                    or schedule.request_id_for(charge.txnid),
-                    debit_on=charge.debit_on,
+                body = await cashfree.charge(
+                    subscription_id=row.mandate_txnid,
+                    payment_id=charge.txnid,
                     amount_paise=charge.amount_paise,
-                    invoice_display_number=(
-                        charge.invoice_display_number
-                        if instrument == "card"
-                        else None
-                    ),
-                    mandate_seq_no=(
-                        row.mandate_seq_no + 1 if instrument == "upi" else None
-                    ),
+                    schedule_date=schedule.schedule_at(charge.debit_on, instrument),
                 )
-            except payu.PayUError as exc:
-                charge.status = ChargeStatus.scheduled
-                charge.last_error = str(exc)[:500]
-                charge.attempts += 1
-                await db.commit()
-                log.warning(
-                    "billing: pre-debit failed for restaurant %s: %s",
-                    row.restaurant_id,
-                    exc,
-                )
-                continue
-
-            if str(body.get("status")) != "1":
-                charge.status = ChargeStatus.scheduled
-                charge.last_error = str(body.get("msg") or body)[:500]
-                charge.attempts += 1
-                await db.commit()
-                log.warning(
-                    "billing: PayU refused a pre-debit for restaurant %s: %s",
-                    row.restaurant_id,
-                    charge.last_error,
-                )
-                continue
-
-            charge.status = ChargeStatus.notified
-            charge.predebit_sent_at = datetime.now(UTC)
-            charge.predebit_status = str(body.get("approvedStatus") or "sent")[:64]
-            await db.commit()
-            notified += 1
-
-        return notified
-
-    # ------------------------------------------------------------- 4. debit
-
-    async def _debit_due(self, db: AsyncSession) -> int:
-        """`si_transaction` for every notice that has aged enough."""
-        now = datetime.now(UTC)
-        today = now.date()
-        rows = (
-            await db.scalars(
-                select(SubscriptionCharge)
-                .where(
-                    SubscriptionCharge.status.in_(
-                        (ChargeStatus.notified, ChargeStatus.scheduled)
-                    ),
-                    SubscriptionCharge.debit_on <= today,
-                )
-                .order_by(SubscriptionCharge.debit_on.asc())
-                .limit(self._batch)
-            )
-        ).all()
-
-        debited = 0
-        for charge in rows:
-            row = await db.get(Subscription, charge.subscription_id)
-            if row is None or not row.mandate_id:
-                continue
-            instrument = (
-                row.mandate_instrument.value if row.mandate_instrument else None
-            )
-
-            if charge.status is ChargeStatus.scheduled:
-                # Only net banking may skip the notice.
-                if schedule.needs_predebit(instrument):
-                    continue
-            elif not schedule.may_debit(
-                charge.predebit_sent_at or now, now=now
-            ):
-                # ⚠️ MEASURED FROM WHEN THE NOTICE WENT OUT, NOT FROM THE DATE.
-                continue
-
-            if schedule.quiet_hours_apply(instrument) and schedule.in_quiet_window(now):
-                # ⚠️ DEFERRED, NEVER FAILED. NPCI asks; it does not refuse. A
-                # fabricated failure here would put a `failed` row and a
-                # `past_due` subscription behind a rule that refused nothing.
-                log.info(
-                    "billing: holding a UPI debit for restaurant %s off NPCI's "
-                    "peak hours",
-                    row.restaurant_id,
-                )
-                continue
-
-            claimed = await db.execute(
-                update(SubscriptionCharge)
-                .where(
-                    SubscriptionCharge.id == charge.id,
-                    SubscriptionCharge.status == charge.status,
-                )
-                .values(status=ChargeStatus.submitted)
-            )
-            await db.commit()
-            if claimed.rowcount == 0:
-                continue
-
-            try:
-                body = await payu.si_transaction(
-                    authpayuid=row.mandate_id,
-                    txnid=charge.txnid,
-                    amount_paise=charge.amount_paise,
-                    invoice_display_number=(
-                        charge.invoice_display_number
-                        if instrument == "card"
-                        else None
-                    ),
-                    mandate_seq_no=(
-                        row.mandate_seq_no + 1 if instrument == "upi" else None
-                    ),
-                )
-            except payu.PayUError as exc:
+            except cashfree.CashfreeError as exc:
                 charge.status = ChargeStatus.pending
                 charge.last_error = str(exc)[:500]
                 charge.attempts += 1
                 await db.commit()
-                # ⚠️ `pending`, NOT `failed`. We do not know whether PayU
+                # ⚠️ `pending`, NOT `failed`. We do not know whether Cashfree
                 # received it: a timeout after the request left is exactly what
-                # a successful debit we never heard about looks like. `_settle`
-                # asks, rather than this guessing and possibly charging twice.
+                # an accepted charge we never heard about looks like.
+                # `_settle_pending` asks, rather than this guessing and possibly
+                # scheduling the same debit twice.
                 log.warning(
-                    "billing: debit for restaurant %s did not answer: %s",
+                    "billing: charge for restaurant %s did not answer: %s",
                     row.restaurant_id,
                     exc,
                 )
                 continue
 
-            if instrument == "upi":
-                row.mandate_seq_no += 1
-
-            await service.apply_response(
-                db,
-                {
-                    "txnid": charge.txnid,
-                    "status": str(body.get("status") or ""),
-                    "mihpayid": str(body.get("payuid") or body.get("mihpayid") or ""),
-                    "amount": payu.amount_field(charge.amount_paise),
-                    "field9": str(body.get("field9") or ""),
-                },
+            charge.gateway_payment_id = str(body.get("cf_payment_id") or "") or None
+            charge.last_error = None
+            await db.commit()
+            submitted += 1
+            log.info(
+                "billing: cycle %d for restaurant %s handed to Cashfree for %s",
+                charge.cycle_index,
+                row.restaurant_id,
+                charge.debit_on,
             )
-            await db.refresh(charge)
-            if charge.status is ChargeStatus.captured:
-                debited += 1
-                self.captured_count += 1
 
-        return debited
+        return submitted
 
     # ------------------------------------------------------------ 5. settle
 
@@ -553,36 +491,41 @@ class BillingReconciler:
             instrument = (
                 row.mandate_instrument.value if row.mandate_instrument else None
             )
-            # ⚠️ `as_utc` FOR THE SAME REASON `may_debit` USES IT — these
-            # columns come back naive under SQLite and aware under asyncpg.
+            # ⚠️ `as_utc` BECAUSE THESE COLUMNS COME OUT OF THE DATABASE.
+            # `DateTime(timezone=True)` describes the COLUMN, not what the
+            # driver returns: asyncpg hands back aware datetimes and SQLite
+            # naive ones, so subtracting one from an aware `now` raises
+            # `TypeError`. `app/core/db.py` records this bug landing four times;
+            # the fourth was in the `may_debit` this migration deleted, where it
+            # would have thrown on EVERY tick.
             stamped = as_utc(charge.updated_at) or as_utc(charge.created_at)
             waited = now - stamped if stamped else schedule.settle_after(instrument)
             if waited < schedule.settle_after(instrument):
                 continue
 
             try:
-                body = await payu.verify_payment(charge.txnid)
-            except payu.PayUError as exc:
+                body = await cashfree.get_subscription_payments(row.mandate_txnid)
+            except cashfree.CashfreeError as exc:
                 charge.attempts += 1
                 charge.last_error = str(exc)[:500]
                 await db.commit()
                 continue
 
-            found = payu.read_transaction(body, charge.txnid)
+            found = cashfree.read_payment(body, charge.txnid)
             if found is None:
-                # ⚠️ PayU HAS NO RECORD, SO THE DEBIT NEVER LANDED. Safe to
-                # fail and retry as a new attempt — the only case in which
-                # "PayU does not know about it" is reliable evidence.
+                # ⚠️ CASHFREE HAS NO RECORD, SO THE DEBIT NEVER LANDED. Safe to
+                # fail and retry as a new attempt — the only case in which "the
+                # gateway does not know about it" is reliable evidence.
                 if charge.attempts >= schedule.MAX_ATTEMPTS:
                     charge.status = ChargeStatus.failed
-                    charge.last_error = "PayU has no record of this transaction"
+                    charge.last_error = "Cashfree has no record of this payment"
                 else:
                     charge.status = ChargeStatus.scheduled
                 charge.attempts += 1
                 await db.commit()
                 continue
 
-            await service.apply_response(db, {**found, "txnid": charge.txnid})
+            await service.apply_response(db, _as_verdict(found, charge.txnid))
             settled += 1
 
         return settled

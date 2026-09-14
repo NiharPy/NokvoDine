@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
+import { openCheckout } from "@/lib/cashfree";
 import { formatPaise } from "@/lib/money";
 import {
   ApiError,
@@ -59,9 +60,6 @@ export default function SubscriptionCard({
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [missing, setMissing] = useState(false);
-  const form = useRef<HTMLFormElement>(null);
-  const [action, setAction] = useState<string | null>(null);
-  const [fields, setFields] = useState<Record<string, string>>({});
 
   useEffect(() => {
     (async () => {
@@ -81,10 +79,10 @@ export default function SubscriptionCard({
     setProblem(null);
     try {
       const checkout = await startCheckout(restaurantId);
-      setAction(checkout.action);
-      setFields(checkout.fields);
-      // Rendered, then submitted on the next tick so the inputs exist.
-      setTimeout(() => form.current?.submit(), 0);
+      // ⚠️ NO HIDDEN FORM AND NO NEXT-TICK SUBMIT ANY MORE. PayU needed the
+      // inputs rendered before they could be posted; Cashfree takes a session
+      // id, so the click opens checkout directly.
+      await openCheckout(checkout.session_id, checkout.mode);
     } catch (err) {
       setProblem(
         err instanceof ApiError ? err.message : "Could not start the payment.",
@@ -158,14 +156,6 @@ export default function SubscriptionCard({
 
       {unpaid && row.status === "pending_mandate" && (
         <>
-          {/* ⚠️ VERBATIM, LIKE THE WIZARD'S. PayU's hash covers these values. */}
-          {action && (
-            <form ref={form} method="POST" action={action}>
-              {Object.entries(fields).map(([name, value]) => (
-                <input key={name} type="hidden" name={name} value={value} />
-              ))}
-            </form>
-          )}
           <button
             type="button"
             onClick={takePayment}

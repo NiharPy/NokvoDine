@@ -14,7 +14,7 @@ checkout that will not complete.
 `verify_payment` on a txnid that cannot exist is a status query. It is safe to
 run against a PRODUCTION account, from a deploy step, as often as you like —
 which is the whole point, because the thing most worth testing from the
-production server is whether the production server can reach PayU at all.
+production server is whether the production server can reach Cashfree at all.
 
 It deliberately does NOT try a checkout. Posting to `_payment` would create a
 real payment session on a live merchant account and put a transaction nobody
@@ -32,12 +32,16 @@ from __future__ import annotations
 import asyncio
 import sys
 
-from app.billing import payu
+from app.billing import cashfree
 from app.core.config import settings
 
-#: PayU's answer when the hash does not check out. The same string for a wrong
-#: salt, a v1/v2 mix-up and an inactive merchant key.
-_BAD_HASH = "invalid hash"
+#: Cashfree's words for the two answers that mean something here. A rejected
+#: credential and a missing order are the whole probe — see `run`. Matched
+#: loosely because the exact wording is theirs to change, and a probe that
+#: reported "unknown" on a reworded error would be worse than one that reads
+#: broadly.
+_AUTH_FAILED = "authentication failed"
+_NOT_FOUND = "not found"
 
 #: A transaction id no merchant could have used.
 _PROBE = "nokvo-preflight-does-not-exist"
@@ -53,83 +57,106 @@ def _mask(secret: str) -> str:
 async def run() -> tuple[bool, list[str]]:
     """Returns (ok, lines)."""
     out: list[str] = []
-    mode = settings.payu_mode
-    out.append(f"  environment      {settings.environment}")
-    out.append(f"  PAYU_MODE        {mode}")
-    out.append(f"  PAYU_KEY         {settings.payu_key or '(unset)'}")
-    out.append(f"  PAYU_SALT        {_mask(settings.payu_salt)}")
-    out.append(f"  callback token   {'set' if settings.payu_callback_token else '(unset)'}")
-    out.append(f"  PUBLIC_BASE_URL  {settings.public_base_url or '(unset)'}")
-    out.append(f"  commands         {payu.POSTSERVICE[mode]}")
-    out.append(f"  checkout         {payu.CHECKOUT[mode]}")
+    mode = settings.cashfree_mode
+    out.append(f"  environment       {settings.environment}")
+    out.append(f"  CASHFREE_MODE     {mode}")
+    out.append(f"  CASHFREE_APP_ID   {settings.cashfree_app_id or '(unset)'}")
+    out.append(f"  secret key        {_mask(settings.cashfree_secret_key)}")
+    out.append(f"  webhook secret    {_mask(settings.cashfree_webhook_secret)}")
+    out.append(
+        f"  callback token    {'set' if settings.billing_callback_token else '(unset)'}"
+    )
+    out.append(f"  PUBLIC_BASE_URL   {settings.public_base_url or '(unset)'}")
+    out.append(f"  api               {cashfree.base_url()}")
     out.append("")
 
     problems: list[str] = []
 
-    if not payu.configured():
+    if not cashfree.configured():
         problems.append(
-            "PAYU_KEY / PAYU_SALT are unset. Subscriptions are inert: no mandate "
-            "can be registered, so no restaurant can be onboarded at all."
+            "CASHFREE_APP_ID / CASHFREE_SECRET_KEY are unset. Subscriptions are "
+            "inert: no mandate can be registered, so no restaurant can be "
+            "onboarded at all."
         )
-    if not settings.payu_callback_token:
+    if not settings.cashfree_webhook_secret:
+        # ⚠️ ITS OWN CHECK, BECAUSE IT IS ITS OWN SECRET. The API credential
+        # proves who WE are to Cashfree; this one proves a webhook is theirs.
+        # A deployment with the first and not the second can take money and
+        # never learn that it did.
         problems.append(
-            "PAYU_CALLBACK_TOKEN is unset. Both webhook routes refuse with 503, "
+            "CASHFREE_WEBHOOK_SECRET is unset. Every webhook fails verification, "
             "so a completed payment would never be recorded."
+        )
+    if not settings.billing_callback_token:
+        problems.append(
+            "The billing callback token is unset. Both webhook routes refuse "
+            "with 503, so a completed payment would never be recorded."
         )
     if not settings.public_base_url:
         problems.append(
-            "PUBLIC_BASE_URL is unset. There is no address for PayU to return "
-            "the owner to, and checkout refuses before taking money."
+            "PUBLIC_BASE_URL is unset. There is no address for Cashfree to "
+            "return the owner to, and checkout refuses before taking money."
         )
     # ⚠️ BOTH DIRECTIONS. `app/core/deployment.py` refuses these at boot; repeated
     # here because a deploy step runs before anything boots.
-    if settings.is_production and mode != "live":
+    if settings.is_production and mode != "production":
         problems.append(
-            "production with PAYU_MODE=test. Mandates would register against "
-            "test.payu.in and collect nothing, which looks like success."
+            "production with CASHFREE_MODE=sandbox. Mandates would register "
+            "against sandbox.cashfree.com and collect nothing, which looks like "
+            "success."
         )
-    if not settings.is_production and mode == "live":
+    if not settings.is_production and mode == "production":
         problems.append(
-            "development with PAYU_MODE=live. This process could charge a real "
-            "card and register a real mandate against a real owner."
+            "development with CASHFREE_MODE=production. This process could "
+            "charge a real card and register a real mandate against a real "
+            "owner."
         )
 
-    if not payu.configured():
+    if not cashfree.configured():
         return False, out + ["REFUSING TO PROBE — no credentials."] + [
             f"  ✗ {p}" for p in problems
         ]
 
-    out.append(f"  probing {payu.POSTSERVICE[mode]} (read-only) …")
+    # ⚠️ A READ OF SOMETHING THAT DOES NOT EXIST, WHICH IS THE WHOLE PROBE.
+    # A 404 proves the credential was ACCEPTED and the account resolved; a 401
+    # or 403 proves it was not. Nothing is created, so this is safe to run
+    # against production — which is the property that makes it a deploy gate.
+    out.append(f"  probing {cashfree.base_url()} (read-only) …")
     try:
-        body = await payu.verify_payment(_PROBE)
-    except payu.PayUError as exc:
+        await cashfree.get_order(_PROBE)
+    except cashfree.CashfreeError as exc:
         detail = str(exc)[:200]
-        out.append(f"  ✗ could not reach PayU: {detail}")
-        problems.append(
-            "PayU did not answer. If this is the production server, ask PayU "
-            "whether its outbound IPs need allowlisting for info.payu.in."
-        )
-        return False, out + [""] + [f"  ✗ {p}" for p in problems]
+        lowered = detail.lower()
+        if _AUTH_FAILED in lowered or "authentication" in lowered:
+            out.append(f"  ✗ Cashfree rejected the credentials: {detail}")
+            problems.append(
+                "Cashfree rejected the credentials. In order of likelihood: "
+                "(1) the app id and secret are from different environments — a "
+                "sandbox pair cannot talk to api.cashfree.com; (2) they are from "
+                "different accounts; (3) the merchant account is not activated "
+                "yet. It is NOT an allowlisting problem — that times out."
+            )
+            return False, out + [""] + [f"  ✗ {p}" for p in problems]
+        if _NOT_FOUND in lowered or "does not exist" in lowered:
+            # The good case: authenticated, and the order genuinely is not there.
+            out.append("  ✓ Cashfree accepted the credentials")
+        else:
+            out.append(f"  ✗ could not reach Cashfree: {detail}")
+            problems.append(
+                "Cashfree did not answer. If this is the production server, ask "
+                "whether its outbound IPs need allowlisting."
+            )
+            return False, out + [""] + [f"  ✗ {p}" for p in problems]
+    else:
+        # An order with that id actually existed, which would be remarkable.
+        out.append("  ✓ Cashfree accepted the credentials")
 
-    msg = str(body.get("msg") or "")
-    if _BAD_HASH in msg.lower():
-        out.append(f"  ✗ PayU said: {msg}")
-        problems.append(
-            "PayU rejected the hash. In order of likelihood: (1) this key is "
-            "paired with a DIFFERENT SALT — PayU issues v1 and v2 per key and "
-            "only one signs the classic postservice commands; (2) the key and "
-            "salt are from different accounts; (3) the merchant account is not "
-            "activated yet. It is NOT an allowlisting problem — that times out."
-        )
-        return False, out + [""] + [f"  ✗ {p}" for p in problems]
-
-    out.append(f"  ✓ PayU accepted the hash: {msg or 'no message'}")
     out.append("")
-    out.append("  Proven: key, salt, host, and network reachability.")
+    out.append("  Proven: app id, secret, environment, and reachability.")
     out.append("  NOT proven by this command:")
-    out.append("    · the reverse hash — needs a real PayU-signed response")
-    out.append("    · pre_debit_SI / si_transaction — need a live mandate")
-    out.append("    · that recurring is ENABLED on the account — ask PayU")
+    out.append("    · the webhook secret — needs a real Cashfree-signed payload")
+    out.append("    · a charge — needs a live mandate")
+    out.append("    · that Subscriptions is ENABLED on the account — ask Cashfree")
 
     if problems:
         return False, out + [""] + [f"  ✗ {p}" for p in problems]
@@ -140,13 +167,13 @@ def main() -> int:
     strict = "--check" in sys.argv
     ok, lines = asyncio.run(run())
 
-    print("\nPayU preflight\n")
+    print("\nCashfree preflight\n")
     for line in lines:
         print(line)
     print()
 
     if ok:
-        print("  OK — subscription billing can reach PayU on this deployment.\n")
+        print("  OK — subscription billing can reach Cashfree on this deployment.\n")
         return 0
     print("  NOT READY — see above.\n")
     # ⚠️ Exits 0 without `--check`, so a human running it to LOOK at something

@@ -62,7 +62,7 @@ class SubscriptionStatus(str, enum.Enum):
     that prediction has already paid off once.
     """
 
-    #: Created, waiting for the owner to complete PayU checkout and — on UPI —
+    #: Created, waiting for the owner to complete Cashfree checkout and — on UPI —
     #: approve the mandate in their own app.
     #: ⚠️ THE RESTAURANT DOES NOT TRADE IN THIS STATE. See the module docstring
     #: for the decision this reverses.
@@ -95,11 +95,14 @@ SERVING = (
 class MandateInstrument(str, enum.Enum):
     """What the mandate is drawn on.
 
-    ⚠️ LOAD-BEARING, NOT DECORATION. PayU's two-stage debit differs by
+    ⚠️ STILL LOAD-BEARING, FOR ONE REASON RATHER THAN THREE. PayU's two-stage
+    debit differed by
     instrument in ways that fail the charge if guessed: cards require an
     `invoiceDisplayNumber` on both the pre-debit notification and the debit,
     UPI requires a `mandateSeqNo` and asks merchants off NPCI's peak hours, and
-    net banking needs no pre-debit notification at all. `app/billing/payu.py`
+    net banking needed no pre-debit notification at all — all three gone with
+    §131. What survives is NPCI's off-peak request, which applies to UPI alone
+    and shapes the instant `app/billing/schedule.py:schedule_at`
     branches on this and nothing else.
     """
 
@@ -134,7 +137,7 @@ class Subscription(Base):
     )
 
     #: The plan code from `app/models/plan.py`, which is the whole truth about
-    #: what a plan is. Not a foreign key to anything: under PayU there is no
+    #: what a plan is. Not a foreign key to anything: there is no
     #: remote plan object to join to — `si_details` carries the amount and the
     #: cycle inline on the mandate — so the closed table in code is all there is.
     plan_code: Mapped[str] = mapped_column(String(32))
@@ -162,20 +165,27 @@ class Subscription(Base):
     # migration nobody wants to run twice. A gateway that is a VALUE rather than
     # a column name makes the next switch a row change.
     gateway: Mapped[str] = mapped_column(
-        String(16), default="payu", server_default="payu", nullable=False
+        String(16), default="cashfree", server_default="cashfree", nullable=False
     )
 
-    #: PayU's `authpayuid` — which is the `mihpayid` of the CONSENT transaction,
-    #: not a separate identifier they issue. Every later debit quotes it.
-    #: Null until the owner completes checkout, which is a thing that happens in
-    #: their browser and may simply never happen.
+    #: Cashfree's `cf_subscription_id` — THEIR handle for the mandate, issued
+    #: when it is created and quoted by every payment on it.
+    #:
+    #: Null until the owner completes authorization, which is a thing that
+    #: happens in their browser and may simply never happen. It held PayU's
+    #: `authpayuid` before §131 and means the same thing: the provider's name
+    #: for a mandate, as opposed to ours directly below.
     mandate_id: Mapped[str | None] = mapped_column(
         String(64), unique=True, index=True
     )
 
-    #: OUR transaction id for the consent transaction. Kept because it is the
-    #: only handle `verify_payment` accepts, and because the return POST and the
-    #: webhook both identify themselves by it rather than by `mandate_id`.
+    #: OUR id for the mandate — and under Cashfree it is literally the
+    #: `subscription_id` we send, not a separate transaction reference.
+    #:
+    #: ⚠️ THE `nk…` PREFIX ON IT IS LOAD-BEARING. `billing/service.py` routes an
+    #: incoming webhook by it to tell a subscription from a marketing campaign
+    #: (`mk…`), and §130 records why that matters: the subscription path is the
+    #: one that registers a mandate.
     mandate_txnid: Mapped[str | None] = mapped_column(
         String(32), unique=True, index=True
     )
@@ -188,16 +198,12 @@ class Subscription(Base):
         DateTime(timezone=True)
     )
 
-    #: UPI Autopay numbers each execution against the mandate, starting at 1 for
-    #: the real-time consent debit. Ignored for cards and net banking.
-    mandate_seq_no: Mapped[int] = mapped_column(
-        Integer, default=1, server_default="1", nullable=False
-    )
-
-    #: ⚠️ THE SCHEDULE IS OURS NOW. Razorpay Subscriptions debited on its own
-    #: timetable and told us afterwards; PayU's standing-instruction model does
-    #: not debit at all unless we ask, twice, in the right order. This column is
-    #: what `BillingReconciler` reads to know a cycle is owed. A date, not a
+    #: ⚠️ THE SCHEDULE IS OURS. Razorpay Subscriptions debited on its own
+    #: timetable and told us afterwards; PayU needed two calls in the right
+    #: order; Cashfree needs one, on a date we choose. All three leave this
+    #: column doing the same job — it is what `BillingReconciler` reads to know
+    #: a cycle is owed, and it has outlived two gateways because a billing day
+    #: was never the provider's idea. A date, not a
     #: timestamp: a billing day is a day, and storing an instant invites two
     #: replicas in different offsets to disagree about which day it is.
     next_debit_on: Mapped[date | None] = mapped_column(Date)
@@ -206,7 +212,7 @@ class Subscription(Base):
     #
     # Set from a VERIFIED gateway response, never from a browser's say-so — the
     # same rule the wallet already follows. A client that says "payment
-    # succeeded" is a client claiming something only PayU can attest to.
+    # succeeded" is a client claiming something only the gateway can attest to.
     last_charge_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_charge_paise: Mapped[int | None] = mapped_column(BigInteger)
     #: How many charges have actually landed. The honest answer to "have they
@@ -223,7 +229,7 @@ class Subscription(Base):
     #: means "currently behind" rather than "was ever behind".
     past_due_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    #: Reconciler bookkeeping — when this row was last compared against PayU.
+    #: Reconciler bookkeeping — when this row was last compared against the gateway.
     #: Separate from `last_charge_at` because "we looked" and "money moved" are
     #: different facts and only one of them is the customer's.
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -262,11 +268,11 @@ class Subscription(Base):
 class ChargeStatus(str, enum.Enum):
     """Where one attempted debit got to.
 
-    `native_enum=False`, same reasoning as `SubscriptionStatus`: PayU's SI
-    vocabulary is not finished with us yet.
+    `native_enum=False`, same reasoning as `SubscriptionStatus`: a gateway's
+    vocabulary is not finished with us yet — §131 proved that by changing it.
     """
 
-    #: A cycle is owed. Nothing has been sent to PayU.
+    #: A cycle is owed. Nothing has been sent to the gateway.
     scheduled = "scheduled"
 
     #: `pre_debit_SI` accepted. ⚠️ THE DEBIT MAY NOT BE ATTEMPTED BEFORE THIS
@@ -276,13 +282,13 @@ class ChargeStatus(str, enum.Enum):
     #: `si_transaction` sent, no verdict read back yet.
     submitted = "submitted"
 
-    #: PayU says the money moved. ⚠️ TERMINAL AND UNIQUE PER CYCLE.
+    #: The gateway says the money moved. ⚠️ TERMINAL AND UNIQUE PER CYCLE.
     captured = "captured"
 
-    #: PayU is still deciding — UPI resolves in minutes, net banking at T+2.
+    #: Still being decided — UPI resolves in minutes, net banking at T+2.
     pending = "pending"
 
-    #: PayU refused, or the attempt expired. A new attempt gets a NEW ROW.
+    #: The gateway refused, or the attempt expired. A new attempt gets a NEW ROW.
     failed = "failed"
 
 
@@ -315,7 +321,7 @@ class SubscriptionCharge(Base):
     ⚠️ ONE ROW PER ATTEMPT, NOT PER CYCLE, AND THAT IS THE WHOLE DESIGN. PayU
     refuses a reused `txnid`, so a retry cannot edit the row it is retrying — it
     needs a fresh id. Modelling a cycle as a single mutable row would therefore
-    either lose the history of what was tried or reuse an id PayU will reject.
+    either lose the history of what was tried or reuse an id the gateway rejects.
     So a cycle owns as many rows as it took, `attempt_no` orders them, and
     `uq_charge_captured` below is what makes "as many attempts as it took" safe.
 
@@ -329,8 +335,8 @@ class SubscriptionCharge(Base):
 
     ⚠️ AND THE PREDICATE COVERS EVERY LIVE STATUS, NOT JUST `captured`. This is
     the whole difference between a guard and a comfort. An index that permitted
-    one captured row per cycle would let two attempts be SUBMITTED to PayU, and
-    PayU would debit the restaurant twice; the second capture would then fail to
+    one captured row per cycle would let two attempts be SUBMITTED, and the
+    gateway would debit the restaurant twice; the second capture would then fail to
     record, so the database would look correct while the owner's statement
     showed ₹15,000. The row must be claimed BEFORE the money moves, which means
     `scheduled`, `notified`, `submitted` and `pending` have to collide too.
@@ -342,9 +348,9 @@ class SubscriptionCharge(Base):
     __tablename__ = "subscription_charges"
 
     __table_args__ = (
-        # Our id at PayU, globally unique because that is what it is.
+        # Our id at the gateway, globally unique because that is what it is.
         UniqueConstraint("txnid", name="uq_charge_txnid"),
-        # ⚠️ PayU's id for the money. The direct analogue of
+        # ⚠️ The gateway's id for the money. The direct analogue of
         # `uq_wallet_entry_payment` — see the class docstring.
         UniqueConstraint("gateway_payment_id", name="uq_charge_payment"),
         # One attempt number per cycle, so two ticks racing to open attempt 2
@@ -398,19 +404,16 @@ class SubscriptionCharge(Base):
 
     amount_paise: Mapped[int] = mapped_column(BigInteger)
 
-    #: OUR id, sent to PayU as `txnid`, max 25 characters at their end.
+    #: OUR id for this attempt — sent to Cashfree as `payment_id`.
+    #:
+    #: ⚠️ CASHFREE IDENTIFIES A DEBIT BY `(subscription_id, payment_id)`, NOT BY
+    #: THIS ALONE, which is a difference from PayU worth knowing: a bare id is
+    #: no longer enough to ask "what happened to that charge". It is still ours,
+    #: still one per attempt, and still what makes a retried reconciler tick
+    #: reuse an attempt rather than raise a second debit against the mandate.
+    #: The column keeps its name because renaming it would be a migration on
+    #: money data to gain a synonym.
     txnid: Mapped[str] = mapped_column(String(32))
-
-    #: ⚠️ THE SAME VALUE MUST GO TO BOTH `pre_debit_SI` AND `si_transaction`,
-    #: which is why it is stored rather than generated at each call site.
-    #: Mandatory for card mandates; PayU ignores it for UPI.
-    invoice_display_number: Mapped[str | None] = mapped_column(String(32))
-
-    #: The pre-debit notification's own `requestId`.
-    request_id: Mapped[str | None] = mapped_column(String(64))
-
-    predebit_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    predebit_status: Mapped[str | None] = mapped_column(String(64))
 
     #: The day the money is meant to move.
     debit_on: Mapped[date] = mapped_column(Date, index=True)
@@ -422,15 +425,17 @@ class SubscriptionCharge(Base):
         nullable=False,
     )
 
-    #: PayU's `mihpayid` for this debit. Null until there is one, and unique
+    #: Cashfree's `cf_payment_id` for this debit. Null until there is one, and unique
     #: when there is — see `uq_charge_payment`.
+    #: Cashfree's `cf_payment_id`. Theirs, not ours — the other half of the
+    #: pair above.
     gateway_payment_id: Mapped[str | None] = mapped_column(String(64))
 
-    #: How many times we have asked PayU about this row. Not the same as
+    #: How many times we have asked the gateway about this row. Not the same as
     #: `attempt_no`: one attempt may be re-queried several times while `pending`.
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
-    #: PayU's own words, kept verbatim for whoever has to fix it — the reason
+    #: The gateway's own words, kept verbatim for whoever has to fix it — the reason
     #: `wallet_topups.last_error` exists.
     last_error: Mapped[str | None] = mapped_column(String(500))
 

@@ -76,11 +76,10 @@ def _response(**over) -> dict:
     test that re-signed here would be testing the signer twice."""
     fields = {
         "txnid": MANDATE_TXNID,
-        "status": "success",
-        "mihpayid": "403993715524582001",
+        "status": "SUCCESS",
+        "payment_id": "403993715524582001",
         "amount": "7500.00",
-        "mode": "UPI",
-        "payment_source": "sist",
+        "instrument": "UPI",
     }
     fields.update(over)
     return fields
@@ -160,7 +159,7 @@ async def test_a_failed_consent_is_not_halted(db, restaurant):
     declined card."""
     row = await _subscription(db, restaurant)
 
-    await service.apply_response(db, _response(status="failure"))
+    await service.apply_response(db, _response(status="FAILED"))
 
     await db.refresh(row)
     assert row.status is SubscriptionStatus.pending_mandate
@@ -207,22 +206,29 @@ async def test_a_late_consent_does_not_revive_a_halted_subscription(db, restaura
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected"),
+    ("instrument", "expected"),
     [
         ("UPI", MandateInstrument.upi),
+        ("CARD", MandateInstrument.card),
+        ("NET_BANKING", MandateInstrument.netbanking),
+        # ⚠️ PayU'S TWO-LETTER CODES STILL MAP, and that is deliberate — see
+        # `service._INSTRUMENTS`. Any row written before §131 holds one of these.
         ("CC", MandateInstrument.card),
         ("DC", MandateInstrument.card),
         ("NB", MandateInstrument.netbanking),
     ],
 )
 async def test_the_instrument_is_recorded_because_the_debit_depends_on_it(
-    db, restaurant, mode, expected
+    db, restaurant, instrument, expected
 ):
-    """⚠️ Load-bearing: cards need an `invoiceDisplayNumber`, UPI needs a
-    `mandateSeqNo`, and net banking needs no pre-debit notice at all."""
+    """⚠️ STILL LOAD-BEARING, FOR ONE REASON RATHER THAN THREE. Cards needed an
+    `invoiceDisplayNumber` and UPI a `mandateSeqNo` under PayU, and net banking
+    skipped the notice entirely — all three gone. What survives is NPCI's
+    off-peak request, which applies to UPI alone and shapes the instant
+    `schedule.schedule_at` hands over."""
     row = await _subscription(db, restaurant)
 
-    await service.apply_response(db, _response(mode=mode))
+    await service.apply_response(db, _response(instrument=instrument))
 
     await db.refresh(row)
     assert row.mandate_instrument is expected
@@ -242,7 +248,7 @@ async def test_a_captured_debit_counts_and_schedules_the_next(db, restaurant):
     charge = await _charge(db, row)
 
     await service.apply_response(
-        db, _response(txnid=charge.txnid, status="captured", mihpayid="999")
+        db, _response(txnid=charge.txnid, status="SUCCESS", payment_id="999")
     )
 
     await db.refresh(row)
@@ -261,7 +267,7 @@ async def test_a_failed_debit_marks_past_due_and_keeps_serving(db, restaurant):
     charge = await _charge(db, row)
 
     await service.apply_response(
-        db, _response(txnid=charge.txnid, status="failure", error_Message="insufficient")
+        db, _response(txnid=charge.txnid, status="FAILED", reason="insufficient")
     )
 
     await db.refresh(row)
@@ -285,7 +291,7 @@ async def test_a_failed_debit_never_shuts_the_kitchen(db, restaurant):
     )
     charge = await _charge(db, row)
 
-    await service.apply_response(db, _response(txnid=charge.txnid, status="failure"))
+    await service.apply_response(db, _response(txnid=charge.txnid, status="FAILED"))
 
     await db.refresh(restaurant)
     assert restaurant.accepts_orders is True
@@ -304,7 +310,7 @@ async def test_a_success_clears_the_behind_marker(db, restaurant):
     charge = await _charge(db, row)
 
     await service.apply_response(
-        db, _response(txnid=charge.txnid, status="captured", mihpayid="999")
+        db, _response(txnid=charge.txnid, status="SUCCESS", payment_id="999")
     )
 
     await db.refresh(row)
@@ -321,7 +327,7 @@ async def test_a_redelivered_debit_does_not_count_twice(db, restaurant):
         term_started_at=datetime.now(UTC) - timedelta(days=30),
     )
     charge = await _charge(db, row)
-    payload = _response(txnid=charge.txnid, status="captured", mihpayid="999")
+    payload = _response(txnid=charge.txnid, status="SUCCESS", payment_id="999")
 
     await service.apply_response(db, payload)
     await service.apply_response(db, payload)
@@ -348,7 +354,7 @@ async def test_a_pending_debit_then_captured_counts_once(db, restaurant):
     assert row.charges_collected == 1
 
     await service.apply_response(
-        db, _response(txnid=charge.txnid, status="captured", mihpayid="999")
+        db, _response(txnid=charge.txnid, status="SUCCESS", payment_id="999")
     )
     await db.refresh(row)
     assert row.charges_collected == 2
@@ -369,7 +375,7 @@ async def test_the_last_cycle_of_a_term_schedules_no_further_debit(db, restauran
     charge = await _charge(db, row, cycle_index=1, txnid="nk1-2610-last")
 
     await service.apply_response(
-        db, _response(txnid=charge.txnid, status="captured", mihpayid="999")
+        db, _response(txnid=charge.txnid, status="SUCCESS", payment_id="999")
     )
 
     await db.refresh(row)
@@ -468,6 +474,13 @@ async def test_what_serves(db, restaurant, status, serving):
 # this surface and `amount` on the checkout response, and it reports an unknown
 # transaction as a VALUE (`status: "Not Found"`) rather than by omitting it.
 
+#: ⚠️ A REAL PayU REPLY, CAPTURED FROM PRODUCTION ON 2026-09-13, AND KEPT
+#: AFTER THE GATEWAY CHANGED. It is evidence rather than a fixture: it is what
+#: proved `verify_payment` sends `amt` and not `amount`, and that
+#: `net_amount_debit` is `0.00` on a failure and must never be read as the
+#: charge. Both bugs are about `_amount_paise`, which §131 did not touch — so
+#: deleting this would delete the only proof those readings are right, to tidy
+#: away a shape no longer on the wire.
 REAL_FAILED_CONSENT = {
     "mihpayid": "613345778913123664",
     "amt": "7500.00",
@@ -495,15 +508,16 @@ def test_the_real_reply_reads_as_a_failure():
 
 
 def test_the_real_reply_names_its_instrument():
-    assert service.instrument_of(REAL_FAILED_CONSENT) is MandateInstrument.upi
+    """⚠️ IT SAYS `mode`, NOT `instrument`, BECAUSE IT IS A PayU REPLY.
 
-
-def test_the_real_reply_carries_the_standing_instruction_marker():
-    """`payment_source: "sist"` is how a consent transaction is told apart from
-    an ordinary one-off payment that happened to succeed."""
-    from app.billing import payu
-
-    assert REAL_FAILED_CONSENT["payment_source"] == payu.MANDATE_REGISTERED
+    The normalisation §131 introduced happens at the edges — `_verdict_from` and
+    `_as_verdict` — so this raw capture is read here with the key it actually
+    carries. That `_INSTRUMENTS` still recognises `UPI` is the point.
+    """
+    assert (
+        service.instrument_of({"instrument": REAL_FAILED_CONSENT["mode"]})
+        is MandateInstrument.upi
+    )
 
 
 def test_the_amount_is_read_from_amt_not_only_from_amount():

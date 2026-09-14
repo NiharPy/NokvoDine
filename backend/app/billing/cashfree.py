@@ -1,0 +1,380 @@
+"""Cashfree: one authenticated client, and proving a webhook is theirs.
+
+⚠️ **THIS IS THE WHOLE SECURITY SURFACE OF SUBSCRIPTION BILLING, AND IT IS ONE
+MODULE ON PURPOSE** — the same claim `payu.py` made, for the same reason. What
+changed underneath it is everything about *how* a message is proven.
+
+**THE SIGNING RULE IS THE INVERSE OF PayU'S, AND THAT IS THE ONE THING TO READ
+TWICE.** PayU hashed a pipe-delimited list of named fields with a shared salt,
+which is why `api/billing.py` could say *"the form is parsed first and the CHAIN
+is what is verified… reordering or re-encoding the body cannot change the
+outcome, because the body is not what was signed."*
+
+Cashfree signs **the raw bytes**:
+
+    base64(HMAC-SHA256(x-webhook-timestamp + raw_body, secret))
+
+So the body IS what was signed. A route that parses first and verifies against
+a re-serialized payload passes every local test — `json.dumps` of a dict we
+just built round-trips fine — and rejects every live webhook, because Python's
+separators, key order and unicode escaping are not Cashfree's. `verify_webhook`
+therefore takes `bytes`, never a `dict`, and there is no overload that takes
+one.
+
+THREE THINGS HAPPEN HERE AND THEY ARE NOT SYMMETRICAL.
+
+    create_order / create_subscription   outbound, and the browser finishes it
+    charge / get_order / get_payments    outbound, retryable
+    verify_webhook                       a decision about money somebody else
+                                         says arrived
+
+⚠️ **AN UNSET SECRET REFUSES EVERYTHING.** What the webhook secret attests to is
+whether a restaurant has paid and may therefore trade, so unset is not
+"checking is off" — it is "this deployment marks any restaurant paid for anyone
+who finds the URL". `payu.py` made this argument and it survives the gateway
+that prompted it.
+
+MONEY ON THE WIRE
+
+⚠️ **CASHFREE TAKES A JSON NUMBER IN RUPEES, WHERE PayU TOOK A DECIMAL STRING.**
+README §5 is absolute that amounts are integer paise everywhere in our state and
+on our own wire, so exactly one place converts — `rupees` — and it does it with
+integer arithmetic. The failure mode is milder than PayU's (no hash covers it)
+and the rule is unchanged: convert once, at the edge, never twice.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import logging
+from typing import Any
+
+import httpx
+
+from app.core.config import settings
+
+log = logging.getLogger("nokvo.billing.cashfree")
+
+#: Where the API lives.
+#:
+#: ⚠️ CHOSEN BY `cashfree_mode`, NEVER SNIFFED FROM THE CREDENTIAL. A key-prefix
+#: heuristic is how a live credential ends up talking to sandbox and looking
+#: like it worked; `app/core/deployment.py` refuses to boot on a mismatch rather
+#: than letting this module guess. Inherited verbatim from the PayU block it
+#: replaces, because the trap is the gateway's shape, not the gateway.
+BASE = {
+    "sandbox": "https://sandbox.cashfree.com/pg",
+    "production": "https://api.cashfree.com/pg",
+}
+
+#: The dated API contract. Cashfree versions by date and an omitted header is a
+#: refusal, not a default.
+API_VERSION = "2026-01-01"
+
+#: Subscription statuses that mean the mandate is usable.
+ACTIVE_SUBSCRIPTION = frozenset({"ACTIVE"})
+
+#: What `payment_status` reads on money that actually moved.
+SUCCESS = "SUCCESS"
+
+
+class CashfreeError(RuntimeError):
+    """Cashfree refused, or is not configured."""
+
+
+class NotConfigured(CashfreeError):
+    """No credentials on this deployment. Never reaches a restaurant."""
+
+
+def configured() -> bool:
+    return bool(settings.cashfree_app_id and settings.cashfree_secret_key)
+
+
+def base_url() -> str:
+    return BASE[settings.cashfree_mode]
+
+
+def rupees(paise: int) -> float:
+    """Integer paise to the rupee amount Cashfree wants.
+
+    ⚠️ INTEGER ARITHMETIC, THEN ONE DIVISION. `paise / 100` on a large value is
+    a float all the way down and can land a fraction of a paisa off; splitting
+    the whole and the remainder first keeps the rupee part exact. The result is
+    rounded to two places because that is the resolution money has, and because
+    a value like `1500.0000000000002` is a refusal whose message names no field.
+    """
+    whole, part = divmod(int(paise), 100)
+    return round(whole + part / 100, 2)
+
+
+def _headers() -> dict[str, str]:
+    if not configured():
+        raise NotConfigured("CASHFREE_APP_ID / CASHFREE_SECRET_KEY are unset")
+    return {
+        "x-client-id": settings.cashfree_app_id,
+        "x-client-secret": settings.cashfree_secret_key,
+        "x-api-version": API_VERSION,
+        "Content-Type": "application/json",
+    }
+
+
+async def _call(method: str, path: str, *, json: dict | None = None) -> dict:
+    """One authenticated call. Never raises anything but `CashfreeError`.
+
+    ⚠️ THE REFUSAL BODY IS KEPT VERBATIM, for `subscription_charges.last_error`'s
+    reason: Cashfree's message is addressed to whoever has to fix it, and a
+    paraphrase loses the specificity. The same rule §127 applied to Meta's
+    template rejections and the 2026-08-27 currency incident settled first.
+    """
+    url = f"{base_url()}{path}"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as http:
+            response = await http.request(method, url, headers=_headers(), json=json)
+    except httpx.HTTPError as exc:
+        raise CashfreeError(f"could not reach Cashfree: {exc}") from exc
+
+    try:
+        body = response.json()
+    except ValueError:
+        detail = response.text[:300]
+        log.error("Cashfree answered %s %s with non-JSON: %s", method, path, detail)
+        raise CashfreeError(detail or "Cashfree returned an empty body") from None
+
+    if response.status_code >= 400:
+        detail = str(body.get("message") or body)[:300]
+        log.error(
+            "Cashfree refused %s %s (%s): %s", method, path, response.status_code, detail
+        )
+        raise CashfreeError(detail)
+
+    return body if isinstance(body, dict) else {"data": body}
+
+
+# ----------------------------------------------------------------- one-offs
+
+
+async def create_order(
+    *,
+    order_id: str,
+    amount_paise: int,
+    customer_id: str,
+    customer_phone: str,
+    customer_email: str | None = None,
+    customer_name: str | None = None,
+    return_url: str | None = None,
+    note: str = "",
+) -> dict:
+    """An ordinary single payment. Returns the order, with a session id.
+
+    ⚠️ **THE RESPONSE IS NOT A URL.** PayU handed us a signed form and the
+    browser posted it, so a PayU outage was a payment the owner retried. Here
+    the session id is minted by a NETWORK CALL first — which means a Cashfree
+    outage can fail the step that creates it. Callers must present that as a
+    retryable payment rather than as a broken page; `api/marketing.py` raises
+    503 with that wording.
+
+    `order_id` is ours and is what the webhook echoes back — the `mk…` / `nk…`
+    prefix routing in `billing/service.py` reads it exactly as it read `txnid`.
+    """
+    payload: dict[str, Any] = {
+        "order_id": order_id,
+        "order_amount": rupees(amount_paise),
+        "order_currency": "INR",
+        "customer_details": {
+            "customer_id": customer_id,
+            "customer_phone": customer_phone,
+        },
+    }
+    if customer_email:
+        payload["customer_details"]["customer_email"] = customer_email
+    if customer_name:
+        payload["customer_details"]["customer_name"] = customer_name
+    if note:
+        payload["order_note"] = note[:200]
+    if return_url:
+        payload["order_meta"] = {"return_url": return_url}
+    return await _call("POST", "/orders", json=payload)
+
+
+async def get_order(order_id: str) -> dict:
+    """What Cashfree says happened to one of our orders.
+
+    ⚠️ THE LEG THAT MAKES THE WEBHOOK OPTIONAL RATHER THAN LOAD-BEARING — the
+    same role `payu.verify_payment` played, and worth keeping for the same
+    reason. A browser that never came back and a webhook that was never
+    configured leave identical evidence: an order with no verdict. This answers
+    it.
+    """
+    return await _call("GET", f"/orders/{order_id}")
+
+
+# ------------------------------------------------------------- subscriptions
+
+
+async def create_subscription(
+    *,
+    subscription_id: str,
+    plan_name: str,
+    amount_paise: int,
+    cycles: int,
+    customer_id: str,
+    customer_phone: str,
+    customer_email: str | None = None,
+    customer_name: str | None = None,
+    first_charge_time: str | None = None,
+    expiry_time: str | None = None,
+    return_url: str | None = None,
+) -> dict:
+    """Register the mandate. Returns the subscription, with a session id.
+
+    ⚠️ **THE AUTHORIZATION AMOUNT IS THE MANDATE CEILING, NOT A CHARGE.** It is
+    what the payer approves as the maximum any single debit may take, and it is
+    not money that moves now. Setting it to the monthly amount is deliberate:
+    §124's plans bill one fixed sum per month and nothing else, so a higher
+    ceiling would ask a restaurant to approve headroom this product has no way
+    to use.
+
+    ⚠️ `plan_details` IS INLINE RATHER THAN A STORED PLAN OBJECT. Cashfree can
+    hold plans of its own, and `app/models/plan.py` already IS the plan
+    catalogue — `e41a7c9b8d35` dropped a `plans` TABLE for exactly this reason,
+    because a second copy of the pricing sheet is one that drifts from the sheet.
+    """
+    payload: dict[str, Any] = {
+        "subscription_id": subscription_id,
+        "customer_details": {
+            "customer_id": customer_id,
+            "customer_phone": customer_phone,
+        },
+        "plan_details": {
+            "plan_name": plan_name[:100],
+            "plan_type": "PERIODIC",
+            "plan_amount": rupees(amount_paise),
+            "plan_currency": "INR",
+            "plan_max_cycles": cycles,
+            "plan_intervals": 1,
+            "plan_interval_type": "MONTH",
+        },
+        "authorization_details": {
+            "authorization_amount": rupees(amount_paise),
+            "authorization_amount_refund": True,
+        },
+    }
+    if customer_email:
+        payload["customer_details"]["customer_email"] = customer_email
+    if customer_name:
+        payload["customer_details"]["customer_name"] = customer_name
+    if first_charge_time:
+        payload["subscription_first_charge_time"] = first_charge_time
+    if expiry_time:
+        payload["subscription_expiry_time"] = expiry_time
+    if return_url:
+        payload["subscription_meta"] = {"return_url": return_url}
+    return await _call("POST", "/subscriptions", json=payload)
+
+
+async def get_subscription(subscription_id: str) -> dict:
+    return await _call("GET", f"/subscriptions/{subscription_id}")
+
+
+async def charge(
+    *,
+    subscription_id: str,
+    payment_id: str,
+    amount_paise: int,
+    schedule_date: str,
+) -> dict:
+    """One recurring debit on an authorized mandate.
+
+    ⚠️ **THE PRE-DEBIT NOTIFICATION IS CASHFREE'S, AND ONLY BECAUSE OF THE FLOW
+    WE CHOSE.** Cashfree offers two: the merchant-controlled one, where
+    `notify-mandate` and `execute-mandate` are separate calls and the 25-hour
+    gap between them is ours to honour — and this one, where a single
+    `payment_type: CHARGE` hands over both. PayU had no such option, which is
+    why `schedule.py` used to own a 48-hour floor and a 30-day ceiling and why
+    `pre_debit` existed at all.
+
+    ⚠️ SO THE LEAD TIME STAYS EVEN THOUGH THE CALL IS GONE. Cashfree needs the
+    notice to land before `schedule_date`, and `schedule.py` still aims three
+    days out. Handing over a date 25 hours away would be inside their floor with
+    no room for the notice itself to be retried — the exact argument the old
+    `PRE_DEBIT_LEAD` made against sending at exactly 48 hours.
+
+    ⚠️ AND A DEBIT IS IDENTIFIED BY `(subscription_id, payment_id)`, NOT BY A
+    BARE ID. `payment_id` is ours, derived per attempt in `schedule.py`, and it
+    is what makes a retried tick reuse an attempt rather than raise a second
+    charge against the same mandate.
+    """
+    return await _call(
+        "POST",
+        "/subscriptions/pay",
+        json={
+            "subscription_id": subscription_id,
+            "payment_id": payment_id,
+            "payment_type": "CHARGE",
+            "payment_amount": rupees(amount_paise),
+            "payment_schedule_date": schedule_date,
+        },
+    )
+
+
+async def get_subscription_payments(subscription_id: str) -> dict:
+    """Every payment on one mandate — the authorization and every debit."""
+    return await _call("GET", f"/subscriptions/{subscription_id}/payments")
+
+
+def read_payment(body: dict, payment_id: str) -> dict | None:
+    """One payment out of a payments reply, or None.
+
+    ⚠️ ABSENCE IS AN EMPTY LIST, NOT A KEY THAT IS MISSING — the same shape of
+    trap `payu.NOT_FOUND` documents from the other direction, where PayU
+    reported absence as the literal string "Not Found" inside a present key and
+    a reader who checked only for the key concluded a transaction existed. Here
+    the list simply does not contain it, so the caller gets None and must decide
+    rather than being handed a truthy dict.
+    """
+    rows = body.get("data") if isinstance(body.get("data"), list) else body
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("payment_id") or "") == payment_id:
+            return row
+    return None
+
+
+# -------------------------------------------------------------- the webhook
+
+
+def verify_webhook(raw_body: bytes, timestamp: str, signature: str) -> bool:
+    """Is this webhook Cashfree's? Fails closed on anything unset or malformed.
+
+    ⚠️ **`raw_body` IS `bytes` AND THERE IS NO OVERLOAD THAT TAKES A DICT.** The
+    signature covers the exact bytes Cashfree sent. Verifying a re-serialized
+    payload passes every local test — `json.dumps` of a dict we just built
+    round-trips perfectly — and rejects every live webhook, because Python's
+    separators, key order and unicode escaping are not Cashfree's. Typing this
+    parameter as `bytes` is the cheapest way to make that mistake impossible to
+    write.
+
+    ⚠️ AND AN UNSET SECRET IS `False`, NEVER `True`. What this attests to is
+    whether a restaurant has paid and may trade. `payu.verify_response` failed
+    closed on an unset salt and the reasoning is unchanged by the gateway.
+    """
+    secret = settings.cashfree_webhook_secret
+    if not secret or not timestamp or not signature:
+        log.warning("refusing a Cashfree webhook: signature, timestamp or secret unset")
+        return False
+
+    digest = hmac.new(
+        secret.encode(),
+        timestamp.encode() + raw_body,
+        hashlib.sha256,
+    ).digest()
+    expected = base64.b64encode(digest).decode()
+
+    # Constant time, like every other credential comparison in this codebase.
+    if not hmac.compare_digest(expected, signature):
+        log.warning("refusing a Cashfree webhook: signature mismatch")
+        return False
+    return True

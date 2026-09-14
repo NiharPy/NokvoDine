@@ -378,6 +378,6 @@ def test_the_return_url_refuses_a_misconfigured_deployment(monkeypatch):
         billing_return_url()
 
     monkeypatch.setattr(settings, "public_base_url", "https://dine.example")
-    monkeypatch.setattr(settings, "payu_callback_token", "")
+    monkeypatch.setattr(settings, "billing_callback_token", "")
     with pytest.raises(HTTPException):
         billing_return_url()

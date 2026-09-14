@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@ai-sdk/react": "^3.0.261",
+    "@cashfreepayments/cashfree-js": "^1.0.7",
     "ai": "^6.0.258",
     "next": "16.3.1",
     "react": "19.2.8",

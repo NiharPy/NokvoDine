@@ -35,7 +35,9 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing import golive, payu, service
+import json as _json
+
+from app.billing import cashfree, golive, service
 from app.core.admin import SuperAdmin
 from app.core.config import settings
 from app.core.db import as_utc, get_session
@@ -69,15 +71,25 @@ class SubscriptionOut(BaseModel):
 
 
 class CheckoutOut(BaseModel):
-    """Everything the browser needs to POST, and nothing else.
+    """Everything the browser needs to open checkout, and nothing else.
 
-    ⚠️ `fields` MUST BE POSTED VERBATIM — every key, no extras, no reordering
-    of values. The hash covers those values, so a page that adds a helpful
-    field or rewrites one invalidates it, and PayU's refusal will not say which.
+    ⚠️ NO SIGNED FIELDS ANY MORE. PayU's hosted checkout was a form whose hash
+    covered every value, so the page had to post them verbatim — a helpful
+    extra field invalidated the signature and the refusal named none of them.
+    Cashfree mints a session server-side instead, so what crosses to the browser
+    is an opaque id it hands to their SDK. There is nothing here to get subtly
+    wrong, which is the one unambiguous improvement in §131.
     """
 
-    action: str
-    fields: dict[str, str]
+    #: Ours — the `nk…` id, so the console can correlate what it is paying for.
+    subscription_id: str
+    #: Cashfree's, and short-lived. The only thing the SDK needs.
+    session_id: str
+    #: `sandbox` or `production`, so the SDK is initialised against the same
+    #: environment that minted the session. ⚠️ SENT RATHER THAN COMPILED IN:
+    #: a frontend build that hardcoded `production` would silently send a
+    #: sandbox session to the live gateway and fail with nothing useful said.
+    mode: str
 
 
 async def _subscription(db: AsyncSession, restaurant_id: int) -> Subscription:
@@ -130,16 +142,19 @@ async def show(
 async def checkout(
     restaurant_id: int, db: SessionDep, actor: SuperAdmin
 ) -> CheckoutOut:
-    """The signed form that registers the mandate and collects the first month.
+    """The Cashfree session that registers the mandate and collects month one.
 
     ⚠️ IDEMPOTENT, AND THAT IS THE POINT OF IT BEING A ROUTE RATHER THAN A
     CALCULATION. The pay step can be rendered many times — a refresh, a back
-    button, a rep who clicked away and returned — and a fresh `txnid` each time
-    would leave a trail of in-flight registration attempts, any of which could
+    button, a rep who clicked away and returned — and a fresh subscription id
+    each time would leave a trail of in-flight registrations, any of which could
     complete later with none of the others knowing. `service.consent_form`
-    mints once and re-signs the same id thereafter.
+    mints once and reuses the same id thereafter.
 
-    ⚠️ NO NETWORK CALL. A PayU outage delays a payment; it cannot fail this.
+    ⚠️ **THIS MAKES A NETWORK CALL, WHICH THE PayU VERSION DID NOT.** A Cashfree
+    outage can therefore fail the step rather than merely delay a payment. It is
+    reported as 503 — a thing to retry — rather than as a broken page, which is
+    the most that can be done about it. §131 records the trade.
     """
     row = await _subscription(db, restaurant_id)
     restaurant = await db.get(Restaurant, restaurant_id)
@@ -148,43 +163,48 @@ async def checkout(
 
     return_url = _return_url()
     try:
-        fields = await service.consent_form(
+        session = await service.consent_form(
             db, row, restaurant, surl=return_url, furl=return_url
         )
-    except payu.NotConfigured as exc:
+    except cashfree.NotConfigured as exc:
         # Addressed to whoever has to fix it, which is an operator, not a rep.
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             f"Subscription billing is not configured on this deployment: {exc}",
         ) from None
-    except payu.PayUError as exc:
+    except cashfree.CashfreeError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
 
-    return CheckoutOut(action=payu.checkout_url(), fields=fields)
+    return CheckoutOut(**session)
 
 
 def _return_url() -> str:
-    """Where PayU sends the browser back. Absolute, because PayU requires it.
+    """Where Cashfree sends the browser back. Absolute, because they require it.
 
-    ⚠️ AND IT IS INSIDE THE HASH, so a deployment whose `public_base_url` is
-    wrong does not fail here — it fails at PayU, after the owner has entered
-    their card. That is the §2 trap's exact shape, which is why this refuses up
-    front rather than signing a form pointing at `"/api/..."`.
+    ⚠️ A WRONG `public_base_url` DOES NOT FAIL HERE — it fails at Cashfree,
+    after the owner has entered their card. That is the §2 trap's exact shape,
+    which is why this refuses up front rather than handing over a return address
+    pointing at `"/api/..."`.
+
+    ⚠️ AND BOTH GUARDS ARE LOAD-BEARING. §130 records a copy of this function in
+    `api/marketing.py` that reimplemented the string and kept neither — so an
+    owner could be sent to pay for something whose response could never come
+    back. That copy is gone; this is the one definition.
     """
     base = (settings.public_base_url or "").strip().rstrip("/")
     if not base:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "PUBLIC_BASE_URL is unset, so there is no address for PayU to "
-            "return the owner to. Set it before taking a payment.",
+            "PUBLIC_BASE_URL is unset, so there is no address for Cashfree "
+            "to return the owner to. Set it before taking a payment.",
         )
-    if not settings.payu_callback_token:
+    if not settings.billing_callback_token:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "PAYU_CALLBACK_TOKEN is unset, so the return endpoint would refuse "
-            "the response to a payment already taken.",
+            "BILLING_CALLBACK_TOKEN is unset, so the return endpoint would "
+            "refuse the response to a payment already taken.",
         )
-    return f"{base}/api/webhooks/billing/payu/return/{settings.payu_callback_token}"
+    return f"{base}/api/webhooks/billing/return/{settings.billing_callback_token}"
 
 
 # ----------------------------------------------------------------- the hooks
@@ -192,74 +212,192 @@ def _return_url() -> str:
 
 def _guard(path_token: str) -> None:
     """The path-token half of the two credentials. Raises, or returns."""
-    if not settings.payu_callback_token:
-        log.error("payu_callback_token is unset; refusing the PayU webhook")
+    if not settings.billing_callback_token:
+        log.error("the billing callback token is unset; refusing the webhook")
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "webhook is not configured"
         )
-    if not _secrets.compare_digest(path_token, settings.payu_callback_token):
-        log.warning("rejected a PayU callback: bad path token")
+    if not _secrets.compare_digest(path_token, settings.billing_callback_token):
+        log.warning("rejected a Cashfree callback: bad path token")
         raise HTTPException(status.HTTP_403_FORBIDDEN, "bad token")
 
 
 async def _handle(request: Request, db: AsyncSession) -> Subscription | None:
-    """Verify one PayU form and apply it. The whole decision, once."""
-    form = await request.form()
-    fields = {k: str(v) for k, v in form.items()}
+    """Verify one Cashfree webhook and apply it. The whole decision, once.
 
-    # ⚠️ THE HASH COVERS A FIELD SUBSET, NOT THE RAW BODY — the one structural
-    # difference from `app/wallet/razorpay.py:verify`, which HMACs the bytes.
-    # So the form is parsed first and the CHAIN is what is verified. Reordering
-    # or re-encoding the body cannot change the outcome, because the body is
-    # not what was signed.
-    if not payu.verify_response(fields):
+    ⚠️ **THE RAW BODY IS READ FIRST AND IS WHAT IS VERIFIED. THIS INVERTS THE
+    RULE THAT STOOD HERE UNTIL §131.**
+
+    PayU hashed a subset of NAMED FIELDS, so this function used to parse the
+    form and verify the chain — and said, correctly at the time, that
+    *"reordering or re-encoding the body cannot change the outcome, because the
+    body is not what was signed."*
+
+    Cashfree signs `x-webhook-timestamp + THE EXACT BYTES`. So parsing first and
+    verifying a re-serialized payload would pass every local test — a dict we
+    dumped ourselves round-trips perfectly — and reject every live webhook,
+    because Python's separators and key order are not Cashfree's. `await
+    request.body()` happens before anything touches the payload, and
+    `cashfree.verify_webhook` takes `bytes` so the mistake cannot be written.
+
+    `app/wallet/razorpay.py:verify` HMACs the bytes too — what was once the
+    structural difference between the two is now the thing they agree on.
+    """
+    raw = await request.body()
+    if not cashfree.verify_webhook(
+        raw,
+        request.headers.get("x-webhook-timestamp", ""),
+        request.headers.get("x-webhook-signature", ""),
+    ):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "bad signature")
 
-    return await service.apply_response(db, fields)
+    try:
+        payload = _json.loads(raw or b"{}")
+    except ValueError:
+        # Verified as theirs and still unreadable. Not a credential problem, so
+        # not a refusal — see the 200 rule on the route below.
+        log.warning("billing: a verified Cashfree webhook had an unreadable body")
+        return None
+
+    return await service.apply_response(db, _verdict_from(payload))
 
 
-@hooks.post("/payu/{path_token}")
-async def payu_webhook(
+def _verdict_from(payload: dict) -> dict:
+    """Cashfree's webhook, in the shape `service.apply_response` reads.
+
+    ⚠️ THE SAME TRANSLATION `reconciler._as_verdict` DOES FOR THE POLL, and it
+    exists at the edge for the same reason: the state machine must see one shape
+    however a verdict arrived, or there are two sets of rules and the untested
+    one is whichever a reader forgets.
+
+    ⚠️ AND A SUBSCRIPTION WEBHOOK AND AN ORDER WEBHOOK ARE DIFFERENT SHAPES.
+    One carries `subscription_id`, the other `order.order_id`; both end up in
+    `txnid`, which is what the `nk…` / `mk…` prefix routing reads.
+    """
+    data = payload.get("data") or {}
+    order = data.get("order") or {}
+    payment = data.get("payment") or {}
+    subscription = data.get("subscription") or {}
+
+    txnid = (
+        str(order.get("order_id") or "")
+        or str(subscription.get("subscription_id") or "")
+        or str(data.get("subscription_id") or "")
+    )
+    method = payment.get("payment_method")
+    if isinstance(method, dict):
+        # Cashfree nests the instrument one level down, keyed by its own name.
+        instrument = next(iter(method), "")
+    else:
+        instrument = str(method or "")
+
+    return {
+        "txnid": txnid,
+        "status": str(
+            payment.get("payment_status")
+            or subscription.get("subscription_status")
+            or order.get("order_status")
+            or ""
+        ),
+        "payment_id": str(
+            payment.get("cf_payment_id") or subscription.get("cf_subscription_id") or ""
+        ),
+        "amount": str(payment.get("payment_amount") or order.get("order_amount") or ""),
+        "instrument": instrument,
+        "reason": str(
+            (payment.get("error_details") or {}).get("error_description")
+            if isinstance(payment.get("error_details"), dict)
+            else payment.get("error_details") or ""
+        ),
+    }
+
+
+@hooks.post("/{path_token}")
+async def billing_webhook(
     path_token: str,
     request: Request,
     db: AsyncSession = Depends(get_session),
 ) -> PlainTextResponse:
-    """PayU telling us, server to server, what happened to a transaction.
+    """Cashfree telling us, server to server, what happened to a transaction.
 
-    ⚠️ ALWAYS 200, EVEN FOR A TRANSACTION WE IGNORE. PayU retries anything it is
-    told failed, so answering an error for a txnid belonging to the other
+    ⚠️ ALWAYS 200, EVEN FOR A TRANSACTION WE IGNORE. Cashfree retries anything
+    it is told failed, so answering an error for an id belonging to the other
     environment sharing this endpoint produces a permanent retry loop over
-    somebody else's data. Refusing is for a BAD CREDENTIAL, which is a
-    different thing entirely.
+    somebody else's data. Refusing is for a BAD CREDENTIAL, which is a different
+    thing entirely.
     """
     _guard(path_token)
     await _handle(request, db)
     return PlainTextResponse("ok")
 
 
-@hooks.post("/payu/return/{path_token}")
-async def payu_return(
+async def _returning_subscription(
+    request: Request, db: AsyncSession
+) -> Subscription | None:
+    """The subscription this return belongs to, read-only.
+
+    Cashfree may hand the id back on the query string or in a form body
+    depending on the surface, so both are read. An id we do not recognise is
+    None rather than an error — it is routinely the other environment sharing
+    this endpoint, exactly as the webhook's 200 rule describes.
+    """
+    identifier = (request.query_params.get("subscription_id")
+                  or request.query_params.get("order_id") or "").strip()
+    if not identifier:
+        try:
+            form = await request.form()
+            identifier = str(
+                form.get("subscription_id") or form.get("order_id") or ""
+            ).strip()
+        except Exception:  # noqa: BLE001 — a bodyless GET is the normal case
+            identifier = ""
+    if not identifier:
+        return None
+    return await db.scalar(
+        select(Subscription).where(Subscription.mandate_txnid == identifier)
+    )
+
+
+# ⚠️ A GET, BECAUSE THAT IS WHAT CASHFREE DOES. The PayU version was a POST —
+# their return carried a signed field set — and keeping both methods "in case"
+# was speculative: it bought nothing, and two methods on one handler generate
+# two OpenAPI operations with the same name, which FastAPI warns about. A
+# gateway that starts posting can have a route on the day it does.
+@hooks.get("/return/{path_token}")
+async def billing_return(
     path_token: str,
     request: Request,
     db: AsyncSession = Depends(get_session),
 ) -> RedirectResponse:
-    """Where PayU posts the browser back after checkout.
+    """Where the browser lands after checkout.
 
-    ⚠️ A POST, NOT A GET, WHICH IS WHY THIS IS A BACKEND ROUTE AND NOT A NEXT
-    PAGE. Verification needs the salt, and the salt must never reach the web
-    container. So the API verifies and then hands the browser a redirect into
-    the console.
+    ⚠️ KEPT AS A POST ROUTE EVEN THOUGH CASHFREE REDIRECTS WITH A GET. The
+    verification secret must never reach the web container, so a return that
+    carries anything to verify belongs on the API — and leaving the shape alone
+    means a gateway that starts POSTing again needs no new route.
+
+    ⚠️ AND IT READS STATE, IT DOES NOT WRITE IT. §124 drew this line and §129
+    restated it: a return URL is a redirect the payer's browser follows, and a
+    browser is not evidence. The webhook above is what marks anything paid.
 
     ⚠️ 303, NOT 302. A 302 after a POST may be re-POSTed by some clients, which
     would redeliver a payment response to a handler that is idempotent but
     should not have to rely on it here.
     """
     _guard(path_token)
-    row = await _handle(request, db)
+
+    # ⚠️ **NO SIGNATURE CHECK HERE, AND NO WRITE EITHER.** The old PayU return
+    # was a signed POST, so it could safely share `_handle` with the webhook.
+    # Cashfree returns the browser with a plain redirect carrying nothing to
+    # verify — so running the webhook's verifier on it would 403 every owner who
+    # ever completed a payment. What makes that safe is that this route only
+    # READS: the webhook is the sole thing that marks anything paid, which is the
+    # line §124 drew and §129 restated.
+    row = await _returning_subscription(request, db)
 
     base = (settings.public_base_url or "").rstrip("/")
     if row is None:
-        # Verified, but nothing here knows the transaction. Somewhere neutral.
+        # Nothing here knows the transaction. Somewhere neutral.
         return RedirectResponse(f"{base}/admin/restaurants", status_code=303)
 
     paid = row.charges_collected >= 1

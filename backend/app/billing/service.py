@@ -1,9 +1,10 @@
 """Applying what PayU says to what we hold.
 
 ⚠️ A VERIFIED RESPONSE IS THE AUTHORITY ON MONEY, NEVER THE BROWSER AND NEVER
-THE CREATE CALL. Everything here is driven by a form that `payu.verify_response`
+THE CREATE CALL. Everything here is driven by a payload that
+`cashfree.verify_webhook`
 has already accepted, for the same reason the wallet works this way: a client
-saying "payment succeeded" is a client claiming something only PayU can attest
+saying "payment succeeded" is a client claiming something only Cashfree can attest
 to. The checkout return POST and the server-to-server webhook both arrive
 carrying the same signed field set, so both converge here and neither is
 privileged over the other.
@@ -39,7 +40,8 @@ from datetime import UTC, date, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing import golive, payu, schedule
+from app.billing import cashfree, golive, schedule
+from app.core.config import settings
 from app.models import (
     ChargeStatus,
     MandateInstrument,
@@ -56,18 +58,39 @@ log = logging.getLogger("nokvo.billing")
 #: `status` on an `si_transaction` reply. Anything unlisted leaves the row
 #: alone rather than guessing — `pending` exists precisely so that "we do not
 #: know yet" is a state rather than an assumption.
-_SUCCESS = ("success", "captured")
-_PENDING = ("pending", "in progress", "initiated", "bounced")
-_FAILURE = ("failure", "failed", "cancelled", "usercancelled", "error")
+#: ⚠️ CASHFREE'S WORDS AND PayU'S BOTH, AND THE OVERLAP IS NOT AN ACCIDENT.
+#: Cashfree answers SUCCESS / PENDING / FAILED / USER_DROPPED / CANCELLED /
+#: ACTIVE / INITIALIZED depending on whether the subject is a payment, an order
+#: or a subscription. The PayU spellings are kept because they cost nothing and
+#: because a verdict vocabulary that silently stops recognising a word answers
+#: `pending` forever — see the warning in `verdict`.
+_SUCCESS = ("success", "captured", "paid", "active")
+_PENDING = (
+    "pending", "in progress", "initiated", "bounced", "initialized", "on_hold",
+)
+_FAILURE = (
+    "failure", "failed", "cancelled", "usercancelled", "error", "user_dropped",
+    "expired", "terminated",
+)
 
-#: How PayU names the instrument, mapped onto ours. The value arrives in `mode`
-#: on a checkout response.
+#: How a gateway names the instrument, mapped onto ours. Arrives as
+#: `instrument` on a normalised verdict.
+#:
+#: ⚠️ PayU'S TWO-LETTER CODES ARE STILL HERE AND THAT IS DELIBERATE. An
+#: unrecognised instrument is not an error — it reads as None, which turns off
+#: the UPI-only quiet-hours courtesy in `schedule.quiet_hours_apply`. Dropping
+#: the old spellings would cost nothing today and would silently change that
+#: behaviour for any row written before §131.
 _INSTRUMENTS = {
     "CC": MandateInstrument.card,
     "DC": MandateInstrument.card,
+    "CARD": MandateInstrument.card,
     "UPI": MandateInstrument.upi,
     "NB": MandateInstrument.netbanking,
     "TPV": MandateInstrument.netbanking,
+    "NET_BANKING": MandateInstrument.netbanking,
+    "NETBANKING": MandateInstrument.netbanking,
+    "ENACH": MandateInstrument.netbanking,
 }
 
 
@@ -86,12 +109,12 @@ def verdict(status: str | None) -> str:
     if word in _FAILURE:
         return "failure"
     if word not in _PENDING:
-        log.warning("billing: PayU said %r, which nothing here recognises", status)
+        log.warning("billing: the gateway said %r, which nothing here recognises", status)
     return "pending"
 
 
 def instrument_of(fields: Mapping[str, str]) -> MandateInstrument | None:
-    raw = (fields.get("mode") or "").strip().upper()
+    raw = (fields.get("instrument") or "").strip().upper()
     return _INSTRUMENTS.get(raw)
 
 
@@ -129,7 +152,7 @@ async def _apply_campaign(
     # exists for money paid and not spent, and it comes off the next campaign.
     if status_word == "success" and campaign.status is CampaignStatus.cancelled:
         campaign.credited_paise += campaign.amount_paise
-        campaign.gateway_payment_id = fields.get("mihpayid") or None
+        campaign.gateway_payment_id = fields.get("payment_id") or None
         campaign.last_error = (
             "paid after it was cancelled; the amount is credited to your next "
             "campaign"
@@ -144,13 +167,13 @@ async def _apply_campaign(
     if status_word != "success":
         campaign.last_error = (
             f"payment {status_word or 'unknown'}: "
-            f"{(fields.get('error_Message') or fields.get('field9') or '')[:200]}"
+            f"{(fields.get('reason') or '')[:200]}"
         )
         await db.commit()
         log.info("campaign %s payment %s", campaign.id, status_word or "unknown")
         return
 
-    await mark_paid(db, campaign, payment_id=(fields.get("mihpayid") or None))
+    await mark_paid(db, campaign, payment_id=(fields.get("payment_id") or None))
 
 
 async def apply_response(
@@ -164,7 +187,7 @@ async def apply_response(
 
     ⚠️ THE CALLER MUST HAVE VERIFIED THE HASH ALREADY. This function trusts its
     input completely, and the two routes that call it both run
-    `payu.verify_response` first. Nothing else may call it.
+    `cashfree.verify_webhook` first. Nothing else may call it.
     """
     txnid = (fields.get("txnid") or "").strip()
     if not txnid:
@@ -215,7 +238,7 @@ async def _apply_consent(
 ) -> Subscription:
     """The consent transaction: the mandate, and cycle 1's money, together."""
     outcome = verdict(fields.get("status"))
-    payment_id = (fields.get("mihpayid") or "").strip() or None
+    payment_id = (fields.get("payment_id") or "").strip() or None
     row.last_checked_at = datetime.now(UTC)
 
     if outcome == "pending":
@@ -234,7 +257,7 @@ async def _apply_consent(
         log.warning(
             "billing: consent failed for restaurant %s: %s",
             row.restaurant_id,
-            (fields.get("error_Message") or fields.get("error") or "no reason given"),
+            (fields.get("reason") or "no reason given"),
         )
         await db.commit()
         return row
@@ -300,7 +323,7 @@ async def _record_cycle_one(
     """Cycle 1's charge row, which the consent transaction collected in person.
 
     ⚠️ IT GETS A LEDGER ROW LIKE EVERY OTHER CYCLE. The money moved, so there
-    has to be a row with the `mihpayid` on it — otherwise `charges_collected`
+    has to be a row with the gateway's payment id on it — otherwise `charges_collected`
     would be a number with nothing behind it, and `uq_charge_live` would happily
     let the reconciler schedule cycle 1 all over again.
     """
@@ -326,7 +349,7 @@ async def _record_cycle_one(
     charge.period_end = schedule.add_months(on, 1)
     charge.amount_paise = amount
     charge.status = ChargeStatus.captured
-    charge.gateway_payment_id = (fields.get("mihpayid") or "").strip() or None
+    charge.gateway_payment_id = (fields.get("payment_id") or "").strip() or None
     if existing is None:
         db.add(charge)
 
@@ -362,8 +385,8 @@ async def _apply_debit(
     if outcome == "failure":
         charge.status = ChargeStatus.failed
         charge.last_error = (
-            fields.get("error_Message") or fields.get("field9") or fields.get("error")
-            or "PayU refused without a reason"
+            fields.get("reason")
+            or "the gateway refused without a reason"
         )[:500]
         # ⚠️ `past_due`, NEVER `halted`, AND NEVER `accepts_orders = False`.
         if row.status is SubscriptionStatus.active:
@@ -380,7 +403,7 @@ async def _apply_debit(
         return row
 
     charge.status = ChargeStatus.captured
-    charge.gateway_payment_id = (fields.get("mihpayid") or "").strip() or None
+    charge.gateway_payment_id = (fields.get("payment_id") or "").strip() or None
     amount = _amount_paise(fields) or charge.amount_paise
 
     # ⚠️ THE ONLY PLACE A RECURRING CHARGE IS RECORDED AS COLLECTED.
@@ -425,14 +448,14 @@ async def _apply_debit(
 #: `transaction_amount` and NO `amount` at all. A reader that knew only
 #: `amount` therefore returned None for every reconciler settlement, and the
 #: caller fell back to the amount we EXPECTED — so a debit PayU had varied would
-#: have been recorded at our own figure. Confirmed against `test.payu.in` on
+#: have been recorded at our own figure. Confirmed against PayU's sandbox on
 #: 2026-09-13; the real reply is pinned in `tests/billing/test_payu_hash.py`.
 #:
 #: ⚠️ `net_amount_debit` IS DELIBERATELY NOT ON THIS LIST. It is what actually
 #: moved after discounts, which sounds better and is wrong here: it reads
 #: `"0.00"` on a FAILED transaction, so trusting it first would record a
 #: successful-looking ₹0 charge the moment the two ever disagreed.
-_AMOUNT_FIELDS = ("amount", "amt", "transaction_amount")
+_AMOUNT_FIELDS = ("amount", "amt", "transaction_amount", "payment_amount")
 
 
 def _amount_paise(fields: Mapping[str, str]) -> int | None:
@@ -453,7 +476,7 @@ def _amount_paise(fields: Mapping[str, str]) -> int | None:
         try:
             return int(Decimal(raw) * 100)
         except (InvalidOperation, ValueError):
-            log.warning("billing: PayU sent an unreadable %s %r", key, raw)
+            log.warning("billing: the gateway sent an unreadable %s %r", key, raw)
             return None
     return None
 
@@ -472,28 +495,45 @@ async def consent_form(
     surl: str,
     furl: str,
 ) -> dict[str, str]:
-    """The signed field set the browser POSTs to register the mandate.
+    """Register the mandate with Cashfree and return the session for checkout.
 
-    ⚠️ NO NETWORK CALL, SO A PayU OUTAGE CANNOT FAIL AN ONBOARDING. Hosted
-    checkout means the browser is the client; we only sign. This is strictly
-    better than the Razorpay design it replaces, which needed a round trip to
-    mint a `short_url` before an owner could be sent anywhere.
+    ⚠️ **THIS NOW MAKES A NETWORK CALL, AND THAT IS A REGRESSION WORTH NAMING.**
+    PayU's hosted checkout let us sign a form with no round trip, so a PayU
+    outage was a payment the owner retried rather than an onboarding that could
+    not proceed — and that was strictly better than the Razorpay design before
+    it, which needed a call to mint a `short_url`. Cashfree is back to needing
+    one: the `subscription_session_id` is minted server-side.
 
-    ⚠️ THE TXNID IS MINTED ONCE AND THEN REUSED, WHICH IS THE WHOLE REASON THIS
-    IS NOT A PURE FUNCTION. The pay step can be rendered many times — a refresh,
-    a back button, a rep who clicked away — and a fresh txnid each time would
-    leave a trail of in-flight registration attempts, any of which could later
-    complete and none of which the others know about. One subscription has ONE
-    consent transaction until that one fails; `mandate_txnid` is unique, so the
-    database agrees.
+    So a Cashfree outage CAN fail this step. `app/api/billing.py` presents it as
+    a retryable payment rather than a broken page, which is the most that can be
+    done about it — but the trade is real and it is the one thing this migration
+    gives back.
+
+    ⚠️ THE SUBSCRIPTION ID IS MINTED ONCE AND THEN REUSED, WHICH IS THE WHOLE
+    REASON THIS IS NOT A PURE FUNCTION. The pay step can be rendered many times
+    — a refresh, a back button, a rep who clicked away — and a fresh id each
+    time would leave a trail of in-flight registrations, any of which could
+    later complete and none of which the others know about. One subscription has
+    ONE mandate until that one fails; `mandate_txnid` is unique, so the database
+    agrees.
     """
+    # ⚠️ CHECKED BEFORE ANYTHING IS MINTED OR SENT. PayU got this for free —
+    # `checkout_params` signed locally and raised `NotConfigured` with no
+    # network call — and it would be easy to lose here, because an unconfigured
+    # deployment would otherwise fail somewhere inside an HTTP client instead of
+    # saying the one thing an operator needs to read.
+    if not cashfree.configured():
+        raise cashfree.NotConfigured(
+            "CASHFREE_APP_ID / CASHFREE_SECRET_KEY are unset"
+        )
+
     plan = BY_CODE.get(row.plan_code)
     if plan is None:
-        raise payu.PayUError(f"{row.plan_code!r} is not a known plan")
+        raise cashfree.CashfreeError(f"{row.plan_code!r} is not a known plan")
     if row.status is not SubscriptionStatus.pending_mandate:
-        # Re-signing a registered mandate would take a second ₹7,500 and leave
-        # two mandates, where cancelling one would cancel nothing.
-        raise payu.PayUError(
+        # Re-registering would take a second ₹7,500 and leave two mandates,
+        # where cancelling one would cancel nothing.
+        raise cashfree.CashfreeError(
             f"this subscription is {row.status.value}, not awaiting a mandate"
         )
 
@@ -502,24 +542,46 @@ async def consent_form(
         row.mandate_txnid = schedule.txnid_for(row.id, today)
         await db.commit()
 
-    details = payu.si_details(
-        amount_paise=plan.monthly_paise,
-        start=schedule.payment_start_date(today),
-        end=schedule.term_end(today, row.term_months),
-    )
-    return payu.checkout_params(
-        txnid=row.mandate_txnid,
+    body = await cashfree.create_subscription(
+        subscription_id=row.mandate_txnid,
+        plan_name=f"NOKVO Dine {plan.label} — {plan.unlock}",
         # ⚠️ THE AMOUNT COMES FROM THE PLAN TABLE IN CODE, NEVER FROM A REQUEST.
         # The same rule `app/wallet/razorpay.py:create_order` states: what the
         # restaurant is charged is what we set, not what a page proposed.
         amount_paise=plan.monthly_paise,
-        productinfo=f"NOKVO Dine {plan.label} — {plan.unlock}",
-        # PayU requires a name and an email on a checkout. The restaurant's own
-        # name is the truthful answer to "who is paying".
-        firstname=restaurant.name,
-        email=restaurant.support_email or "billing@nokvo.in",
-        phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
-        surl=surl,
-        furl=furl,
-        details=details,
+        cycles=row.term_months,
+        customer_id=f"restaurant-{row.restaurant_id}",
+        customer_phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
+        customer_email=restaurant.support_email or "billing@nokvo.in",
+        # The restaurant's own name is the truthful answer to "who is paying".
+        customer_name=restaurant.name,
+        first_charge_time=_iso(schedule.payment_start_date(today)),
+        expiry_time=_iso(schedule.term_end(today, row.term_months)),
+        return_url=surl,
+    )
+
+    session = str(body.get("subscription_session_id") or "")
+    if not session:
+        raise cashfree.CashfreeError(
+            "Cashfree returned no subscription session; nothing to send the "
+            "browser to"
+        )
+    # Cashfree's own id for the mandate, read back rather than assumed —
+    # README §2's rule, and the 2026-08-27 currency incident's lesson.
+    if body.get("cf_subscription_id"):
+        row.mandate_id = str(body["cf_subscription_id"])
+        await db.commit()
+    return {
+        "subscription_id": row.mandate_txnid,
+        "session_id": session,
+        "mode": settings.cashfree_mode,
+    }
+
+
+def _iso(on) -> str:
+    """A billing date as the instant Cashfree wants, at 09:30 IST."""
+    from datetime import time
+
+    return (
+        datetime.combine(on, time(4, 0), tzinfo=UTC).isoformat().replace("+00:00", "Z")
     )

@@ -51,19 +51,23 @@ QUIET_WINDOWS: tuple[tuple[time, time], ...] = (
     (time(17, 0), time(21, 30)),
 )
 
-#: ⚠️ PayU'S FLOOR IS 48 HOURS AND THIS IS A FLOOR, NOT A TARGET. A notice sent
-#: at exactly 48 hours leaves no room for the notice itself to fail and be
-#: retried, and an under-notified debit is refused by the bank with the
-#: rejection counting against the mandate. So the runner aims at 72 and asserts
-#: against 48.
-PRE_DEBIT_MIN = timedelta(hours=48)
-PRE_DEBIT_LEAD = timedelta(days=3)
+#: ⚠️ CASHFREE'S FLOOR IS 25 HOURS AND THIS IS A FLOOR, NOT A TARGET.
+#:
+#: The notice itself is no longer ours to send — §131 — but the GAP is still
+#: ours to respect, because Cashfree needs the notification to land before the
+#: date we hand them. Handing over a charge 25 hours out would sit exactly on
+#: their floor with no room for their notice to be retried, which is the same
+#: argument the 48-hour PayU floor made against submitting at exactly 48. So
+#: the runner aims at three days and asserts against 25 hours.
+NOTICE_MIN = timedelta(hours=25)
+SUBMIT_LEAD = timedelta(days=3)
 
-#: PayU will not accept a notification more than 30 days out. ⚠️ A HARD SKIP,
-#: NOT A CLAMP — a row further away than this is left alone rather than
-#: notified early, because notifying early then debiting late is the same
-#: under-notified failure from the other direction.
-PRE_DEBIT_MAX = timedelta(days=30)
+#: How far ahead a charge may be handed over. ⚠️ A HARD SKIP, NOT A CLAMP — a
+#: row further away than this is left alone rather than submitted early,
+#: because a charge sitting at the provider for a month is a month in which the
+#: subscription can be cancelled, the plan changed or the mandate revoked, and
+#: none of those would move a debit already scheduled with them.
+SUBMIT_MAX = timedelta(days=30)
 
 #: How long to wait before believing a `pending` verdict is final. UPI resolves
 #: in minutes; net banking can take until T+2.
@@ -163,63 +167,35 @@ def quiet_windows_leave_room() -> bool:
     return covered < 24 * 3600
 
 
-def may_debit(notified_at: datetime, *, now: datetime | None = None) -> bool:
-    """Whether 48 hours have passed since we actually sent the notification.
+def should_submit(debit_on: date, *, now: datetime | None = None) -> bool:
+    """Whether a scheduled cycle may be handed to Cashfree right now.
 
-    ⚠️ MEASURED FROM OUR OWN `notified_at`, NEVER FROM THE SCHEDULE. A notice
-    that went out late must delay the debit rather than let it run on time: the
-    bank counts the gap from the notice it received, not from the date we
-    intended to send one.
+    True from `SUBMIT_MAX` before the debit until `NOTICE_MIN` before it.
 
-    ⚠️ AND `notified_at` IS COERCED THROUGH `as_utc`, BECAUSE IT COMES OUT OF
-    THE DATABASE. `DateTime(timezone=True)` describes the COLUMN, not what the
-    driver returns: asyncpg hands back aware datetimes and SQLite naive ones, so
-    subtracting one from an aware `now` raises `TypeError`. `app/core/db.py`
-    says this bug had already landed three times; this was the fourth, and its
-    shape here was the worst of them — `_debit_due` would have thrown on EVERY
-    tick the moment any charge reached `notified`, so no recurring debit would
-    ever have been collected and the only symptom would have been a loop
-    logging an exception every fifteen minutes.
-    """
-    from app.core.db import as_utc
-
-    stamped = as_utc(notified_at)
-    if stamped is None:
-        # No notice recorded means no notice was sent. Refuse rather than
-        # treat a missing timestamp as an old one.
-        return False
-    return (now or datetime.now(UTC)) - stamped >= PRE_DEBIT_MIN
-
-
-def should_notify(debit_on: date, *, now: datetime | None = None) -> bool:
-    """Whether a scheduled cycle may be notified right now.
-
-    True from `PRE_DEBIT_MAX` before the debit until `PRE_DEBIT_MIN` before it.
-
-    ⚠️ FALSE ONCE THE DEBIT IS LESS THAN 48 HOURS AWAY, WHICH IS NOT A REFUSAL.
-    It means the notice can no longer make THIS date legal, so the runner
-    notifies and moves the debit to `earliest_debit_after` instead of sending a
-    notice that would authorise nothing. A loop that was down for a day is the
+    ⚠️ FALSE ONCE THE DEBIT IS LESS THAN 25 HOURS AWAY, WHICH IS NOT A REFUSAL.
+    It means Cashfree's notice can no longer land before THIS date, so the
+    runner moves the debit to `earliest_debit_after` rather than submitting a
+    charge that would be under-notified. A loop that was down for a day is the
     ordinary way a cycle arrives here.
     """
     ahead = _due_at(debit_on) - (now or datetime.now(UTC))
-    return PRE_DEBIT_MIN <= ahead <= PRE_DEBIT_MAX
+    return NOTICE_MIN <= ahead <= SUBMIT_MAX
 
 
-def too_late_to_notify(debit_on: date, *, now: datetime | None = None) -> bool:
-    """Whether the 48-hour floor has already eaten this debit date."""
-    return _due_at(debit_on) - (now or datetime.now(UTC)) < PRE_DEBIT_MIN
+def too_late_to_submit(debit_on: date, *, now: datetime | None = None) -> bool:
+    """Whether the 25-hour floor has already eaten this debit date."""
+    return _due_at(debit_on) - (now or datetime.now(UTC)) < NOTICE_MIN
 
 
-def earliest_debit_after(notified_at: datetime) -> date:
-    """The first day a debit is legal, given when the notice actually went out.
+def earliest_debit_after(submitted_at: datetime) -> date:
+    """The first day a debit is legal, given when the charge was handed over.
 
-    ⚠️ ROUNDS UP TO A WHOLE DAY. `debit_on` is a date, so a notice sent at
-    14:00 on Monday makes Wednesday the first legal date only if the debit runs
-    after 14:00 — and the runner has no such guarantee. Taking the following day
-    costs at most 24 hours and cannot produce an under-notified debit.
+    ⚠️ ROUNDS UP TO A WHOLE DAY. `debit_on` is a date, so a charge submitted at
+    14:00 on Monday makes Tuesday legal only if the debit runs after 15:00 —
+    and the runner has no such guarantee. Taking the following day costs at most
+    24 hours and cannot produce an under-notified debit.
     """
-    return (notified_at + PRE_DEBIT_MIN).date() + timedelta(days=1)
+    return (submitted_at + NOTICE_MIN).date() + timedelta(days=1)
 
 
 def _due_at(debit_on: date) -> datetime:
@@ -232,13 +208,13 @@ def _due_at(debit_on: date) -> datetime:
     return datetime.combine(debit_on, time(0, 0), tzinfo=UTC)
 
 
-def notify_window_opens(debit_on: date) -> datetime:
-    """The moment the runner would like to send the notification."""
-    return _due_at(debit_on) - PRE_DEBIT_LEAD
+def submit_window_opens(debit_on: date) -> datetime:
+    """The moment the runner would like to hand the charge over."""
+    return _due_at(debit_on) - SUBMIT_LEAD
 
 
 def backoff_for(attempts: int) -> timedelta:
-    """How long to wait before asking PayU again. Capped, not unbounded."""
+    """How long to wait before asking Cashfree again. Capped, not unbounded."""
     if attempts <= 0:
         return BACKOFF[0]
     return BACKOFF[min(attempts, len(BACKOFF)) - 1]
@@ -252,53 +228,49 @@ def settle_after(instrument: str | None) -> timedelta:
 
 
 def txnid_for(subscription_id: int, on: date) -> str:
-    """Our id for one attempt. ⚠️ At most 25 characters at PayU's end.
+    """Our id for one attempt — Cashfree's `payment_id`.
 
     `nk<sub>-<yymm>-<8 hex>` — about 20 characters for a four-digit id.
 
-    ⚠️ THE RANDOM SUFFIX IS NOT DECORATION. A txnid must be unique per merchant
+    ⚠️ THE RANDOM SUFFIX IS NOT DECORATION. The id must be unique per merchant
     FOREVER, including across a dropped development database: a purely
     deterministic scheme collides the first time somebody recreates `nokvo_dev`
-    and re-runs a subscription through the same month, and PayU's refusal for a
-    duplicate txnid does not say that is what happened. The deterministic
-    prefix is what makes the row findable in PayU's dashboard.
+    and re-runs a subscription through the same month, and a gateway's refusal
+    for a duplicate does not say that is what happened. The deterministic prefix
+    is what makes the row findable in Cashfree's dashboard.
+
+    ⚠️ AND THE `nk` PREFIX IS LOAD-BEARING BEYOND THAT. `billing/service.py`
+    routes an incoming webhook by it to tell a subscription from a marketing
+    campaign (`mk…`) — §130 records why: the subscription path is the one that
+    registers a mandate.
     """
     return f"nk{subscription_id}-{on:%y%m}-{secrets.token_hex(4)}"
 
 
-def request_id_for(txnid: str) -> str:
-    """The pre-debit notification's own id. Derived, so it is reconstructible."""
-    return f"pd{txnid}"[:64]
+def schedule_at(debit_on: date, instrument: str | None) -> str:
+    """The ISO 8601 instant handed to Cashfree as `payment_schedule_date`.
 
+    ⚠️ **THIS IS WHERE NPCI'S QUIET WINDOWS SURVIVED THE GATEWAY CHANGE.** Under
+    PayU the runner executed the debit itself, so honouring the off-peak request
+    meant DEFERRING our own call. Cashfree executes on a date we hand over — so
+    if we handed over a bare date we would have no say in the hour at all, and a
+    rule NPCI addressed to merchants would quietly stop being honoured by this
+    one. Sending an instant keeps it ours to respect.
 
-def invoice_for(subscription_id: int, on: date, attempt_no: int) -> str:
-    """`invoiceDisplayNumber` — mandatory for card mandates.
+    ⚠️ UPI ONLY, because the guidance is. A card debit nudged out of a UPI peak
+    window is money delayed for a rule that was never addressed to cards —
+    `quiet_hours_apply` is the same judgement it always was.
 
-    Alphanumeric only: this reaches a bank statement and separators are not
-    reliably carried.
-
-    ⚠️ NOT A TAX INVOICE NUMBER, AND MUST NEVER BE SHOWN TO A RESTAURANT AS ONE.
-    NOKVO has no GSTIN, so no invoice is issued for a subscription at all (§124).
-    This is a PayU and bank reference. The day a GSTIN arrives, whoever adds
-    subscription invoicing will reach for this column; `app/invoicing/numbering.py`
-    is what they want instead, and it has a gap-free series for the purpose.
-
-    ⚠️ A FRESH VALUE PER ATTEMPT. Reusing an invoice number across a retry is
-    the kind of thing a PSP rejects on the day it matters, and §124 records it
-    as unconfirmed with PayU support.
+    09:30 IST: past the early window, well clear of the evening one, and inside
+    banking hours in every Indian time zone there is (which is one).
     """
-    return f"NOKVO{subscription_id}{on:%y%m}A{attempt_no}"
-
-
-def needs_predebit(instrument: str | None) -> bool:
-    """Whether this instrument requires a pre-debit notification at all.
-
-    ⚠️ NET BANKING DOES NOT, AND SENDING ONE ANYWAY IS NOT HARMLESS. PayU
-    documents the notification as required for cards and UPI; a net-banking
-    mandate that waits 48 hours for a notice nothing is expecting simply debits
-    two days late, every month, for the length of the term.
-    """
-    return instrument != "netbanking"
+    when = datetime.combine(debit_on, time(4, 0), tzinfo=UTC)  # 09:30 IST
+    if quiet_hours_apply(instrument) and in_quiet_window(when):
+        # Defensive: the constant above is outside both windows today, and this
+        # is what stops a future edit to QUIET_WINDOWS silently scheduling into
+        # one. `quiet_windows_leave_room` guards the other direction.
+        when += timedelta(hours=1)
+    return when.isoformat().replace("+00:00", "Z")
 
 
 def quiet_hours_apply(instrument: str | None) -> bool:

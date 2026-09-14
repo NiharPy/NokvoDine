@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.billing import _return_url as billing_return_url
-from app.billing import payu
+from app.billing import cashfree
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.tenancy import RestaurantId
@@ -296,12 +296,16 @@ async def create(body: CreateIn, db: SessionDep, rid: RestaurantId) -> CampaignO
 
 
 class PayOut(BaseModel):
-    """Everything the browser needs to POST to PayU, and nothing else."""
+    """Everything the browser needs to open checkout, and nothing else."""
 
     campaign: CampaignOut
-    #: Absent when the campaign is fully covered by credit — see below.
-    checkout_url: str | None = None
-    fields: dict[str, str] = Field(default_factory=dict)
+    #: Ours, so the console can correlate. Absent when credit covered it all.
+    order_id: str | None = None
+    #: Cashfree's, short-lived, and the only thing their SDK needs.
+    session_id: str | None = None
+    #: `sandbox` or `production`, so the SDK is initialised against the same
+    #: environment that minted the session — see `api/billing.py:CheckoutOut`.
+    mode: str | None = None
 
 
 @router.post("/campaigns/{campaign_id}/freeze", response_model=PayOut)
@@ -328,33 +332,47 @@ async def freeze(campaign_id: int, db: SessionDep, rid: RestaurantId) -> PayOut:
 
     restaurant = await db.get(Restaurant, rid)
     try:
-        fields = payu.oneoff_checkout_params(
-            txnid=campaign.txnid,
+        order = await cashfree.create_order(
+            order_id=campaign.txnid,
             amount_paise=campaign.amount_paise,
-            productinfo=f"NOKVO Dine campaign #{campaign.id}",
-            firstname=(restaurant.name if restaurant else "Restaurant")[:60],
-            # PayU requires both; neither is used for anything but its receipt.
-            email=(getattr(restaurant, "support_email", None) or "owner@nokvo.org"),
-            phone=(getattr(restaurant, "support_phone", None) or "919000000000"),
-            surl=billing_return_url(),
-            furl=billing_return_url(),
+            customer_id=f"restaurant-{rid}",
+            customer_phone=(
+                getattr(restaurant, "owner_phone", None)
+                or getattr(restaurant, "whatsapp_phone", None)
+                or "919000000000"
+            ),
+            customer_email=getattr(restaurant, "support_email", None),
+            customer_name=(restaurant.name if restaurant else None),
+            return_url=billing_return_url(),
+            note=f"NOKVO Dine campaign #{campaign.id}",
         )
-    except payu.NotConfigured as exc:
+    except cashfree.NotConfigured as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Payments are not configured on this deployment.",
         ) from exc
-    # ⚠️ `billing_return_url` IS IMPORTED RATHER THAN REIMPLEMENTED, AND THE
-    # FIRST VERSION OF THIS FILE DID REIMPLEMENT IT — copying the f-string and
-    # dropping both of its guards. It refuses with a 503 when `PUBLIC_BASE_URL`
-    # or `PAYU_CALLBACK_TOKEN` is unset, because otherwise an owner is sent to
-    # PayU to make a payment whose response cannot come back. One definition,
-    # and it is the one with the reasoning attached.
+    except cashfree.CashfreeError as exc:
+        # ⚠️ 503 AND NOT 500. Minting the session is a NETWORK CALL — PayU's
+        # signed form needed none — so a Cashfree outage can fail this step. It
+        # is a payment to retry, not a broken page, and §131 records the trade.
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Could not reach the payment gateway. The campaign is saved — try "
+            "paying again in a moment.",
+        ) from exc
+
+    session = str(order.get("payment_session_id") or "")
+    if not session:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The payment gateway returned no session. Nothing has been charged.",
+        )
 
     return PayOut(
         campaign=CampaignOut.of(campaign),
-        checkout_url=payu.checkout_url(),
-        fields=fields,
+        order_id=campaign.txnid,
+        session_id=session,
+        mode=settings.cashfree_mode,
     )
 
 

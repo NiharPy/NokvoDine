@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { openCheckout } from "@/lib/cashfree";
 import { formatPaise } from "@/lib/money";
 import {
   ApiError,
@@ -9,7 +10,7 @@ import {
   startCheckout,
   type CreateRestaurantInput,
   type CreatedRestaurant,
-  type PayUCheckout,
+  type CashfreeCheckout,
 } from "@/lib/api";
 
 /**
@@ -45,10 +46,9 @@ export default function PayStep({
   created: CreatedRestaurant | null;
   onCreated: (result: CreatedRestaurant) => void;
 }) {
-  const [checkout, setCheckout] = useState<PayUCheckout | null>(null);
+  const [checkout, setCheckout] = useState<CashfreeCheckout | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const form = useRef<HTMLFormElement>(null);
   const started = useRef(false);
 
   // One-shot: create the restaurant, then ask for the signed form. Guarded by a
@@ -118,24 +118,27 @@ export default function PayStep({
         on whichever account pays now, every month for the term.
       </p>
 
-      {/* ⚠️ VERBATIM. See the module docstring. */}
-      <form ref={form} method="POST" action={checkout.action}>
-        {Object.entries(checkout.fields).map(([name, value]) => (
-          <input key={name} type="hidden" name={name} value={value} />
-        ))}
-      </form>
-
       <button
         type="button"
-        onClick={() => form.current?.submit()}
+        onClick={() => {
+          // ⚠️ ON A CLICK, NEVER ON MOUNT. An auto-open navigates the rep off
+          // the wizard before they have read the amount, and a re-render would
+          // do it twice.
+          openCheckout(checkout.session_id, checkout.mode).catch(() =>
+            setProblem(
+              "Could not open the payment page. Nothing has been charged — " +
+                "try again in a moment.",
+            ),
+          );
+        }}
         className="mt-5 rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
       >
         Pay {amount} and continue
       </button>
 
       <p className="mt-3 text-xs text-neutral-500">
-        This leaves the console and opens PayU. You will be brought back here
-        once the payment is done.
+        This leaves the console and opens Cashfree. You will be brought back
+        here once the payment is done.
       </p>
     </div>
   );

@@ -110,7 +110,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     #
     # PayU has no remote plan object, so the thing that check was really
     # guarding — a test credential in production, or a live one on a laptop —
-    # is now answerable offline from `PAYU_MODE`. It is asserted in
+    # is now answerable offline from `CASHFREE_MODE`. It is asserted in
     # `deployment.check_settings()` above, before a single loop starts, and it
     # refuses rather than logs. See §124 and `app/models/plan.py`.
 

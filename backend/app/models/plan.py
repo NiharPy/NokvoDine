@@ -26,7 +26,7 @@ verification in `app/billing/plans.py` all went with it (README §124).
 
 ⚠️ THE RISK THEY GUARDED DID NOT GO WITH THEM. A test-mode credential reaching
 production is still the failure that shows up first as a failed charge on a real
-restaurant, so the check moved rather than vanished: `PAYU_MODE` is asserted
+restaurant, so the check moved rather than vanished: `CASHFREE_MODE` is asserted
 against the deployment in `app/core/deployment.py:check_settings()`, which
 refuses to boot at all rather than logging and continuing.
 """

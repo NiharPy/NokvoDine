@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
+import { openCheckout } from "@/lib/cashfree";
 import { formatPaise } from "@/lib/money";
 import {
   ApiError,
@@ -57,10 +58,9 @@ export default function Composer({
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [payment, setPayment] = useState<{
-    action: string;
-    fields: Record<string, string>;
+    sessionId: string;
+    mode: string;
   } | null>(null);
-  const form = useRef<HTMLFormElement>(null);
 
   const shape = approved.find((s) => s.key === shapeKey);
 
@@ -100,13 +100,13 @@ export default function Composer({
         message: message.trim(),
       });
       const paid = await marketingFreeze(campaign.id);
-      if (!paid.checkout_url) {
+      if (!paid.session_id || !paid.mode) {
         // Covered entirely by credit from an earlier campaign — there is
-        // nothing for PayU to take, and the backend has already marked it paid.
+        // nothing to take, and the backend has already marked it paid.
         onDone();
         return;
       }
-      setPayment({ action: paid.checkout_url, fields: paid.fields });
+      setPayment({ sessionId: paid.session_id, mode: paid.mode });
     } catch (err) {
       setProblem(
         err instanceof ApiError ? err.message : "Could not price that campaign.",
@@ -195,28 +195,24 @@ export default function Composer({
         <p className="text-sm text-red-600 dark:text-red-400">{problem}</p>
       )}
 
-      {/* ⚠️ RENDERED EXACTLY AS THE SERVER RETURNED THEM. PayU's hash covers
-          these values, so a reordered field or a trimmed string invalidates it
-          — and PayU's refusal does not say which one was touched. */}
-      {payment && (
-        <form ref={form} method="POST" action={payment.action}>
-          {Object.entries(payment.fields).map(([name, value]) => (
-            <input key={name} type="hidden" name={name} value={value} />
-          ))}
-        </form>
-      )}
-
       <div className="flex flex-wrap items-center gap-3">
         {payment ? (
-          // ⚠️ POSTS ON A CLICK, NEVER ON MOUNT. An auto-submit navigates the
+          // ⚠️ OPENS ON A CLICK, NEVER ON MOUNT. An auto-open navigates the
           // owner off the page before they have read the amount, and a
-          // re-render would submit twice.
+          // re-render would do it twice.
           <button
             type="button"
-            onClick={() => form.current?.submit()}
+            onClick={() => {
+              openCheckout(payment.sessionId, payment.mode).catch(() =>
+                setProblem(
+                  "Could not open the payment page. The campaign is saved — " +
+                    "try again in a moment.",
+                ),
+              );
+            }}
             className="rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-900"
           >
-            Pay {formatPaise(Number(payment.fields.amount ?? 0) * 100)} and send
+            Pay {formatPaise(estimate?.payable_paise ?? 0)} and send
           </button>
         ) : (
           <button

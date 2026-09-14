@@ -171,72 +171,90 @@ def test_the_quiet_windows_leave_most_of_the_day_open():
 # --------------------------------------------------------- the 48-hour floor
 
 
-def test_a_debit_is_illegal_before_forty_eight_hours_have_passed():
-    notified = datetime(2026, 9, 18, 12, 0, tzinfo=UTC)
-    assert s.may_debit(notified, now=notified + timedelta(hours=47)) is False
-
-
-def test_a_debit_is_legal_at_exactly_forty_eight_hours():
-    notified = datetime(2026, 9, 18, 12, 0, tzinfo=UTC)
-    assert s.may_debit(notified, now=notified + s.PRE_DEBIT_MIN) is True
-
-
-def test_the_floor_is_measured_from_when_the_notice_actually_went_out():
-    """⚠️ NOT FROM THE SCHEDULE. A notice sent late must delay the debit.
-
-    Here the debit was due on the 20th and the notice only went out on the
-    19th — the schedule says "today", the notice says "not yet", and the notice
-    wins because it is what the bank received.
+def test_a_charge_is_illegal_inside_the_notice_floor():
+    """⚠️ 25 HOURS IS CASHFREE'S FLOOR, replacing PayU's 48. The call that
+    enforced it moved — `may_debit` measured the gap since OUR notice went out,
+    and the notice is now theirs — but the gap itself did not go anywhere.
     """
-    notified = datetime(2026, 9, 19, 12, 0, tzinfo=UTC)
-    on_the_due_date = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
-    assert s.may_debit(notified, now=on_the_due_date) is False
+    debit = date(2026, 9, 19)
+    assert s.too_late_to_submit(debit, now=datetime(2026, 9, 18, 12, tzinfo=UTC))
 
 
-def test_earliest_debit_after_a_late_notice_clears_the_floor():
-    notified = datetime(2026, 9, 19, 14, 0, tzinfo=UTC)
-    got = s.earliest_debit_after(notified)
-    # 48h later is the 21st at 14:00; rounding up to a whole day gives the 22nd.
-    assert got == date(2026, 9, 22)
-    assert s.may_debit(notified, now=datetime.combine(got, time(0, 0), tzinfo=UTC))
+def test_a_charge_is_legal_at_exactly_the_floor():
+    debit = date(2026, 9, 19)
+    now = datetime.combine(debit, time(0, 0), tzinfo=UTC) - s.NOTICE_MIN
+    assert s.too_late_to_submit(debit, now=now) is False
+    assert s.should_submit(debit, now=now) is True
 
 
-# ------------------------------------------------------- the notify window
+def test_earliest_debit_after_a_late_submission_clears_the_floor():
+    """⚠️ ROUNDS UP TO A WHOLE DAY. `debit_on` is a date, so a charge handed
+    over at 14:00 makes the next day legal only if the debit runs after 15:00,
+    and the runner has no such guarantee."""
+    submitted = datetime(2026, 9, 19, 14, 0, tzinfo=UTC)
+    got = s.earliest_debit_after(submitted)
+    # 25h later is the 20th at 15:00; rounding up to a whole day gives the 21st.
+    assert got == date(2026, 9, 21)
+    assert not s.too_late_to_submit(
+        got, now=submitted
+    ), "the date it moved to must itself be submittable"
 
 
-def test_notify_is_false_too_far_out():
-    """⚠️ A HARD SKIP, NOT A CLAMP — PayU refuses a notice over 30 days ahead."""
+# ------------------------------------------------------- the submit window
+
+
+def test_submit_is_false_too_far_out():
+    """⚠️ A HARD SKIP, NOT A CLAMP. A charge sitting at the provider for a month
+    is a month in which the mandate can be revoked."""
     debit = date(2026, 12, 1)
-    assert s.should_notify(debit, now=datetime(2026, 9, 18, tzinfo=UTC)) is False
+    assert s.should_submit(debit, now=datetime(2026, 9, 18, tzinfo=UTC)) is False
 
 
-def test_notify_is_true_inside_the_window():
+def test_submit_is_true_inside_the_window():
     debit = date(2026, 9, 21)
-    assert s.should_notify(debit, now=datetime(2026, 9, 18, tzinfo=UTC)) is True
+    assert s.should_submit(debit, now=datetime(2026, 9, 18, tzinfo=UTC)) is True
 
 
-def test_notify_is_false_once_the_floor_has_eaten_the_date():
+def test_submit_is_false_once_the_floor_has_eaten_the_date():
+    """⚠️ 25 HOURS, NOT 48. Cashfree sends the notice now — but it still has to
+    land before the date we name, so the gap survived the gateway."""
     debit = date(2026, 9, 19)
     now = datetime(2026, 9, 18, 12, 0, tzinfo=UTC)
-    assert s.should_notify(debit, now=now) is False
-    assert s.too_late_to_notify(debit, now=now) is True
+    assert s.should_submit(debit, now=now) is False
+    assert s.too_late_to_submit(debit, now=now) is True
 
 
-def test_notify_at_exactly_thirty_days_is_allowed():
+def test_submit_at_exactly_thirty_days_is_allowed():
     now = datetime(2026, 9, 18, 0, 0, tzinfo=UTC)
-    debit = (now + s.PRE_DEBIT_MAX).date()
-    assert s.should_notify(debit, now=now) is True
+    debit = (now + s.SUBMIT_MAX).date()
+    assert s.should_submit(debit, now=now) is True
 
 
 def test_the_lead_is_longer_than_the_floor():
-    """⚠️ So a notice that fails has room to be retried before the date it was
-    meant to authorise."""
-    assert s.PRE_DEBIT_LEAD > s.PRE_DEBIT_MIN
+    """⚠️ So Cashfree's notice has room to be retried before the date it is
+    meant to authorise — the same argument the 48-hour PayU floor made against
+    submitting at exactly 48."""
+    assert s.SUBMIT_LEAD > s.NOTICE_MIN
 
 
-def test_notify_window_opens_before_the_debit():
+def test_the_submit_window_opens_before_the_debit():
     debit = date(2026, 10, 18)
-    assert s.notify_window_opens(debit) < datetime(2026, 10, 18, tzinfo=UTC)
+    assert s.submit_window_opens(debit) < datetime(2026, 10, 18, tzinfo=UTC)
+
+
+def test_a_scheduled_instant_is_on_the_debit_date():
+    """The date we name is the date we meant, not the day either side of it."""
+    on = date(2026, 10, 18)
+    assert s.schedule_at(on, "upi").startswith("2026-10-18")
+
+
+def test_a_scheduled_instant_avoids_the_quiet_windows():
+    """⚠️ WHERE NPCI'S OFF-PEAK REQUEST LIVES NOW. Cashfree executes on the
+    instant we hand over, so a bare date would have stopped honouring it."""
+    when = datetime.fromisoformat(
+        s.schedule_at(date(2026, 10, 18), "upi").replace("Z", "+00:00")
+    )
+    assert not s.in_quiet_window(when)
 
 
 # ----------------------------------------------------------------- retries
@@ -284,24 +302,21 @@ def test_a_txnid_carries_a_readable_prefix():
     assert got.startswith("nk42-2610-")
 
 
-def test_a_request_id_is_derived_from_the_txnid():
-    txnid = s.txnid_for(1, date(2026, 10, 18))
-    assert s.request_id_for(txnid) == f"pd{txnid}"
-    assert len(s.request_id_for(txnid)) <= 64
+def test_a_payment_id_carries_the_subscription_prefix():
+    """⚠️ THE `nk` PREFIX ROUTES THE SHARED PAYU/CASHFREE WEBHOOK ENDPOINT.
+
+    `billing/service.py:apply_response` reads it to tell a subscription from a
+    marketing campaign (`mk…`), and §130 records why that matters: the
+    subscription path is the one that registers a mandate.
+    """
+    got = s.txnid_for(7, date(2026, 10, 18))
+    assert got.startswith("nk7-")
+    assert len(got) <= 25, "Cashfree caps the id, as PayU did"
 
 
-def test_an_invoice_number_is_alphanumeric_only():
-    """It reaches a bank statement, where separators are not reliably carried."""
-    got = s.invoice_for(42, date(2026, 10, 18), 1)
-    assert got.isalnum(), got
-
-
-def test_a_retry_gets_a_fresh_invoice_number():
+def test_a_payment_id_is_unique_per_attempt():
+    """⚠️ NOT PURELY DETERMINISTIC. An id must be unique per merchant forever,
+    including across a dropped development database — and a duplicate is refused
+    with a message that does not say that is what happened."""
     on = date(2026, 10, 18)
-    assert s.invoice_for(1, on, 1) != s.invoice_for(1, on, 2)
-
-
-def test_invoice_numbers_differ_across_cycles():
-    assert s.invoice_for(1, date(2026, 10, 18), 1) != s.invoice_for(
-        1, date(2026, 11, 18), 1
-    )
+    assert s.txnid_for(1, on) != s.txnid_for(1, on)

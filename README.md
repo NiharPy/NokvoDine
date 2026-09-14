@@ -788,6 +788,11 @@ refusing preflight, not a flag day).
 | 2026-09-14 | **A payment that lands after a cancellation is credited, never swallowed.** `mark_paid` refusing a non-payable campaign is right for idempotency and silently kept a real payment for a campaign the owner had cancelled. |
 | 2026-09-14 | **The marketing plan gate reads `Plan.marketing`, never the `unlock` headline.** Deriving it from the string would have refused `visibility_9` and `growth_12` — both sell marketing, neither says the word — which is a worse bug than the ungated feature it replaced. |
 | 2026-09-14 | **Copying a pattern's shape while dropping its guard happened twice in one feature** — the sender's missing lock, and a return-URL builder reimplemented without billing's two 503s. A pattern is not its syntax. |
+| 2026-09-14 | **Cashfree replaces PayU outright — a clean cut, because PayU never took money.** A mandate cannot be moved between gateways, so live mandates would have meant a re-authorization campaign instead of a code change. `e41a7c9b8d35` made `gateway` a VALUE twelve days earlier for exactly this; this is the first withdrawal on it. See [§131](#131-payu-out-cashfree-in-2026-09-14). |
+| 2026-09-14 | **⚠️ The webhook signature INVERTS the rule that stood here.** PayU hashed a named field subset; Cashfree signs `timestamp + the raw bytes`. Verifying a re-serialized payload passes every local test and rejects every live webhook, so the route reads `request.body()` first and `verify_webhook` takes `bytes` with no dict overload. |
+| 2026-09-14 | **The pre-debit notice became Cashfree's, but only because of the flow we picked** — their merchant-controlled mode hands it back. The 25-hour gap is still ours to respect, so the three-day lead survived the call that enforced it. |
+| 2026-09-14 | **NPCI's quiet windows moved into the scheduled INSTANT.** Under PayU we executed the debit and deferred our own call; Cashfree executes on a date we name, so handing over a bare date would have quietly stopped honouring a rule that was never PayU's. |
+| 2026-09-14 | **`consent_form` now makes a network call, which is what this migration gives back.** PayU's signed form meant an outage delayed a payment; a Cashfree outage can fail the onboarding step. Reported as 503, and refused up front when credentials are unset. |
 | 2026-09-14 | **A finished voice note left no evidence it had ever been one**, so the tracker needed three metadata columns before it could count anything. `_process` rewrites audio into text on transcription and `_finish` erases the payload — a refusal leaves `error`, a SUCCESS left nothing, and a page built on what existed would have counted failures only. See [§126](#126-the-voice-tracker-and-the-three-numbers-that-did-not-exist-2026-09-14). |
 | 2026-09-14 | **`error` is why a row ENDED, not a log of its attempts.** A retryable failure that later succeeded kept its error, which nothing read — until a tracker would have read it as a refusal and counted a working voice note as a broken one. Cleared on the success path. |
 | 2026-09-14 | **The queue panel is not windowed and not voice-only.** A row parked three weeks ago is still parked, and turning voice on is what put EVERY inbound message on that queue — so `needs_review` is the price of the feature and belongs on its tab. |
@@ -16032,3 +16037,132 @@ client logic to a separate file. It is a server shell over
 Unchanged from §129 and none of them a loophole: `ask_payload` has no trigger,
 `/ultra` has no campaign surface, and **nothing has been sent to a real diner**
 — the templates have still not been in front of a Meta reviewer.
+
+
+---
+
+## 131. PayU out, Cashfree in (2026-09-14)
+
+Every rupee this product charges — the twelve-month subscription mandate that
+gates onboarding (§124), the recurring debits its reconciler collects, and the
+one-off campaign payments from §129 — now goes through Cashfree.
+
+**A clean replacement, not a dual-run.** PayU never took money: no credential
+was ever in Key Vault, no mandate was ever registered. That single fact is what
+made this a code change rather than a re-authorization campaign across every
+subscriber — **a mandate cannot be moved between gateways**, because it is a
+contract between the payer and the provider.
+
+### The seam was already there, and this is the first withdrawal
+
+`e41a7c9b8d35` said it in as many words twelve days ago: *"`gateway` IS A
+VALUE, NOT A COLUMN NAME… Encoding it as data makes the next switch a row
+change. PayU is the only value written today."*
+
+It was right. `gateway`, `mandate_id`, `mandate_txnid`, `next_debit_on`, every
+cycle counter and every paise column describe a **subscription**, not a
+provider, and none of them moved. What went was four columns that were PayU's
+alone.
+
+### ⚠️ The webhook signature is the inverse of the rule that stood here
+
+`api/billing.py` said, correctly, until today: *"the form is parsed first and
+the CHAIN is what is verified. Reordering or re-encoding the body cannot change
+the outcome, **because the body is not what was signed**."*
+
+Cashfree signs `x-webhook-timestamp + THE EXACT BYTES`.
+
+So parsing first and verifying a re-serialized payload **passes every local
+test** — a dict we dumped ourselves round-trips perfectly — and **rejects every
+live webhook**, because Python's separators and key order are not Cashfree's.
+`await request.body()` now happens before anything touches the payload, and
+`verify_webhook` takes `bytes` with no overload that takes a dict, so the
+mistake cannot be written. Two tests pin it: one on the verifier, one on the
+route.
+
+⚠️ What was the structural difference from `wallet/razorpay.py:verify` is now
+the thing the two agree on.
+
+### The notify stage became Cashfree's, and the lead time did not
+
+PayU needed `pre_debit_SI`, then `si_transaction`, at least 48 hours apart, with
+us owning both calls and the gap. Cashfree takes **one** call carrying a
+`payment_schedule_date` and sends the notice itself.
+
+⚠️ **BUT ONLY BECAUSE OF THE FLOW WE PICKED.** Cashfree offers a
+merchant-controlled mode where `notify-mandate` and `execute-mandate` are
+separate and the 25-hour gap is ours again. Choosing the single-call flow is
+what makes the notice theirs, and that is a decision, not a property of the
+gateway.
+
+So `pre_debit`, `request_id_for`, `invoice_for` and `needs_predebit` are gone —
+and `SUBMIT_LEAD` still aims three days out, because their notice still has to
+land before the date we name. A charge handed over 25 hours ahead would sit
+exactly on their floor with no room for a retry, which is the argument PayU's
+48-hour floor already made against submitting at exactly 48.
+
+### ⚠️ Where NPCI's quiet windows survived
+
+Under PayU the runner executed the debit, so honouring the off-peak request
+meant **deferring our own call**. Cashfree executes on a date we hand over — so
+if we handed over a bare date, a rule NPCI addressed to merchants would quietly
+stop being honoured by this one.
+
+`schedule_at` sends an **instant**, not a date, and picks an hour outside both
+windows. The rule is NPCI's, not PayU's, and deleting the tests with the gateway
+would have been the easy reading and the wrong one.
+
+### What the migration gives back
+
+⚠️ **`consent_form` NOW MAKES A NETWORK CALL.** PayU's hosted checkout let us
+sign a form locally, so a PayU outage was a payment the owner retried rather
+than an onboarding that could not proceed — and §124 recorded that as *strictly
+better* than the Razorpay design before it, which needed a round trip to mint a
+`short_url`. Cashfree is back to needing one.
+
+It is reported as a 503 — a payment to retry, not a broken page — and
+`consent_form` refuses before minting anything when credentials are unset, which
+is the property PayU got for free and which a test caught us losing.
+
+### One shape for the state machine, two edges that translate
+
+There are two ways a verdict arrives — the webhook and the reconciler's poll —
+and `service.apply_response` must see **one** shape from both, or there are two
+sets of rules and the untested one is whichever a reader forgets. So PayU's
+field names (`mihpayid`, `mode`, `error_Message`) stopped being the internal
+lingua franca: `_verdict_from` and `_as_verdict` translate at the edges, and the
+state machine reads `payment_id`, `instrument`, `reason`.
+
+### Deleted, and one thing deliberately kept
+
+Gone: `billing/payu.py` (561 lines), its hash-vector tests, the PayU checkout
+tests, the `si`/`udf`/reverse-chain machinery, and `PAYU_KEY` / `PAYU_SALT` /
+`PAYU_MODE`. `payu_callback_token` became `billing_callback_token` — ⚠️ it is
+OURS, not a gateway credential, and its job is that an attacker must find a
+secret URL before they can present a payload to be rejected.
+
+⚠️ **`REAL_FAILED_CONSENT` STAYS.** It is a real PayU reply captured from
+production on 2026-09-13, and it is the only proof that `_amount_paise` reads
+`amt` rather than `amount` and never trusts `net_amount_debit`. Both bugs are
+about a function §131 did not touch, so deleting it would have deleted the
+evidence to tidy away a shape no longer on the wire.
+
+### Two things caught while deleting
+
+* ⚠️ **The first sweep took the Razorpay WALLET settings with the PayU block.**
+  Those belong to delivery top-ups — a different product, a different endpoint,
+  still live. Restored. The lesson is the obvious one about regexes over config.
+* **The `@cashfreepayments/cashfree-js` SDK ships no types.** `declare module`
+  with an empty body would have typed the whole package `any`; `types/cashfree-js.d.ts`
+  declares only `load` and `checkout`, so anything else is a compile error until
+  somebody adds it deliberately.
+
+### Not done
+
+* **Nothing has been charged.** Everything is tested against a stubbed gateway.
+  The first real step is `python -m app.billing.preflight` against sandbox
+  credentials, which now probes by reading an order that does not exist — a 404
+  proves the credential resolved, a 401 proves it did not, and nothing is
+  created either way.
+* **The delivery wallet is still on Razorpay**, and is still equally un-live.
+  §124 said the wallet should follow; it still should.

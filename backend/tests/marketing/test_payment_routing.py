@@ -104,15 +104,21 @@ async def _payable(db, restaurant):
 
 
 def _form(txnid: str, **over) -> dict:
-    """A VERIFIED PayU form. No hash — `apply_response` is only ever reached
-    after `payu.verify_response` has accepted one, and re-signing here would
-    test the signer twice."""
+    """A VERIFIED verdict, in the neutral shape `apply_response` reads.
+
+    ⚠️ NOT CASHFREE'S WIRE FORMAT, AND DELIBERATELY SO. The translation from
+    their webhook lives in `api/billing.py:_verdict_from` and from their polling
+    API in `reconciler._as_verdict`; this tests the STATE MACHINE, which sees
+    one shape from both. No signature either — `apply_response` is only ever
+    reached after `cashfree.verify_webhook` has accepted the bytes, and
+    re-signing here would test the verifier twice.
+    """
     fields = {
         "txnid": txnid,
-        "status": "success",
-        "mihpayid": "403993715524582001",
+        "status": "SUCCESS",
+        "payment_id": "403993715524582001",
         "amount": "1.50",
-        "mode": "UPI",
+        "instrument": "UPI",
     }
     fields.update(over)
     return fields
@@ -147,7 +153,7 @@ async def test_a_failed_payment_leaves_it_payable(db, restaurant):
     campaign = await _payable(db, restaurant)
 
     await billing.apply_response(
-        db, _form(campaign.txnid, status="failure", error_Message="card declined")
+        db, _form(campaign.txnid, status="FAILED", reason="card declined")
     )
 
     await db.refresh(campaign)
@@ -158,7 +164,7 @@ async def test_a_failed_payment_leaves_it_payable(db, restaurant):
 async def test_a_pending_payment_does_not_send(db, restaurant):
     campaign = await _payable(db, restaurant)
 
-    await billing.apply_response(db, _form(campaign.txnid, status="pending"))
+    await billing.apply_response(db, _form(campaign.txnid, status="PENDING"))
 
     await db.refresh(campaign)
     assert campaign.status is CampaignStatus.awaiting_payment
@@ -178,7 +184,7 @@ async def test_the_webhook_is_idempotent(db, restaurant):
     first = campaign.paid_at
 
     await billing.apply_response(
-        db, _form(campaign.txnid, mihpayid="a-second-id")
+        db, _form(campaign.txnid, payment_id="a-second-id")
     )
     await db.refresh(campaign)
 

@@ -18,9 +18,9 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
-from app.billing import payu, schedule, service
+from app.billing import cashfree, schedule, service
 from app.billing.reconciler import BillingReconciler
 from app.models import (
     ChargeStatus,
@@ -45,26 +45,35 @@ def open_hours(monkeypatch):
 
 
 @pytest.fixture
-def payu_stub(monkeypatch):
-    """PayU, answering happily and recording what it was asked."""
-    calls = {"pre_debit": [], "si_transaction": [], "verify_payment": []}
+def gateway(monkeypatch):
+    """Cashfree, answering happily and recording what it was asked.
 
-    async def pre_debit(**kw):
-        calls["pre_debit"].append(kw)
-        return {"status": 1, "approvedStatus": "approved"}
+    ⚠️ **ONE OUTBOUND CALL WHERE PayU NEEDED TWO.** The stub used to carry
+    `pre_debit` AND `si_transaction`, in that order, 48 hours apart. Cashfree
+    takes a single `charge` with the date on it and sends the pre-debit notice
+    itself — §131. The shape of this fixture is the clearest statement of what
+    the migration actually removed.
+    """
+    calls = {"charge": [], "payments": [], "subscription": []}
 
-    async def si_transaction(**kw):
-        calls["si_transaction"].append(kw)
-        return {"status": "captured", "payuid": f"payu-{len(calls['si_transaction'])}"}
+    async def charge(**kw):
+        calls["charge"].append(kw)
+        return {"cf_payment_id": f"cf-{len(calls['charge'])}", "payment_status": "PENDING"}
 
-    async def verify_payment(txnid):
-        calls["verify_payment"].append(txnid)
-        return {"transaction_details": {txnid: {"status": "Not Found"}}}
+    async def get_subscription_payments(subscription_id):
+        calls["payments"].append(subscription_id)
+        return {"data": []}
 
-    monkeypatch.setattr(payu, "configured", lambda: True)
-    monkeypatch.setattr(payu, "pre_debit", pre_debit)
-    monkeypatch.setattr(payu, "si_transaction", si_transaction)
-    monkeypatch.setattr(payu, "verify_payment", verify_payment)
+    async def get_subscription(subscription_id):
+        calls["subscription"].append(subscription_id)
+        return {"subscription_status": "INITIALIZED"}
+
+    monkeypatch.setattr(cashfree, "configured", lambda: True)
+    monkeypatch.setattr(cashfree, "charge", charge)
+    monkeypatch.setattr(
+        cashfree, "get_subscription_payments", get_subscription_payments
+    )
+    monkeypatch.setattr(cashfree, "get_subscription", get_subscription)
     return calls
 
 
@@ -85,11 +94,12 @@ async def _active(db, restaurant, *, months=12, instrument=MandateInstrument.upi
         db,
         {
             "txnid": "nk1-consent",
-            "status": "success",
-            "mihpayid": "mandate-4039",
+            "status": "SUCCESS",
+            "payment_id": "mandate-4039",
             "amount": "7500.00",
-            "mode": {"upi": "UPI", "card": "CC", "netbanking": "NB"}[instrument.value],
-            "payment_source": "sist",
+            "instrument": {
+                "upi": "UPI", "card": "CARD", "netbanking": "NET_BANKING"
+            }[instrument.value],
         },
     )
     await db.refresh(row)
@@ -110,7 +120,7 @@ async def _charges(db, subscription_id):
 
 
 async def test_consent_collects_cycle_one_and_schedules_cycle_two(
-    db, restaurant, sessions, payu_stub
+    db, restaurant, sessions, gateway
 ):
     row = await _active(db, restaurant)
 
@@ -127,10 +137,16 @@ async def test_consent_collects_cycle_one_and_schedules_cycle_two(
 # ------------------------------------------------------------ the full chain
 
 
-async def test_a_cycle_walks_schedule_notify_debit_captured(
-    db, restaurant, sessions, payu_stub, open_hours
+async def test_a_cycle_walks_schedule_submit_captured(
+    db, restaurant, sessions, gateway, open_hours
 ):
-    """⚠️ THE CHAIN. Each pass must select what the previous one wrote."""
+    """⚠️ THE CHAIN, AND IT IS ONE STEP SHORTER THAN IT WAS.
+
+    PayU needed schedule → notify → wait 48 hours → debit. Cashfree needs
+    schedule → submit, with the date on the call, and the money moves on that
+    date. `_settle_pending` is what learns the outcome, which makes the stage
+    that used to be a safety net the ordinary path.
+    """
     row = await _active(db, restaurant)
     runner = BillingReconciler(sessions)
 
@@ -138,85 +154,104 @@ async def test_a_cycle_walks_schedule_notify_debit_captured(
     row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
     await db.commit()
 
-    # 1. schedule
     counts = await runner.drain_once()
     assert counts["scheduled"] == 1, counts
+    assert counts["submitted"] == 1, counts
+
     charges = await _charges(db, row.id)
     cycle2 = [c for c in charges if c.cycle_index == 2]
     assert len(cycle2) == 1
-    assert cycle2[0].status is ChargeStatus.notified, (
-        "the same tick should have notified it — `_notify_due` runs after "
-        "`_schedule_due` and the row is inside the window"
-    )
-    assert payu_stub["pre_debit"], "pre_debit was never called"
-
-    # 2. the debit is refused until the notice has aged 48 hours
     charge = cycle2[0]
-    await db.refresh(charge)
-    charge.debit_on = datetime.now(UTC).date()
-    await db.commit()
-    await runner.drain_once()
-    await db.refresh(charge)
-    assert charge.status is ChargeStatus.notified, (
-        "⚠️ a debit ran inside the 48-hour floor"
-    )
-    assert not payu_stub["si_transaction"]
-
-    # 3. age the notice, and it goes through
-    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
-    await db.commit()
-    await runner.drain_once()
-
-    await db.refresh(charge)
-    await db.refresh(row)
-    assert charge.status is ChargeStatus.captured
+    assert charge.status is ChargeStatus.submitted
     assert charge.gateway_payment_id is not None
-    assert row.charges_collected == 2
+    assert gateway["charge"], "the charge was never handed over"
 
-
-async def test_the_notice_and_the_debit_quote_the_same_invoice_number(
-    db, restaurant, sessions, payu_stub
-):
-    """⚠️ PayU REQUIRES IT, and it is why the value is a column rather than
-    something each call site generates."""
-    row = await _active(db, restaurant, instrument=MandateInstrument.card)
-    runner = BillingReconciler(sessions)
-    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
-    await db.commit()
-
-    await runner.drain_once()
-    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
-    charge.debit_on = datetime.now(UTC).date()
-    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
-    await db.commit()
-    await runner.drain_once()
-
-    assert payu_stub["pre_debit"][0]["invoice_display_number"]
-    assert (
-        payu_stub["pre_debit"][0]["invoice_display_number"]
-        == payu_stub["si_transaction"][0]["invoice_display_number"]
+    # ⚠️ THE DATE TRAVELS WITH THE CALL. Under PayU the debit date lived in our
+    # scheduler and the call said "now"; here it is Cashfree's to execute.
+    assert gateway["charge"][0]["schedule_date"].startswith(
+        charge.debit_on.isoformat()
     )
+    assert gateway["charge"][0]["payment_id"] == charge.txnid
+    assert gateway["charge"][0]["subscription_id"] == row.mandate_txnid
 
 
-async def test_net_banking_skips_the_notice_entirely(
-    db, restaurant, sessions, payu_stub
+async def test_a_charge_is_never_submitted_inside_the_notice_floor(
+    db, restaurant, sessions, gateway
 ):
-    """⚠️ Sending one anyway would delay every debit by two days, every month,
-    for the length of the term."""
-    row = await _active(db, restaurant, instrument=MandateInstrument.netbanking)
+    """⚠️ THE 48-HOUR FLOOR BECAME A 25-HOUR ONE, AND IT IS STILL A FLOOR.
+
+    Cashfree sends the notice, but it still has to land before the date we name.
+    A cycle that comes due with too little notice has its DATE moved rather than
+    the rule bent — the same decision the PayU runner made, for the same reason:
+    an under-notified debit is refused by the bank and counts against the
+    mandate.
+    """
+    row = await _active(db, restaurant)
     runner = BillingReconciler(sessions)
     row.next_debit_on = datetime.now(UTC).date()
     await db.commit()
 
     await runner.drain_once()
 
-    assert not payu_stub["pre_debit"], "net banking was sent a pre-debit notice"
-    assert payu_stub["si_transaction"], "net banking was never debited"
-    await db.refresh(row)
-    assert row.charges_collected == 2
+    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
+    assert not gateway["charge"], "a charge was submitted inside the notice floor"
+    assert charge.debit_on > datetime.now(UTC).date(), "the date should have moved"
+    assert charge.status is ChargeStatus.scheduled
 
 
-async def test_a_term_stops_at_its_last_cycle(db, restaurant, sessions, payu_stub):
+async def test_a_upi_charge_is_scheduled_outside_npci_quiet_hours(
+    db, restaurant, sessions, gateway
+):
+    """⚠️ **WHERE THE QUIET WINDOWS SURVIVED THE GATEWAY CHANGE.**
+
+    Under PayU the runner executed the debit, so honouring NPCI's off-peak
+    request meant deferring our own call. Cashfree executes on a date we hand
+    over — so the courtesy now lives in the INSTANT we name, and handing over a
+    bare date would have quietly stopped honouring it.
+    """
+    row = await _active(db, restaurant, instrument=MandateInstrument.upi)
+    runner = BillingReconciler(sessions)
+    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
+    await db.commit()
+
+    await runner.drain_once()
+
+    when = datetime.fromisoformat(
+        gateway["charge"][0]["schedule_date"].replace("Z", "+00:00")
+    )
+    assert not schedule.in_quiet_window(when)
+
+
+async def test_every_instrument_takes_the_same_path_now(
+    db, restaurant, sessions, gateway
+):
+    """⚠️ NET BANKING USED TO SKIP THE NOTICE, AND THAT DISTINCTION IS GONE.
+
+    PayU documented the pre-debit notification as required for cards and UPI but
+    not net banking, so `needs_predebit` existed and the runner branched on it —
+    a net-banking mandate that waited 48 hours for a notice nothing expected
+    would have debited two days late every month. Cashfree owns the notice, so
+    there is no branch left to get wrong.
+    """
+    for instrument in (
+        MandateInstrument.upi,
+        MandateInstrument.card,
+        MandateInstrument.netbanking,
+    ):
+        gateway["charge"].clear()
+        restaurant_row = await _active(db, restaurant, instrument=instrument)
+        restaurant_row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
+        await db.commit()
+
+        await BillingReconciler(sessions).drain_once()
+
+        assert gateway["charge"], f"{instrument.value} was never submitted"
+        await db.execute(delete(SubscriptionCharge))
+        await db.execute(delete(Subscription))
+        await db.commit()
+
+
+async def test_a_term_stops_at_its_last_cycle(db, restaurant, sessions, gateway):
     """⚠️ Nothing auto-renews. `next_debit_on` goes NULL and stays there."""
     row = await _active(db, restaurant, months=1)
     runner = BillingReconciler(sessions)
@@ -231,10 +266,10 @@ async def test_a_term_stops_at_its_last_cycle(db, restaurant, sessions, payu_stu
     await db.refresh(row)
     assert row.charges_collected == 1, "a 1-month term collected a second charge"
     assert row.next_debit_on is None
-    assert not payu_stub["si_transaction"]
+    assert not gateway["charge"]
 
 
-async def test_two_ticks_do_not_open_two_charges(db, restaurant, sessions, payu_stub):
+async def test_two_ticks_do_not_open_two_charges(db, restaurant, sessions, gateway):
     """The constraint is the argument, but the runner should not lean on it."""
     row = await _active(db, restaurant)
     runner = BillingReconciler(sessions)
@@ -251,95 +286,59 @@ async def test_two_ticks_do_not_open_two_charges(db, restaurant, sessions, payu_
 async def test_an_unconfigured_deployment_does_nothing_quietly(
     db, restaurant, sessions, monkeypatch
 ):
-    """A deployment with no PayU credentials has no subscriptions to collect."""
-    monkeypatch.setattr(payu, "configured", lambda: False)
+    """A deployment with no Cashfree credentials has nothing to collect."""
+    monkeypatch.setattr(cashfree, "configured", lambda: False)
     counts = await BillingReconciler(sessions).drain_once()
-    assert counts == {
-        "chased": 0, "scheduled": 0, "notified": 0, "debited": 0, "settled": 0
-    }
+    assert counts == {"chased": 0, "scheduled": 0, "submitted": 0, "settled": 0}
 
 
 # ------------------------------------------------------- NPCI's quiet windows
+#
+# ⚠️ **THESE MOVED, THEY DID NOT GO.** Under PayU the runner executed the debit,
+# so honouring NPCI's off-peak request meant DEFERRING our own call — and the
+# tests drove the runner during a window and asserted it held off. Cashfree
+# executes on a date we hand over, so the courtesy now lives in the INSTANT
+# `schedule.schedule_at` names, and the assertion moved with it. Deleting these
+# outright would have been the easy reading and the wrong one: the rule is
+# NPCI's, not PayU's.
 
 
-async def test_a_upi_debit_inside_a_quiet_window_is_deferred_not_failed(
-    db, restaurant, sessions, payu_stub, monkeypatch
+async def test_a_upi_charge_never_lands_inside_a_quiet_window(
+    db, restaurant, sessions, gateway
 ):
-    """⚠️ DEFERRED, NEVER FAILED. NPCI asks merchants off the peak; it does not
-    refuse. Fabricating a failure would put a `failed` row and a `past_due`
-    subscription behind a rule that refused nothing — and `past_due` is a state
-    somebody eventually acts on.
+    """⚠️ DEFERRED, NEVER FAILED — still true, at a different layer.
+
+    Fabricating a failure would put a `failed` row and a `past_due` subscription
+    behind a rule that refused nothing. Now the charge simply carries an hour
+    outside the window, so there is nothing to fail.
     """
-    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: True)
     row = await _active(db, restaurant, instrument=MandateInstrument.upi)
     runner = BillingReconciler(sessions)
     row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
     await db.commit()
 
     await runner.drain_once()
-    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
-    charge.debit_on = datetime.now(UTC).date()
-    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
-    await db.commit()
 
-    await runner.drain_once()
-
-    await db.refresh(charge)
+    when = datetime.fromisoformat(
+        gateway["charge"][0]["schedule_date"].replace("Z", "+00:00")
+    )
+    assert not schedule.in_quiet_window(when)
     await db.refresh(row)
-    assert charge.status is ChargeStatus.notified, "the row should be untouched"
-    assert not payu_stub["si_transaction"], "a debit ran inside a quiet window"
-    assert charge.status is not ChargeStatus.failed
     assert row.status is SubscriptionStatus.active, "a deferral marked it past_due"
-    assert row.charges_collected == 1
 
 
-async def test_a_card_debit_ignores_the_quiet_windows(
-    db, restaurant, sessions, payu_stub, monkeypatch
-):
-    """⚠️ UPI AUTOPAY ONLY. The guidance is NPCI's and concerns the UPI rails;
-    holding a card debit for it would delay money for a rule never addressed to
-    cards."""
-    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: True)
-    row = await _active(db, restaurant, instrument=MandateInstrument.card)
-    runner = BillingReconciler(sessions)
-    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
-    await db.commit()
+def test_a_card_charge_is_not_moved_for_a_upi_rule():
+    """⚠️ UPI AUTOPAY ONLY. The guidance concerns the UPI rails; moving a card
+    debit for it would delay money for a rule never addressed to cards."""
+    on = date(2026, 10, 1)
 
-    await runner.drain_once()
-    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
-    charge.debit_on = datetime.now(UTC).date()
-    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
-    await db.commit()
-
-    await runner.drain_once()
-
-    await db.refresh(row)
-    assert payu_stub["si_transaction"], "a card debit was held for NPCI's UPI rule"
-    assert row.charges_collected == 2
+    assert schedule.schedule_at(on, "card") == schedule.schedule_at(on, "upi")
+    assert schedule.quiet_hours_apply("upi") is True
+    assert schedule.quiet_hours_apply("card") is False
 
 
-async def test_a_deferred_debit_goes_through_once_the_window_closes(
-    db, restaurant, sessions, payu_stub, monkeypatch
-):
-    """The deferral must not strand the cycle — 13.5 hours a day are open."""
-    quiet = {"now": True}
-    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: quiet["now"])
-    row = await _active(db, restaurant, instrument=MandateInstrument.upi)
-    runner = BillingReconciler(sessions)
-    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
-    await db.commit()
-
-    await runner.drain_once()
-    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
-    charge.debit_on = datetime.now(UTC).date()
-    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
-    await db.commit()
-    await runner.drain_once()
-    assert not payu_stub["si_transaction"]
-
-    quiet["now"] = False
-    await runner.drain_once()
-
-    await db.refresh(row)
-    assert payu_stub["si_transaction"]
-    assert row.charges_collected == 2
+def test_the_quiet_windows_cannot_starve_a_debit():
+    """⚠️ A GUARD ON THE CONSTANTS THEMSELVES. Widening them until they covered
+    a whole day would mean a debit is never scheduled, and the symptom would be
+    an unpaid subscription rather than an error."""
+    assert schedule.quiet_windows_leave_room()
