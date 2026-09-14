@@ -271,11 +271,19 @@ _REFUSALS = {
 def refusal(reason: str, language: str | None = None) -> str:
     """Why the voice note could not be used, said in the diner's own language.
 
-    `language` is `Restaurant.voice_language`. `"multi"` and None both mean
-    English: `multi` spans ten languages and English is the only one of them
-    this product is certain a diner shares.
+    `language` is `Restaurant.voice_language`.
+
+    ⚠️ **RESOLVED THE SAME WAY `transcribe` RESOLVES IT, AND THAT COUPLING IS
+    THE POINT.** NULL means "follow `DEEPGRAM_LANGUAGE`" for which language is
+    heard, so it has to mean the same for which language is spoken back. Reading
+    the column alone would make a deployment defaulted to `te` transcribe Telugu
+    and then apologise in English — the exact split-brain `app/chat/language.py`
+    was extracted to stop.
+
+    `multi` means English: it spans ten languages and English is the only one of
+    them this product is certain a diner shares.
     """
-    wording = _REFUSALS.get(language or "", _REFUSALS["en"])
+    wording = _REFUSALS.get(language or settings.deepgram_language, _REFUSALS["en"])
     key = "too_long" if reason in {"too_long", "too_large"} else reason
     template = wording.get(key) or wording["default"]
     return template.format(seconds=settings.voice_max_seconds)

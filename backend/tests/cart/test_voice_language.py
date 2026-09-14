@@ -164,6 +164,13 @@ def test_everything_else_is_answered_in_english(language):
     assert "couldn't hear" in voice.refusal("unclear_audio", language)
 
 
+def test_an_unset_column_is_refused_in_the_deployment_default(monkeypatch):
+    """⚠️ NULL MEANS THE SAME THING ON BOTH SIDES. A deployment defaulted to
+    Telugu that transcribes Telugu and apologises in English is split-brained."""
+    monkeypatch.setattr(settings, "deepgram_language", "te")
+    assert any("ఀ" <= ch <= "౿" for ch in voice.refusal("unclear_audio", None))
+
+
 def test_every_refusal_says_the_cart_is_untouched():
     """A diner who is not told costs the kitchen a duplicate order."""
     for language, marker in [("en", "Nothing was added"), ("te", "జోడించలేదు"),
