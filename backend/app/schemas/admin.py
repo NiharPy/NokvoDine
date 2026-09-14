@@ -82,6 +82,10 @@ class _RestaurantFields(BaseModel):
     opens_at: time | None = None
     closes_at: time | None = None
     timezone: str | None = Field(default=None, max_length=48)
+    # `"te"` or `"multi"`; None follows DEEPGRAM_LANGUAGE. Which transcription
+    # is attempted FIRST for a voice note, not which languages are understood —
+    # `app/chat/voice.py` retries with the other when the first is unsure.
+    voice_language: str | None = Field(default=None, max_length=8)
 
     accepts_orders: bool | None = None
     max_concurrent_orders: int | None = Field(default=None, ge=0)
@@ -266,6 +270,26 @@ class _RestaurantFields(BaseModel):
             return None
         if value not in available_timezones():
             raise ValueError(f"unknown timezone {value!r}")
+        return value
+
+    @field_validator("voice_language")
+    @classmethod
+    def _known_voice_language(cls, value: str | None) -> str | None:
+        """Refuse anything Deepgram would not accept as a first attempt.
+
+        ⚠️ A TYPO HERE WOULD NOT FAIL LOUDLY EITHER. `voice.transcribe` looks
+        the value up in `_FALLBACK` to pick the retry, and an unknown key yields
+        None — so "tel" or "hi" would silently mean "one attempt, no fallback",
+        and the kitchen would lose the second language without any error saying
+        so. The set is small and closed because Deepgram's coverage is: `multi`
+        carries Hindi and not Telugu, `te` carries Telugu and nothing else.
+        """
+        if value is None:
+            return None
+        if value not in {"multi", "te"}:
+            raise ValueError(
+                f"unknown voice language {value!r} — expected 'multi' or 'te'"
+            )
         return value
 
     @field_validator("whatsapp_phone", "owner_phone")
@@ -464,6 +488,7 @@ class RestaurantDetail(BaseModel):
     opens_at: time | None
     closes_at: time | None
     timezone: str
+    voice_language: str | None
     accepts_orders: bool
     max_concurrent_orders: int
     latitude: float | None

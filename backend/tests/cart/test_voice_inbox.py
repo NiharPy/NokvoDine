@@ -116,7 +116,7 @@ async def test_audio_retry_blocks_later_text_in_same_conversation(chat, sessions
     for identifier, audio in [("voice1", True), ("text2", False)]:
         await enqueue(db, envelope("flow-phone", message(identifier, audio=audio)), ChannelProvider.gupshup)
     calls, seen = [], []
-    async def transcribe(*args):
+    async def transcribe(*args, **kwargs):
         calls.append(1)
         if len(calls) == 1:
             raise voice.VoiceError("provider_unavailable", retryable=True)
@@ -140,7 +140,7 @@ async def test_audio_retry_blocks_later_text_in_same_conversation(chat, sessions
 async def test_prepared_transcript_survives_retry_without_second_stt(chat, sessions, db, monkeypatch):
     await enqueue(db, envelope("flow-phone", message("retry", audio=True)), ChannelProvider.gupshup)
     stt_calls, handler_calls = [], []
-    async def transcribe(*args):
+    async def transcribe(*args, **kwargs):
         stt_calls.append(1)
         return voice.Transcript("two butter naan", 4.5)
     async def handle(*args):
@@ -171,7 +171,7 @@ async def test_unknown_mutation_outcome_is_not_replayed(chat, sessions, db, monk
 
 async def test_unclear_audio_asks_for_repeat_without_pipeline(chat, sessions, db, monkeypatch):
     await enqueue(db, envelope("flow-phone", message("unclear", audio=True)), ChannelProvider.gupshup)
-    async def transcribe(*args):
+    async def transcribe(*args, **kwargs):
         raise voice.VoiceError("unclear_audio")
     async def forbidden(*args):
         pytest.fail("unclear audio must not reach cart processing")
@@ -197,7 +197,7 @@ async def test_the_row_remembers_it_was_a_voice_note(chat, sessions, db, monkeyp
     row = (await db.execute(select(InboundMessage))).scalar_one()
     assert row.kind == "audio"
 
-    async def transcribe(*args):
+    async def transcribe(*args, **kwargs):
         return voice.Transcript("two butter naan", 7.5)
     async def handle(*args):
         return None
@@ -227,7 +227,7 @@ async def test_a_retryable_failure_that_later_succeeds_is_not_a_refusal(
     """
     await enqueue(db, envelope("flow-phone", message("flaky", audio=True)), ChannelProvider.gupshup)
     calls = []
-    async def transcribe(*args):
+    async def transcribe(*args, **kwargs):
         calls.append(1)
         if len(calls) == 1:
             raise voice.VoiceError("provider_unavailable", retryable=True)

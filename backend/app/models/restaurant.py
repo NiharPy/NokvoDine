@@ -150,6 +150,22 @@ class Restaurant(Base):
     # is a question about local time and the server's clock is not evidence.
     timezone: Mapped[str] = mapped_column(String(48), default="Asia/Kolkata")
 
+    # Which language this kitchen's diners speak into a voice note: `"te"` or
+    # `"multi"`, or NULL to follow `DEEPGRAM_LANGUAGE`.
+    #
+    # ⚠️ THE FIRST TRANSCRIPTION ATTEMPT, NOT THE ONLY ONE. No single Deepgram
+    # request understands both Telugu and Hindi — `multi` carries Hindi and not
+    # Telugu, `te` carries Telugu and nothing else, and language detection does
+    # not list Telugu at all. `app/chat/voice.py` retries with the other setting
+    # when the first comes back under confidence, so both work regardless of
+    # what is stored here. What this buys is that the COMMON case for this
+    # kitchen costs one billable request rather than two.
+    #
+    # ⚠️ NULL IS A REAL VALUE, NOT AN UNSET ONE. A restaurant that has never
+    # thought about this should follow the deployment default and move when it
+    # moves; writing `multi` here on its behalf pins it to today's answer.
+    voice_language: Mapped[str | None] = mapped_column(String(8))
+
     # The manual switch, for a kitchen that is open but cannot take more —
     # a fryer down, a wedding order in. Independent of hours on purpose:
     # "closed now" and "not taking orders" are different sentences to a diner.

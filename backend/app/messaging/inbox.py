@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.models.inbound import InboundMessage
 from app.models.menu import MenuItem
 from app.models.messaging import MessageStatus, ProcessedMessage
+from app.models.restaurant import Restaurant
 from app.models.whatsapp import ChannelProvider, WhatsAppAccount
 from app.messaging import gate
 
@@ -156,6 +157,10 @@ class InboxWorker:
             row.attempts += 1
             row.status = "processing"
             await db.commit()
+            # Read inside the audio branch below, and kept out here so the
+            # refusal handler can word itself in the same language. Text
+            # messages never touch it and pay for no extra query.
+            voice_language: str | None = None
             try:
                 if message.get("type") == "audio" and restaurant_id is not None:
                     allowed = await gate.bot_enabled(db, restaurant_id) and not await gate.paused(db, restaurant_id, diner)
@@ -170,7 +175,20 @@ class InboxWorker:
                         names = list((await db.execute(select(MenuItem.name).where(
                             MenuItem.restaurant_id == restaurant_id, MenuItem.available.is_(True)
                         ).order_by(MenuItem.sort_order, MenuItem.id).limit(30))).scalars())
-                        transcript = await transcribe(account, str((message.get("audio") or {}).get("id", "")), names)
+                        # ⚠️ THE FIRST ATTEMPT, NOT THE ONLY ONE. No single
+                        # Deepgram request understands both Telugu and Hindi, so
+                        # `transcribe` retries with the other setting when this
+                        # one is unsure — see `_FALLBACK` there. NULL follows
+                        # `DEEPGRAM_LANGUAGE`.
+                        voice_language = await db.scalar(select(
+                            Restaurant.voice_language
+                        ).where(Restaurant.id == restaurant_id))
+                        transcript = await transcribe(
+                            account,
+                            str((message.get("audio") or {}).get("id", "")),
+                            names,
+                            language=voice_language,
+                        )
                         # What Deepgram will bill for, kept before the payload is
                         # erased — see `InboundMessage.audio_seconds`.
                         row.audio_seconds = transcript.seconds
@@ -207,7 +225,9 @@ class InboxWorker:
                     # and send an honest, deterministic retry prompt.
                     await IdempotencyGuard(db).claim(row.provider_message_id, restaurant_id, diner)
                     channel = gate.RecordingChannel(await registry.provider_for(db, restaurant_id), session_factory=self.sessions)
-                    await channel.send(payloads.text(diner, refusal(exc.reason)))
+                    await channel.send(payloads.text(
+                        diner, refusal(exc.reason, voice_language)
+                    ))
                     await IdempotencyGuard(db).complete(row.provider_message_id, MessageStatus.ignored)
                     _finish(row, "done")
                 await db.commit()
