@@ -90,6 +90,10 @@ _TABLES = [
         "menu_item_taste_edges",
         # WhatsApp sign-in issues and verifies codes against this.
         "login_codes",
+        # The durable inbox. `/api/ultra/voice` reads it directly — it is the
+        # only table the voice tracker has, because a finished row is all that
+        # survives a transcribed voice note.
+        "inbound_messages",
         # ⚠️ EVERYTHING BELOW EXISTS FOR `DELETE /restaurants/{id}`, which
         # counts what it is about to destroy. `_tally` names these tables
         # directly, so a missing one is not a silent under-count — it is a

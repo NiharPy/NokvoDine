@@ -48,6 +48,7 @@ async def test_a_superadmin_is_refused_everywhere(superadmin):
         ("get", "/api/ultra/messages"),
         ("post", "/api/ultra/staff"),
         ("post", "/api/ultra/staff/1/disable"),
+        ("get", "/api/ultra/voice"),
     ):
         r = await getattr(client, method)(
             path, **({"json": {"name": "someone"}} if method == "post" else {})
@@ -613,3 +614,163 @@ async def test_an_empty_tracker_answers_cleanly(ultra, client):
     assert body["daily"] == []
     assert body["by_restaurant"] == []
     assert [t["messages"] for t in body["totals"]] == [0, 0, 0, 0]
+
+
+# -------------------------------------------------------- the voice tracker
+
+
+async def _inbound(db, *, kind="audio", status="done", error=None, seconds=None,
+                   days_ago=0, lag=None, tag="", n=1):
+    """`n` inbound rows, as `messaging/inbox.py` would leave them.
+
+    ⚠️ WRITTEN IN THE FINISHED SHAPE, payload already erased, because that is
+    the only shape the tracker ever sees. A fixture that left `payload_encrypted`
+    populated would be testing a row that cannot exist by the time anyone opens
+    the page.
+    """
+    from app.models.inbound import InboundMessage
+
+    made = datetime.now(UTC) - timedelta(days=days_ago, minutes=1)
+    for i in range(n):
+        db.add(
+            InboundMessage(
+                provider_message_id=f"wamid.{tag}{kind}{status}{days_ago}{i}",
+                provider="meta_cloud",
+                partition=f"part-{tag}{i}",
+                payload_encrypted="",
+                kind=kind,
+                status=status,
+                error=error,
+                audio_seconds=seconds,
+                created_at=made,
+                available_at=made,
+                completed_at=(
+                    made + timedelta(seconds=lag)
+                    if lag is not None
+                    else (made if status in ("done", "needs_review") else None)
+                ),
+            )
+        )
+    await db.commit()
+
+
+async def test_a_voice_note_that_worked_is_not_counted_as_one_that_failed(
+    ultra, client, db
+):
+    """⚠️ THE DISTINCTION THE WHOLE TAB RESTS ON.
+
+    A refusal is a non-null `error` on a finished row. `_process` clears the
+    error when the pipeline succeeds, so a note that failed once with a
+    retryable provider error and then went through must land in `transcribed`.
+    """
+    await _inbound(db, seconds=6.0, n=3, tag="ok")
+    await _inbound(db, error="unclear_audio", seconds=2.0, tag="bad")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert body["received"] == 4
+    assert body["transcribed"] == 3
+    assert body["refused"] == 1
+
+
+async def test_typed_messages_are_not_voice_notes(ultra, client, db):
+    await _inbound(db, kind="text", n=9, tag="typed")
+    await _inbound(db, kind="audio", seconds=3.0, n=2, tag="spoken")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert body["received"] == 2
+
+
+async def test_rows_from_before_the_tracker_are_not_guessed_at(ultra, client, db):
+    """⚠️ `kind IS NULL` MEANS "ENQUEUED BEFORE MIGRATION f2a7c41d9b06".
+
+    Reading null as text would make every pre-deploy row a confident non-voice
+    number. Under-counting is honest; mis-counting is not.
+    """
+    await _inbound(db, kind=None, n=5, tag="old")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert body["received"] == 0
+
+
+async def test_the_audio_minutes_are_what_deepgram_bills_for(ultra, client, db):
+    await _inbound(db, seconds=30.0, n=4, tag="m")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert body["audio_minutes"] == 2.0
+
+
+async def test_refusals_are_broken_down_by_reason(ultra, client, db):
+    await _inbound(db, error="unclear_audio", n=3, tag="a")
+    await _inbound(db, error="too_long", n=1, tag="b")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert [(r["reason"], r["count"]) for r in body["reasons"]] == [
+        ("unclear_audio", 3),
+        ("too_long", 1),
+    ]
+
+
+async def test_a_note_still_in_flight_is_neither_outcome(ultra, client, db):
+    await _inbound(db, status="pending", tag="wait")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert (body["received"], body["in_flight"]) == (1, 1)
+    assert (body["transcribed"], body["refused"]) == (0, 0)
+
+
+async def test_the_window_excludes_older_notes(ultra, client, db):
+    await _inbound(db, seconds=1.0, days_ago=1, tag="in")
+    await _inbound(db, seconds=1.0, days_ago=40, n=6, tag="out")
+
+    body = (await client.get("/api/ultra/voice?days=7")).json()
+
+    assert body["received"] == 1
+
+
+async def test_the_parking_lot_is_never_windowed_away(ultra, client, db):
+    """⚠️ A ROW PARKED THREE WEEKS AGO IS STILL PARKED.
+
+    `needs_review` is terminal and waiting for a human. Hiding it because it
+    fell out of the selected range is how it became invisible to begin with.
+    """
+    await _inbound(db, kind="text", status="needs_review", days_ago=40, tag="old")
+
+    body = (await client.get("/api/ultra/voice?days=7")).json()
+
+    assert body["queue"]["needs_review"] == 1
+
+
+async def test_queue_lag_is_measured_across_every_kind(ultra, client, db):
+    """Voice turned the queue on for everyone, so the lag is everyone's."""
+    await _inbound(db, kind="text", lag=2, tag="t1")
+    await _inbound(db, kind="text", lag=10, tag="t2")
+    await _inbound(db, kind="audio", seconds=4.0, lag=6, tag="a1")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert body["queue"]["median_lag_seconds"] == 6.0
+
+
+async def test_it_says_whether_the_feature_is_even_on(ultra, client, db, monkeypatch):
+    """⚠️ ZERO HAS TWO MEANINGS AND THE PAGE MUST TELL THEM APART."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "voice_ordering_enabled", False)
+    monkeypatch.setattr(settings, "deepgram_api_key", "")
+
+    body = (await client.get("/api/ultra/voice")).json()
+
+    assert body["enabled"] is False
+    assert body["configured"] is False
+
+
+async def test_the_voice_window_is_capped(ultra, client, db):
+    body = (await client.get("/api/ultra/voice?days=100000")).json()
+
+    assert body["days"] == 90

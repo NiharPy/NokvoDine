@@ -77,7 +77,13 @@ async def test_nova_multilingual_binary_request_and_confidence(monkeypatch):
     monkeypatch.setattr(voice.httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(transport), **kwargs))
     account = SimpleNamespace(provider=ChannelProvider.meta_cloud, phone_number_id="phone",
                              credentials_encrypted=crypto.encrypt_json({"access_token": "meta-token"}))
-    assert await voice.transcribe(account, "123", ["Chicken 65", "Butter Naan"]) == "two butter naan"
+    # ⚠️ THE DURATION COMES BACK WITH THE WORDS. `validate_audio` measures it to
+    # refuse an over-long note before a billable request is made; RETURNING it is
+    # what lets the UltraAdmin tracker say what Deepgram was billed for, and the
+    # one-second fixture is what makes that number checkable here.
+    assert await voice.transcribe(account, "123", ["Chicken 65", "Butter Naan"]) == (
+        "two butter naan", 1.0
+    )
     assert len(calls) == 3
 
 
@@ -114,7 +120,7 @@ async def test_audio_retry_blocks_later_text_in_same_conversation(chat, sessions
         calls.append(1)
         if len(calls) == 1:
             raise voice.VoiceError("provider_unavailable", retryable=True)
-        return "two butter naan"
+        return voice.Transcript("two butter naan", 4.5)
     async def handle(payload, provider):
         seen.append(next(webhooks.routing.iter_messages(payload))[2])
     monkeypatch.setattr(voice, "transcribe", transcribe)
@@ -136,7 +142,7 @@ async def test_prepared_transcript_survives_retry_without_second_stt(chat, sessi
     stt_calls, handler_calls = [], []
     async def transcribe(*args):
         stt_calls.append(1)
-        return "two butter naan"
+        return voice.Transcript("two butter naan", 4.5)
     async def handle(*args):
         handler_calls.append(1)
         if len(handler_calls) == 1:
@@ -175,3 +181,72 @@ async def test_unclear_audio_asks_for_repeat_without_pipeline(chat, sessions, db
     assert "Nothing was added" in str(chat.recorder.sent)
     row = (await db.execute(select(InboundMessage))).scalar_one()
     assert row.status == "done"
+
+
+async def test_the_row_remembers_it_was_a_voice_note(chat, sessions, db, monkeypatch):
+    """⚠️ WITHOUT THIS THE TRACKER COULD ONLY EVER COUNT FAILURES.
+
+    `_process` rewrites an audio message into a text one the moment it is
+    transcribed, and `_finish` then erases the payload. A refusal leaves `error`
+    behind; a SUCCESS left nothing at all, so a finished voice note and a
+    finished typed one were indistinguishable. `kind` is stamped at enqueue and
+    `audio_seconds` before the erasure.
+    """
+    await enqueue(db, envelope("flow-phone", message("spoken", audio=True)), ChannelProvider.gupshup)
+
+    row = (await db.execute(select(InboundMessage))).scalar_one()
+    assert row.kind == "audio"
+
+    async def transcribe(*args):
+        return voice.Transcript("two butter naan", 7.5)
+    async def handle(*args):
+        return None
+    monkeypatch.setattr(voice, "transcribe", transcribe)
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+
+    await InboxWorker(sessions).drain_once()
+
+    row = (await db.execute(select(InboundMessage).execution_options(
+        populate_existing=True))).scalar_one()
+    assert (row.status, row.error) == ("done", None)
+    assert row.audio_seconds == 7.5
+    assert row.payload_encrypted == ""
+    # Queue lag is only measurable because a finished row is stamped.
+    assert row.completed_at is not None
+
+
+async def test_a_retryable_failure_that_later_succeeds_is_not_a_refusal(
+    chat, sessions, db, monkeypatch
+):
+    """⚠️ `error` IS WHY A ROW ENDED, NOT A LOG OF ITS ATTEMPTS.
+
+    The tracker reads a non-null error on a finished row as a refusal. A note
+    that hit `provider_unavailable` once and then went through would otherwise
+    be counted as a voice note that failed, on a page whose entire job is to say
+    how many did.
+    """
+    await enqueue(db, envelope("flow-phone", message("flaky", audio=True)), ChannelProvider.gupshup)
+    calls = []
+    async def transcribe(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise voice.VoiceError("provider_unavailable", retryable=True)
+        return voice.Transcript("two butter naan", 3.0)
+    async def handle(*args):
+        return None
+    monkeypatch.setattr(voice, "transcribe", transcribe)
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+
+    worker = InboxWorker(sessions)
+    await worker.drain_once()
+
+    row = (await db.execute(select(InboundMessage))).scalar_one()
+    assert (row.status, row.error) == ("pending", "provider_unavailable")
+
+    row.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await db.commit()
+    await worker.drain_once()
+
+    row = (await db.execute(select(InboundMessage).execution_options(
+        populate_existing=True))).scalar_one()
+    assert (row.status, row.error) == ("done", None)

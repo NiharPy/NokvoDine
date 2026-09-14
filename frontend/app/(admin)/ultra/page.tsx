@@ -8,6 +8,7 @@ import LeadTable from "@/components/ultra/LeadTable";
 import MessageTracker from "@/components/ultra/MessageTracker";
 import StaffTable from "@/components/ultra/StaffTable";
 import TenantTable from "@/components/ultra/TenantTable";
+import VoiceTracker from "@/components/ultra/VoiceTracker";
 import { useAuth } from "@/components/AuthContext";
 import { isUltraAdmin } from "@/lib/api";
 
@@ -30,7 +31,7 @@ import { isUltraAdmin } from "@/lib/api";
 export default function UltraPage() {
   const { user } = useAuth();
   const [tab, setTab] = useState<
-    "staff" | "tenants" | "messages" | "leads" | "audit"
+    "staff" | "tenants" | "messages" | "voice" | "leads" | "audit"
   >("staff");
 
   if (!isUltraAdmin(user.role)) {
@@ -52,6 +53,11 @@ export default function UltraPage() {
     // `components/ultra/MessageTracker.tsx`. It reads across every tenant,
     // which is the same reason "Restaurants" and "Activity" live here.
     { key: "messages" as const, label: "Messages" },
+    // ⚠️ IT ALSO CARRIES THE INBOUND QUEUE'S HEALTH, which is wider than voice
+    // — turning voice on is what put every inbound message on that queue, and
+    // `needs_review` had no surface anywhere in the product before this. See
+    // `components/ultra/VoiceTracker.tsx`.
+    { key: "voice" as const, label: "Voice" },
     { key: "leads" as const, label: "Leads" },
     { key: "audit" as const, label: "Activity" },
   ];
@@ -82,6 +88,7 @@ export default function UltraPage() {
       {tab === "staff" && <StaffTable />}
       {tab === "tenants" && <TenantTable />}
       {tab === "messages" && <MessageTracker />}
+      {tab === "voice" && <VoiceTracker />}
       {tab === "leads" && <LeadTable />}
       {tab === "audit" && <AuditTable />}
     </>

@@ -6,6 +6,7 @@ import asyncio
 import io
 import math
 import re
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 import httpx
@@ -88,13 +89,29 @@ async def download(account, media_id: str, client: httpx.AsyncClient) -> bytes:
     return b"".join(chunks)
 
 
-async def transcribe(account, media_id: str, keyterms: list[str]) -> str:
+class Transcript(NamedTuple):
+    """What the diner said, and what it costs to have asked.
+
+    ⚠️ `seconds` IS RETURNED RATHER THAN DISCARDED BECAUSE DEEPGRAM BILLS BY
+    THE MINUTE. `validate_audio` has always measured it — it is the check that
+    refuses an over-long note before a billable request is made — and throwing
+    it away afterwards is what left voice as the one metered vendor in this
+    system with no accounting at all. `app/core/limits.py` bounds the LLM bill
+    by summing `llm_calls`; this is the equivalent number for voice, and the
+    UltraAdmin tracker is what reads it.
+    """
+
+    text: str
+    seconds: float
+
+
+async def transcribe(account, media_id: str, keyterms: list[str]) -> Transcript:
     if not settings.deepgram_api_key:
         raise VoiceError("not_configured")
     try:
         async with asyncio.timeout(50), httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
             data = await download(account, media_id, client)
-            validate_audio(data)
+            seconds = validate_audio(data)
             params = [("model", "nova-3"), ("language", settings.deepgram_language), ("smart_format", "true")]
             # A conservative byte budget stays below Deepgram's 500-token cap,
             # including non-ASCII dish names. Never include diner/address data.
@@ -119,7 +136,7 @@ async def transcribe(account, media_id: str, keyterms: list[str]) -> str:
                 raise VoiceError("unclear_audio")
             if len(text) > 4000:
                 raise VoiceError("transcript_too_long")
-            return text
+            return Transcript(text, seconds)
     except (httpx.HTTPError, TimeoutError) as exc:
         raise VoiceError("provider_unavailable", retryable=True) from exc
     except (KeyError, IndexError, TypeError, ValueError) as exc:

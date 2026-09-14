@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 
-import { SERIES_DARK, SERIES_LIGHT } from "@/components/charts/tokens";
+import Palette from "@/components/charts/Palette";
 import {
   ApiError,
   MESSAGE_CATEGORIES,
@@ -477,24 +477,5 @@ function ByRestaurant({ rows }: { rows: MessageUsage["by_restaurant"] }) {
         </tbody>
       </table>
     </div>
-  );
-}
-
-/**
- * The four series colours, as classes.
- *
- * ⚠️ THE DARK STEPS ARE THEIR OWN PALETTE, NOT AN INVERSION — an automatic flip
- * lands outside the dark lightness band and fails contrast. Same block, same
- * reasoning and same source of truth as `components/charts/TrendLines.tsx`.
- */
-function Palette() {
-  return (
-    <style>{`
-      ${SERIES_LIGHT.map((c, i) => `.viz-fill-${i} { fill: ${c}; background-color: ${c}; }`).join("\n")}
-      @media (prefers-color-scheme: dark) {
-        ${SERIES_DARK.map((c, i) => `:root:not([data-theme="light"]) .viz-fill-${i} { fill: ${c}; background-color: ${c}; }`).join("\n")}
-      }
-      ${SERIES_DARK.map((c, i) => `:root[data-theme="dark"] .viz-fill-${i} { fill: ${c}; background-color: ${c}; }`).join("\n")}
-    `}</style>
   );
 }

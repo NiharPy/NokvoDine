@@ -769,6 +769,10 @@ refusing preflight, not a flag day).
 | 2026-09-14 | **A blank boolean in a tracked template is a BOOT FAILURE, not a safe default.** pydantic raises `bool_parsing` on the empty string, so the voice switches ship `false` filled in and are named on `CONFIG_NOT_CREDENTIAL`. `DEEPGRAM_API_KEY` is not on that list and stays blank — it is the credential. |
 | 2026-09-14 | **`backend/.env` is stale and nothing reads it — `.env.dev` is the file `config.py` loads.** The old one still carries a full set of values and a header telling you to `source` it, so configuration written there is silently inert. It is where `whatsapp_credentials_key` was hiding, which is why four `tests/delivery/test_registry.py` tests had been failing locally. |
 | 2026-09-14 | **A test fixture pins the branch it is the fixture for.** `tests/channels/test_webhooks.py` stubbed `handle_inbound` while reading `inbound_queue_enabled` from the ambient environment, so turning the queue on turned three transport-authentication tests red for a reason unrelated to authentication. |
+| 2026-09-14 | **A finished voice note left no evidence it had ever been one**, so the tracker needed three metadata columns before it could count anything. `_process` rewrites audio into text on transcription and `_finish` erases the payload — a refusal leaves `error`, a SUCCESS left nothing, and a page built on what existed would have counted failures only. See [§126](#126-the-voice-tracker-and-the-three-numbers-that-did-not-exist-2026-09-14). |
+| 2026-09-14 | **`error` is why a row ENDED, not a log of its attempts.** A retryable failure that later succeeded kept its error, which nothing read — until a tracker would have read it as a refusal and counted a working voice note as a broken one. Cleared on the success path. |
+| 2026-09-14 | **The queue panel is not windowed and not voice-only.** A row parked three weeks ago is still parked, and turning voice on is what put EVERY inbound message on that queue — so `needs_review` is the price of the feature and belongs on its tab. |
+| 2026-09-14 | **`viz-fill-*` moved to `components/charts/Palette.tsx`.** Tailwind cannot generate an interpolated class name, so a `<style>` block inside `MessageTracker` was the only thing defining them — and any second chart using the palette would have rendered with no fill unless that tab happened to be open. |
 
 ---
 
@@ -15393,3 +15397,123 @@ it stays blank in all three templates and lives in `backend/.env` and Key Vault.
   Voice sends the recording itself to Deepgram, in the US. Under DPDP that
   belongs in the notice BEFORE the first voice note from a real diner — a v2,
   not an edit.
+
+
+---
+
+## 126. The voice tracker, and the three numbers that did not exist (2026-09-14)
+
+[§125](#125-voice-notes-and-the-bsp-that-is-no-longer-in-the-path-2026-09-14)
+turned voice ordering on and listed five things still missing. Two of them were
+the same missing thing: **nobody could see what voice was doing.** There was no
+spend accounting, and `needs_review` — the durable queue's parking lot — existed
+only as a string in `messaging/inbox.py`. The UltraAdmin panel has a **Voice**
+tab now, beside Messages, and it reads both.
+
+### ⚠️ A FINISHED VOICE NOTE LEFT NO EVIDENCE IT HAD EVER BEEN ONE
+
+This is the part that had to be built before anything could be counted.
+
+`_process` rewrites an audio message into a TEXT message the moment it is
+transcribed — that is the whole design, and it is why the existing pipeline
+needed no changes to accept speech. `_finish` then erases
+`payload_encrypted`, which is what lets erasure and deduplication co-exist on
+one row.
+
+Between them, a successful voice note ends as a row that is byte-for-byte
+indistinguishable from a typed one. A REFUSED note leaves `error` behind, so a
+tracker built on what already existed could have counted **failures and nothing
+else** — the most misleading page it is possible to build, because every number
+on it would have been real.
+
+Three nullable columns (`f2a7c41d9b06`) fix it, and all three are METADATA
+rather than content, so they outlive the payload without outliving the diner's
+privacy:
+
+| column | why it cannot be derived |
+|---|---|
+| `kind` | the provider's own `type` at enqueue. Stamped before `_process` can rewrite it. |
+| `audio_seconds` | `validate_audio` always measured it and threw it away. Deepgram bills by the minute. |
+| `completed_at` | queue lag, for every kind — `drain_once` walks partitions serially, so one slow transcription is felt by every other conversation. |
+
+⚠️ **`kind IS NULL` MEANS "ENQUEUED BEFORE THIS MIGRATION", NOT "NOT A VOICE
+NOTE".** The endpoint filters on `kind = 'audio'` rather than on `kind != 'text'`
+for exactly that reason. A window reaching back past this deploy under-counts,
+which is honest; the alternative reads as a confident number and is wrong.
+
+### ⚠️ `error` is why a row ENDED, not a log of its attempts
+
+Found while writing the query, not while writing the code. A retryable
+`provider_unavailable` sets `row.error` and re-queues; if the retry then
+succeeded, the error stayed on the finished row. Nothing read it, so nothing was
+broken — until a tracker that reads a non-null error as a refusal would have
+counted **a voice note that worked as one that failed.**
+
+`_process` clears it on the success path now, and
+`test_a_retryable_failure_that_later_succeeds_is_not_a_refusal` pins it. The
+failure mode is worth naming: a latent inconsistency is harmless right up until
+something starts reading it, and then it is a wrong number on a page built to be
+trusted.
+
+### `_finish`, because five places end a row
+
+`completed_at` had to be set at every terminal state. There were five, and a
+stamp missing from any one of them would not fail — it would quietly make the
+lag number a lie. One function sets status, erases the payload and stamps, the
+same discipline `onboarding/service.py:_repair_blocked` already applies to its
+own closed set of reasons.
+
+### The queue panel is wider than the tab it sits on
+
+`needs_review` and `pending` are **not windowed**, and are counted across every
+message kind rather than only audio. Two reasons, and the second is the real
+one:
+
+* A row parked three weeks ago is still parked. Hiding it because the reader
+  picked "last 7 days" is how it stayed invisible.
+* **Turning voice on is what put every inbound message on that queue.** Voice
+  requires `INBOUND_QUEUE_ENABLED`; the parking lot is the price of the feature,
+  so surfacing it for audio alone would be perverse.
+
+§99's outstanding item — *"105 inbound messages were `ignored` in 24 hours…
+nothing telling the diner and nothing alerting anyone"* — is the failure this
+panel exists to make impossible to miss. It is still not an ALERT, and that
+remains outstanding; it is now at least a number somebody can see.
+
+### ⚠️ Zero has two meanings, so the page says which
+
+`enabled` and `configured` are returned beside the counts. "No voice notes this
+week" reads as a quiet week or as a broken feature depending entirely on two
+env vars, and an operator should never have to open `/opt/nokvo/.env.prod` to
+find out which one they are looking at.
+
+### ⚠️ A shared CSS class needs a shared definition
+
+`viz-fill-*` is built by interpolation — `` `viz-fill-${slot}` `` — so Tailwind
+cannot see those class names and does not generate them. The only thing that
+made them exist was a `<style>` block **inside `MessageTracker`**.
+
+So the second chart to use the palette would have rendered with no fill at all
+whenever the Messages tab was not the one on screen. Found by looking for the
+rule rather than by seeing it break, which is the only way this one gets found
+before a reader reports "the chart is blank". It is
+`components/charts/Palette.tsx` now, imported by both.
+
+### A median in Python, not `percentile_cont` in SQL
+
+The suite runs on SQLite, which has no ordered-set aggregate. A number computed
+only in production is a number nobody can test, so the lag median is sorted in
+the process — bounded by the window and by `completed_at IS NOT NULL`. Same
+reasoning that makes every other query here use `func.date` rather than
+`date_trunc`.
+
+### Not done
+
+* **Still no ceiling on Deepgram spend.** The tab makes the minutes VISIBLE; it
+  does not bound them. `app/core/limits.py` is the shape the answer should take
+  — a cap that reads the accounting rather than a second tally.
+* **Still no alert.** `needs_review > 0` is red on a page somebody has to open.
+  `deploy/prometheus/alerts.yml` is where it stops being something to remember
+  to look at.
+* **The tab under-counts anything enqueued before `f2a7c41d9b06`**, by design.
+  It fills in from this deploy forward.

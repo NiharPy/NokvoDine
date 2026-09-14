@@ -40,16 +40,34 @@ async def enqueue(db, payload, provider) -> int:
         # Provider-controlled transport fields only, no internal preparation flags.
         kept = {key: value for key, value in message.items() if not key.startswith("_")}
         encrypted = crypto.encrypt_json({"phone": phone, "message": kept})
+        # Recorded HERE rather than derived later, because `_process` rewrites an
+        # audio message into a text one the moment it is transcribed — after
+        # which nothing in the row remembers it arrived as a voice note.
+        kind = str(message.get("type") or "")[:24] or None
         try:
             async with db.begin_nested():
                 db.add(InboundMessage(provider_message_id=message_id, provider=provider.value,
-                                      partition=partition, payload_encrypted=encrypted))
+                                      partition=partition, payload_encrypted=encrypted, kind=kind))
                 await db.flush()
             count += 1
         except IntegrityError:
             pass
     await db.commit()
     return count
+
+
+def _finish(row, status: str) -> None:
+    """End a row: terminal status, payload erased, stamped.
+
+    ⚠️ ONE FUNCTION SO `completed_at` CANNOT BE FORGOTTEN. Five places below
+    reach a terminal state, and a stamp missing from any one of them would not
+    fail — it would quietly make the queue-lag number on the tracker a lie,
+    which is worse than not having it. Same discipline as
+    `onboarding/service.py:_repair_blocked`.
+    """
+    row.status = status
+    row.payload_encrypted = ""
+    row.completed_at = datetime.now(UTC)
 
 
 class InboxWorker:
@@ -128,8 +146,7 @@ class InboxWorker:
                 unknown = processed.status is MessageStatus.received or (
                     processed.status is MessageStatus.failed and bool(processed.error)
                 )
-                row.status = "needs_review" if unknown else "done"
-                row.payload_encrypted = ""
+                _finish(row, "needs_review" if unknown else "done")
                 await db.commit()
                 return
             data = crypto.decrypt_json(row.payload_encrypted)
@@ -154,8 +171,11 @@ class InboxWorker:
                             MenuItem.restaurant_id == restaurant_id, MenuItem.available.is_(True)
                         ).order_by(MenuItem.sort_order, MenuItem.id).limit(30))).scalars())
                         transcript = await transcribe(account, str((message.get("audio") or {}).get("id", "")), names)
+                        # What Deepgram will bill for, kept before the payload is
+                        # erased — see `InboundMessage.audio_seconds`.
+                        row.audio_seconds = transcript.seconds
                         message = {"id": message["id"], "from": diner, "type": "text",
-                                   "text": {"body": transcript}, "_source": "voice"}
+                                   "text": {"body": transcript.text}, "_source": "voice"}
                         data["message"] = message
                         row.payload_encrypted = crypto.encrypt_json(data)
                         await db.commit()
@@ -168,8 +188,14 @@ class InboxWorker:
                 unknown = processed and (processed.status is MessageStatus.received or (
                     processed.status is MessageStatus.failed and bool(processed.error)
                 ))
-                row.status = "needs_review" if unknown else "done"
-                row.payload_encrypted = ""
+                if not unknown:
+                    # ⚠️ `error` IS WHY A ROW ENDED, NOT A LOG OF ITS ATTEMPTS.
+                    # A retryable `provider_unavailable` that succeeded on the
+                    # second try would otherwise stay on a finished row, and the
+                    # tracker — which reads a non-null error as a refusal —
+                    # would count a voice note that worked as one that failed.
+                    row.error = None
+                _finish(row, "needs_review" if unknown else "done")
                 await db.commit()
             except VoiceError as exc:
                 row.error = exc.reason
@@ -183,7 +209,7 @@ class InboxWorker:
                     channel = gate.RecordingChannel(await registry.provider_for(db, restaurant_id), session_factory=self.sessions)
                     await channel.send(payloads.text(diner, refusal(exc.reason)))
                     await IdempotencyGuard(db).complete(row.provider_message_id, MessageStatus.ignored)
-                    row.status, row.payload_encrypted = "done", ""
+                    _finish(row, "done")
                 await db.commit()
             except Exception:
                 # Recover on the next drain. The processed-message guard above
@@ -192,6 +218,6 @@ class InboxWorker:
                 row.status = "pending" if row.attempts < 3 else "needs_review"
                 row.available_at = datetime.now(UTC) + timedelta(seconds=5)
                 if row.status == "needs_review":
-                    row.payload_encrypted = ""
+                    _finish(row, "needs_review")
                 await db.commit()
                 log.exception("inbound processing failed for job %s", identifier)

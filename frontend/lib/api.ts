@@ -2198,6 +2198,41 @@ export type MessageUsage = {
   unclassified: number;
 };
 
+export type VoiceReason = { reason: string; count: number };
+
+export type VoiceDay = { day: string; transcribed: number; refused: number };
+
+/** The durable inbox itself, across every message kind — not only voice.
+ *  Voice is what required the queue, so voice is what put every inbound
+ *  message on that table; its parking lot is the cost of that. */
+export type VoiceQueue = {
+  /** Terminal, undecidable, waiting for a human. Never windowed away. */
+  needs_review: number;
+  pending: number;
+  oldest_pending_seconds: number | null;
+  /** Median arrival-to-completion. `drain_once` walks partitions serially, so
+   *  one slow transcription delays every other conversation's next message. */
+  median_lag_seconds: number | null;
+};
+
+export type VoiceUsage = {
+  days: number;
+  since: string;
+  /** ⚠️ Zero voice notes means two different things depending on these, so
+   *  they are shown rather than assumed. */
+  enabled: boolean;
+  configured: boolean;
+  received: number;
+  transcribed: number;
+  refused: number;
+  in_flight: number;
+  /** Summed audio duration. Minutes because that is the unit Deepgram bills in. */
+  audio_minutes: number;
+  reasons: VoiceReason[];
+  daily: VoiceDay[];
+  queue: VoiceQueue;
+};
+
 export type AuditRow = {
   id: number;
   actor_name: string;
@@ -2269,6 +2304,9 @@ export const ultraAudit = (limit = 100) =>
 
 export const ultraMessages = (days = 30) =>
   request<MessageUsage>(`/api/ultra/messages?days=${days}`);
+
+export const ultraVoice = (days = 30) =>
+  request<VoiceUsage>(`/api/ultra/voice?days=${days}`);
 
 export const adminLeads = (options: {
   status?: LeadStatus;

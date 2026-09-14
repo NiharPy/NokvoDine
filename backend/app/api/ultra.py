@@ -54,6 +54,7 @@ from app.models import (
     UserRole,
 )
 from app.models.document import REQUIRED_KINDS
+from app.models.inbound import InboundMessage
 from app.schemas.admin import required_document_kinds
 from app.models.plan import BY_CODE
 
@@ -813,3 +814,207 @@ async def plans() -> list[dict]:
         }
         for p in BY_CODE.values()
     ]
+
+
+# ------------------------------------------------------------ voice ordering
+
+
+class ReasonTotal(BaseModel):
+    reason: str
+    count: int
+
+
+class VoiceDay(BaseModel):
+    day: date
+    transcribed: int = 0
+    refused: int = 0
+
+
+class QueueHealth(BaseModel):
+    """The durable inbox itself, across every kind — not only voice.
+
+    ⚠️ WIDER THAN THE TAB IT SITS ON, DELIBERATELY. Voice is what required
+    `INBOUND_QUEUE_ENABLED`, so voice is what put every inbound message on this
+    table; a parking lot nobody can see is the cost of that, and it would be
+    perverse to surface it for audio alone.
+    """
+
+    #: Terminal, undecidable, and waiting for a human. `messaging/inbox.py`
+    #: parks a row here when it cannot tell whether a mutation happened.
+    needs_review: int
+    #: Not yet processed. A number that does not fall is a stalled worker.
+    pending: int
+    #: Age in seconds of the oldest unprocessed row, or None when there is none.
+    oldest_pending_seconds: float | None
+    #: Median seconds from arrival to completion in the window. This is what
+    #: `drain_once` walking partitions serially actually costs everyone else.
+    median_lag_seconds: float | None
+
+
+class VoiceOut(BaseModel):
+    days: int
+    since: datetime
+    #: ⚠️ WHETHER THE FEATURE IS ON, SHOWN BESIDE THE NUMBERS. Zero voice notes
+    #: has two completely different meanings depending on this, and a tracker
+    #: that cannot tell them apart invites "voice is broken" when the answer is
+    #: "voice is switched off".
+    enabled: bool
+    configured: bool
+    received: int
+    transcribed: int
+    refused: int
+    #: Still in flight: enqueued, not yet terminal.
+    in_flight: int
+    #: What Deepgram is billed on. Seconds are summed and shown as minutes
+    #: because that is the unit on the invoice.
+    audio_minutes: float
+    reasons: list[ReasonTotal]
+    daily: list[VoiceDay]
+    queue: QueueHealth
+
+
+#: Terminal states. A row outside these is still in flight.
+_ENDED = ("done", "needs_review")
+
+
+@router.get("/voice", response_model=VoiceOut)
+async def voice(db: SessionDep, days: int = 30) -> VoiceOut:
+    """Voice notes: how many, how they ended, and what the audio cost.
+
+    ⚠️ IT COUNTS ROWS, NOT TRANSCRIPTS. `inbound_messages` keeps its metadata
+    after `payload_encrypted` is erased, which is the only reason this page can
+    exist at all — nothing here has ever held what a diner said.
+
+    ⚠️ `kind IS NULL` IS NOT "NOT A VOICE NOTE". Every row enqueued before
+    migration `f2a7c41d9b06` has a null kind, so the filter is `kind = 'audio'`
+    and a window reaching back past that deploy under-counts rather than
+    mis-counts. The alternative — treating null as text — would be a number that
+    looks right and is wrong.
+
+    ⚠️ A REFUSAL IS A NON-NULL `error` ON A FINISHED ROW. `_process` clears the
+    error when the pipeline succeeds precisely so a retried-then-successful
+    voice note does not read as a failure here.
+    """
+    days = max(1, min(days, MAX_DAYS))
+    since = datetime.now(UTC) - timedelta(days=days)
+    audio = InboundMessage.kind == "audio"
+    window = InboundMessage.created_at >= since
+
+    received, transcribed, refused, in_flight, seconds = (
+        await db.execute(
+            select(
+                func.count(InboundMessage.id),
+                func.count(InboundMessage.id).filter(
+                    InboundMessage.status.in_(_ENDED),
+                    InboundMessage.error.is_(None),
+                ),
+                func.count(InboundMessage.id).filter(
+                    InboundMessage.status.in_(_ENDED),
+                    InboundMessage.error.is_not(None),
+                ),
+                func.count(InboundMessage.id).filter(
+                    InboundMessage.status.not_in(_ENDED)
+                ),
+                func.coalesce(func.sum(InboundMessage.audio_seconds), 0.0),
+            ).where(audio, window)
+        )
+    ).one()
+
+    # ------------------------------------------------------- why they failed
+    reasons = [
+        ReasonTotal(reason=str(reason), count=int(count))
+        for reason, count in await db.execute(
+            select(InboundMessage.error, func.count(InboundMessage.id))
+            .where(audio, window, InboundMessage.error.is_not(None))
+            .group_by(InboundMessage.error)
+            .order_by(func.count(InboundMessage.id).desc())
+        )
+    ]
+
+    # ------------------------------------------------------------- by day
+    #
+    # `func.date`, not `date_trunc`, so this answers identically on Postgres in
+    # production and on SQLite under test — the same rule `/messages` states.
+    daily: dict[date, VoiceDay] = {}
+    for day_value, ended, failed in await db.execute(
+        select(
+            func.date(InboundMessage.created_at).label("day"),
+            func.count(InboundMessage.id).filter(InboundMessage.status.in_(_ENDED)),
+            func.count(InboundMessage.id).filter(
+                InboundMessage.status.in_(_ENDED), InboundMessage.error.is_not(None)
+            ),
+        )
+        .where(audio, window)
+        .group_by("day")
+    ):
+        day = (
+            day_value
+            if isinstance(day_value, date)
+            else date.fromisoformat(str(day_value)[:10])
+        )
+        daily[day] = VoiceDay(
+            day=day, transcribed=int(ended) - int(failed), refused=int(failed)
+        )
+
+    return VoiceOut(
+        days=days,
+        since=since,
+        enabled=settings.voice_ordering_enabled,
+        configured=bool(settings.deepgram_api_key),
+        received=int(received),
+        transcribed=int(transcribed),
+        refused=int(refused),
+        in_flight=int(in_flight),
+        audio_minutes=round(float(seconds or 0) / 60, 2),
+        reasons=reasons,
+        daily=[daily[d] for d in sorted(daily)],
+        queue=await _queue_health(db, since),
+    )
+
+
+async def _queue_health(db, since: datetime) -> QueueHealth:
+    """The inbox's own state. Counts are LIVE, lag is over the window.
+
+    ⚠️ `needs_review` AND `pending` ARE NOT WINDOWED, and that is the point. A
+    row parked three weeks ago is still parked; hiding it because it is old is
+    how the parking lot became invisible in the first place.
+    """
+    needs_review, pending, oldest = (
+        await db.execute(
+            select(
+                func.count(InboundMessage.id).filter(
+                    InboundMessage.status == "needs_review"
+                ),
+                func.count(InboundMessage.id).filter(
+                    InboundMessage.status.in_(("pending", "processing"))
+                ),
+                func.min(InboundMessage.created_at).filter(
+                    InboundMessage.status.in_(("pending", "processing"))
+                ),
+            )
+        )
+    ).one()
+
+    # ⚠️ A MEDIAN IN PYTHON, NOT `percentile_cont` IN SQL. The suite runs on
+    # SQLite, which has no ordered-set aggregate, and a number that is only
+    # ever exercised in production is a number nobody can trust. The row count
+    # is bounded by the window and by `completed_at IS NOT NULL`.
+    lags = [
+        (as_utc(done) - as_utc(made)).total_seconds()
+        for made, done in await db.execute(
+            select(InboundMessage.created_at, InboundMessage.completed_at).where(
+                InboundMessage.created_at >= since,
+                InboundMessage.completed_at.is_not(None),
+            )
+        )
+    ]
+    lags.sort()
+
+    return QueueHealth(
+        needs_review=int(needs_review),
+        pending=int(pending),
+        oldest_pending_seconds=(
+            (datetime.now(UTC) - as_utc(oldest)).total_seconds() if oldest else None
+        ),
+        median_lag_seconds=round(lags[len(lags) // 2], 2) if lags else None,
+    )
