@@ -252,6 +252,13 @@ async def create_subscription(
             "plan_type": "PERIODIC",
             "plan_amount": rupees(amount_paise),
             "plan_currency": "INR",
+            # ⚠️ REQUIRED, AND ITS ABSENCE REFUSES EVERY SUBSCRIPTION. Cashfree
+            # answers `400 plan_details.plan_max_amount : should not be empty`,
+            # so no mandate could be registered and no restaurant onboarded —
+            # and nothing upstream could tell that from any other 400. Equal to
+            # `plan_amount` for the same reason `authorization_amount` is: these
+            # plans bill one fixed sum per month and have no use for headroom.
+            "plan_max_amount": rupees(amount_paise),
             "plan_max_cycles": cycles,
             "plan_intervals": 1,
             "plan_interval_type": "MONTH",
