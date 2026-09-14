@@ -105,6 +105,11 @@ class MessageIn(BaseModel):
     # Narrows the candidates; it does not bypass any check — a tapped code still
     # has to be this diner's, at this restaurant, and still cancellable.
     order_code: str | None = Field(default=None, max_length=16)
+    #: This message was spoken, not typed — `messaging/inbox.py` transcribed it
+    #: and rewrote it into a text message before it reached here. The ONLY thing
+    #: it changes is that secondary intents are read (see `CartPipeline.handle`)
+    #: and that multi-item extraction is on regardless of `ORDERING_BATCH_ENABLED`.
+    voice: bool = False
 
 
 class LineOut(BaseModel):
@@ -155,6 +160,9 @@ class MessageOut(BaseModel):
     needs_options_item_id: int | None = None
     needs_options_quantity: int = 1
     inferred: dict[str, str] = Field(default_factory=dict)
+    #: The message also confirmed the order, so the caller should show the cart
+    #: after applying `effect`. Never places anything — see `CartOutcome`.
+    then_checkout: bool = False
 
 
 async def _restaurant(db: AsyncSession, slug: str) -> Restaurant:
@@ -260,6 +268,7 @@ async def handle_message(
                 restaurant.id,
                 body.diner_wa_id,
                 confirmed=body.confirmed,
+                voice=body.voice,
             )
     except Exception as exc:  # noqa: BLE001
         if body.provider_message_id:
@@ -332,6 +341,7 @@ async def handle_message(
         needs_options_item_id=outcome.needs_options_item_id,
         needs_options_quantity=getattr(outcome.command, "quantity", 1),
         inferred=outcome.inferred,
+        then_checkout=outcome.then_checkout,
         cart=await _cart_out(db, restaurant.id, body.diner_wa_id),
     )
 

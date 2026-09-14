@@ -35,8 +35,22 @@ class BatchRequest(BaseModel):
     items: list[ItemRequest] = Field(min_length=1, max_length=12)
 
 
-def enabled(restaurant_id):
-    return settings.ordering_batch_enabled and (
+def enabled(restaurant_id, *, voice: bool = False):
+    """Whether this restaurant gets multi-item extraction for this message.
+
+    ⚠️ **A VOICE NOTE IMPLIES BATCH, EVEN WITH `ORDERING_BATCH_ENABLED` OFF.**
+    A spoken order is multi-item by nature — nobody records a voice note to say
+    "one naan" — and the single-item fallback does not fail loudly when it meets
+    one. It takes the first item it can resolve and DROPS the rest silently,
+    which the diner discovers at the cart or not at all.
+
+    The pilot gate still applies, and costs nothing here: `messaging/inbox.py`
+    already refuses to transcribe for a restaurant outside the pilot, so a voice
+    message cannot reach this line without having passed the same check.
+    """
+    if not (settings.ordering_batch_enabled or voice):
+        return False
+    return (
         not settings.ordering_pilot_restaurant_ids
         or restaurant_id in settings.ordering_pilot_restaurant_ids
     )

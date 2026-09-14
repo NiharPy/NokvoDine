@@ -59,6 +59,11 @@ class RoutingDecision(BaseModel):
     # ---- diagnostics, outside the required contract -----------------
     source: Source = "embedding"
     language: str = "und"
+    #: ⚠️ **NO LONGER DIAGNOSTIC-ONLY.** Every intent found in the message, the
+    #: primary included. `CartPipeline.handle` reads this to notice a
+    #: confirmation riding along with an order — but ONLY for a transcribed
+    #: voice note, because speech is what puts two intents in one utterance.
+    #: A typed message still applies exactly one operation.
     intents: list[Intent] = Field(default_factory=list)
     constraint_count: int = 0
     # Why the final model differs from the intent's mapped model, if it does.

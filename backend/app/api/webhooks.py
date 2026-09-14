@@ -1455,6 +1455,10 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                         # This path renders navigation intents as lists and
                         # drops the prose — so do not pay for it.
                         rich_surface=True,
+                        # Set by `messaging/inbox.py` when it rewrote a
+                        # transcribed voice note into this text message. It was
+                        # being set and read by nothing until now.
+                        voice=message.get("_source") == "voice",
                     ),
                     db,
                     engine,
@@ -1477,6 +1481,28 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             if getattr(outcome, "intent", "") == "order_status":
                 await _send_tracking(db, channel, restaurant, diner_wa_id, text)
                 continue
+            # ---- spoken "...and that's it, place the order"
+            #
+            # ⚠️ THE CART, NOT THE ORDER, AND THAT IS THE WHOLE SAFETY ARGUMENT.
+            # `summary` is the only way the cart is shown, and its "Place order"
+            # button is what opens the flow — so a confirmation heard inside a
+            # transcript still costs the diner one deliberate tap. A misheard one
+            # costs them a look at their own cart, which is why this can afford
+            # to act on the taxonomy's least reliable intent at all.
+            #
+            # ⚠️ NOT WHILE AWAITING AN ADDRESS. Reopening the cart mid-checkout
+            # overwrites `stage` and `pending_flow` and makes the diner start the
+            # address again — the same trap the `awaiting_address` branch below
+            # exists to avoid.
+            if getattr(outcome, "then_checkout", False) and not awaiting_address:
+                await _send_all(channel, render.addressed(
+                    await navigation.CartNavigation(db).summary(
+                        restaurant.id, diner_wa_id
+                    ),
+                    diner_wa_id,
+                ))
+                continue
+
             if (
                 getattr(outcome, "effect", None) is Effect.mutated
                 and getattr(outcome, "intent", "") != "simple_cancellation_request"

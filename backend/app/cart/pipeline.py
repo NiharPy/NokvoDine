@@ -97,10 +97,39 @@ class CartOutcome:
     #: `app/cart/infer.py`.
     needs_options_item_id: int | None = None
     inferred: dict[str, str] = field(default_factory=dict)
+    #: A confirmation was heard ALONGSIDE whatever else this message did, so the
+    #: caller should show the cart once it has applied the outcome above.
+    #:
+    #: ⚠️ ONLY EVER A REQUEST TO SHOW THE CART, NEVER TO PLACE AN ORDER. It
+    #: resolves to `CartNavigation.summary`, whose "Place order" button is what
+    #: actually opens the flow — so a misheard confirmation costs a diner one
+    #: look at their own cart. Voice is the reason it exists: speech puts a
+    #: whole order and its confirmation in one utterance, and
+    #: `simple_confirmation` is the weakest intent in the taxonomy.
+    then_checkout: bool = False
 
     @property
     def mutated(self) -> bool:
         return self.effect is Effect.mutated
+
+
+#: Intents that mean "I am done, take the order". `simple_confirmation` is the
+#: bare agreement the classifier already knows; the order-level ones are here
+#: because a diner who says "place the order" at the end of a voice note has
+#: confirmed whether or not the router called it an agreement.
+CONFIRMING = frozenset({Intent.simple_confirmation})
+
+
+def confirms(decision: RoutingDecision) -> bool:
+    """Did this message confirm the order, as its primary OR a secondary intent?
+
+    ⚠️ `decision.intents` IS READ AS CONTRACT HERE. `app/router/schemas.py`
+    files it under diagnostics, which was true while nothing acted on it. One
+    caller does now, and only for voice — see `CartPipeline.handle`.
+    """
+    return decision.intent in CONFIRMING or any(
+        found in CONFIRMING for found in decision.intents
+    )
 
 
 class CartPipeline:
@@ -117,12 +146,45 @@ class CartPipeline:
         diner_wa_id: str,
         *,
         confirmed: bool = False,
+        voice: bool = False,
+    ) -> CartOutcome:
+        """Apply one classified message, then note any confirmation riding along.
+
+        ⚠️ **THE SECONDARY INTENTS ARE READ HERE AND ONLY FOR VOICE.** Everything
+        below this method still applies exactly ONE operation, which is the
+        invariant this module exists to hold — a typed message is unchanged by
+        this wrapper, because a person typing sends one thought at a time.
+
+        Speech does not work that way. "two butter naans, a paneer tikka, and
+        that's it, place the order" is a multi-item order AND a confirmation in
+        one breath, and `decision.intents` already carries the second one — it
+        was classified all along and thrown away as diagnostics. This reads it
+        and asks the caller to show the cart afterwards. It does not place
+        anything, and it cannot: see `CartOutcome.then_checkout`.
+        """
+        outcome = await self._handle(
+            decision, message, restaurant_id, diner_wa_id,
+            confirmed=confirmed, voice=voice,
+        )
+        if voice and not outcome.then_checkout:
+            outcome.then_checkout = confirms(decision)
+        return outcome
+
+    async def _handle(
+        self,
+        decision: RoutingDecision,
+        message: str,
+        restaurant_id: int,
+        diner_wa_id: str,
+        *,
+        confirmed: bool = False,
+        voice: bool = False,
     ) -> CartOutcome:
         """Apply one classified message. Returns what happened and why."""
         intent = decision.intent
 
         from app.cart import batch
-        if batch.enabled(restaurant_id):
+        if batch.enabled(restaurant_id, voice=voice):
             if intent is Intent.multi_item_order:
                 return await batch.handle(self._db, decision, message, restaurant_id, diner_wa_id)
             if intent in (Intent.simple_cart_add, Intent.unknown):
