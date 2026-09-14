@@ -1,13 +1,14 @@
 "use client";
 
+import Link from "next/link";
 import { Cover } from "@/components/dine/market/Cover";
 import { DemoBadge, VegMark } from "@/components/dine/Marks";
-import { WhatsAppGlyph } from "@/components/dine/Icons";
-import { describeDistance, marketHandoff, type MarketCard as Card } from "@/lib/dine/market";
+import { describeDistance, type MarketCard as Card } from "@/lib/dine/market";
 import { formatPaise } from "@/lib/money";
+import { useMobileReveal } from "@/lib/dine/motion";
 
-export function MarketCard({ card, featured = false }: { card: Card; featured?: boolean }) {
-  const href = marketHandoff(card);
+export function MarketCard({ card, featured = false, index = 0 }: { card: Card; featured?: boolean; index?: number }) {
+  const reveal = useMobileReveal<HTMLAnchorElement>((index % 3) * 45);
   const distance = describeDistance(card.distance_km);
   const closed = card.open_now === false;
   const body = (
@@ -29,12 +30,11 @@ export function MarketCard({ card, featured = false }: { card: Card; featured?: 
           {!distance && card.from_paise === null && <span>Explore the kitchen&rsquo;s menu</span>}
         </div>
         <div className="dine-kitchen-action">
-          {href ? <><WhatsAppGlyph className="size-4" /><span>{closed ? "View on WhatsApp" : "Order on WhatsApp"}</span><span className="ml-auto" aria-hidden="true">↗</span><span className="sr-only"> (opens in a new tab)</span></>
-            : <span>Ordering coming soon</span>}
+          <span>Explore menu &amp; kitchen</span><span className="ml-auto" aria-hidden="true">↗</span>
         </div>
       </div>
     </>
   );
-  const className = `dine-kitchen-card ${featured ? "dine-kitchen-featured" : ""} ${href ? "dine-focus" : ""}`;
-  return href ? <a href={href} target="_blank" rel="noopener noreferrer" className={className}>{body}</a> : <div className={className}>{body}</div>;
+  const className = `dine-kitchen-card dine-focus ${featured ? "dine-kitchen-featured" : ""}`;
+  return <Link ref={reveal} href={`/dine/${encodeURIComponent(card.slug)}`} className={className}>{body}</Link>;
 }

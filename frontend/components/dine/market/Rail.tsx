@@ -17,7 +17,7 @@ export function Rail({ rail, index = 0 }: { rail: MarketRail; index?: number }) 
         <p>{rail.why}</p>
       </details>
       <div className="dine-kitchen-grid">
-        {rail.cards.map((card) => <MarketCard key={card.slug} card={card} />)}
+        {rail.cards.map((card, cardIndex) => <MarketCard key={card.slug} card={card} index={cardIndex} />)}
       </div>
     </section>
   );

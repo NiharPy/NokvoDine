@@ -1,50 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { NokvoLockup } from "@/components/Logo";
-import { ChevronDownIcon, MapPinIcon } from "@/components/dine/Icons";
-import { ChatDock } from "@/components/dine/market/ChatDock";
-import { LocationGate } from "@/components/dine/market/LocationGate";
+import { useEffect, useState } from "react";
+import { useDine } from "@/components/dine/DineShell";
 import { MarketCard } from "@/components/dine/market/MarketCard";
 import { Rail } from "@/components/dine/market/Rail";
 import { fetchMarket, type Coords, type Market } from "@/lib/dine/market";
 
-/** A missing decision is different from an explicit city-wide browse. */
 export default function MarketShell({ children }: { children?: React.ReactNode }) {
-  const [location, setLocation] = useState<{ coords?: Coords } | null>(null);
-  const [assistantOpen, setAssistantOpen] = useState(false);
-  const grantCoords = useCallback((coords: Coords) => setLocation({ coords }), []);
-
+  const { coords, ask } = useDine();
   return (
-    <main className="dine-market">
-      <header className="dine-header">
-        <div className="dine-container dine-header-inner">
-          <a href="/dine" aria-label="NOKVO Dine home" className="dine-focus dine-wordmark">
-            <NokvoLockup style={{ height: 22 }} />
-          </a>
-          {location ? (
-            <div className="dine-header-actions">
-              <button type="button" className="dine-location-switch dine-focus" onClick={() => { setLocation(null); setAssistantOpen(false); }}>
-                <MapPinIcon className="size-4" />
-                <span>{location.coords ? "Near me" : "Hyderabad"}</span>
-                <ChevronDownIcon className="size-3.5" />
-                <span className="sr-only"> — change location</span>
-              </button>
-              <button type="button" className="dine-header-ask dine-focus" onClick={() => setAssistantOpen(true)}>Ask NOKVO <span aria-hidden="true">↗</span></button>
-            </div>
-          ) : <span className="dine-header-city">Hyderabad, India</span>}
-        </div>
-      </header>
-      {location === null ? (
-        <LocationGate radiusKm={3} onLocated={grantCoords} onDeclined={() => setLocation({})} />
-      ) : (
-        <>
-          <Marketplace key={location.coords ? `${location.coords.lat},${location.coords.lng}` : "city"} coords={location.coords} onAsk={() => setAssistantOpen(true)} />
-          {children}
-          <ChatDock coords={location.coords} onGrantCoords={grantCoords} open={assistantOpen} onOpenChange={setAssistantOpen} />
-        </>
-      )}
-    </main>
+    <>
+      <Marketplace key={coords ? `${coords.lat},${coords.lng}` : "city"} coords={coords} onAsk={ask} />
+      {children}
+    </>
   );
 }
 

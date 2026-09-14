@@ -65,14 +65,38 @@ class Settings(BaseSettings):
     # the rehearsal audience; flipping this sends it to diners, and it can only
     # be flipped honestly once the flow has actually been published.
     ordering_flow_v3_published: bool = False
+    # ⚠️ EMPTY MEANS EVERY RESTAURANT, NOT NONE. Every `ordering_*` flag above
+    # and voice below is scoped by this list, so leaving it empty while turning
+    # one of them on ships that feature to every tenant at once.
     ordering_pilot_restaurant_ids: list[int] = []
+
+    # ----------------------------------------------------- voice note ordering
+    #
+    # README §125. A diner sends a voice note; Deepgram Nova-3 transcribes it
+    # and the TEXT goes through the existing ordering pipeline unchanged.
+    #
+    # ⚠️ VOICE REQUIRES THE DURABLE QUEUE, and `InboxWorker.start` refuses to
+    # boot if it is asked for without one. Transcription takes seconds and may
+    # fail; a FastAPI background task has nowhere to put either fact, so the
+    # message has to be a row before the work starts.
     inbound_queue_enabled: bool = False
     voice_ordering_enabled: bool = False
     deepgram_api_key: str = ""
+    # ⚠️ `multi` AND `te` ARE EXCLUSIVE, AND THE CHOICE IS DEPLOYMENT-WIDE.
+    # Nova-3's multilingual code-switching covers English, Spanish, French,
+    # German, Hindi, Russian, Portuguese, Japanese, Italian and Dutch — TELUGU
+    # IS NOT IN IT. Telugu exists on Nova-3 only as the monolingual `te`, which
+    # then does not code-switch with English. `multi` is the default because a
+    # Hyderabad diner mixing English into Hindi is the common case and a
+    # Telugu-only setting would mishear all of them; picking `te` is a decision
+    # about every restaurant on the deployment, not one of them.
     deepgram_language: Literal["multi", "te"] = "multi"
     voice_max_bytes: int = 5 * 1024 * 1024
     voice_max_seconds: int = 120
     voice_min_confidence: float = 0.75
+    # The Gupshup media download in `chat/voice.py` has never run against a live
+    # app and has no test. It stays off, and with App Review cleared there is no
+    # tenant it would serve — see the provider note below.
     voice_gupshup_enabled: bool = False
 
     # Signs the session cookie. Generated per-process when unset, which means
@@ -311,15 +335,17 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------ WhatsApp provider
     #
-    # NOKVO reaches WhatsApp through a BSP (Gupshup) until Meta App Review
-    # clears, then directly. See README §36.
+    # NOKVO reached WhatsApp through a BSP (Gupshup) until Meta App Review
+    # cleared. It cleared on 2026-08-26, so every number is Meta Cloud now and
+    # this default says so. See README §36 and §125.
     #
-    # This default applies ONLY to a restaurant onboarding for the first time.
-    # The live provider for an existing tenant is `whatsapp_accounts.provider`,
-    # a per-tenant column — that is what makes the cutover a restaurant-by-
-    # restaurant decision rather than a flag day, and changing this setting
-    # must never move a tenant that is already connected.
-    whatsapp_provider_default: Literal["gupshup", "meta_cloud"] = "gupshup"
+    # ⚠️ NOTHING READS THIS SETTING. The value that actually decides a new
+    # connection is `WhatsAppAccount.provider`, whose column default is
+    # `meta_cloud` and which `onboarding/service.py` passes explicitly anyway.
+    # Flipped rather than deleted so that anyone who finds it and sets it is
+    # not led into believing they have moved a tenant: the live provider for an
+    # existing tenant is that per-tenant column, and no setting may move it.
+    whatsapp_provider_default: Literal["gupshup", "meta_cloud"] = "meta_cloud"
 
     gupshup_partner_base_url: str = "https://partner.gupshup.io"
     gupshup_partner_email: str = ""

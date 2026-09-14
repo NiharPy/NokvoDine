@@ -150,9 +150,15 @@ class WhatsAppAccount(Base):
         ForeignKey("restaurants.id", ondelete="CASCADE"), index=True
     )
 
+    # ⚠️ THE REAL DEFAULT PROVIDER LIVES HERE, not in `settings`. It was
+    # `gupshup` while NOKVO reached WhatsApp through a BSP; Meta App Review
+    # cleared on 2026-08-26 and every number is Meta Cloud now. There is no
+    # `server_default`, so this moves nothing that is already connected — it
+    # only decides a row inserted without an explicit provider, which is the
+    # case a future creation site would hit silently.
     provider: Mapped[ChannelProvider] = mapped_column(
         Enum(ChannelProvider, name="channel_provider", native_enum=False),
-        default=ChannelProvider.gupshup,
+        default=ChannelProvider.meta_cloud,
     )
     onboarding_method: Mapped[OnboardingMethod] = mapped_column(
         Enum(OnboardingMethod, name="onboarding_method", native_enum=False),

@@ -75,13 +75,39 @@ def client(monkeypatch):
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Capture what the route hands to the background handler."""
+    """Capture what the route hands to the background handler.
+
+    ⚠️ PINS `inbound_queue_enabled` OFF, BECAUSE IT IS NOW ON IN A REAL
+    DEPLOYMENT. `_queue_or_background` has two branches and this fixture is the
+    background one — stubbing `handle_inbound` while the ambient setting sends
+    the payload to the durable table captures nothing and the route 503s on a
+    database these tests deliberately do not have. Read from `settings` rather
+    than pinned, three transport-authentication tests turned red the day voice
+    ordering was configured, which is a fact about the environment and not
+    about the door they are testing. `test_the_queue_branch_still_acks` covers
+    the other side.
+    """
     calls: list[tuple[dict, ChannelProvider]] = []
 
     async def _fake(payload, provider):
         calls.append((payload, provider))
 
+    monkeypatch.setattr(settings, "inbound_queue_enabled", False)
     monkeypatch.setattr(webhooks, "handle_inbound", _fake)
+    return calls
+
+
+@pytest.fixture
+def queued(monkeypatch):
+    """The other branch: what the route hands to the durable queue."""
+    calls: list[tuple[dict, ChannelProvider]] = []
+
+    async def _fake_enqueue(db, payload, provider):
+        calls.append((payload, provider))
+        return 1
+
+    monkeypatch.setattr(settings, "inbound_queue_enabled", True)
+    monkeypatch.setattr("app.messaging.inbox.enqueue", _fake_enqueue)
     return calls
 
 
@@ -100,6 +126,20 @@ async def test_gupshup_accepts_a_correct_path_token(client, captured):
     assert response.status_code == 200
     assert response.text == "EVENT_RECEIVED"
     assert captured[0][1] is ChannelProvider.gupshup
+
+
+async def test_the_queue_branch_still_acks(client, queued):
+    """⚠️ THE ACK IS THE WHOLE CONTRACT, ON EITHER BRANCH. With the durable
+    queue on, the route persists before answering instead of scheduling a
+    background task — and if that 200 does not go out, Meta retries a message
+    that was in fact received."""
+    async with client as http:
+        response = await http.post(
+            "/api/webhooks/whatsapp/gupshup/tok-secret", json=envelope("pnid-1")
+        )
+    assert response.status_code == 200
+    assert response.text == "EVENT_RECEIVED"
+    assert queued[0][1] is ChannelProvider.gupshup
 
 
 async def test_gupshup_rejects_a_wrong_path_token(client, captured):

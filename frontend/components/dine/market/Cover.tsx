@@ -5,7 +5,7 @@ import Image from "next/image";
 import { coverHue, type MarketCard } from "@/lib/dine/market";
 
 /** Real kitchen photography, with a typographic fallback if absent or broken. */
-export function Cover({ card, featured = false }: { card: MarketCard; featured?: boolean }) {
+export function Cover({ card, featured = false }: { card: Pick<MarketCard, "slug" | "name" | "cuisine" | "cover_image_url">; featured?: boolean }) {
   const [failed, setFailed] = useState(false);
   if (card.cover_image_url && !failed) {
     return (

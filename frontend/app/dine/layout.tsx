@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Instrument_Serif } from "next/font/google";
+import { DineShell } from "@/components/dine/DineShell";
 import "./dine.css";
 
 const displaySerif = Instrument_Serif({
@@ -54,7 +55,7 @@ export const viewport: Viewport = {
 export default function DineLayout({ children }: LayoutProps<"/dine">) {
   return (
     <div className={`${displaySerif.variable} dine-experience relative min-h-dvh`}>
-      {children}
+      <DineShell>{children}</DineShell>
     </div>
   );
 }

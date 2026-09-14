@@ -762,6 +762,13 @@ refusing preflight, not a flag day).
 | 2026-09-08 | **The Search Console token is served from the page, not held as a secret.** Its whole job is to be public in the `<head>` where Google reads it; it grants no access and proves only domain ownership, so it sits beside `SITE_ORIGIN` in `lib/site.ts` rather than in Key Vault. Declared once at the ROOT layout and inherited — Next merges metadata down the segment chain, and neither public layout overrides `verification`. |
 | 2026-09-09 | **Two Search Console verification methods are held at once**, an HTML file in `public/` and the meta tag, on different tokens. Losing verification stops reporting and re-verifying is a console round-trip, so the redundancy costs a 53-byte file. ⚠️ The browser's ` (1)` duplicate-download suffix is fatal and silent — Google fetches the exact filename — and `output: "standalone"` does not ship `public/`, so `frontend/Dockerfile`'s copy of it is load-bearing. |
 | 2026-09-08 | **Either form Search Console hands out is accepted.** The same token is offered bare (for the meta tag) and prefixed `google-site-verification=` (for the DNS TXT record); the prefixed one pasted into a meta tag verifies nothing and fails silently, so the prefix is stripped in code rather than left as a trap. |
+| 2026-09-14 | **Both provider defaults now say `meta_cloud`**, App Review having cleared on 2026-08-26. ⚠️ `settings.whatsapp_provider_default` is read by NOTHING — the value that decides a new connection is the `whatsapp_accounts.provider` column default, and there is no `server_default`, so neither moves a restaurant that is already connected. Flipped rather than deleted so nobody sets it believing it did something. See [§125](#125-voice-notes-and-the-bsp-that-is-no-longer-in-the-path-2026-09-14). |
+| 2026-09-14 | **The Gupshup code stays, and blank `GUPSHUP_*` credentials are now the CORRECT production state.** The 2026-08-21 entry called it a seam to be crossed, not an integration to rip out; crossing it does not change that. The practical effect is that `voice.py`'s untested Gupshup media download is on a branch no tenant reaches. |
+| 2026-09-14 | **Voice ordering is configured on, pilot-scoped.** ⚠️ `INBOUND_QUEUE_ENABLED` is an architecture switch, not a feature flag — it moves every inbound message onto `inbound_messages` — and voice without it RAISES at startup rather than dropping voice notes quietly. |
+| 2026-09-14 | **`DEEPGRAM_LANGUAGE=multi`, which means no Telugu.** Nova-3's code-switching set is English/Spanish/French/German/Hindi/Russian/Portuguese/Japanese/Italian/Dutch; Telugu exists only as the monolingual `te`, which then drops English. A diner mixing English into Hindi is the ordinary case, so `multi` wins — and the setting is deployment-wide, not per restaurant. |
+| 2026-09-14 | **A blank boolean in a tracked template is a BOOT FAILURE, not a safe default.** pydantic raises `bool_parsing` on the empty string, so the voice switches ship `false` filled in and are named on `CONFIG_NOT_CREDENTIAL`. `DEEPGRAM_API_KEY` is not on that list and stays blank — it is the credential. |
+| 2026-09-14 | **`backend/.env` is stale and nothing reads it — `.env.dev` is the file `config.py` loads.** The old one still carries a full set of values and a header telling you to `source` it, so configuration written there is silently inert. It is where `whatsapp_credentials_key` was hiding, which is why four `tests/delivery/test_registry.py` tests had been failing locally. |
+| 2026-09-14 | **A test fixture pins the branch it is the fixture for.** `tests/channels/test_webhooks.py` stubbed `handle_inbound` while reading `inbound_queue_enabled` from the ambient environment, so turning the queue on turned three transport-authentication tests red for a reason unrelated to authentication. |
 
 ---
 
@@ -15057,6 +15064,15 @@ landed three times; this was the fourth, and the worst-shaped of them —
 `notified`, so **no recurring debit would ever have been collected** and the
 only symptom would have been a loop logging an exception every fifteen minutes.
 
+⚠️ **AND THE CHAIN TEST THEN CAUGHT ITSELF BEING A CLOCK TEST.** It passed,
+then failed twenty minutes later at 17:11 IST — because the runner had
+correctly DEFERRED a UPI debit inside NPCI's evening window (17:00–21:30) and
+the test read that as a broken chain. The production code was right; the test
+was flaky for whoever ran the suite at the wrong hour. It now controls the
+clock, and the deferral it accidentally demonstrated is asserted deliberately:
+deferred not failed, no `past_due`, cards unaffected, and the cycle still
+collected once the window closes.
+
 ⚠️ **NO SINGLE-PASS TEST COULD HAVE FOUND IT.** Every other billing test
 exercises one pass; the passes hand rows to each other through STATUS, and this
 failure lives only where one pass reads a timestamp another pass wrote and the
@@ -15116,10 +15132,10 @@ c58d3f0a6b17 (head)
 ```
 
 ```
-3369 passed, 4 failed, 22 skipped
+3389 passed, 4 failed, 22 skipped
 ```
 
-`tests/billing/` is 179 of those, across seven files, plus `test_payu_checkout.py`
+`tests/billing/` is 200 of those, across eight files, plus `test_payu_checkout.py`
 and `test_abandoned_reaper.py` on the API side. The hash vectors are computed by
 hand rather than by calling the function under test, because a test asserting
 `request_hash(x) == request_hash(x)` passes with every pipe count.
@@ -15136,6 +15152,36 @@ the application being ignored, and the only symptom was four tests failing for a
 reason that looked like a missing secret rather than a missing FILE. Either
 rename it, copy the keys across, or run with `ENV_FILE=.env`.
 
+### The preflight, and what it found on the live account
+
+`python -m app.billing.preflight` makes ONE read-only `verify_payment` call for
+a txnid that cannot exist, and reports whether this deployment could bill
+anybody. ⚠️ **It cannot move money, so it is safe against a production account
+and safe in a deploy step** — which is the point, because the thing most worth
+testing from the production server is whether the production server can reach
+PayU at all. `--check` exits non-zero for a gate.
+
+⚠️ **RUN AGAINST THE LIVE CREDENTIALS ON 2026-09-13, IT FAILED:**
+
+```
+  probing https://info.payu.in/merchant/postservice.php?form=2 (read-only) …
+  ✗ PayU said: Invalid Hash.
+```
+
+The identical command against the test pair passed in the same session, so the
+code is not the variable. `Invalid Hash.` is PayU's answer to **four different
+problems** and names none of them, which is why the command ranks them: the key
+is paired with a different SALT VERSION (PayU issues v1 and v2 per key and only
+one signs the classic postservice commands), the key and salt are from
+different accounts, or the merchant account is not activated yet.
+
+⚠️ **IT IS NOT AN IP-ALLOWLISTING PROBLEM, AND THE COMMAND SAYS SO EXPLICITLY.**
+Allowlisting times out; it does not reject a hash. Without that line the first
+move is a ticket to PayU and a two-day wait on the wrong question.
+
+**So subscription billing cannot go live until PayU confirms which salt pairs
+with key `8rYB4R` for the classic API.** Everything else is built and tested.
+
 ### Operational
 
 ```
@@ -15149,6 +15195,10 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"   # PAYU_CALLBACK_T
 #   POST {PUBLIC_BASE_URL}/api/webhooks/billing/payu/{PAYU_CALLBACK_TOKEN}
 #   POST {PUBLIC_BASE_URL}/api/webhooks/billing/payu/return/{PAYU_CALLBACK_TOKEN}
 
+# Is billing wired up on THIS deployment? Read-only, safe in production.
+python -m app.billing.preflight
+python -m app.billing.preflight --check   # non-zero for a deploy gate
+
 # Drive one reconciler tick by hand, without the loop:
 python -c "
 import asyncio
@@ -15157,3 +15207,189 @@ from app.billing.reconciler import BillingReconciler
 print(asyncio.run(BillingReconciler(SessionLocal).drain_once()))
 "
 ```
+
+
+---
+
+## 125. Voice notes, and the BSP that is no longer in the path (2026-09-14)
+
+The voice pipeline was written in [§100](#100-reviewing-the-ordering-work-and-two-rules-it-broke-2026-09-09) and merged switched off. Nothing about it had
+ever been configured — not in `backend/.env`, not in any of the three templates,
+not in `infra/secrets.map` — so a diner's voice note reached
+`webhooks.py`'s *"ignoring unsupported message type"* and got silence back. And
+the one branch of it that had never been exercised was gated behind a provider
+NOKVO no longer uses. Both are settled here.
+
+### The provider defaults still said Gupshup
+
+The status line at the top of this file has recorded App Review as **APPROVED**
+since 2026-08-26. Every number is Meta Cloud. Two defaults had not been told:
+`settings.whatsapp_provider_default` and the `WhatsAppAccount.provider` column.
+
+⚠️ **THE SETTING IS READ BY NOTHING.** `whatsapp_provider_default` appears in
+`config.py` and in no other file. The value that decides a new connection is the
+COLUMN default, and `onboarding/service.py` passes `meta_cloud` explicitly on
+the only path that creates a row — so today neither default changes an outcome.
+That is precisely why the column one was worth flipping: the next creation site
+inherits it without saying so, and the next person to set the setting will
+believe they moved something. Both now say `meta_cloud`, and the setting says in
+a comment that it is inert.
+
+⚠️ **NEITHER MOVES A TENANT THAT IS ALREADY CONNECTED.** There is no
+`server_default` on the column, so this is an ORM default for new inserts only.
+The live provider for an existing restaurant is its own row — that is what makes
+a cutover restaurant-by-restaurant rather than a flag day, and no setting may
+overrule it.
+
+**The Gupshup code stays.** The 2026-08-21 decision called it *"a seam to be
+crossed, not an integration to be ripped out"*, and crossing it does not change
+that. What changes is that blank `GUPSHUP_*` credentials in
+`.env.prod.example` are now annotated as the CORRECT production state rather
+than reading like an unfinished job.
+
+The consequence for voice is that the weakest part of `chat/voice.py` is on a
+branch no tenant reaches. The Gupshup media download has no test, has never run
+against a live app, and — unlike `gupshup.py`'s send path — does not refresh an
+expired app token on a 401. `voice_gupshup_enabled` stays `false`, and there is
+now nothing for it to serve.
+
+### What it took to turn voice on
+
+Four settings, and the first two are a pair:
+
+```
+INBOUND_QUEUE_ENABLED=true
+VOICE_ORDERING_ENABLED=true
+DEEPGRAM_API_KEY=...            # console.deepgram.com; backend/.env only
+DEEPGRAM_LANGUAGE=multi
+```
+
+⚠️ **`INBOUND_QUEUE_ENABLED` IS AN ARCHITECTURE SWITCH, NOT A FEATURE FLAG.** It
+moves EVERY inbound message off FastAPI background tasks and onto the
+`inbound_messages` table. Voice cannot work without it — transcription takes
+seconds and can fail, and a background task has nowhere to put either fact — and
+`InboxWorker.start` RAISES on voice without the queue rather than booting
+half-configured and dropping voice notes quietly. It also needs
+`WHATSAPP_CREDENTIALS_KEY` (`crypto.configured()`, or the worker refuses) and
+migration `d98b51c703a2`, which `scripts/deploy.sh` applies on every deploy.
+
+⚠️ **`ORDERING_PILOT_RESTAURANT_IDS` EMPTY MEANS EVERY RESTAURANT, NOT NONE.**
+Same for every `ordering_*` flag it scopes. Set it before the switches, not
+after.
+
+### ⚠️ `multi` and `te` are exclusive, and Telugu is not in `multi`
+
+`deepgram_language` is typed `Literal["multi", "te"]`, which §100 already noted
+is the real Nova-3 constraint. What that constraint COSTS was never written
+down. Nova-3's multilingual code-switching covers English, Spanish, French,
+German, Hindi, Russian, Portuguese, Japanese, Italian and Dutch. **Telugu is not
+among them.** It exists on Nova-3 only as the monolingual `te`, which then does
+not code-switch with English.
+
+`multi` is the default because a Hyderabad diner mixing English into Hindi is
+the ordinary case and `te` would mishear every one of them. The setting is
+deployment-wide, so this is a decision about every restaurant on the platform
+rather than about the pilot — worth knowing before someone flips it for one.
+
+### ⚠️ The file the configuration went into first was one nothing reads
+
+`backend/.env` and `backend/.env.dev` sit beside each other, and only the second
+is loaded — `config.py` defaults `ENV_FILE` to `.env.dev`, which is the split
+`a178b4f` made deliberately so that *"a file named `.env.dev` sitting next to a
+`DATABASE_URL` pointing at production reads as wrong at a glance"*. The older
+`.env` still carries a full set of values and a header telling you to `source`
+it, so it looks live. Settings written into it are simply not read, and the
+symptom is silence rather than an error.
+
+It had already cost something before today: `whatsapp_credentials_key` lives in
+that stale file, so locally `crypto.configured()` was False and four
+`tests/delivery/test_registry.py` tests failed for want of it. `.env.dev` now
+carries the key, and those four pass. **The whole local suite is green:
+3,395 passed, 21 skipped.**
+
+### ⚠️ Three transport tests were reading the ambient flag
+
+`tests/channels/test_webhooks.py` is about the door — path tokens, signatures,
+and the ack that must go out regardless. Its `captured` fixture stubs
+`handle_inbound`, which is `_queue_or_background`'s BACKGROUND branch, and
+nothing pinned the setting that chooses between them. So turning the queue on
+sent those payloads to the durable table, the route answered 503 from a
+database this suite deliberately does not have, and three authentication tests
+went red for a reason that has nothing to do with authentication.
+
+The fixture pins the branch it is the fixture for, and
+`test_the_queue_branch_still_acks` covers the other one — because on either
+branch, a missing 200 means Meta retries a message that did arrive.
+
+### Three things that were assumed, and are now checked
+
+**mutagen parses what WhatsApp actually sends.** `test_voice_inbox.py` builds
+its fixtures with `wave.open` — every test feeds `validate_audio` a WAV, and
+WhatsApp only ever sends `audio/ogg; codecs=opus`. So the format the product
+receives had never once been through the function that gates it. Checked with a
+hand-built Ogg Opus stream: sniffed as `OggOpus`, duration 2.0s, `validate_audio`
+returns it. It works — but it was a guess until today, and a WAV-only fixture
+is why.
+
+**Keyterm prompting survives `language=multi`.** Deepgram supports keyterms on
+Nova-3 multilingual, capped at 500 tokens across all of them; `voice.py` budgets
+400 BYTES, comfortably under.
+
+**And the whole path was run once, for real.** A synthesised utterance — *"two
+butter naan and one chicken 65 please"* — through `voice.transcribe` with only
+the WhatsApp media download stubbed, against the live key, came back:
+
+```
+'Two Butter Naan and one Chicken 65, please.'
+```
+
+⚠️ **THE CAPITALISATION IS THE EVIDENCE.** `Butter Naan` and `Chicken 65` are
+returned spelled as the keyterms were passed, which is what proves the menu
+names reached the model rather than merely being accepted by it. Key, params,
+confidence floor and keyterm budget are all confirmed working together — not
+just configured.
+
+### ⚠️ A blank boolean in a template is not "off", it is a boot failure
+
+`test_repo_hygiene` requires tracked templates to carry no values — the property
+that makes the `.gitignore` negations safe. The obvious way to satisfy it was to
+ship `INBOUND_QUEUE_ENABLED=` blank.
+
+pydantic reads that as the empty string and raises `bool_parsing`. A template
+blanked to pass the test would hand somebody a file that refuses to start, which
+is how `DEBUG` and `COOKIE_SECURE` came to be on `CONFIG_NOT_CREDENTIAL` in the
+first place. The two switches, the language and the pilot list are named there
+now, with `false` shipped visibly — the same argument `PAYU_MODE` is there on.
+
+⚠️ `DEEPGRAM_API_KEY` is deliberately NOT on that list. It is the credential;
+it stays blank in all three templates and lives in `backend/.env` and Key Vault.
+`infra/secrets.map` needs no edit — `--sync-new` discovers it and creates
+`deepgram-api-key` from the host file.
+
+### Not done
+
+* **Nothing caps what Deepgram may spend.** `app/core/limits.py` bounds a day's
+  LLM bill by summing `llm_calls` — *"only a spend cap bounds a bill"* — and
+  voice is a second metered vendor with no counter, no daily ceiling and no
+  per-diner cap. A hundred voice notes is a hundred billable requests, and the
+  first place it would show up is an invoice.
+* **`needs_review` has no operator surface.** The string appears in
+  `messaging/inbox.py` and nowhere else: no console page, no endpoint, no
+  metric, no alert. The durable queue's parking lot is invisible, which is
+  §99's *"105 inbound messages were `ignored` in 24 hours… nothing alerting
+  anyone"* in a new shape. Nor is there a counter for voice refusals.
+* **Transcription blocks every other conversation.** `drain_once` walks
+  partitions serially in one loop and `transcribe` holds `asyncio.timeout(50)`,
+  so one slow voice note delays the next message in every other conversation.
+  The background-task path it replaces was concurrent — this is a latency
+  regression for diners who never sent a voice note.
+* **The diner is never told what was heard.** `inbox.py` stamps
+  `"_source": "voice"` on the synthesised text message and NOTHING READS IT —
+  backend or frontend. A misheard dish enters the cart with no confirmation, and
+  `mark_read` only fires after transcription, so for those seconds there is not
+  even a tick.
+* **The privacy notice does not mention it.** `legal/customer-privacy/v1.md`
+  names Google Maps Platform as the only third party that receives diner data.
+  Voice sends the recording itself to Deepgram, in the US. Under DPDP that
+  belongs in the notice BEFORE the first voice note from a real diner — a v2,
+  not an edit.

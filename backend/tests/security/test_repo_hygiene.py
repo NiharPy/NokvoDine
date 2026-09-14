@@ -78,6 +78,19 @@ CONFIG_NOT_CREDENTIAL = {
     # template value cannot become a running misconfiguration the way a
     # credential can.
     "PAYU_MODE",
+    # README §125. Four names that are configuration in the same sense as
+    # DEBUG above: two switches, a Deepgram LANGUAGE (`multi` or `te`), and a
+    # list of restaurant ids. None is a credential — `DEEPGRAM_API_KEY` is, and
+    # is deliberately NOT on this list.
+    #
+    # ⚠️ AND A BLANK BOOLEAN IS NOT A SAFE DEFAULT, IT IS A BOOT FAILURE.
+    # pydantic parses `INBOUND_QUEUE_ENABLED=` as the empty string and raises
+    # `bool_parsing`, so a template that shipped these blank would hand somebody
+    # a file that refuses to start. Shipping `false` is what makes "off unless
+    # you turn it on" both true and visible — the same argument PAYU_MODE is
+    # here on.
+    "INBOUND_QUEUE_ENABLED", "VOICE_ORDERING_ENABLED",
+    "DEEPGRAM_LANGUAGE", "ORDERING_PILOT_RESTAURANT_IDS",
 }
 
 #: What each template may carry ON TOP of the shared set above.

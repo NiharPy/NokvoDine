@@ -32,6 +32,19 @@ from app.models import (
 
 
 @pytest.fixture
+def open_hours(monkeypatch):
+    """Outside NPCI's quiet windows, whatever time the suite actually runs.
+
+    ⚠️ WITHOUT THIS THE CHAIN TEST IS A CLOCK TEST. UPI debits are deferred
+    between 10:00–13:00 and 17:00–21:30 IST, so a suite run at 17:11 sees the
+    runner correctly decline to debit and reads it as a broken chain. It caught
+    exactly that once. The deferral itself is asserted below, deliberately,
+    rather than left to whoever runs the tests at the wrong hour.
+    """
+    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: False)
+
+
+@pytest.fixture
 def payu_stub(monkeypatch):
     """PayU, answering happily and recording what it was asked."""
     calls = {"pre_debit": [], "si_transaction": [], "verify_payment": []}
@@ -115,7 +128,7 @@ async def test_consent_collects_cycle_one_and_schedules_cycle_two(
 
 
 async def test_a_cycle_walks_schedule_notify_debit_captured(
-    db, restaurant, sessions, payu_stub
+    db, restaurant, sessions, payu_stub, open_hours
 ):
     """⚠️ THE CHAIN. Each pass must select what the previous one wrote."""
     row = await _active(db, restaurant)
@@ -244,3 +257,89 @@ async def test_an_unconfigured_deployment_does_nothing_quietly(
     assert counts == {
         "chased": 0, "scheduled": 0, "notified": 0, "debited": 0, "settled": 0
     }
+
+
+# ------------------------------------------------------- NPCI's quiet windows
+
+
+async def test_a_upi_debit_inside_a_quiet_window_is_deferred_not_failed(
+    db, restaurant, sessions, payu_stub, monkeypatch
+):
+    """⚠️ DEFERRED, NEVER FAILED. NPCI asks merchants off the peak; it does not
+    refuse. Fabricating a failure would put a `failed` row and a `past_due`
+    subscription behind a rule that refused nothing — and `past_due` is a state
+    somebody eventually acts on.
+    """
+    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: True)
+    row = await _active(db, restaurant, instrument=MandateInstrument.upi)
+    runner = BillingReconciler(sessions)
+    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
+    await db.commit()
+
+    await runner.drain_once()
+    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
+    charge.debit_on = datetime.now(UTC).date()
+    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
+    await db.commit()
+
+    await runner.drain_once()
+
+    await db.refresh(charge)
+    await db.refresh(row)
+    assert charge.status is ChargeStatus.notified, "the row should be untouched"
+    assert not payu_stub["si_transaction"], "a debit ran inside a quiet window"
+    assert charge.status is not ChargeStatus.failed
+    assert row.status is SubscriptionStatus.active, "a deferral marked it past_due"
+    assert row.charges_collected == 1
+
+
+async def test_a_card_debit_ignores_the_quiet_windows(
+    db, restaurant, sessions, payu_stub, monkeypatch
+):
+    """⚠️ UPI AUTOPAY ONLY. The guidance is NPCI's and concerns the UPI rails;
+    holding a card debit for it would delay money for a rule never addressed to
+    cards."""
+    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: True)
+    row = await _active(db, restaurant, instrument=MandateInstrument.card)
+    runner = BillingReconciler(sessions)
+    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
+    await db.commit()
+
+    await runner.drain_once()
+    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
+    charge.debit_on = datetime.now(UTC).date()
+    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
+    await db.commit()
+
+    await runner.drain_once()
+
+    await db.refresh(row)
+    assert payu_stub["si_transaction"], "a card debit was held for NPCI's UPI rule"
+    assert row.charges_collected == 2
+
+
+async def test_a_deferred_debit_goes_through_once_the_window_closes(
+    db, restaurant, sessions, payu_stub, monkeypatch
+):
+    """The deferral must not strand the cycle — 13.5 hours a day are open."""
+    quiet = {"now": True}
+    monkeypatch.setattr(schedule, "in_quiet_window", lambda now=None: quiet["now"])
+    row = await _active(db, restaurant, instrument=MandateInstrument.upi)
+    runner = BillingReconciler(sessions)
+    row.next_debit_on = (datetime.now(UTC) + timedelta(days=3)).date()
+    await db.commit()
+
+    await runner.drain_once()
+    charge = [c for c in await _charges(db, row.id) if c.cycle_index == 2][0]
+    charge.debit_on = datetime.now(UTC).date()
+    charge.predebit_sent_at = datetime.now(UTC) - timedelta(hours=49)
+    await db.commit()
+    await runner.drain_once()
+    assert not payu_stub["si_transaction"]
+
+    quiet["now"] = False
+    await runner.drain_once()
+
+    await db.refresh(row)
+    assert payu_stub["si_transaction"]
+    assert row.charges_collected == 2

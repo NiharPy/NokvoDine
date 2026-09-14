@@ -33,7 +33,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import String, and_, cast, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,7 +45,8 @@ from app.support import service as support
 from app.core.similarity import fold, similar
 from app.discovery import market
 from app.discovery.query import Craving, parse
-from app.models.menu import MenuItem
+from app.models.menu import MenuCategory, MenuItem
+from app.models.menu_option import MenuOption, MenuOptionGroup
 from app.models.restaurant import Restaurant
 from app.orders.admission import is_open_at, local_now
 
@@ -906,6 +907,157 @@ async def place_menu(db: SessionDep, slug: str) -> PlaceMenu:
         name=restaurant.name,
         dishes=[_dish(item) for item in items],
     )
+
+
+class PublicMenuOption(BaseModel):
+    name: str
+    price_delta_paise: int
+    available: bool
+
+
+class PublicMenuOptionGroup(BaseModel):
+    title: str
+    min_select: int
+    max_select: int
+    options: list[PublicMenuOption]
+
+
+class PublicMenuDish(PlaceDish):
+    option_groups: list[PublicMenuOptionGroup]
+
+
+class PublicMenuCategory(BaseModel):
+    slug: str
+    title: str
+    dishes: list[PublicMenuDish]
+
+
+class RestaurantProfile(BaseModel):
+    """Explicit public fields for a kitchen's /dine page; never an ORM dump."""
+
+    slug: str
+    name: str
+    cuisine: str | None
+    locality: str | None
+    area: str | None
+    address: str | None
+    city: str | None
+    latitude: float | None
+    longitude: float | None
+    cover_image_url: str | None
+    gallery_image_urls: list[str]
+    tags: list[str]
+    whatsapp_phone: str | None
+    is_demo: bool
+    hours: str | None
+    opens_at: str | None
+    closes_at: str | None
+    timezone: str
+    open_now: bool | None
+    accepts_orders: bool
+    prep_time_minutes: int
+    categories: list[PublicMenuCategory]
+
+
+async def _restaurant_profile(db: AsyncSession, slug: str) -> RestaurantProfile:
+    restaurant = (
+        await db.execute(select(Restaurant).where(Restaurant.slug == slug))
+    ).scalar_one_or_none()
+    if restaurant is None:
+        raise HTTPException(status_code=404, detail="No such restaurant.")
+
+    # Scope both sides of every join. A malformed category/option reference
+    # must never put another restaurant's menu on this public page.
+    rows = (
+        await db.execute(
+            select(MenuCategory, MenuItem)
+            .join(MenuItem, MenuItem.category_id == MenuCategory.id)
+            .where(
+                MenuCategory.restaurant_id == restaurant.id,
+                MenuItem.restaurant_id == restaurant.id,
+                MenuItem.available.is_(True),
+            )
+            .order_by(MenuCategory.sort_order, MenuCategory.id, MenuItem.sort_order, MenuItem.id)
+        )
+    ).all()
+    groups: dict[int, PublicMenuOptionGroup] = {}
+    item_groups: dict[int, list[PublicMenuOptionGroup]] = {}
+    if rows:
+        option_rows = (
+            await db.execute(
+                select(MenuOptionGroup, MenuOption)
+                .outerjoin(MenuOption, and_(
+                    MenuOption.group_id == MenuOptionGroup.id,
+                    MenuOption.restaurant_id == restaurant.id,
+                ))
+                .where(
+                    MenuOptionGroup.restaurant_id == restaurant.id,
+                    MenuOptionGroup.menu_item_id.in_([item.id for _, item in rows]),
+                )
+                .order_by(MenuOptionGroup.sort_order, MenuOptionGroup.id, MenuOption.sort_order, MenuOption.id)
+            )
+        ).all()
+        for group, option in option_rows:
+            if group.id not in groups:
+                public_group = PublicMenuOptionGroup(
+                    title=group.title, min_select=group.min_select,
+                    max_select=group.max_select, options=[],
+                )
+                groups[group.id] = public_group
+                item_groups.setdefault(group.menu_item_id, []).append(public_group)
+            if option is not None:
+                groups[group.id].options.append(PublicMenuOption(
+                    name=option.name, price_delta_paise=option.price_delta_paise,
+                    available=option.available,
+                ))
+
+    categories: dict[int, PublicMenuCategory] = {}
+    for category, item in rows:
+        if category.id not in categories:
+            categories[category.id] = PublicMenuCategory(
+                slug=category.slug, title=category.title, dishes=[],
+            )
+        categories[category.id].dishes.append(PublicMenuDish(
+            **_dish(item).model_dump(), option_groups=item_groups.get(item.id, []),
+        ))
+
+    return RestaurantProfile(
+        slug=restaurant.slug, name=restaurant.name, cuisine=restaurant.cuisine,
+        locality=_locality(restaurant.delivery_area), area=restaurant.delivery_area,
+        # The kitchen address, never its GST registration or owner's address.
+        address=restaurant.pickup_address, city=restaurant.city,
+        latitude=restaurant.latitude, longitude=restaurant.longitude,
+        cover_image_url=restaurant.cover_image_url or next(
+            (item.image_url for _, item in rows if item.image_url), None,
+        ),
+        gallery_image_urls=list(restaurant.gallery_image_urls or []),
+        tags=list(restaurant.tags or []), whatsapp_phone=restaurant.whatsapp_phone,
+        is_demo=restaurant.is_demo, hours=restaurant.hours,
+        opens_at=restaurant.opens_at.strftime("%H:%M") if restaurant.opens_at else None,
+        closes_at=restaurant.closes_at.strftime("%H:%M") if restaurant.closes_at else None,
+        timezone=restaurant.timezone, open_now=_open_now(restaurant),
+        accepts_orders=restaurant.accepts_orders,
+        prep_time_minutes=restaurant.prep_time_minutes,
+        categories=list(categories.values()),
+    )
+
+
+@router.get(
+    "/restaurants/{slug}",
+    response_model=RestaurantProfile,
+    dependencies=[Depends(limiter(_LIMIT, "searches"))],
+)
+async def restaurant_profile(db: SessionDep, slug: str) -> RestaurantProfile:
+    """Public restaurant identity, available menu and published option prices."""
+    if len(slug) > 64:
+        raise HTTPException(status_code=404, detail="No such restaurant.")
+    try:
+        return await asyncio.wait_for(
+            _restaurant_profile(db, slug), timeout=QUERY_BUDGET_SECONDS,
+        )
+    except (TimeoutError, SQLAlchemyError):
+        log.exception("Restaurant profile unavailable")
+        raise HTTPException(status_code=503, detail="This kitchen is taking a moment.") from None
 
 
 # ---------------------------------------------------------------- marketplace

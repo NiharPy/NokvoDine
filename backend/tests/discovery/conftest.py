@@ -57,6 +57,8 @@ _TABLES = [
         "restaurants",
         "menu_categories",
         "menu_items",
+        "menu_option_groups",
+        "menu_options",
         "orders",
         "support_tickets",
         # ⚠️ READ ON EVERY SEARCH, to decide whether a kitchen bought a promoted
