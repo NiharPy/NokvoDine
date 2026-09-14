@@ -75,7 +75,11 @@ DOCUMENTS: tuple[Document, ...] = (
         title="Customer Privacy Policy",
         audience="customer",
         directory="customer-privacy",
-        version="v1",
+        # v2 (2026-09-14) adds promotional messages and voice transcription.
+        # ⚠️ v1.md STAYS ON DISK. A diner who consented under v1 agreed to what
+        # v1 said, and a policy whose earlier versions are deleted cannot
+        # evidence that. It is simply no longer the version served.
+        version="v2",
     ),
     Document(
         slug="customer-deletion",

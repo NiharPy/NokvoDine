@@ -95,6 +95,64 @@ def instrument_of(fields: Mapping[str, str]) -> MandateInstrument | None:
     return _INSTRUMENTS.get(raw)
 
 
+async def _apply_campaign(
+    db: AsyncSession, txnid: str, fields: Mapping[str, str]
+) -> None:
+    """A verified PayU response for a marketing campaign.
+
+    ⚠️ ONLY `success` MARKS IT PAID. PayU reports `failure` and `pending` on
+    the same endpoint, and a campaign that went out on a pending payment is a
+    campaign NOKVO funded. Anything that is not success is recorded on the row
+    and left `awaiting_payment`, which is a state the owner can retry from.
+
+    ⚠️ AND IT NEVER RAISES. `payu_webhook` answers 200 for a transaction it
+    ignores, because PayU retries anything it is told failed — see that route.
+    """
+    from app.marketing.campaigns import mark_paid
+    from app.models.campaign import Campaign, CampaignStatus
+
+    campaign = await db.scalar(select(Campaign).where(Campaign.txnid == txnid))
+    if campaign is None:
+        log.info("marketing: ignoring a PayU response for unknown txnid %s", txnid)
+        return
+
+    status_word = (fields.get("status") or "").strip().lower()
+
+    # ⚠️ **A SUCCESS FOR A CANCELLED CAMPAIGN IS MONEY WE HAVE TAKEN.** An owner
+    # can reach the PayU page, go back, cancel — and then complete the payment
+    # anyway. `mark_paid` refuses anything that is not `awaiting_payment`, which
+    # is right for idempotency and would have silently swallowed this: NOKVO
+    # keeps the money, the restaurant gets nothing, and no row says so.
+    #
+    # It cannot be un-cancelled — `cancel()` deletes the frozen recipients, so
+    # there is no audience left to send to. Credit is the mechanism that already
+    # exists for money paid and not spent, and it comes off the next campaign.
+    if status_word == "success" and campaign.status is CampaignStatus.cancelled:
+        campaign.credited_paise += campaign.amount_paise
+        campaign.gateway_payment_id = fields.get("mihpayid") or None
+        campaign.last_error = (
+            "paid after it was cancelled; the amount is credited to your next "
+            "campaign"
+        )
+        await db.commit()
+        log.warning(
+            "campaign %s was paid AFTER cancellation; %d paise credited",
+            campaign.id, campaign.amount_paise,
+        )
+        return
+
+    if status_word != "success":
+        campaign.last_error = (
+            f"payment {status_word or 'unknown'}: "
+            f"{(fields.get('error_Message') or fields.get('field9') or '')[:200]}"
+        )
+        await db.commit()
+        log.info("campaign %s payment %s", campaign.id, status_word or "unknown")
+        return
+
+    await mark_paid(db, campaign, payment_id=(fields.get("mihpayid") or None))
+
+
 async def apply_response(
     db: AsyncSession, fields: Mapping[str, str]
 ) -> Subscription | None:
@@ -111,6 +169,19 @@ async def apply_response(
     txnid = (fields.get("txnid") or "").strip()
     if not txnid:
         log.warning("billing: a verified PayU response carried no txnid")
+        return None
+
+    # ⚠️ TWO PRODUCTS SHARE THIS ENDPOINT, AND THE PREFIX IS HOW THEY ARE TOLD
+    # APART. `nk…` is a subscription (its consent transaction or a recurring
+    # debit); `mk…` is a one-off marketing campaign. Routing by prefix rather
+    # than by "query both tables and hope only one matched" means an unknown
+    # txnid is unknown for one reason instead of two, and a campaign can never
+    # be mistaken for a mandate — which is the direction that would matter,
+    # because `_apply_consent` REGISTERS A TWELVE-MONTH STANDING INSTRUCTION.
+    from app.marketing.campaigns import is_campaign_txnid
+
+    if is_campaign_txnid(txnid):
+        await _apply_campaign(db, txnid, fields)
         return None
 
     # The consent transaction is recorded on the subscription itself; a

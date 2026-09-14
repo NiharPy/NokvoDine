@@ -130,6 +130,13 @@ _TABLES = [
         # Diners' complaints about this restaurant. Counted by the delete
         # route, and read on every discovery search as a ranking input.
         "support_tickets",
+        # Counted by `_tally` on delete, so a missing table here is a 500
+        # rather than an under-count — exactly what the note above warns of.
+        "diner_marketing_consent",
+        # Counted by `_tally` on delete for the same reason.
+        "marketing_templates",
+        "campaigns",
+        "campaign_recipients",
         # ⚠️ WRITTEN ON EVERY COMPLETION, and counted by the delete route.
         # `set_status` issues a tax invoice in the same transaction that
         # completes an order, so omitting these makes completion fail on a

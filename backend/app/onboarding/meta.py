@@ -431,6 +431,73 @@ class MetaOnboardingProvider:
         )
         return status
 
+    # ------------------------------------------ 1b-ii. marketing templates
+    async def ensure_marketing_template(
+        self, waba_id: str, token: str, shape, language: str = "en"
+    ) -> tuple[str, str | None]:
+        """Submit one marketing shape if absent. Returns (status, reason).
+
+        ⚠️ **THIS ONE GOES TO A HUMAN, AND `ensure_login_template` DOES NOT.**
+        That method's docstring says why authentication is the category that
+        makes automatic creation practical: a fixed shape with no free text
+        comes back APPROVED with nobody in the loop. Marketing is reviewed, so
+        the honest return here is PENDING — and every caller has to treat
+        "submitted" and "sendable" as different facts.
+
+        ⚠️ IDEMPOTENT, for the same reason its sibling is. An existing template
+        is REPORTED, not recreated: Graph answers a duplicate name with a 400,
+        and a 400 on a retry would read as a broken submission rather than as
+        one that already succeeded.
+
+        ⚠️ AND THE STATUS IS READ BACK RATHER THAN ASSUMED. README §2 on
+        reading a write back, and the 2026-08-27 currency incident for what
+        assuming costs. A creation that returns REJECTED immediately — Meta
+        does reject some submissions synchronously — must not be recorded as
+        PENDING and waited on forever.
+        """
+        from app.marketing.templates import creation_payload
+
+        existing = await self.find_template(waba_id, token, shape.template_name)
+        if existing is not None:
+            return (
+                str(existing.get("status") or "UNKNOWN").upper(),
+                existing.get("rejected_reason"),
+            )
+
+        created = await self._request(
+            "POST",
+            f"{waba_id}/message_templates",
+            token=token,
+            json=creation_payload(shape, language),
+        )
+        status = str(created.get("status") or "PENDING").upper()
+        log.info(
+            "submitted marketing template %r on waba %s: %s",
+            shape.template_name,
+            waba_id,
+            status,
+        )
+        return status, created.get("rejected_reason")
+
+    async def template_status(
+        self, waba_id: str, token: str, name: str
+    ) -> tuple[str, str | None]:
+        """Meta's current word on one template. ("MISSING", None) if it is gone.
+
+        ⚠️ A TEMPLATE THAT WAS APPROVED CAN STOP BEING APPROVED. Meta pauses a
+        template whose recipients report it and disables one that keeps being
+        reported, and it does not tell us at the moment it happens — the first
+        signal is a send that fails. That is why this exists as a poll rather
+        than the status being written once at submission and trusted forever.
+        """
+        found = await self.find_template(waba_id, token, name)
+        if found is None:
+            return "MISSING", None
+        return (
+            str(found.get("status") or "UNKNOWN").upper(),
+            found.get("rejected_reason"),
+        )
+
     # ------------------------------------------------- 1c. the order flow
     #
     # WHY THIS EXISTS. `whatsapp_accounts.cart_flow_id` was set by hand exactly

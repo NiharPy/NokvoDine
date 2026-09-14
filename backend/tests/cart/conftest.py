@@ -136,6 +136,21 @@ _TABLES = [
         # gate runs whenever a charge captures. Omitting it makes a successful
         # payment fail on a missing table rather than on anything under test.
         "terms_acceptances",
+        # STOP and FORGET ME both write here on the ordering path, so it is a
+        # dependency of the inbound handler and not only of its own tests.
+        "diner_marketing_consent",
+        # The per-restaurant approval status of each marketing shape.
+        "marketing_templates",
+        "campaigns",
+        "campaign_recipients",
+        # ⚠️ AND FORGET ME READS THESE TWO BEFORE IT WRITES ANYTHING.
+        # `taste/consent.py:forget` loads the `Diner` row and deletes its edges,
+        # and that call is made from `webhooks.py:handle_inbound` — so they are
+        # dependencies of the ORDERING path, not just of `tests/taste/`. The
+        # cart suite simply never exercised erasure until marketing needed it
+        # to, which is why they were absent rather than deliberately excluded.
+        "diners",
+        "diner_taste_edges",
     )
 ]
 

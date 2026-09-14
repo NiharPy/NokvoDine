@@ -484,6 +484,7 @@ class OnboardingService:
         await self._provision_tracking_flow(account, meta, token)
         await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
+        await self._provision_marketing_templates(account, meta, token)
         await self._transition(
             account,
             ConnectionStatus.live,
@@ -502,6 +503,35 @@ class OnboardingService:
         return account
 
     # ------------------------------------------------------- the order flow
+    async def _provision_marketing_templates(
+        self, account: WhatsAppAccount, meta, token: str
+    ) -> None:
+        """Submit the three marketing shapes on this WABA. Never raises.
+
+        ⚠️ **SUBMITTED HERE BECAUSE OF THE REVIEW QUEUE, NOT BECAUSE IT IS
+        NEEDED HERE.** Meta reviews marketing templates by hand and takes hours
+        to days. Submitting at the moment a restaurant first wants to send a
+        campaign would mean their first campaign is the slowest one they ever
+        run — so the clock starts the day they go live, and by the time anyone
+        opens the Marketing page the answer is usually already in.
+
+        ⚠️ AND IT PROVISIONS NOTHING A RESTAURANT PAYS FOR. A PENDING or even
+        REJECTED template costs nobody anything; it is a row saying where we
+        got to. Going live must not fail for it, which is why the whole thing
+        is inside a `try` — the same position `_provision_tracking_flow` takes
+        for a flow that cannot be registered.
+        """
+        from app.marketing.service import ensure_templates
+
+        try:
+            await ensure_templates(self._db, account.restaurant_id)
+        except Exception:  # noqa: BLE001 — going live must not depend on this
+            log.exception(
+                "restaurant %s: marketing templates could not be submitted; "
+                "the Marketing page will show them as missing",
+                account.restaurant_id,
+            )
+
     async def repair_flows(self, account: WhatsAppAccount) -> list[str]:
         """Provision any flow this LIVE account is missing. Returns what it fixed.
 

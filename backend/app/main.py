@@ -19,6 +19,7 @@ from app.api import (
     admin,
     flows,
     analytics,
+    marketing,
     auth,
     courier,
     delivery,
@@ -96,6 +97,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         print(str(exc), file=sys.stderr, flush=True)
         raise
     log.info("running as '%s'", environment)
+    from app.marketing.sender import CampaignSender
     from app.messaging.inbox import InboxWorker
     inbox = InboxWorker(SessionLocal)
     app.state.inbox = inbox
@@ -170,6 +172,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await notifier.start()
     except Exception:  # noqa: BLE001
         log.exception("notifier failed to start; messages will queue in Postgres")
+
+    # Paid marketing campaigns, drained to WhatsApp as approved templates.
+    #
+    # ⚠️ A SEPARATE LOOP FROM `Notifier`, AND NOT A NEAR MISS. That one REFUSES
+    # to send outside Meta's 24-hour service window, which is exactly what a
+    # marketing template exists to escape — bending it to carry campaigns would
+    # have meant making its window check conditional, and that check is what
+    # stands between this product and a policy violation. See
+    # `app/marketing/sender.py`.
+    campaign_sender = CampaignSender(SessionLocal)
+    app.state.campaign_sender = campaign_sender
+    try:
+        await campaign_sender.start()
+    except Exception:  # noqa: BLE001
+        log.exception(
+            "campaign sender failed to start; paid campaigns will wait in Postgres"
+        )
 
     # Nothing rots silently. Warns at SLA half-time and auto-cancels orders the
     # restaurant never acknowledged — see `app/orders/sla.py` for the four
@@ -296,6 +315,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await catalog_syncer.stop()
         await reconciler.stop()
         await sweeper.stop()
+        await campaign_sender.stop()
         await notifier.stop()
         await projector.stop()
         await relay.stop()
@@ -326,6 +346,7 @@ app.include_router(billing.hooks)
 app.include_router(menu.router)
 app.include_router(orders.router)
 app.include_router(analytics.router)
+app.include_router(marketing.router)
 app.include_router(diner.router)
 app.include_router(discovery.router)
 app.include_router(whatsapp.router)

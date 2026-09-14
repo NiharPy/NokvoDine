@@ -59,6 +59,16 @@ class Plan:
     #: ranking. See §64's fairness rules, which constrain what it may do.
     priority: bool = False
 
+    #: ⚠️ TRUE WHERE THE SHEET PROMISES MARKETING — every plan from the 3-month
+    #: one upward. A FLAG RATHER THAN A READING OF `unlock`, and the difference
+    #: is not cosmetic: `visibility_9` and `growth_12` both include marketing
+    #: and neither says the word in its headline, so anything that matched on
+    #: that string would refuse the two most expensive plans on the sheet.
+    #:
+    #: `app/marketing/campaigns.py:require_plan` reads this and nothing else.
+    #: Same shape, and same warning, as `priority` directly above.
+    marketing: bool = False
+
     @property
     def monthly_paise(self) -> int:
         return MONTHLY_PAISE
@@ -88,6 +98,7 @@ PLANS: tuple[Plan, ...] = (
             "Marketing through the Nokvo Dine WhatsApp network",
             "Customer activity/performance analytics",
         ),
+        marketing=True,
     ),
     Plan(
         code="reminders_6",
@@ -100,6 +111,7 @@ PLANS: tuple[Plan, ...] = (
             "previous customers",
             "Customer activity/performance analytics",
         ),
+        marketing=True,
     ),
     Plan(
         code="visibility_9",
@@ -115,6 +127,7 @@ PLANS: tuple[Plan, ...] = (
             "Customer activity/performance analytics",
         ),
         priority=True,
+        marketing=True,
     ),
     Plan(
         code="growth_12",
@@ -135,6 +148,7 @@ PLANS: tuple[Plan, ...] = (
             "Professional menu photo catalogue 3x per year",
         ),
         priority=True,
+        marketing=True,
     ),
 )
 

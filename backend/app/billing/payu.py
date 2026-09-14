@@ -192,6 +192,81 @@ def request_hash(fields: Mapping[str, str], details: str) -> str:
     )
 
 
+def oneoff_request_hash(fields: Mapping[str, str]) -> str:
+    """The hash for a ONE-OFF payment — no standing instruction.
+
+        key|txnid|amount|productinfo|firstname|email
+           |udf1|udf2|udf3|udf4|udf5|||||| SALT
+
+    ⚠️ **THE SAME CHAIN AS `request_hash` MINUS `si_details`, AND NOTHING
+    ELSE.** The six pipes after `udf5` are still the five reserved udf6–udf10
+    slots and still have to be there; dropping them along with the details is
+    the mistake that makes this look like it should work and fail with a
+    refusal that does not say why. `tests/marketing/test_payu_oneoff.py` pins
+    it against a vector computed by hand, exactly as its sibling is pinned.
+    """
+    if not configured():
+        raise NotConfigured("PAYU_KEY / PAYU_SALT are unset")
+    return _sha512(
+        [
+            settings.payu_key,
+            fields["txnid"],
+            fields["amount"],
+            fields["productinfo"],
+            fields["firstname"],
+            fields["email"],
+            *_UDFS,
+            *_RESERVED,
+            settings.payu_salt,
+        ]
+    )
+
+
+def oneoff_checkout_params(
+    *,
+    txnid: str,
+    amount_paise: int,
+    productinfo: str,
+    firstname: str,
+    email: str,
+    phone: str,
+    surl: str,
+    furl: str,
+) -> dict[str, str]:
+    """A single payment, signed. No mandate, no recurring anything.
+
+    ⚠️ **`checkout_params` ABOVE CANNOT BE REUSED FOR THIS.** It hardcodes
+    `"si": "1"`, which tells PayU to register a STANDING INSTRUCTION — a
+    twelve-month mandate against the payer's card or account — and folds
+    `si_details` into the hash. A restaurant buying one campaign has not agreed
+    to any of that, and the §124 warning about a test gateway that "can charge a
+    real card and register a real twelve-month mandate against a real owner"
+    describes precisely what reusing it would do here.
+
+    ⚠️ AND THE RETURNED DICT IS EXACTLY WHAT MUST BE POSTED — every key, no
+    extras, no reordering. The hash covers these values, so a page that adds a
+    helpful field invalidates it and PayU's refusal will not say which.
+    """
+    if not configured():
+        raise NotConfigured("PAYU_KEY / PAYU_SALT are unset")
+
+    fields = {
+        "key": settings.payu_key,
+        "txnid": txnid,
+        # The same string goes into the hash and the form. Converted once.
+        "amount": amount_field(amount_paise),
+        "productinfo": productinfo[:100],
+        "firstname": firstname[:60],
+        "email": email[:50],
+        "phone": phone[:50],
+        "surl": surl,
+        "furl": furl,
+        "api_version": API_VERSION,
+    }
+    fields["hash"] = oneoff_request_hash(fields)
+    return fields
+
+
 def _response_candidates(fields: Mapping[str, str]) -> list[list[str]]:
     """Every reverse chain PayU might have used, most specific first.
 

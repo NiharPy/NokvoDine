@@ -226,6 +226,8 @@ def _address_data() -> dict:
             "__example__": "https://dine.nokvo.org/legal",
         },
         "taste_default": {"type": "boolean", "__example__": False},
+        "promos_default": {"type": "boolean", "__example__": False},
+        "restaurant_name": {"type": "string", "__example__": "this restaurant"},
     }
 
 
@@ -267,6 +269,14 @@ def _address_screen() -> dict:
                     "init-values": {
                         "choice": "${data.default_choice}",
                         "taste": "${data.taste_default}",
+                        # ⚠️ `promos` IS ABSENT FROM HERE ON PURPOSE, and it is
+                        # the one box that should be. Seeding exists so a
+                        # continuous permission is not silently revoked by
+                        # somebody who did not notice the box; marketing
+                        # consent is granted by an affirmative action each
+                        # time, so a pre-ticked box would be the opposite of
+                        # the thing it is meant to record. `terms` is left out
+                        # for the mirror-image reason.
                     },
                     "children": [
                         {"type": "TextHeading", "text": "Where should we deliver?"},
@@ -345,6 +355,28 @@ def _address_screen() -> dict:
                             ),
                         },
                         {
+                            # ⚠️ A THIRD TICK, AND FOR THE THIRD REASON. Terms
+                            # is the deal, `taste` is sharing preferences across
+                            # businesses, and this is being MARKETED TO by one
+                            # of them. DPDP wants consent specific and
+                            # unbundled; Meta wants opt-in that is demonstrable
+                            # and names what will arrive. One box meaning all
+                            # three satisfies neither.
+                            #
+                            # ⚠️ NAMES THE RESTAURANT, because "we" is not a
+                            # party a diner can consent to. The label is the
+                            # agreement — see `marketing/consent.py` — so
+                            # widening what is sent means bumping
+                            # MARKETING_CONSENT_VERSION, not editing this
+                            # quietly.
+                            "type": "OptIn",
+                            "name": "promos",
+                            "label": (
+                                "Send me offers and new dishes from "
+                                "${data.restaurant_name}"
+                            ),
+                        },
+                        {
                             "type": "OptIn",
                             "name": "save",
                             # Defaulted ON below. Remembering the address is the
@@ -370,6 +402,7 @@ def _address_screen() -> dict:
                                     "save": "${form.save}",
                                     "terms": "${form.terms}",
                                     "taste": "${form.taste}",
+                                    "promos": "${form.promos}",
                                 },
                             },
                         },
@@ -405,7 +438,12 @@ def flow_json(*, review_first: bool = False) -> dict:
 
 
 def screen_data(
-    lines: list, totals, saved: list, *, taste_consented: bool = False
+    lines: list,
+    totals,
+    saved: list,
+    *,
+    taste_consented: bool = False,
+    restaurant_name: str = "",
 ) -> dict:
     """The per-diner payload: this cart and these addresses, in the flow's slots.
 
@@ -475,6 +513,19 @@ def screen_data(
     data["policy_url"] = policy_link()
     # What they answered last time. See the `init-values` note on ADDRESS.
     data["taste_default"] = taste_consented
+    # ⚠️ THE PROMOTIONS BOX IS NEVER PRE-TICKED, not even for somebody who
+    # already agreed. `taste_default` reflects a previous answer because the
+    # sharing is continuous and unticking it is how you withdraw; this one is
+    # seeded off for the same reason it is not `required` — an affirmative
+    # action on the screen in front of them is what makes it consent. A diner
+    # who already agreed simply ticks it again, and `grant` is idempotent.
+    data["promos_default"] = False
+    # ⚠️ A FALLBACK RATHER THAN AN EMPTY STRING. The label reads "offers and new
+    # dishes from ${data.restaurant_name}", and Flow JSON 6.0 rejects an empty
+    # string value outright — so a missing name would not render a slightly
+    # worse label, it would refuse to send the form. Naming the party is also
+    # what makes the consent specific, so the fallback still names one.
+    data["restaurant_name"] = (restaurant_name or "this restaurant")[:40]
 
     data["address_label"] = (
         "Or send it somewhere else" if rows else "Delivery address"
@@ -558,11 +609,18 @@ def read_address(response: dict) -> dict:
     # must never grant a permission to share somebody's preferences with other
     # businesses. Fail open for a convenience, fail closed for a consent.
     taste = response.get("taste") is True
+    # ⚠️ FAILS CLOSED FOR THE SAME REASON, AND IT MATTERS MORE HERE. An older
+    # flow without this checkbox sends nothing; reading absence as yes would
+    # consent every diner mid-rollout to promotions they were never shown a box
+    # for. `save` is the only field on this form allowed to fail open, because
+    # it is the only one that is a convenience rather than a permission.
+    promos = response.get("promos") is True
     return {
         "typed": typed,
         "saved_id": saved_id,
         # `True` only when explicitly ticked. See above.
         "taste": taste,
+        "promos": promos,
         # Recorded for the audit trail rather than enforced here: the Flow marks
         # it `required`, so a submission without it never reaches this code.
         "terms": response.get("terms") is True,

@@ -125,6 +125,54 @@ def authentication_template(
     }
 
 
+def marketing_template(
+    to: str,
+    name: str,
+    *,
+    diner_name: str,
+    restaurant_name: str,
+    message: str,
+    language: str = "en",
+) -> dict:
+    """One campaign message, as an approved marketing template.
+
+    ⚠️ **THE ONLY WAY TO REACH A DINER WHO IS NOT MID-CONVERSATION.** Free-form
+    text is permitted inside Meta's 24-hour service window and nowhere else, and
+    a campaign that only reached people who happened to have messaged in the
+    last day would not be a campaign. `app/messaging/notifier.py` states the
+    same rule from the other side, where it SKIPS rather than sends.
+
+    ⚠️ **PARAMETER ORDER IS THE CONTRACT, AND IT IS POSITIONAL.** Meta matches
+    `{{1}}`, `{{2}}`, `{{3}}` to this list by position and has no idea what any
+    of them mean — so a reordering here silently addresses diners by their
+    restaurant's name. `app/marketing/templates.py` fixes the same layout on
+    every shape precisely so there is one order to get right; `Shape.render`
+    is the local mirror of this and the test asserts they agree.
+
+    ⚠️ AND EVERY VALUE IS CLIPPED. A body over Meta's limit is a rejected send,
+    and the one field an owner controls is the one that can be any length.
+    """
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": name,
+            "language": {"code": language},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": clip(diner_name, 60)},
+                        {"type": "text", "text": clip(restaurant_name, 60)},
+                        {"type": "text", "text": clip_body(message, BODY_TEXT)},
+                    ],
+                }
+            ],
+        },
+    }
+
+
 def url_button_template(
     to: str,
     name: str,

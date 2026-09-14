@@ -769,6 +769,25 @@ refusing preflight, not a flag day).
 | 2026-09-14 | **A blank boolean in a tracked template is a BOOT FAILURE, not a safe default.** pydantic raises `bool_parsing` on the empty string, so the voice switches ship `false` filled in and are named on `CONFIG_NOT_CREDENTIAL`. `DEEPGRAM_API_KEY` is not on that list and stays blank — it is the credential. |
 | 2026-09-14 | **`backend/.env` is stale and nothing reads it — `.env.dev` is the file `config.py` loads.** The old one still carries a full set of values and a header telling you to `source` it, so configuration written there is silently inert. It is where `whatsapp_credentials_key` was hiding, which is why four `tests/delivery/test_registry.py` tests had been failing locally. |
 | 2026-09-14 | **A test fixture pins the branch it is the fixture for.** `tests/channels/test_webhooks.py` stubbed `handle_inbound` while reading `inbound_queue_enabled` from the ambient environment, so turning the queue on turned three transport-authentication tests red for a reason unrelated to authentication. |
+| 2026-09-14 | **There was no opt-out in the production backend at all.** `NotificationStatus.skipped_opted_out` was declared and set nowhere, and `notifier.py` claimed STOP was handled by `agent.py` — the stdlib demo, not the live path. Marketing could not ship before it existed. See [§127](#127-marketing-phase-one-the-permission-before-the-product-2026-09-14). |
+| 2026-09-14 | **Marketing consent is per-restaurant, so it is its own table and NOT a column on `diners`.** That table has no `restaurant_id` on purpose; agreeing to hear from one restaurant is not agreeing to hear from all of them. |
+| 2026-09-14 | **A suppression record that can be deleted suppresses nothing**, so FORGET ME REVOKES marketing consent rather than deleting it — the single deliberate exception to §26's hard-delete rule. What survives is a phone id and a timestamp. |
+| 2026-09-14 | **The STOP check is global, and it lives inside `grant`.** A diner who opted out then orders somewhere new has no row for that pair, so a per-row check would consent them — the suppression failing for exactly the restaurants that had not met them yet. |
+| 2026-09-14 | **The promotions tick is the one box on the cart Flow that is never seeded**, because consent is an affirmative action each time rather than a setting inherited from March. An unticked box still marks `asked_at`, so nobody is nagged in chat afterwards. |
+| 2026-09-14 | **The marketing templates are NOKVO's, and the owner fills a variable.** Meta reviews marketing templates by hand, so "the owner writes anything and we submit it" is a multi-day queue in front of a feature meant to be immediate. Three shapes, approved once per WABA at go-live. See [§128](#128-marketing-phase-two-three-shapes-and-one-where-clause-2026-09-14). |
+| 2026-09-14 | **Every shape uses the same `{{1}}`/`{{2}}`/`{{3}}` layout**, because Meta matches parameters to placeholders BY POSITION and has no idea what they mean — a shape that reordered them would address diners by their restaurant's name, silently and only in production. |
+| 2026-09-14 | **`marketing_templates` caches Meta's answer, it is not the answer.** Submission normally returns PENDING, and an APPROVED template can be PAUSED later without anyone telling us — so status is polled before a campaign is quoted, not written once and trusted. |
+| 2026-09-14 | **One function produces recipients and the consent join is in its base query.** A second path that assembled diners and filtered them afterwards would work perfectly and be one refactor away from not working at all. The count and the list come from the same query, because one is the bill and the other is the send. |
+| 2026-09-14 | **₹1.50 per message, and a quote below Meta's landed cost is REFUSED rather than discounted.** The rate moved ~10% once already; a constant would have kept selling at the old margin right through the next rise, and the first sign would be an invoice. See [§129](#129-marketing-phase-three-pay-for-it-then-send-it-2026-09-14). |
+| 2026-09-14 | **The audience is frozen when payment starts — it is the bill and the send list at once.** But the freeze is a PRICE, not a permission: a diner who replies STOP after payment is still skipped, and the unspent amount becomes credit at the snapshotted price. |
+| 2026-09-14 | **`payu.checkout_params` could not be reused: it registers a twelve-month mandate.** `oneoff_checkout_params` is the same chain minus `si_details` — and the five reserved udf slots still have to be there, which is the mistake that looks right and fails unexplained. |
+| 2026-09-14 | **`nk` vs `mk` routes the shared PayU endpoint.** The subscription path registers the mandate, so telling the two apart by querying both tables and hoping would have left "a campaign payment registers a standing instruction" as a live failure mode. |
+| 2026-09-14 | **`bot_enabled` PAUSES a campaign rather than skipping it.** The messages are paid for and nobody asked for a refund; an owner who took their WhatsApp back gets it back, and the campaign resumes when they return. |
+| 2026-09-14 | **A per-diner weekly cap, because the WABA's quality rating is not one campaign's to spend.** Blocks downgrade the messaging tier, and that tier is shared with ordering, sign-in codes and order updates. |
+| 2026-09-14 | **A compare-and-swap claim guards the send, not just the row lock.** `FOR UPDATE SKIP LOCKED` is a Postgres feature that SQLite omits silently — so the lock is absent from the entire test suite, and a concurrency test there proves nothing. `UPDATE … WHERE status='pending'` works on every dialect. See [§130](#130-ten-loopholes-in-a-suite-that-was-green-2026-09-14). |
+| 2026-09-14 | **A payment that lands after a cancellation is credited, never swallowed.** `mark_paid` refusing a non-payable campaign is right for idempotency and silently kept a real payment for a campaign the owner had cancelled. |
+| 2026-09-14 | **The marketing plan gate reads `Plan.marketing`, never the `unlock` headline.** Deriving it from the string would have refused `visibility_9` and `growth_12` — both sell marketing, neither says the word — which is a worse bug than the ungated feature it replaced. |
+| 2026-09-14 | **Copying a pattern's shape while dropping its guard happened twice in one feature** — the sender's missing lock, and a return-URL builder reimplemented without billing's two 503s. A pattern is not its syntax. |
 | 2026-09-14 | **A finished voice note left no evidence it had ever been one**, so the tracker needed three metadata columns before it could count anything. `_process` rewrites audio into text on transcription and `_finish` erases the payload — a refusal leaves `error`, a SUCCESS left nothing, and a page built on what existed would have counted failures only. See [§126](#126-the-voice-tracker-and-the-three-numbers-that-did-not-exist-2026-09-14). |
 | 2026-09-14 | **`error` is why a row ENDED, not a log of its attempts.** A retryable failure that later succeeded kept its error, which nothing read — until a tracker would have read it as a refusal and counted a working voice note as a broken one. Cleared on the success path. |
 | 2026-09-14 | **The queue panel is not windowed and not voice-only.** A row parked three weeks ago is still parked, and turning voice on is what put EVERY inbound message on that queue — so `needs_review` is the price of the feature and belongs on its tab. |
@@ -15517,3 +15536,499 @@ reasoning that makes every other query here use `func.date` rather than
   to look at.
 * **The tab under-counts anything enqueued before `f2a7c41d9b06`**, by design.
   It fills in from this deploy forward.
+
+
+---
+
+## 127. Marketing, phase one: the permission before the product (2026-09-14)
+
+`frontend/app/(console)/marketing/page.tsx` has said "Blocked on App Review"
+since 2026-08-17 and listed four blockers. The first cleared on 2026-08-26
+([§125](#125-voice-notes-and-the-bsp-that-is-no-longer-in-the-path-2026-09-14)).
+This is the third one — *"an opt-in audience: STOP is already honoured, and
+marketing sends must respect it"* — and the first half of that sentence was
+**not true**.
+
+The plan is a restaurant composing a message, picking a segment of its own
+diners, paying **₹1.50 per recipient** up front, and sending. None of that is
+in this section. What is here is the part that has to exist before any of it is
+lawful, and two findings made that ordering non-negotiable.
+
+### ⚠️ There was no opt-out. At all.
+
+`NotificationStatus.skipped_opted_out` has been declared in
+`app/models/notification.py` since the notifier was written, and it is **set
+nowhere**. `notifier.py`'s own docstring says *"`STOP` is checked by `agent.py`
+on the inbound path"* — and `agent.py` is the stdlib App Review demo, not the
+production path. Grepping the FastAPI backend for a STOP handler returns
+nothing but stopwords.
+
+So the status existed, the docstring asserted the behaviour, and no diner who
+typed STOP had ever been listened to. Nothing was broken by it, because nothing
+marketing existed to stop — which is exactly how a gap like this survives.
+
+`navigation.looks_like_opt_out` and a branch in `handle_inbound` now do it,
+placed **above the address gate** beside the FORGET ME check. Not by analogy —
+§99 records the identical bug for FORGET ME, where "forget me" was nine
+characters, fell under `MIN_ADDRESS`, and came back as *"that doesn't look like
+an address"*. "stop" is four. Putting it anywhere else would have been
+repeating a known bug knowingly.
+
+### ⚠️ And order history is not consent
+
+The only consent in the schema is `Diner.taste_sharing_consent_at`, which is
+cross-restaurant taste sharing. `customer-privacy/v1.md` §3 lists seven lawful
+bases and marketing is not among them. **On day one the consented audience is
+zero**, however many orders a restaurant has.
+
+`diner_marketing_consent` is new, and the two design decisions worth recording:
+
+**It is tenant-scoped, and deliberately NOT a column on `diners`.** That
+table's docstring is explicit — it is the one table with no `restaurant_id`,
+and *"nothing tenant-owned lands in this table"*. Agreeing to hear from your
+regular biryani place is not agreeing to hear from every restaurant on the
+platform, and a column there would have made it exactly that.
+
+**`opted_out_at` is terminal and survives erasure.** A suppression record that
+can be deleted suppresses nothing: delete it, and the next audience query reads
+"no row" as "never asked" and messages somebody who told us to stop. So
+`taste/consent.py:forget` **revokes rather than deletes**, and what survives a
+FORGET ME is a phone id and a timestamp — the least that can be kept while
+still keeping the promise. That is a deliberate exception to §26's *"a hard
+delete, not a flag"*, and it is the only one.
+
+### ⚠️ Three ways a tick could have become a loophole
+
+Each of these is a test, because each was reachable:
+
+* **A checkout tick could undo a STOP.** Put the box in front of the same diner
+  on their next order and they are back on the list. `grant` refuses anyone who
+  has opted out.
+* **The refusal had to be GLOBAL, not per-row.** A diner who opted out and then
+  orders from a restaurant they have never used has no row for that pair — so a
+  per-restaurant check finds nothing, reads "never asked", and consents them.
+  The suppression would have failed for precisely the restaurants that had not
+  met them yet. `grant` calls `opted_out_anywhere`, and it does so **inside the
+  function** rather than asking every caller to remember: a convention decays,
+  a chokepoint does not.
+* **A pre-emptive STOP recorded nothing.** An `UPDATE` touching zero rows is
+  not a record. Somebody can type STOP before a single restaurant has asked
+  them, and without a row written there is nothing for `opted_out_anywhere` to
+  find — the opt-out would have lasted exactly until the first restaurant asked.
+
+### The third tick, and the one that is never seeded
+
+The cart Flow now carries `promos` beside `terms` and `taste`. Three ticks
+because they are three permissions, which is what DPDP means by unbundled.
+
+⚠️ **It is the only box on the form with no `init-values` entry, and that is the
+point.** Seeding exists so a continuous permission is not silently revoked by
+somebody who did not notice the box. Marketing consent is granted by an
+affirmative action *each time*, so a pre-ticked box would be the opposite of
+the thing it records. `terms` is left out for the mirror-image reason.
+
+⚠️ **And an UNTICKED box still marks `asked_at`.** A diner who looked at the box
+and moved on has made up their mind; the one-time in-window question is for
+diners who ordered before the box existed. Without this, everyone who ignored
+the tick would get nagged in the chat afterwards.
+
+### Privacy policy v2
+
+`customer-privacy/v2.md` adds a purposes row, a full section 6 on how
+promotions start and stop, and — outstanding since §125 — **Deepgram as a
+processor**, with voice recordings recorded in the retention table as *"not
+kept at all"*.
+
+v1.md stays on disk. A diner who consented under v1 agreed to what v1 said, and
+a policy whose earlier versions are deleted cannot evidence that.
+
+### Two guard tests earned their keep
+
+`test_the_cascade_lists_match_the_actual_schema` failed the moment the table
+landed: a new `ON DELETE CASCADE` off `restaurants` that `_tally` did not count
+means the delete route under-reports what it is about to destroy. And
+`tests/taste/` failed because `forget` now touches a table its schema did not
+build — which is the correct signal that erasure gained a dependency.
+
+### Not done
+
+* **Nothing calls `ask_payload` yet.** The one-time in-window question renders
+  and its buttons work; what is not decided is WHEN to put it. After an order
+  completes is the obvious moment and also the most intrusive, and the answer
+  changes how the bootstrap population is reached. It is a product call, not a
+  code gap.
+* **Phase 2** — the three per-WABA marketing templates (Meta reviews these by
+  hand, so it is the long pole) and the segment queries.
+* **Phase 3** — campaigns, the one-off PayU checkout, and the send loop.
+  ⚠️ `payu.checkout_params` cannot be reused: it hardcodes `si=1` and folds
+  `si_details` into the hash, so it registers a mandate rather than taking a
+  one-off payment.
+
+
+---
+
+## 128. Marketing, phase two: three shapes and one WHERE clause (2026-09-14)
+
+[§127](#127-marketing-phase-one-the-permission-before-the-product-2026-09-14)
+built the permission. This builds the two things a campaign needs before it can
+be priced: **something approvable to send**, and **a defensible answer to who
+it goes to**.
+
+### ⚠️ The owner does not write the template. They write a variable.
+
+`app/onboarding/meta.py` already records the asymmetry: *"authentication
+templates built from the fixed shape below carry no free text to review and
+come back APPROVED without a human in the loop."* Marketing is the other side
+of that sentence. Every one goes to a reviewer, hours to days, and a rejection
+is a campaign that cannot be sent until somebody writes different words and
+waits again.
+
+"The owner writes anything and we submit it" is therefore not a product. It is
+a queue with multi-day latency in front of the one feature that is supposed to
+be immediate.
+
+So **three shapes are ours** — an offer, a we-miss-you, a something-new — and
+they are approved once per WABA at go-live. What the owner writes goes into a
+variable, which needs no re-approval. That is the whole trade.
+
+⚠️ **EVERY SHAPE HAS THE SAME VARIABLE LAYOUT, AND THAT IS NOT TIDINESS.**
+`{{1}}` is the diner's name, `{{2}}` the restaurant's, `{{3}}` the owner's line,
+on all three. Meta matches parameters to placeholders **by position** and has
+no idea what any of them mean — so a shape that ordered them differently would
+address diners by their restaurant's name, silently, and only in production.
+One layout means one order to get right, and
+`test_render_and_the_send_payload_agree_on_order` pins the preview and the send
+path to it together.
+
+⚠️ **AND THE CATEGORY IS STATED RATHER THAN LEFT TO META.** A template
+submitted without one is categorised by the reviewer, and
+`app/models/message_usage.py` is emphatic that the category which gets BILLED
+is the one it was APPROVED under. Saying `MARKETING` out loud means the price
+quoted and the price charged were decided by the same word.
+
+### ⚠️ "Submitted" and "sendable" are different facts
+
+`marketing_templates` is a **cache of Meta's answer, not the answer**. Two
+consequences that the tests pin:
+
+* The normal outcome of submission is `PENDING`. A console that reported
+  success on submission would have an owner composing a campaign they cannot
+  send; a `sendable` check that trusted a row's existence would fail at the
+  last step — *after payment*.
+* **An APPROVED template can stop being APPROVED.** Meta pauses one whose
+  recipients report it and disables one that keeps being reported, and it does
+  not tell us when it happens. The first signal is a failed send. So the status
+  is polled before a campaign is quoted rather than written once and trusted.
+
+### Consent is a WHERE clause
+
+`app/models/taste.py` states the rule for the taste graph — *"that is what lets
+the read path enforce consent as a WHERE clause instead of as a rule someone
+has to remember"* — and `audience.py` is the same rule with more at stake.
+
+There is exactly **one** function that produces recipients. Every segment is a
+narrowing of it, and the consent join is in the base query rather than in each
+branch. A second path that assembled diners and then removed the unconsented
+ones would work perfectly and be one refactor away from not working at all.
+
+⚠️ **The count and the list come from the same query.** One is what a
+restaurant is charged; the other is who gets messaged. Two queries that could
+disagree is two queries that eventually will, and the gap is somebody paying
+for a message nobody received.
+
+Three exclusions that are easy to miss and each now a test:
+
+* **`is_demo` orders are not customers.** Those rows exist so a restaurant can
+  rehearse. Messaging the numbers used to rehearse is at best embarrassing and
+  at worst a charge for texting a NOKVO staff member's phone.
+* **A blank dish matches NOBODY, not everybody.** An empty field on a targeted
+  campaign must not quietly widen it into a blast the restaurant then pays for.
+* **`COUNTED`, never a literal tuple of statuses.** §27's lesson: a hand-written
+  tuple silently dropped every order that was actually in the kitchen.
+
+### ⚠️ Every restaurant that is already live would have got nothing
+
+Templates are submitted in `activate()`, which has already run for every tenant
+currently connected. Without a second route the pilot restaurant would have a
+Marketing page that could never send anything and no way to find out why —
+exactly the gap `flows repair` exists for, and the same answer:
+`python -m app.marketing.provision [restaurant_id]`, wired into `repair.yml` as
+a `templates` task.
+
+It exits non-zero when anything is not APPROVED, so it reads as a pilot
+checklist rather than as a log to skim. ⚠️ It is in `repair.yml` rather than
+`diagnose.yml` because the FIRST run submits — re-running is a read, but a
+write belongs where writes are expected.
+
+### Not done
+
+* **Nothing sends yet.** Phase 3 is campaigns, the one-off PayU checkout and
+  the send loop. ⚠️ `payu.checkout_params` still cannot be reused: it hardcodes
+  `si=1` and folds `si_details` into the hash, so it registers a mandate rather
+  than taking a payment.
+* **The templates have not been submitted to Meta once.** Everything above is
+  tested against a stubbed Graph. The long pole is a real reviewer looking at
+  real words, and it should be started before any of Phase 3 is written — run
+  the `templates` repair task against restaurant 1 and watch what comes back.
+
+
+---
+
+## 129. Marketing, phase three: pay for it, then send it (2026-09-14)
+
+[§127](#127-marketing-phase-one-the-permission-before-the-product-2026-09-14)
+built the permission, [§128](#128-marketing-phase-two-three-shapes-and-one-where-clause-2026-09-14)
+built the templates and the audience. This connects them to money and to
+WhatsApp, and the `EmptyState` that had been on `/marketing` since 2026-08-17
+is gone.
+
+### The price is a rate card, not a constant
+
+| | paise |
+|---|---|
+| Meta India marketing rate | 86.31 |
+| + 18% GST (NOKVO has no GSTIN — not reclaimable) | **101.85** |
+| NOKVO charges | **150.00** |
+| Margin | 48.15 (**32%**) |
+
+⚠️ **AND A QUOTE BELOW COST IS REFUSED RATHER THAN DISCOUNTED.** That rate has
+already moved once, from 78.46 to 86.31 — about 10% — in a single step. A sale
+price living as a constant would have kept selling at the old margin right
+through the rise, and the first sign would have been an invoice. Both numbers
+are settings, `pricing.quote` reads both on **every** quote rather than once at
+boot, and selling under the floor is refused: that is not a promotion, it is
+paying diners' message costs on a restaurant's behalf, at a volume the
+restaurant chooses.
+
+### ⚠️ The audience is frozen when payment starts
+
+`audience.count()` moves — somebody opts out, a new diner ticks the box, an
+order ages past a segment boundary. A campaign that priced off a live count and
+then sent to a live count would **charge one number and send another**, and
+nobody could say afterwards which was right.
+
+So `campaign_recipients` is written before the payment page opens, and it is
+the bill and the send list at once. `recipients_quoted` is
+`COUNT(campaign_recipients)` by construction.
+
+⚠️ **BUT THE FREEZE IS A PRICE, NOT A PERMISSION.** A diner who replies STOP
+between payment and send is still skipped — consent beats the snapshot, always,
+and `sender.py` re-checks every recipient at the last possible moment. The
+money does not buy back a withdrawn consent.
+`test_consent_withdrawn_after_payment_still_wins` is the most important test in
+the feature.
+
+What is not spent becomes **credit**, applied to the restaurant's next
+campaign. That avoids building a refund rail for amounts that are usually
+single-digit rupees — and the credit is calculated at the **snapshotted** price,
+not today's, or a rate rise would quietly hand restaurants more than they paid.
+
+### ⚠️ `checkout_params` registers a twelve-month mandate
+
+The existing PayU builder hardcodes `"si": "1"` and folds `si_details` into the
+hash. A restaurant buying one campaign has agreed to none of that, and §124
+already warns about a gateway that *"can charge a real card and register a real
+twelve-month mandate against a real owner"*.
+
+`oneoff_checkout_params` is the sibling: the same chain **minus `si_details`**,
+and nothing else. The six pipes after `udf5` are still the five reserved
+`udf6`–`udf10` slots and still have to be there — dropping them along with the
+details is the mistake that looks right and fails with a refusal that does not
+say why.
+
+⚠️ **The hand-written vector caught a miscount on its first run — mine, in the
+test, not the code's.** That is the outcome a vector is for either way: a chain
+built the way the code builds it agrees with the code by construction and proves
+nothing.
+
+### One endpoint, two products, one prefix
+
+`nk…` is a subscription, `mk…` is a campaign, and `apply_response` routes on
+that before it queries anything. Not tidiness: the subscription path runs
+`_apply_consent`, **which registers the mandate**. Telling them apart by
+querying both tables and hoping only one matched would have left the failure
+mode as "a campaign payment registers a standing instruction".
+
+⚠️ Only `success` marks a campaign paid. PayU reports `failure` and `pending`
+on the same endpoint, and a campaign that went out on a pending payment is a
+campaign NOKVO funded.
+
+### The send loop, and the four rules that are not about throughput
+
+`Notification` could not be reused and it is not a near miss: `order_code` is
+required, `event_key` derives from an order transition, and `Notifier` **refuses
+anything outside Meta's 24-hour window** — which is exactly what a marketing
+template exists to escape. Bending it would have meant making that window check
+conditional, and that check is what stands between this product and a policy
+violation. The *pattern* is reused; it is the fourth loop of this shape.
+
+1. **Consent re-checked per recipient at send time.** The snapshot is a price.
+2. **`bot_enabled` PAUSES rather than skips.** An owner who turned the bot off
+   has taken their WhatsApp back, and a campaign talking over them is what that
+   switch exists to stop. The messages stay `pending` — they are paid for and
+   nobody asked for a refund — and resume when the switch comes back.
+3. **A refused send is credited, never retried.** A template refusal will still
+   be true in five minutes; retrying spends the restaurant's money on the same
+   refusal.
+4. **A per-diner weekly cap.** ⚠️ The WABA's quality rating is not one
+   campaign's to spend: too many promotions and diners block the number, enough
+   blocks downgrade the messaging tier, and that tier is shared with ordering,
+   sign-in codes and order updates. One restaurant's enthusiasm would be paid
+   for by every diner on the platform.
+
+### Two empty states, because they are not the same empty
+
+"Meta has not approved your templates yet" is something to **wait** for.
+"Nobody has opted in yet" is something to **understand** — consent is collected
+at checkout and the list fills as diners order. A single "nothing here" would
+send an owner to support for the wrong one.
+
+The console also shows sent, skipped and credited as three numbers rather than
+one. *"You paid for 415 and 412 arrived"* is the question the page exists to
+answer before anybody asks it, and the answer is usually "three replied STOP
+after you paid, so they were skipped and you were credited".
+
+### Not done
+
+* **Nothing has been sent to a real diner.** Everything is tested against a
+  stubbed Graph and a stubbed gateway. The pilot run is: submit the templates
+  (`repair.yml` → `templates`), wait for Meta, opt two controlled numbers in
+  through checkout, then a campaign of two on `PAYU_MODE=test`.
+* **`ask_payload` still has no trigger** — §127's open product call. The
+  existing customer base cannot be reached until somebody decides when to put
+  the question.
+* **No campaign surface in `/ultra`.** NOKVO can see what Meta billed for in
+  the Messages tab, but not which campaign it belonged to.
+
+
+---
+
+## 130. Ten loopholes in a suite that was green (2026-09-14)
+
+§127–§129 shipped marketing with 3,512 tests passing. Auditing the result
+against this repository's own stated invariants found **ten defects — three of
+them losing money or messaging a diner twice.** Nothing was live yet, which is
+the only reason this section is about fixes rather than an incident.
+
+The useful lesson is the cheap one: **green proves the paths somebody thought
+to write.** Every defect below sat in code whose tests passed.
+
+### ⚠️ 1. Every diner would have got the message twice
+
+`backend/Dockerfile` runs `--workers 2` and states the invariant that makes it
+safe: *"every background loop is now guarded by an advisory lock or SKIP
+LOCKED"*. `CampaignSender` was guarded by **neither** — both workers would read
+the same campaign, read the same pending recipients, and send.
+
+Worse, `sender.py`'s own docstring claimed *"`FOR UPDATE SKIP LOCKED`, a
+bounded batch, backoff when idle"* was the pattern being reused. It was not.
+That is the kind of comment that stops the next reader checking.
+
+Two defences now, and the second is the one that matters:
+
+* `.with_for_update(skip_locked=True)` on both selects, as
+  `messaging/notifier.py` and `taste/projector.py` already do.
+* ⚠️ **A COMPARE-AND-SWAP CLAIM, BECAUSE THE ROW LOCK IS A POSTGRES FEATURE.**
+  SQLAlchemy omits `SKIP LOCKED` silently on SQLite — so the lock is absent in
+  the entire test suite, and a concurrency test there passes whether or not the
+  clause exists. `UPDATE … SET status='sending' WHERE status='pending'` touches
+  one row or zero on **every** dialect, and the rowcount is the answer. Same
+  mechanism `cart/idempotency.py` uses inbound.
+
+The test that proves the lock is a **dialect compilation check**, because it is
+the only honest one available under SQLite. The test that proves the *claim* is
+two senders under `asyncio.gather` — and it failed until the claim existed.
+
+### ⚠️ 2. Cancel, then pay, and the money vanished
+
+An owner reaches the PayU page, goes back, cancels — and then completes the
+payment anyway. `mark_paid` refuses anything not `awaiting_payment`, which is
+correct for idempotency and **silently swallowed a real payment**: NOKVO kept
+the money, the restaurant got nothing, and no row anywhere said so.
+
+It cannot be un-cancelled — `cancel()` deletes the frozen recipients — so the
+amount is credited to the next campaign, which is the mechanism that already
+exists for money paid and not spent.
+
+### ⚠️ 3. The same credit could be spent twice
+
+`available_credit` is `SUM(credited) - SUM(applied)`. Two campaigns frozen at
+the same moment both read the balance and both apply it. `freeze` now takes
+`FOR UPDATE` on the restaurant's campaign rows; the console's read path
+deliberately does not.
+
+### 4. One paused campaign stalled the entire platform
+
+`drain_once` selected the oldest working campaign with `LIMIT 1`. A restaurant
+with `bot_enabled` off returns without sending — and the next tick selected the
+**same** campaign, forever. Every other restaurant's campaigns waited behind it.
+
+Rule 2 (pause rather than skip) is right. `LIMIT 1` is what made it fatal.
+
+### 5. A `basic_1` restaurant could send campaigns
+
+`app/models/plan.py` sells "Marketing" from the 3-month plan upward. Nothing in
+the feature read a subscription — the word did not appear. The approved plan
+said to gate this and I did not.
+
+⚠️ **AND THE FIRST FIX WAS WORSE THAN THE BUG.** Deriving the gate from
+`"marketing" in plan.unlock` looked tidy and would have **refused the two most
+expensive plans on the sheet**: `visibility_9` and `growth_12` both include
+marketing and neither says the word in its headline. It reads `Plan.marketing`
+now — a flag beside `priority`, which is the precedent for exactly this.
+
+### ⚠️ 6. Three definitions of one consent rule
+
+`audience.py` said it in SQL, `sender.py` said it in Python, and
+`MarketingConsent.may_be_marketed_to` said it as a property **neither
+enforcement path called**. Three copies of the one rule that must never drift,
+with the authoritative-looking one dead.
+
+One rule now, two dialects, side by side on the model: `allowed()` for the
+audience query, `may_be_marketed_to` for the send path. The audience query
+decides who is CHARGED and the sender decides who is MESSAGED, and those
+disagreeing is the failure nobody notices until a diner complains.
+
+### 7. A diner's name could fail the send
+
+The owner's message was whitespace-normalised because Meta rejects a template
+parameter containing a newline. The **diner's name** got only `.strip()` — and
+a WhatsApp profile name can hold one. The send failed, was credited, and left a
+reason nobody would have diagnosed.
+
+### 8. Three Graph calls per console page load
+
+`GET /ready` polled Meta for every template every time, on an app-level quota
+shared with onboarding, sign-in templates and flow provisioning.
+`MarketingTemplate.checked_at` existed precisely to avoid that and was unused.
+
+⚠️ **THE THROTTLE EXPOSED A FALSE CLAIM IN ITS OWN FIX.** The comment said
+*"`freeze` re-checks it at the moment that matters"* — and `freeze` called
+`sendable()`, which is a **database read**. A template paused inside the
+five-minute window would have been paid for on a cached status. `refresh` takes
+a `force` now and `freeze` uses it; the comment is true.
+
+### ⚠️ 9. The return URL dropped the guards billing wrote
+
+`app/api/billing.py:_return_url` refuses with a 503 when `PUBLIC_BASE_URL` or
+`PAYU_CALLBACK_TOKEN` is unset — *"the return endpoint would refuse the
+response to a payment already taken."* The marketing copy reimplemented the
+f-string and kept **neither guard**. Deleted; billing's is imported.
+
+Two of the ten (this and §1) are the same mistake: **copying a pattern's shape
+and dropping the guard that made it safe.** A pattern is not its syntax.
+
+### 10. The page lost its title
+
+Converting `marketing/page.tsx` to `"use client"` silently dropped
+`export const metadata` — not available in a Client Component. Found by reading
+`node_modules/next/dist/docs`, which this project's `AGENTS.md` points at and
+which states the remedy directly: keep the page a Server Component and move the
+client logic to a separate file. It is a server shell over
+`components/marketing/MarketingConsole.tsx` now.
+
+### Still open
+
+Unchanged from §129 and none of them a loophole: `ask_payload` has no trigger,
+`/ultra` has no campaign surface, and **nothing has been sent to a real diner**
+— the templates have still not been in front of a Meta reviewer.

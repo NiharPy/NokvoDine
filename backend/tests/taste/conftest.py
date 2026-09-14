@@ -46,6 +46,12 @@ _TABLES = [
         "menu_item_taste_edges",
         "preference_signals",
         "notifications",
+        # ⚠️ `consent.forget` REVOKES MARKETING CONSENT AS WELL AS ERASING
+        # TASTES, because an erasure that deleted the suppression record would
+        # return a forgotten diner to the next audience as a fresh prospect.
+        # That makes this table a dependency of erasure itself, not only of
+        # `tests/marketing/`.
+        "diner_marketing_consent",
     )
 ]
 

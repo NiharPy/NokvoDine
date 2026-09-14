@@ -2233,6 +2233,93 @@ export type VoiceUsage = {
   queue: VoiceQueue;
 };
 
+export type MarketingShape = {
+  key: string;
+  label: string;
+  hint: string;
+  prompt: string;
+  example: string;
+  /** Meta's own word. Only `APPROVED` may be composed against — Meta reviews
+   *  marketing templates by hand, so `PENDING` is the normal first answer. */
+  status: string;
+  rejection_reason: string | null;
+};
+
+export type MarketingReady = {
+  /** Whether the restaurant's plan includes marketing at all. False means the
+   *  page explains what unlocks it rather than showing a composer that
+   *  refuses on submit. */
+  plan_allows: boolean;
+  plan_label: string | null;
+  shapes: MarketingShape[];
+  /** Consented diners right now. Zero means the audience has not been built
+   *  yet — not that marketing is broken. */
+  audience_total: number;
+  price_paise_each: number;
+  credit_paise: number;
+};
+
+export type MarketingSegment =
+  | "everyone"
+  | "lapsed"
+  | "regulars"
+  | "big_spenders"
+  | "ordered_dish";
+
+export type MarketingEstimateInput = {
+  segment: MarketingSegment;
+  days?: number;
+  orders?: number;
+  spend_paise?: number;
+  dish?: string;
+};
+
+export type MarketingEstimate = {
+  recipients: number;
+  label: string;
+  price_paise_each: number;
+  amount_paise: number;
+  credit_paise: number;
+  payable_paise: number;
+  /** Why it cannot be priced, in words to show the owner. */
+  refused: string | null;
+};
+
+export type MarketingCampaign = {
+  id: number;
+  status:
+    | "draft"
+    | "awaiting_payment"
+    | "paid"
+    | "sending"
+    | "sent"
+    | "cancelled"
+    | "failed";
+  shape_key: string;
+  shape_label: string;
+  message: string;
+  segment_label: string | null;
+  recipients_quoted: number;
+  price_paise_each: number;
+  amount_paise: number;
+  credit_applied_paise: number;
+  credited_paise: number;
+  sent_count: number;
+  skipped_count: number;
+  failed_count: number;
+  created_at: string;
+  paid_at: string | null;
+  finished_at: string | null;
+  last_error: string | null;
+};
+
+export type MarketingPayment = {
+  campaign: MarketingCampaign;
+  /** Absent when credit covered the whole amount — there is nothing to pay. */
+  checkout_url: string | null;
+  fields: Record<string, string>;
+};
+
 export type AuditRow = {
   id: number;
   actor_name: string;
@@ -2307,6 +2394,36 @@ export const ultraMessages = (days = 30) =>
 
 export const ultraVoice = (days = 30) =>
   request<VoiceUsage>(`/api/ultra/voice?days=${days}`);
+
+export const marketingReady = () => request<MarketingReady>("/api/marketing/ready");
+
+export const marketingEstimate = (body: MarketingEstimateInput) =>
+  request<MarketingEstimate>("/api/marketing/estimate", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const marketingHistory = () =>
+  request<MarketingCampaign[]>("/api/marketing/campaigns");
+
+export const marketingCreate = (
+  body: MarketingEstimateInput & { shape_key: string; message: string },
+) =>
+  request<MarketingCampaign>("/api/marketing/campaigns", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+/** Fixes the audience and the price, and returns a signed PayU form. */
+export const marketingFreeze = (id: number) =>
+  request<MarketingPayment>(`/api/marketing/campaigns/${id}/freeze`, {
+    method: "POST",
+  });
+
+export const marketingCancel = (id: number) =>
+  request<MarketingCampaign>(`/api/marketing/campaigns/${id}/cancel`, {
+    method: "POST",
+  });
 
 export const adminLeads = (options: {
   status?: LeadStatus;

@@ -660,6 +660,27 @@ _CASCADES: tuple[str, ...] = (
     # A diner's complaints about this restaurant. They go with it: a ticket
     # about a kitchen that no longer exists describes nothing.
     "support_tickets",
+    # Permission to market to a diner, and the record of anyone who said STOP.
+    #
+    # ⚠️ THE CASCADE IS RIGHT AND IT STILL DESERVES THE COUNT. A consent to
+    # hear from a restaurant that no longer exists is not a consent to
+    # anything, so the rows go. What goes with them is that restaurant's
+    # suppression records — which is safe only because `opted_out_anywhere`
+    # asks the question ACROSS restaurants, so a diner who opted out anywhere
+    # else is still suppressed everywhere. See
+    # `app/marketing/consent.py:grant`.
+    "diner_marketing_consent",
+    # The approval status of this restaurant's marketing templates. The
+    # templates themselves live on Meta and go with the WABA; these rows are
+    # only our cache of what Meta said about them.
+    "marketing_templates",
+    # Campaigns and their frozen audiences. ⚠️ THIS IS MONEY — a paid
+    # campaign mid-send is destroyed with the restaurant, so the count is
+    # what the response and the audit row report. Same reasoning as the
+    # wallet tables above. `campaign_recipients` cascades off `campaigns`
+    # rather than off the restaurant, so it is not in this tuple — the
+    # same shape as `order_items` under `orders`.
+    "campaigns",
     # ⚠️ DELETING A RESTAURANT DESTROYS ITS ISSUED TAX INVOICES, and that is
     # worth reading twice before anyone presses the button. They are the only
     # rows here that a tax authority may later ask for, and the series they

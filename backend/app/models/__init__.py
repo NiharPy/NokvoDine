@@ -21,6 +21,23 @@ from app.models.delivery import (
 from app.models.diner import CONSENT_VERSION, Diner
 from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
 from app.models.login_code import LoginCode
+from app.models.campaign import (
+    REFUNDABLE,
+    SETTLED,
+    Campaign,
+    CampaignRecipient,
+    CampaignStatus,
+    RecipientStatus,
+)
+from app.models.marketing_consent import (
+    MARKETING_CONSENT_VERSION,
+    ConsentSource,
+    MarketingConsent,
+)
+from app.models.marketing_template import (
+    APPROVED as TEMPLATE_APPROVED,
+    MarketingTemplate,
+)
 from app.models.menu import MenuCategory, MenuItem
 from app.models.menu_option import MAX_GROUPS, MAX_OPTIONS, MenuOption, MenuOptionGroup
 from app.models.menu_import import (
@@ -131,6 +148,17 @@ from app.models.whatsapp import (
 )
 
 __all__ = [
+    "Campaign",
+    "CampaignRecipient",
+    "CampaignStatus",
+    "RecipientStatus",
+    "REFUNDABLE",
+    "SETTLED",
+    "MarketingTemplate",
+    "TEMPLATE_APPROVED",
+    "MARKETING_CONSENT_VERSION",
+    "ConsentSource",
+    "MarketingConsent",
     "ACTIVE",
     "BILLED_CATEGORIES",
     "AdminAuditEvent",

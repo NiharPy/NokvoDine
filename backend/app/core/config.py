@@ -70,6 +70,36 @@ class Settings(BaseSettings):
     # one of them on ships that feature to every tenant at once.
     ordering_pilot_restaurant_ids: list[int] = []
 
+    # ------------------------------------------------------- marketing campaigns
+    #
+    # README §129. What a restaurant pays NOKVO for one message to one diner.
+    #
+    # ⚠️ A SETTING RATHER THAN A CONSTANT, BECAUSE META'S PRICE MOVES. India's
+    # marketing rate went from ₹0.7846 to ₹0.8631 — about 10% — in one step, and
+    # with 18% GST that is ₹1.0185 landed. NOKVO has no GSTIN, so none of that
+    # GST comes back. A hardcoded sale price would have kept selling at the old
+    # margin right through the next rise, and the first sign would be an
+    # invoice.
+    marketing_price_paise: int = 150
+
+    # ⚠️ THE PRICE MAY NEVER GO UNDER THIS, AND A QUOTE THAT WOULD IS REFUSED
+    # RATHER THAN DISCOUNTED. It is Meta's landed cost per message. Selling
+    # below it is not a promotion, it is paying diners' message costs on a
+    # restaurant's behalf — at a volume the restaurant chooses.
+    #
+    # Raise it when Meta raises theirs. `pricing.quote` reads both.
+    marketing_cost_floor_paise: int = 102
+
+    # ⚠️ PROTECTS THE WABA'S QUALITY RATING, WHICH IS NOT OURS TO SPEND. A diner
+    # who gets too many promotions blocks the number; enough blocks downgrade
+    # the messaging tier, and the tier is shared with ordering, sign-in codes
+    # and order updates. The cap is per diner per restaurant.
+    marketing_max_per_diner_per_week: int = 2
+
+    # How many campaign messages one drain may send. Bounded for the same
+    # reason every other loop in this system is — see `messaging/notifier.py`.
+    marketing_send_batch: int = 50
+
     # ----------------------------------------------------- voice note ordering
     #
     # README §125. A diner sends a voice note; Deepgram Nova-3 transcribes it

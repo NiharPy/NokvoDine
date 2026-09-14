@@ -58,6 +58,8 @@ from app.identity.whatsapp import WhatsAppLogin
 from app.messaging import gate, usage
 from app.onboarding.service import OnboardingService
 from app.chat import idle, navigation, render
+from app.marketing import consent as _marketing_consent
+from app.models.marketing_consent import ConsentSource as _ConsentSource
 from app import platform_bot
 from app.channels.base import SendError
 from app.cart.idempotency import IdempotencyGuard
@@ -1066,6 +1068,42 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # and asking a classifier to interpret it would be both wasteful
             # and unreliable.
             tapped = reply_id(message)
+
+            # ---- the answer to the one-time promotions question
+            #
+            # ⚠️ BEFORE THE ROUTER, like every other id this application minted.
+            # `promos:yes` is not language, and asking a classifier to interpret
+            # it would be both wasteful and unreliable — the rule the menu taps
+            # below already follow.
+            if _marketing_consent.is_opt_in_reply(tapped):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                if tapped == _marketing_consent.OPT_IN_YES:
+                    await _marketing_consent.grant(
+                        db,
+                        restaurant_id,
+                        diner_wa_id,
+                        source=_ConsentSource.asked,
+                    )
+                    reply = _marketing_consent.OPT_IN_ACCEPTED.format(
+                        restaurant=restaurant.name
+                    )
+                else:
+                    await _marketing_consent.decline(db, restaurant_id, diner_wa_id)
+                    reply = _marketing_consent.OPT_IN_DECLINED
+                await _send_all(
+                    channel,
+                    render.addressed([payloads.text("", reply)], diner_wa_id),
+                )
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
             if tapped and tapped.startswith("track:"):
                 if provider_message_id and not await IdempotencyGuard(db).claim(
                     provider_message_id, restaurant_id, diner_wa_id
@@ -1272,6 +1310,42 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     await IdempotencyGuard(db).complete(provider_message_id)
                 continue
 
+            # ⚠️ ABOVE THE ADDRESS GATE, FOR THE REASON THE FORGET ME CHECK
+            # BELOW LEARNED THE HARD WAY. Every marketing template's footer and
+            # the opt-in prompt itself say "Reply STOP any time" — a promise
+            # that cannot depend on the diner not being mid-checkout. "stop" is
+            # four characters, far under `MIN_ADDRESS`, so below the gate it
+            # would come back as "that doesn't look like an address" while the
+            # promotions carried on. §99 records the identical bug for FORGET
+            # ME; putting this anywhere else would be repeating it knowingly.
+            #
+            # ⚠️ AND IT IS NOT AN ERASURE. STOP revokes marketing consent and
+            # LEAVES THE ROW — `app/models/marketing_consent.py` sets out why a
+            # suppression record that can be deleted suppresses nothing.
+            if navigation.looks_like_opt_out(typed):
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                from app.marketing import consent as _marketing
+
+                revoked = await _marketing.opt_out(
+                    db, diner_wa_id, restaurant_id=restaurant_id
+                )
+                log.info("STOP honoured across %d restaurant(s)", revoked)
+                await _send_all(
+                    channel,
+                    render.addressed(
+                        [payloads.text("", _marketing.OPTED_OUT)], diner_wa_id
+                    ),
+                )
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
             # ⚠️ ABOVE THE ADDRESS GATE, AND IT USED TO SIT BELOW IT.
             # `consent.py` promises "Reply FORGET ME any time to erase it", and
             # a promise like that cannot depend on a classifier having a good
@@ -1297,7 +1371,8 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                             payloads.text(
                                 "",
                                 "Done — everything we remembered about what you "
-                                "like is deleted. Your orders are unaffected.",
+                                "like is deleted, and you won't receive any "
+                                "promotions. Your orders are unaffected.",
                             )
                         ],
                         diner_wa_id,

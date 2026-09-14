@@ -116,6 +116,23 @@ async def forget(db: AsyncSession, wa_id: str) -> int:
     )
     removed += result.rowcount or 0
 
+    # ---- and the promotions stop, which is a REVOKE rather than a delete
+    #
+    # ⚠️ ERASURE MUST NOT PUT SOMEBODY BACK INTO A MARKETING AUDIENCE, and
+    # deleting their consent rows is exactly what would. An audience query reads
+    # "no row" as "never asked"; the next campaign would then treat a diner who
+    # asked to be forgotten as a fresh prospect. So `opted_out_at` is SET, and
+    # what survives is a phone id and a timestamp — the least that can be kept
+    # and still keep the promise. `app/models/marketing_consent.py` states the
+    # rule; this is the call site that would otherwise break it.
+    #
+    # ⚠️ HERE RATHER THAN AT THE TWO CALL SITES. `webhooks.py` and
+    # `api/diner.py` both erase, and a rule that has to be remembered twice is
+    # a rule that gets remembered once.
+    from app.marketing import consent as _marketing
+
+    await _marketing.opt_out(db, wa_id)
+
     await db.commit()
     log.info("erased %d taste rows on request", removed)
     return removed

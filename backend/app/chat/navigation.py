@@ -802,6 +802,39 @@ def looks_like_forget_me(text: str | None) -> bool:
     return " ".join((text or "").lower().split()).strip(".!") in _FORGET
 
 
+#: What a diner types to stop receiving promotions.
+#:
+#: ⚠️ DISTINCT FROM `_FORGET`, AND THE TWO MUST NEVER BE MERGED. FORGET ME
+#: erases what we learned about somebody; STOP ends promotional messaging and
+#: DELIBERATELY LEAVES A RECORD — `app/models/marketing_consent.py` explains
+#: that a suppression list which can be erased is not a suppression list. One
+#: of these is a data-protection erasure and the other is a promise to stay
+#: quiet, and a diner who typed the wrong one should still get what they meant.
+#:
+#: ⚠️ AND "STOP" MUST WORK AS A BARE WORD, because that is what the footer of
+#: every marketing template tells them to send. Matched whole, so "stop adding
+#: naans" still reaches the cart pipeline where a model can read it.
+_OPT_OUT = frozenset({
+    "stop", "stop promotions", "stop promos", "stop messages",
+    "stop marketing", "stop sending", "stop texting me",
+    "unsubscribe", "unsub", "opt out", "optout", "opt me out",
+    "no promotions", "no more promotions", "no more offers",
+    "band karo", "message band karo", "promotions band karo",
+    "aapandi", "aapeyandi",
+})
+
+
+def looks_like_opt_out(text: str | None) -> bool:
+    """Is this a request to stop promotional messages?
+
+    ⚠️ PROMISED IN EVERY MARKETING TEMPLATE'S FOOTER AND IN THE OPT-IN PROMPT,
+    so it has to work — the same reasoning `looks_like_forget_me` carries. It is
+    also what Meta assesses: a marketing programme whose opt-out does not fire
+    is the kind of thing that costs a WABA, and the WABA is the product.
+    """
+    return " ".join((text or "").lower().split()).strip(".!") in _OPT_OUT
+
+
 #: Typed ways of saying "throw the whole thing away and let me start again".
 #:
 #: ⚠️ NO "CANCEL MY ORDER" IN HERE, AND THAT IS DELIBERATE. `app/cart/intents
@@ -1083,7 +1116,11 @@ class CartFlow:
             consented = False
 
         built = flowmod.screen_data(
-            lines, totals, saved, taste_consented=bool(consented)
+            lines,
+            totals,
+            saved,
+            taste_consented=bool(consented),
+            restaurant_name=restaurant.name,
         )
         if screen == flowmod.ADDRESS:
             # Opening ADDRESS skips CART's navigate action, so carry the actual
@@ -1233,6 +1270,37 @@ class CartFlow:
         # unticking it. A permission that could only ever be granted would not
         # be consent.
         await self._record_consent(diner_wa_id, granted=answer["taste"])
+
+        # ⚠️ SAME RULE, SECOND PERMISSION, AND IT IS WITHDRAWABLE THE SAME WAY.
+        # Unticking the box is how a diner takes marketing consent back at the
+        # next checkout, exactly as unticking `taste` withdraws sharing. A
+        # permission that could only ever be granted would not be consent.
+        #
+        # ⚠️ `grant` REFUSES A DINER WHO HAS SAID STOP, globally and without
+        # being asked to — see `marketing/consent.py`. So a tick cannot undo an
+        # opt-out, which is the one way this box could have become a loophole.
+        from app.marketing import consent as _marketing
+        from app.models.marketing_consent import ConsentSource
+
+        if answer["promos"]:
+            await _marketing.grant(
+                self._db, restaurant.id, diner_wa_id, source=ConsentSource.checkout
+            )
+        else:
+            existing = await _marketing.status(self._db, restaurant.id, diner_wa_id)
+            if existing is not None and existing.may_be_marketed_to:
+                await _marketing.decline(self._db, restaurant.id, diner_wa_id)
+            elif existing is None:
+                # ⚠️ AN UNTICKED BOX STILL COUNTS AS HAVING ASKED, and that is
+                # what stops the chat prompt nagging somebody who has already
+                # made up their mind. Leaving no row would mark them
+                # `may_be_asked`, and the one-time in-window question exists for
+                # diners who have never been SHOWN a box — not for diners who
+                # looked at one and left it alone.
+                #
+                # Deliberately not a `decline`: they did not say no, they said
+                # nothing. The difference matters if they tick it next time.
+                await _marketing.mark_asked(self._db, restaurant.id, diner_wa_id)
 
         if answer["typed"]:
             if not looks_like_an_address(answer["typed"]):
