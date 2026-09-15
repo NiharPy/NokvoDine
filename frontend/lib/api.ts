@@ -892,6 +892,9 @@ export type AdminRestaurantRow = {
 };
 
 export type AdminRestaurantDetail = {
+  bank_ifsc: string | null;
+  bank_account_holder: string | null;
+  cashfree_vendor_id: string | null;
   id: number;
   slug: string;
   name: string;
@@ -969,6 +972,24 @@ export type AdminRestaurantDetail = {
   created_at: string;
 };
 
+/** The signed-in kitchen's settlement details; the account number is write-only. */
+export type SettlementSettings = Pick<AdminRestaurantDetail,
+  "bank_ifsc" | "bank_account_holder" | "cashfree_vendor_id">;
+
+export type SettlementInput = {
+  bank_account_number?: string;
+  bank_ifsc?: string;
+  bank_account_holder?: string;
+};
+
+export const getSettlementSettings = () =>
+  request<SettlementSettings>("/api/settlement");
+
+export const setSettlementSettings = (body: SettlementInput) =>
+  request<SettlementSettings>("/api/settlement", {
+    method: "PATCH", body: JSON.stringify(body),
+  });
+
 /** The most a restaurant may charge for its own delivery person: ₹30.
  *
  *  Mirrors `SELF_DELIVERY_FEE_CAP_PAISE` in `app/models/restaurant.py`, which
@@ -980,6 +1001,9 @@ export const SELF_DELIVERY_FEE_CAP_PAISE = 3_000;
 
 /** What a staff member may set. `slug` only on create; `is_demo` never. */
 export type AdminRestaurantInput = {
+  bank_account_number?: string;
+  bank_ifsc?: string;
+  bank_account_holder?: string;
   name?: string;
   slug?: string;
   /** Send both together when switching self-delivery ON for the first time:
@@ -1853,6 +1877,7 @@ export type CreateRestaurantInput = {
 };
 
 export type CreatedRestaurant = {
+  settlement_warning: string | null;
   restaurant: AdminRestaurantDetail;
   /** The link the OWNER opens on their OWN phone. The rep shows it; they do
    *  not click it.

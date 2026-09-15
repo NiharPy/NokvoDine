@@ -51,6 +51,23 @@ PUBLIC_PREFIXES = (
     # an `aud` claim so a session cookie cannot be swapped in, expires within
     # the hour, and scopes every query by `diner_wa_id`.
     "/api/history",
+    # ⚠️ **A DINER PAYING FOR FOOD HAS NO ACCOUNT, AND THE LINK HAS TO SURVIVE
+    # BEING FORWARDED.** It is sent over WhatsApp and opened in an in-app
+    # browser minutes or hours later, possibly on another device. A session
+    # cookie cannot follow that.
+    #
+    # ⚠️ AND THE `dk…` ID IS WEAKER THAN THE TOKENS ABOVE — SAID PLAINLY RATHER
+    # THAN GLOSSED. `/api/track` and `/api/history` carry signed, expiring,
+    # audience-scoped tokens. This carries an order id and eight random hex
+    # characters, which is guessable in a way those are not.
+    #
+    # What makes it acceptable is the blast radius rather than the entropy.
+    # `app/api/pay.py` renders an order code, an amount, and a Cashfree button.
+    # There is no address, no phone number, no items, and nothing mutable: a
+    # settled order is refused outright, so the worst a guessed link achieves
+    # is paying for a stranger's dinner. If this page ever grows a field worth
+    # reading, it needs a signed token first.
+    "/api/pay",
     # ⚠️ THE RESTAURANT OWNER HAS NO ACCOUNT YET, WHICH IS THE WHOLE POINT.
     # Terms are accepted DURING onboarding, before the Embedded Signup that
     # creates an owner's account exists — and owners have no password even

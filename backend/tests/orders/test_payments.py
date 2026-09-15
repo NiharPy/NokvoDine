@@ -1,0 +1,484 @@
+"""A diner's money: taken once, split once, given back on every exit.
+
+⚠️ THE PROPERTY THIS FILE EXISTS FOR IS THAT A REJECTED ORDER IS REFUNDED NO
+MATTER HOW IT WAS REJECTED. There are three ways an order ends — the restaurant
+refuses it, nobody answers and the sweeper cancels it, or the diner changes
+their mind — and two of them go through `set_status` while the third
+deliberately does not. A refund wired to one path passes a happy-path test and
+loses somebody's money on the other two.
+"""
+
+from __future__ import annotations
+
+import itertools
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+
+from app.models.order import CancelledBy, Order, OrderItem, OrderStatus
+from app.orders import payments
+from app.orders.service import OrderService
+from app.billing import cashfree
+
+pytestmark = pytest.mark.asyncio
+
+
+_seq = itertools.count(1)
+
+
+async def make_order(db, restaurant, *, status=OrderStatus.pending_payment, paid=False):
+    # ⚠️ A COUNTER, NOT THE CLOCK. Two orders made in the same second collide on
+    # `orders.code`, and the tests that need two are the interesting ones.
+    n = next(_seq)
+    order = Order(
+        restaurant_id=restaurant.id, code=f"ND{n:06d}",
+        diner_wa_id="919000000099", status=status,
+        subtotal_paise=40000, tax_paise=2000, delivery_paise=3900,
+        service_paise=750, total_paise=46650, is_demo=False,
+    )
+    order.items = [OrderItem(name="Chicken Biryani", price_paise=40000, qty=1)]
+    if paid:
+        order.payment_txnid = f"dk{n}-2609-abcd1234"
+        order.gateway_payment_id = f"cf-pay-{n}"
+        order.paid_at = datetime.now(UTC)
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+    return order
+
+
+class Gateway:
+    """Records what would have gone to Cashfree."""
+
+    def __init__(self):
+        self.refunds, self.splits, self.orders = [], [], []
+
+    def install(self, monkeypatch, *, vendor_ready=True):
+        async def refund(order_id, refund_id, amount_paise, *, note=""):
+            self.refunds.append((order_id, refund_id, amount_paise))
+            return {"refund_status": "SUCCESS"}
+
+        async def split_order(order_id, *, vendor_id, vendor_paise):
+            self.splits.append((order_id, vendor_id, vendor_paise))
+            return {}
+
+        async def create_order(**kw):
+            self.orders.append(kw)
+            return {"payment_session_id": "sess_123"}
+
+        async def ready(vendor_id):
+            return vendor_ready
+
+        monkeypatch.setattr(cashfree, "refund", refund)
+        monkeypatch.setattr(cashfree, "split_order", split_order)
+        monkeypatch.setattr(cashfree, "create_order", create_order)
+        monkeypatch.setattr(cashfree, "vendor_ready", ready)
+        return self
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    return Gateway().install(monkeypatch)
+
+
+# ------------------------------------------------------------- identity
+
+
+def test_the_prefix_tells_three_products_apart():
+    assert payments.is_order_txnid(payments.txnid_for(42))
+    assert not payments.is_order_txnid("mk1-2609-aa")   # campaign
+    assert not payments.is_order_txnid("nk1-2609-aa")   # subscription
+    assert not payments.is_order_txnid(None)
+
+
+def test_a_refund_id_is_derived_so_a_retry_is_the_same_refund(db, restaurant):
+    """⚠️ THE ONLY THING STOPPING A DOUBLE PAYOUT."""
+    order = Order(code="ND12345", restaurant_id=restaurant.id,
+                  diner_wa_id="9", status=OrderStatus.new, subtotal_paise=1,
+                  tax_paise=0, delivery_paise=0, total_paise=1)
+    assert payments.refund_id_for(order) == payments.refund_id_for(order)
+    assert payments.refund_id_for(order) == "rfND12345"
+
+
+# --------------------------------------------------------------- the split
+
+
+def test_the_kitchens_share_is_the_total_minus_nokvos_fee(db, restaurant):
+    order = Order(code="ND1", restaurant_id=restaurant.id, diner_wa_id="9",
+                  status=OrderStatus.new, subtotal_paise=40000, tax_paise=2000,
+                  delivery_paise=3900, service_paise=750, total_paise=46650)
+    # ⚠️ SUBTRACTION FROM THE TOTAL THE DINER PAID, not a re-addition of parts.
+    assert payments.restaurant_share_paise(order) == 45900
+    assert payments.restaurant_share_paise(order) + order.service_paise == 46650
+
+
+# ------------------------------------------------------------- checkout
+
+
+async def test_checkout_refuses_when_the_bank_account_is_still_being_verified(
+    db, restaurant, monkeypatch
+):
+    """⚠️ COLLECTING FIRST AND FINDING OUT AT SETTLEMENT IS THE EXPENSIVE ORDER."""
+    Gateway().install(monkeypatch, vendor_ready=False)
+    restaurant.cashfree_vendor_id = "rest1"
+    order = await make_order(db, restaurant)
+    with pytest.raises(cashfree.CashfreeError) as raised:
+        await payments.checkout(db, order, restaurant)
+    assert "still being verified" in str(raised.value)
+
+
+async def test_checkout_refuses_a_restaurant_with_no_settlement_account(
+    db, restaurant, gateway
+):
+    restaurant.cashfree_vendor_id = None
+    order = await make_order(db, restaurant)
+    with pytest.raises(cashfree.CashfreeError):
+        await payments.checkout(db, order, restaurant)
+
+
+async def test_checkout_charges_the_total_the_diner_was_shown(
+    db, restaurant, gateway
+):
+    restaurant.cashfree_vendor_id = "rest1"
+    order = await make_order(db, restaurant)
+    out = await payments.checkout(db, order, restaurant)
+    assert out["amount_paise"] == order.total_paise == 46650
+    assert gateway.orders[0]["amount_paise"] == 46650
+    assert out["session_id"] == "sess_123"
+    assert payments.is_order_txnid(out["txnid"])
+
+
+# ----------------------------------------------------- paying, once
+
+
+async def test_payment_sends_the_order_to_the_kitchen(db, restaurant, gateway):
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+
+    await payments.apply_payment(
+        db, order.payment_txnid, {"status": "SUCCESS", "payment_id": "cf1"}
+    )
+    await db.refresh(order)
+    assert order.status is OrderStatus.new
+    assert order.paid_at is not None
+    assert order.gateway_payment_id == "cf1"
+
+
+async def test_a_redelivered_webhook_does_not_pay_twice(db, restaurant, gateway):
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+    fields = {"status": "SUCCESS", "payment_id": "cf1"}
+
+    await payments.apply_payment(db, order.payment_txnid, fields)
+    await db.refresh(order)
+    first_paid_at = order.paid_at
+    await payments.apply_payment(db, order.payment_txnid, fields)
+    await db.refresh(order)
+
+    assert order.paid_at == first_paid_at
+    assert order.status is OrderStatus.new
+
+
+async def test_a_failed_payment_leaves_the_order_payable(db, restaurant, gateway):
+    """⚠️ A TIMED-OUT UPI APP IS NOT A CHANGE OF MIND."""
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+
+    await payments.apply_payment(db, order.payment_txnid, {"status": "FAILED"})
+    await db.refresh(order)
+    assert order.status is OrderStatus.pending_payment
+    assert order.paid_at is None
+
+
+async def test_an_unknown_txnid_is_ignored_not_raised(db, restaurant, gateway):
+    assert await payments.apply_payment(db, "dk999-9999-ffff", {"status": "SUCCESS"}) is None
+
+
+# ------------------------------------------ split on acceptance, not capture
+
+
+async def test_paying_does_not_split(db, restaurant, gateway):
+    """⚠️ THE WHOLE REFUND ARCHITECTURE DEPENDS ON THIS.
+
+    Cashfree refunds before a split go straight back to the diner's instrument.
+    Splitting at capture would make every rejection a clawback out of a
+    restaurant's settlement.
+    """
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+    await payments.apply_payment(
+        db, order.payment_txnid, {"status": "SUCCESS", "payment_id": "cf1"}
+    )
+    assert gateway.splits == []
+
+
+async def test_accepting_splits_the_kitchens_share(db, restaurant, gateway):
+    restaurant.cashfree_vendor_id = "rest1"
+    await db.commit()
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+    await db.refresh(order)
+
+    assert gateway.splits == [(order.payment_txnid, "rest1", 45900)]
+    assert order.split_at is not None
+
+
+async def test_a_kitchen_that_skips_straight_to_completed_is_still_paid(
+    db, restaurant, gateway
+):
+    """⚠️ FORWARD SKIPS ARE LEGAL, so keying the split on `preparing` alone
+    would never settle a one-tap kitchen."""
+    restaurant.cashfree_vendor_id = "rest1"
+    await db.commit()
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.completed
+    )
+    assert len(gateway.splits) == 1
+
+
+# ------------------------------------------------ refunds, on every path
+
+
+async def test_a_rejected_order_is_refunded(db, restaurant, gateway):
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.cancelled
+    )
+    await db.refresh(order)
+    assert gateway.refunds == [(order.payment_txnid, f"rf{order.code}", 46650)]
+    assert order.refunded_at is not None
+
+
+async def test_a_diner_cancellation_is_refunded(db, restaurant, gateway):
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await OrderService(db).cancel(
+        restaurant.id, order.code, by=CancelledBy.diner
+    )
+    assert len(gateway.refunds) == 1
+
+
+async def test_the_sla_sweeper_refunds_what_it_auto_cancels(
+    db, sessions, restaurant, gateway
+):
+    """⚠️ THE PATH THAT BYPASSES `set_status`, AND THEREFORE THE ONE A REFUND
+    WIRED ONLY THERE WOULD SILENTLY MISS."""
+    from app.orders.sla import SLASweeper
+
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    order.created_at = datetime.now(UTC) - timedelta(hours=3)
+    order.paid_at = order.created_at
+    order.accepted_at = None
+    await db.commit()
+
+    result = await SLASweeper(sessions).sweep_once()
+
+    assert result["cancelled"] == 1
+    assert len(gateway.refunds) == 1, "an auto-cancelled order was not refunded"
+    await db.refresh(order)
+    assert order.status is OrderStatus.cancelled
+    assert order.refunded_at is not None
+
+
+async def test_an_unpaid_order_is_not_refunded(db, restaurant, gateway):
+    """Nothing was taken, so there is nothing to give back."""
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=False)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.cancelled
+    )
+    assert gateway.refunds == []
+
+
+async def test_a_refund_is_not_issued_twice(db, restaurant, gateway):
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await payments.refund_for(db, order)
+    await payments.refund_for(db, order)
+    assert len(gateway.refunds) == 1
+
+
+async def test_a_failed_refund_is_recorded_not_lost(db, restaurant, monkeypatch):
+    """⚠️ MONEY OWED TO A PERSON MUST NOT DECAY INTO A LOG LINE."""
+    async def refund(*a, **kw):
+        raise cashfree.CashfreeError("gateway unavailable")
+    monkeypatch.setattr(cashfree, "refund", refund)
+
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await payments.refund_for(db, order)
+    await db.refresh(order)
+
+    assert order.refunded_at is None
+    assert "gateway unavailable" in (order.refund_error or "")
+
+
+# ------------------------------------------------- the gate, and what it guards
+
+
+def test_diner_payments_are_off_until_three_things_agree(monkeypatch, restaurant):
+    """⚠️ A RESTAURANT MISSING ANY OF THEM WOULD STOP RECEIVING ORDERS.
+
+    With payments on, `place_order` produces something no kitchen can see. A
+    restaurant with no settlement account would park every order in
+    `pending_payment` forever, and the first symptom would be a quiet day —
+    not an error. So the switch, the pilot list and a vendor id must all agree.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
+
+    monkeypatch.setattr(settings, "diner_payments_enabled", False)
+    restaurant.cashfree_vendor_id = "rest1"
+    assert payments.enabled(restaurant) is False
+
+    monkeypatch.setattr(settings, "diner_payments_enabled", True)
+    restaurant.cashfree_vendor_id = None
+    assert payments.enabled(restaurant) is False
+
+    restaurant.cashfree_vendor_id = "rest1"
+    assert payments.enabled(restaurant) is True
+
+    monkeypatch.setattr(
+        settings, "ordering_pilot_restaurant_ids", [restaurant.id + 1]
+    )
+    assert payments.enabled(restaurant) is False
+
+
+async def test_an_unpaid_order_never_reaches_the_console(db, restaurant, gateway):
+    """⚠️ THE SINGLE THING `pending_payment` EXISTS TO PREVENT."""
+    from app.api.orders import list_orders
+
+    unpaid = await make_order(db, restaurant, status=OrderStatus.pending_payment)
+    paid = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+
+    visible = await list_orders(db, restaurant.id)
+    codes = {o.code for o in visible}
+
+    assert paid.code in codes
+    assert unpaid.code not in codes
+
+
+# ------------------------------------------------------ what the diner is told
+
+
+def test_a_paid_order_is_not_told_it_was_never_charged(db, restaurant):
+    """⚠️ THE SENTENCE THAT BECAME A LIE. Telling somebody who just paid ₹466
+    that they were not charged is how a refund becomes a chargeback."""
+    from app.orders.notify import _cancellation_body
+
+    order = Order(code="ND1", restaurant_id=restaurant.id, diner_wa_id="9",
+                  status=OrderStatus.cancelled, cancelled_by=CancelledBy.restaurant,
+                  subtotal_paise=40000, tax_paise=2000, delivery_paise=3900,
+                  service_paise=750, total_paise=46650,
+                  paid_at=datetime.now(UTC))
+
+    said = _cancellation_body(order, "Paradise")
+    assert "haven't been charged" not in said
+    assert "466.50" in said
+    assert "on its way back" in said
+
+
+def test_an_unpaid_order_is_still_told_it_was_not_charged(db, restaurant):
+    from app.orders.notify import _cancellation_body
+
+    order = Order(code="ND1", restaurant_id=restaurant.id, diner_wa_id="9",
+                  status=OrderStatus.cancelled, cancelled_by=CancelledBy.diner,
+                  subtotal_paise=1, tax_paise=0, delivery_paise=0,
+                  total_paise=1, paid_at=None)
+
+    assert "haven't been charged" in _cancellation_body(order, "Paradise")
+
+
+def test_the_refund_is_promised_in_the_future_tense(db, restaurant):
+    """⚠️ WRITTEN BEFORE CASHFREE HAS BEEN CALLED. "has been refunded" would be
+    a claim about something that has not happened and might fail."""
+    from app.orders.notify import _cancellation_body
+
+    order = Order(code="ND1", restaurant_id=restaurant.id, diner_wa_id="9",
+                  status=OrderStatus.cancelled, cancelled_by=CancelledBy.system,
+                  subtotal_paise=1, tax_paise=0, delivery_paise=0,
+                  total_paise=46650, paid_at=datetime.now(UTC))
+
+    said = _cancellation_body(order, "Paradise")
+    assert "has been refunded" not in said
+    assert "on its way back" in said
+
+
+# ------------------------------------------------------- the diner's pay page
+
+
+async def _get(db, path):
+    import httpx
+    from app.main import app
+    from app.core.db import get_session
+
+    app.dependency_overrides[get_session] = lambda: db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            return await c.get(path)
+    finally:
+        app.dependency_overrides.pop(get_session, None)
+
+
+async def test_the_pay_page_opens_checkout_for_an_unpaid_order(
+    db, restaurant, monkeypatch
+):
+    async def get_order(txnid):
+        return {"payment_session_id": "session_abc"}
+    monkeypatch.setattr(cashfree, "get_order", get_order)
+
+    order = await make_order(db, restaurant)
+    order.payment_txnid = "dk77-2609-aaaa1111"
+    await db.commit()
+
+    r = await _get(db, "/api/pay/dk77-2609-aaaa1111")
+    assert r.status_code == 200
+    assert "session_abc" in r.text
+    assert order.code in r.text
+    assert "466.50" in r.text
+
+
+async def test_a_paid_order_is_not_offered_a_payment_button_again(
+    db, restaurant, monkeypatch
+):
+    """⚠️ SHOWING CHECKOUT FOR A SETTLED ORDER TAKES MONEY TWICE."""
+    async def get_order(txnid):
+        raise AssertionError("must not reach the gateway for a settled order")
+    monkeypatch.setattr(cashfree, "get_order", get_order)
+
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    r = await _get(db, f"/api/pay/{order.payment_txnid}")
+
+    assert r.status_code == 200
+    assert "settled" in r.text
+    assert "cashfree.js" not in r.text
+
+
+async def test_an_unknown_link_says_so_without_leaking_anything(db, restaurant):
+    r = await _get(db, "/api/pay/dk-nope-not-real")
+    assert r.status_code == 200
+    assert "couldn't find that order" in r.text
+
+
+async def test_a_gateway_failure_says_nothing_has_been_charged(
+    db, restaurant, monkeypatch
+):
+    async def get_order(txnid):
+        raise cashfree.CashfreeError("gateway down")
+    monkeypatch.setattr(cashfree, "get_order", get_order)
+
+    order = await make_order(db, restaurant)
+    order.payment_txnid = "dk78-2609-bbbb2222"
+    await db.commit()
+
+    r = await _get(db, "/api/pay/dk78-2609-bbbb2222")
+    assert "Nothing has been charged" in r.text
+    assert "cashfree.js" not in r.text

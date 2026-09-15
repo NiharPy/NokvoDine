@@ -54,7 +54,10 @@ export type Saved = {
 
 export function save(state: Saved): void {
   try {
-    sessionStorage.setItem(KEY, JSON.stringify(state));
+    sessionStorage.setItem(KEY, JSON.stringify({
+      ...state,
+      draft: { ...state.draft, bank_account_number: "", bank_ifsc: "", bank_account_holder: "" },
+    }));
   } catch {
     // Private windows and quota refusals. The wizard still works in memory —
     // failing the save must never fail the visit.
@@ -126,6 +129,9 @@ export function load(): Saved | null {
             : "business";
 
     const draft: Draft = { ...EMPTY_DRAFT, ...parsed.draft };
+    draft.bank_account_number = "";
+    draft.bank_ifsc = "";
+    draft.bank_account_holder = "";
     if (!MODES.includes(draft.delivery_mode)) {
       draft.delivery_mode = EMPTY_DRAFT.delivery_mode;
     }

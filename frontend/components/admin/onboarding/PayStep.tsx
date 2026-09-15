@@ -99,6 +99,10 @@ export default function PayStep({
 
   return (
     <div className="max-w-xl">
+      {created.settlement_warning && <p role="status" className="mb-4 text-sm text-amber-700 dark:text-amber-300">
+        {created.settlement_warning} Retry registration from this restaurant’s
+        Food payment settlements card after onboarding.
+      </p>}
       <div className="rounded-lg border border-black/10 bg-black/[0.03] px-4 py-3 dark:border-white/10 dark:bg-white/5">
         <p className="text-sm text-neutral-600 dark:text-neutral-400">
           First month, collected now

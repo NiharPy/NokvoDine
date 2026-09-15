@@ -277,6 +277,39 @@ class Restaurant(Base):
     #: the goods case. See `app/models/menu.py`.
     sac_code: Mapped[str] = mapped_column(String(8), default="996331")
 
+    # ------------------------------------------------- where the money goes
+    #
+    # ⚠️ **THE FIRST COLUMNS IN THIS SYSTEM THAT POINT MONEY OUTWARD.** Every
+    # other financial field above exists to COLLECT — the subscription, the
+    # campaign, the service charge. These exist to settle a diner's payment to
+    # the kitchen that cooked it, through Cashfree Easy Split.
+    #
+    # ⚠️ README §73.1 RECORDED NOKVO CUSTODY OF A RESTAURANT'S MONEY AS
+    # CONSIDERED AND REJECTED, for the Pidge wallet, and §82 reaffirmed it.
+    # Diner payments are decided the other way, deliberately — read the section
+    # that says so before changing anything here.
+    #
+    # ⚠️ AND A TYPO IN THESE IS A STRANGER'S BANK ACCOUNT. `app/kyc/bank.py`
+    # checks only shape, because neither field has a checksum; what actually
+    # catches an error is Cashfree's penny-drop, which is why
+    # `cashfree_vendor_id` existing is NOT the same as being settleable.
+    bank_account_number: Mapped[str | None] = mapped_column(String(18))
+    bank_ifsc: Mapped[str | None] = mapped_column(String(11))
+    #: The name on the account. Often not `legal_name` and often not `name` —
+    #: a proprietor's account is in their own name — so it is asked for rather
+    #: than derived from either.
+    bank_account_holder: Mapped[str | None] = mapped_column(String(120))
+
+    #: Our id for this restaurant at Cashfree Easy Split.
+    #:
+    #: ⚠️ **PRESENT DOES NOT MEAN PAYABLE.** A freshly created vendor is
+    #: `IN_BANK_VALIDATION` while Cashfree deposits a real rupee into the real
+    #: account; it becomes `ACTIVE` later, or never. Checkout must ask
+    #: `cashfree.vendor_ready` for the live status rather than reading this
+    #: column and assuming — collecting a diner's money for an account that
+    #: failed validation is discovered at settlement, which is far too late.
+    cashfree_vendor_id: Mapped[str | None] = mapped_column(String(64))
+
     #: The photograph a kitchen is shown by on the marketplace.
     #:
     #: ⚠️ A SEPARATE FIELD FROM ANY DISH PHOTO, and not a convenience. The best

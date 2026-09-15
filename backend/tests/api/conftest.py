@@ -232,6 +232,7 @@ async def app(db: AsyncSession):
 
     from app.api.admin import router as admin_router
     from app.api.courier import router as courier_router
+    from app.api.settlement import router as settlement_router
     from app.api.auth import router as auth_router
     # The menu router is here for the import routes, which are mounted on BOTH
     # families — the tenancy half of that arrangement is only testable with the
@@ -281,6 +282,7 @@ async def app(db: AsyncSession):
     application.include_router(join_router)
     application.include_router(leads_router)
     application.include_router(courier_router)
+    application.include_router(settlement_router)
     application.include_router(billing_router)
     application.include_router(billing_hooks)
     application.dependency_overrides[get_session] = lambda: db

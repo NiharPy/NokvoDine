@@ -80,17 +80,34 @@ def _cancellation_body(order: Order, restaurant_name: str) -> str:
     "Your order was cancelled" alone is the message that generates a phone call.
     The three cases read very differently to the person receiving them, so they
     are written separately rather than parameterised into one sentence.
+
+    ⚠️ **"YOU HAVEN'T BEEN CHARGED" BECAME A LIE THE DAY DINERS PAID UP FRONT.**
+    Every branch below said it, and it was true for as long as money never
+    moved. Now it is true only for an order that was never paid — so the
+    sentence is chosen from `order.paid_at` rather than asserted. Telling
+    somebody who has just paid ₹466 that they were not charged is how a refund
+    turns into a chargeback.
     """
+    money = _money_sentence(order)
+
+    if order.cancellation_reason == "payment was not completed":
+        return (
+            f"The payment window for order {order.code} has closed, so it is "
+            "cancelled. The kitchen has not started it. If a payment reaches "
+            "us after cancellation, we will refund it to the original payment "
+            "method. Message me to start a fresh order."
+        )
+
     if order.cancelled_by is CancelledBy.diner:
         return (
             f"Order {order.code} is cancelled as you asked. Nothing will be "
-            f"delivered and you haven't been charged."
+            f"delivered{money}"
         )
 
     if order.cancelled_by is CancelledBy.system:
         return (
             f"Sorry — we've had to cancel order {order.code} because "
-            f"{NO_RESPONSE_WORDING}. You haven't been charged. Send a message "
+            f"{NO_RESPONSE_WORDING}.{money} Send a message "
             f"and I'll put it through again, or try something else."
         )
 
@@ -101,9 +118,28 @@ def _cancellation_body(order: Order, restaurant_name: str) -> str:
     except ValueError:
         wording = REJECTION_WORDING[RejectionReason.other]
     return (
-        f"Sorry — {restaurant_name} can't take order {order.code}: {wording}. "
-        f"You haven't been charged. Tell me what you'd like instead and I'll "
-        f"sort it out."
+        f"Sorry — {restaurant_name} can't take order {order.code}: {wording}."
+        f"{money} Tell me what you'd like instead and I'll sort it out."
+    )
+
+
+def _money_sentence(order: Order) -> str:
+    """What happened to the diner's money, if any of it moved.
+
+    ⚠️ THE REFUND IS PROMISED, NOT REPORTED, AND THE TENSE IS DELIBERATE. This
+    message is written in the same transaction as the cancellation, BEFORE
+    `payments.refund_for` has called Cashfree — so "has been refunded" would be
+    a claim about something that has not happened yet and might fail. "on its
+    way back" is true the moment the cancellation is, and stays true.
+
+    The bank timing is named because it is the question that follows, and
+    because it is the bank's, not ours.
+    """
+    if order.paid_at is None:
+        return " and you haven't been charged."
+    return (
+        f" Your payment of {rupees(order.total_paise)} is on its way back to "
+        f"the way you paid — most banks take 5-7 working days."
     )
 
 

@@ -177,7 +177,34 @@ _CANCELLABLE_FROM: frozenset[OrderStatus] = frozenset(
 # this table has always refused — the UI was offering an action the service
 # would reject. It is gone; the four-column board advances via
 # `order.next_status()` so the two cannot disagree again.
+def status_is_acceptance(status: OrderStatus) -> bool:
+    """Has the restaurant taken responsibility for this order?
+
+    Anything forward of `new` that is not a cancellation. Written as a question
+    rather than `status is preparing` because forward skips are legal — a small
+    kitchen closing an order in one tap has accepted it just as much as one that
+    walks every state.
+    """
+    return status in LIFECYCLE and status is not OrderStatus.new
+
+
 _ALLOWED: dict[OrderStatus, set[OrderStatus]] = {
+    # ⚠️ **WRITTEN OUT, BECAUSE `pending_payment` IS NOT IN `LIFECYCLE`.** The
+    # comprehension below derives the kitchen's path; this state is what comes
+    # before that path exists, so it has no index to derive from.
+    #
+    # Only two ways out, and both are one-way:
+    #
+    #   -> new         the payment succeeded. ⚠️ THIS TRANSITION IS WHAT SENDS
+    #                  THE ORDER TO THE KITCHEN — it is what publishes the
+    #                  outbox event a console is waiting on. Nothing else may
+    #                  write `new` onto an order that was never paid for.
+    #   -> cancelled   the payment failed for good, or the diner walked away.
+    #
+    # There is deliberately no path back INTO `pending_payment`. A paid order
+    # cannot become unpaid; a refund is recorded on the order, not by moving it
+    # backwards into a state a kitchen has already seen it leave.
+    OrderStatus.pending_payment: {OrderStatus.new, OrderStatus.cancelled},
     **{
         status: set(LIFECYCLE[index + 1:])
         | ({OrderStatus.cancelled} if status in _CANCELLABLE_FROM else set())
@@ -345,11 +372,27 @@ class OrderService:
             .all()
         }
 
+        # ⚠️ **AN ORDER IS BORN UNPAID WHERE DINER PAYMENTS ARE ON, AND NO
+        # KITCHEN SEES IT UNTIL CASHFREE SAYS OTHERWISE.** `payments.enabled`
+        # requires the deployment switch, the pilot list AND a settlement
+        # account on this restaurant, because a kitchen missing any of them
+        # would otherwise stop receiving orders entirely — every one of them
+        # parked in `pending_payment`, invisible, and the first symptom a quiet
+        # day. Where it is off, `new` is exactly what it always was.
+        from app.orders import payments
+
+        db_restaurant = await self._db.get(Restaurant, restaurant_id)
+        born = (
+            OrderStatus.pending_payment
+            if db_restaurant is not None and payments.enabled(db_restaurant)
+            else OrderStatus.new
+        )
+
         order = Order(
             restaurant_id=restaurant_id,
             code=_code(),
             diner_wa_id=diner_wa_id,
-            status=OrderStatus.new,
+            status=born,
             subtotal_paise=totals.subtotal_paise,
             tax_paise=totals.tax_paise,
             delivery_paise=totals.delivery_paise,
@@ -737,7 +780,34 @@ class OrderService:
         await self._issue_invoice(order, status)
         await self._db.commit()
         await self._db.refresh(order)
+        await self._settle_money(order, previous)
         return order
+
+    async def _settle_money(self, order: Order, previous: OrderStatus) -> None:
+        """Send the kitchen its share, or give the diner theirs back.
+
+        ⚠️ **AFTER THE COMMIT, NEVER INSIDE IT.** These are network calls to
+        Cashfree, and `_queue_delivery` states the rule they would otherwise
+        break: no network in a unit of work. A gateway timing out must not roll
+        back a status change a kitchen has already acted on.
+
+        ⚠️ AND THE SPLIT TRIGGER IS THE FIRST TRANSITION OUT OF `new` THAT IS
+        NOT A CANCELLATION — the same rule, and the same wording, as
+        `_queue_delivery`. A kitchen that taps straight from `new` to
+        `completed` has still accepted the order, and must still be paid;
+        keying on `preparing` alone would never settle those.
+
+        ⚠️ NEITHER CALL RAISES. `payments` records its own failures on the row,
+        because money owed to somebody must survive a log rotation.
+        """
+        from app.orders import payments
+
+        if previous is OrderStatus.new and status_is_acceptance(order.status):
+            await payments.split_on_accept(self._db, order)
+        elif order.status is OrderStatus.cancelled:
+            await payments.refund_for(
+                self._db, order, reason=order.cancellation_reason or ""
+            )
 
     async def _issue_invoice(self, order: Order, status: OrderStatus) -> None:
         """The tax invoice, in the same transaction as the completion.

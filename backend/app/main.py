@@ -30,10 +30,12 @@ from app.api import (
     menu,
     orders,
     partners,
+    pay,
     billing,
     documents,
     places,
     self_delivery,
+    settlement,
     terms,
     ultra,
     support,
@@ -343,6 +345,9 @@ app.include_router(documents.router)
 app.include_router(ultra.router)
 app.include_router(billing.router)
 app.include_router(billing.hooks)
+# The diner's payment page. Public and unauthenticated by design — see
+# `app/api/pay.py` on why the `dk…` id alone is the whole URL.
+app.include_router(pay.router)
 app.include_router(menu.router)
 app.include_router(orders.router)
 app.include_router(analytics.router)
@@ -357,6 +362,7 @@ app.include_router(webhooks.router)
 app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
+app.include_router(settlement.router)
 app.include_router(places.router)
 # Two mounts, one module. `partners.public_router` is `POST /api/join`, the
 # form on the `/partners` marketing page, and is open to the internet;

@@ -9,6 +9,7 @@ import DeliveryPartners from "@/components/admin/DeliveryPartners";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import SelfDeliveryCard from "@/components/admin/SelfDeliveryCard";
 import SubscriptionCard from "@/components/admin/SubscriptionCard";
+import SettlementCard from "@/components/admin/SettlementCard";
 import WalletCard from "@/components/admin/WalletCard";
 import MenuJSONPaste from "@/components/menu/MenuJSONPaste";
 import WhatsAppCard from "@/components/admin/WhatsAppCard";
@@ -170,8 +171,13 @@ export default function RestaurantDetailPage() {
           does not trade at all (§124), so its delivery settings and menu are
           arrangements for a kitchen nobody can order from. It is also the only
           card that can be acted on from here — the payment can be taken. */}
-      <div className="mt-6">
+      <div className="mt-6 space-y-4">
         <SubscriptionCard restaurantId={id} />
+        <SettlementCard restaurant={restaurant} onSave={async (input) => {
+          const updated = await updateRestaurant(id, input);
+          setRestaurant(updated);
+          return updated;
+        }} />
       </div>
 
       {/* Above the WhatsApp card because it is the setting most likely to

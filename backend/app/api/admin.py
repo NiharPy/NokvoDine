@@ -60,6 +60,7 @@ from app.core.admin import SuperAdmin, require_superadmin
 from app.core.audit import changed_fields, record
 from app.core.money import rupees
 from app.api.courier import connect_pidge
+from app.api.settlement import BANK_FIELDS, check_bank_change, register_vendor as _register_vendor
 from app.api.wallet import _view as wallet_view
 from app.schemas.courier import DeliverySettingsOut, PartnerConnectIn
 from app.schemas.wallet import AdjustIn, WalletOut
@@ -230,6 +231,9 @@ async def update_restaurant(
     # form without editing it.
     before = {field: getattr(restaurant, field) for field in sent}
 
+    bank_fields = BANK_FIELDS
+    check_bank_change(restaurant, sent)
+
     for field, value in sent.items():
         setattr(restaurant, field, value)
     _derive_state_code(restaurant)
@@ -279,6 +283,9 @@ async def update_restaurant(
 
 
     moved = changed_fields(before, sent)
+    # Bank details must never be copied into the general staff audit log.
+    for field in bank_fields & moved.keys():
+        moved[field] = {"changed": True}
     if moved:
         record(
             db,
@@ -291,6 +298,7 @@ async def update_restaurant(
 
     await db.commit()
     await db.refresh(restaurant)
+    await _register_vendor(db, restaurant)
     return restaurant
 
 
@@ -354,9 +362,9 @@ async def create_restaurant(
     unconnected, and `OnboardingReconciler` reaps the ones that never get
     further. `POST /restaurants/{id}/whatsapp/connect` is the other half.
 
-    ⚠️ NO PAYMENT IS TAKEN HERE AND NO PayU CALL IS MADE. Hosted checkout is
-    signed by `POST .../subscription/checkout` and posted by the browser, so a
-    payments outage delays a payment rather than failing a creation.
+    No payment is taken here. A supplied settlement account is registered
+    after creation; a provider failure is returned as a warning with the new
+    restaurant's identity so onboarding can resume without creating it again.
     """
     # 0. THE CHEAP REFUSALS FIRST.
     #
@@ -480,8 +488,21 @@ async def create_restaurant(
         ) from None
 
     await db.refresh(restaurant)
+    # ⚠️ AFTER THE RESTAURANT EXISTS, AND IT MUST NOT UNDO IT. Onboarding has
+    # already written documents, a subscription and a terms token. Return the
+    # identity even when registration fails, so the next save is a PATCH.
+    settlement_warning = None
+    try:
+        await _register_vendor(db, restaurant)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_503_SERVICE_UNAVAILABLE:
+            raise
+        # Creation already committed. Return its identity and terms link so
+        # the wizard can resume against this row instead of creating another.
+        settlement_warning = str(exc.detail)
     return RestaurantCreatedOut(
         restaurant=RestaurantDetail.model_validate(restaurant),
+        settlement_warning=settlement_warning,
         terms_url=terms_api.link_for(terms_token) if terms_token else None,
         plan_code=plan.code,
         monthly_paise=plan.monthly_paise,

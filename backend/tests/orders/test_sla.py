@@ -93,7 +93,7 @@ async def test_an_accepted_order_is_unreachable_even_at_new(
 async def test_a_fresh_order_is_left_alone(db, sessions, restaurant, menu):
     order = await _order(db, restaurant, menu, age_minutes=1)
     result = await SLASweeper(sessions).sweep_once()
-    assert result == {"warned": 0, "cancelled": 0, "stuck": 0}
+    assert result == {"warned": 0, "cancelled": 0, "stuck": 0, "expired": 0}
     await db.refresh(order)
     assert order.status is OrderStatus.new
 

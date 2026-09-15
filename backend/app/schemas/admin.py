@@ -35,6 +35,7 @@ from app.models.restaurant import (
     SELF_DELIVERY_FEE_CAP_PAISE,
 )
 from app.schemas.whatsapp import ConnectionOut
+from app.schemas.settlement import BankDetailsIn
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 
@@ -64,8 +65,25 @@ def derive_slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:48] or "restaurant"
 
 
-class _RestaurantFields(BaseModel):
-    """Everything a staff member may set, on create or update."""
+class _RestaurantFields(BankDetailsIn):
+    """Everything a staff member may set, on create or update.
+
+    ⚠️ **`extra="ignore"` IS RESTATED HERE BECAUSE `BankDetailsIn` FORBIDS
+    EXTRAS AND PYDANTIC INHERITS `model_config`.** Inheriting the stricter
+    setting silently changed a contract this schema has always had: a field
+    this model does not know is DROPPED, not refused.
+
+    That is what makes `slug` immutable and `is_demo` unsettable from the API —
+    both are simply absent here, so a PATCH naming them changes nothing and
+    says so by leaving the value alone. Under `forbid` the same PATCH becomes a
+    422, which two tests caught and which would have been a breaking change to
+    every console client that round-trips a full object back.
+
+    `BankDetailsIn` keeps `forbid` for its own use on the settlement endpoint,
+    where the payload is small, exact, and about a bank account.
+    """
+
+    model_config = ConfigDict(extra="ignore")
 
     cuisine: str | None = Field(default=None, max_length=80)
     hours: str | None = Field(default=None, max_length=80)
@@ -489,6 +507,12 @@ class RestaurantDetail(BaseModel):
     closes_at: time | None
     timezone: str
     voice_language: str | None
+    bank_ifsc: str | None
+    bank_account_holder: str | None
+    #: ⚠️ NOT `bank_account_number`. A full account number has no reason to
+    #: leave the database — the console shows who it belongs to and which
+    #: branch, which is enough to recognise the right account.
+    cashfree_vendor_id: str | None
     accepts_orders: bool
     max_concurrent_orders: int
     latitude: float | None
@@ -608,6 +632,7 @@ class RestaurantCreatedOut(BaseModel):
     """What the wizard needs to move on to payment."""
 
     restaurant: RestaurantDetail
+    settlement_warning: str | None = None
 
     #: The link the OWNER opens on their OWN phone to accept the terms.
     #:
@@ -666,5 +691,3 @@ class OwnerAccountOut(BaseModel):
     outcome: str
     can_sign_in: bool
     name: str | None = None
-
-

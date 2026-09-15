@@ -145,6 +145,18 @@ def _confirm_screen() -> dict:
             },
             "has_candidates": {"type": "boolean", "__example__": True},
             "resolved": {"type": "string", "__example__": "Flat 4, Sai Residency"},
+            # ⚠️ THE BREAKDOWN EXISTS BECAUSE THE BUTTON NOW TAKES MONEY. A
+            # single "Total ₹466.50" was honest while the next tap only placed
+            # an order; asking somebody to PAY that without showing what the
+            # delivery and the service fee are is the shape of a complaint.
+            "items_line": {"type": "string", "__example__": "Items ₹400.00"},
+            "delivery_line": {"type": "string", "__example__": "Delivery ₹39.00"},
+            "fee_line": {"type": "string", "__example__": "NOKVO fee ₹7.50"},
+            # ⚠️ THE FOOTER LABEL IS DATA-BOUND, WHICH MEANS THIS FLOW MUST BE
+            # REPUBLISHED. A static "Place order" cannot name an amount, and a
+            # payment button that does not say what it will charge is the one
+            # thing this screen must never be.
+            "pay_label": {"type": "string", "__example__": "Pay ₹466.50"},
         },
         "layout": {"type": "SingleColumnLayout", "children": [{
             "type": "Form",
@@ -156,10 +168,16 @@ def _confirm_screen() -> dict:
                  "label": "Confirm the address", "required": False,
                  "visible": "${data.has_candidates}",
                  "data-source": "${data.candidates}"},
+                {"type": "TextBody", "text": "${data.items_line}"},
+                {"type": "TextBody", "text": "${data.delivery_line}"},
+                {"type": "TextBody", "text": "${data.fee_line}"},
                 {"type": "TextBody", "text": "${data.total_line}"},
                 # `complete` — the order is placed by the normal `nfm_reply`
                 # path, which already carries every duplicate-order guard.
-                {"type": "Footer", "label": "Place order",
+                # Where diner payments are on it is placed UNPAID, and the
+                # payment link follows in the chat; the kitchen sees nothing
+                # until Cashfree says the money arrived.
+                {"type": "Footer", "label": "${data.pay_label}",
                  "on-click-action": {"name": "complete", "payload": {
                      "step": "confirm", "pick": "${form.pick}",
                  }}},
@@ -202,7 +220,11 @@ def address_data(totals, saved, policy_url: str) -> dict:
     }
 
 
-def confirm_data(*, heading: str, resolved: str, total_line: str, candidates) -> dict:
+def confirm_data(
+    *, heading: str, resolved: str, total_line: str, candidates,
+    items_line: str = EMPTY, delivery_line: str = EMPTY,
+    fee_line: str = EMPTY, pay_label: str = "Place order",
+) -> dict:
     rows = [
         {"id": c.place_id, "title": c.title[:30], "description": c.subtitle[:80]}
         for c in (candidates or [])[:MAX_CANDIDATES]
@@ -211,8 +233,38 @@ def confirm_data(*, heading: str, resolved: str, total_line: str, candidates) ->
         "heading": heading,
         "resolved": resolved,
         "total_line": total_line,
+        "items_line": items_line,
+        "delivery_line": delivery_line,
+        "fee_line": fee_line,
+        "pay_label": pay_label,
         "candidates": rows or [{"id": EMPTY, "title": EMPTY, "description": EMPTY}],
         "has_candidates": bool(rows),
+    }
+
+
+def money_lines(totals, *, paying: bool) -> dict:
+    """The four strings the CONFIRM screen shows, from one set of totals.
+
+    ⚠️ **EVERY NUMBER COMES FROM `CartTotals`, WHICH IS THE ONLY PLACE THEY ARE
+    PRODUCED.** Nothing here adds anything up. If this function did its own
+    arithmetic there would be two answers to "what does this cost", and the one
+    on the diner's screen would be the one nobody tested.
+
+    ⚠️ AND `EMPTY`, NOT `""`. Flow JSON 6.0 rejects an empty string, so a line
+    with nothing to say says "-" — the same rule §44 records for every other
+    optional string on these screens.
+    """
+    return {
+        "items_line": f"Items {rupees(totals.subtotal_paise + totals.tax_paise)}",
+        "delivery_line": (
+            f"Delivery {rupees(totals.delivery_paise)}"
+            if totals.delivery_paise else "Delivery included"
+        ),
+        "fee_line": f"NOKVO fee {rupees(totals.service_paise)}",
+        "total_line": f"Total {rupees(totals.total_paise)}",
+        "pay_label": (
+            f"Pay {rupees(totals.total_paise)}" if paying else "Place order"
+        ),
     }
 
 
@@ -273,6 +325,19 @@ async def exchange(db, account, session, request) -> dict:
         f"Total {rupees(totals.total_paise)}, including tax, delivery and "
         f"the {rupees(totals.service_paise)} service fee."
     )
+    # ⚠️ **STILL NO COURIER QUOTE HERE, AND THE RULE ABOVE STILL HOLDS.** A pay
+    # button wants an exact number, which looks like an argument for quoting on
+    # this screen — but `navigation._price_delivery` already guarantees a diner
+    # is never billed above the number they last saw, and asks when a quote
+    # comes back higher. So the estimate shown here is safe to pay against, and
+    # the payment link minted after placement carries the settled total.
+    #
+    # Quoting inside the spinner would trade a real invariant for a cosmetic
+    # one: a second network hop against live supply, on the screen a diner is
+    # staring at, to avoid a confirmation that already exists.
+    from app.orders import payments
+
+    lines = money_lines(totals, paying=payments.enabled(restaurant))
 
     data = request.data or {}
     typed = str(data.get("new_address") or "").strip()
@@ -304,16 +369,16 @@ async def exchange(db, account, session, request) -> dict:
             return {"screen": CONFIRM, "data": confirm_data(
                 heading="Ready to order",
                 resolved=address.line,
-                total_line=total_line,
                 candidates=[],
+                **lines,
             )}
 
     if not typed:
         return {"screen": CONFIRM, "data": confirm_data(
             heading="I still need an address",
             resolved="Go back and type where it should go.",
-            total_line=total_line,
             candidates=[],
+            **lines,
         )}
 
     resolver = AddressResolver(db)
@@ -356,8 +421,7 @@ async def exchange(db, account, session, request) -> dict:
         heading, resolved = "Ready to order", typed
 
     return {"screen": CONFIRM, "data": confirm_data(
-        heading=heading, resolved=resolved,
-        total_line=total_line, candidates=candidates,
+        heading=heading, resolved=resolved, candidates=candidates, **lines,
     )}
 
 

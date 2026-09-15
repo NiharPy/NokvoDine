@@ -1,5 +1,6 @@
 import type { AdminRestaurantInput, BusinessType } from "@/lib/api";
 import { parseRupeesToPaise } from "@/lib/money";
+import { EMPTY_BANK, normalizeBank, validateBank, type BankDetails } from "@/lib/bank";
 
 /**
  * Everything the rep types, in one flat object, across every step.
@@ -14,7 +15,7 @@ import { parseRupeesToPaise } from "@/lib/money";
  * half-typed "4" becomes 4 and a cleared box becomes 0; and 0 is a real
  * delivery fee, so the form would make a claim nobody made.
  */
-export type Draft = {
+export type Draft = BankDetails & {
   // ---------------------------------------------------------- 1. the business
   name: string;
   business_type: BusinessType;
@@ -85,6 +86,7 @@ export type Draft = {
 export type DeliveryMode = "pidge" | "in_house";
 
 export const EMPTY_DRAFT: Draft = {
+  ...EMPTY_BANK,
   name: "",
   business_type: "company",
   slug: "",
@@ -139,7 +141,7 @@ export function previewSlug(name: string): string {
 export const STEPS = [
   { id: "business", title: "Restaurant and owner", short: "Owner" },
   { id: "place", title: "Operations", short: "Ops" },
-  { id: "money", title: "Delivery", short: "Delivery" },
+  { id: "money", title: "Delivery and settlements", short: "Money" },
   { id: "plan", title: "Plan", short: "Plan" },
   { id: "documents", title: "Documents", short: "Documents" },
   // ⚠️ PAY SITS BEFORE CONNECT, AND THE ORDER IS THE §124 DECISION. Payment is
@@ -235,6 +237,8 @@ export function validateStep(step: StepId, draft: Draft): string | null {
   }
 
   if (step === "money") {
+    const bankProblem = validateBank(draft);
+    if (bankProblem) return bankProblem;
     if (draft.delivery_mode === "in_house") {
       // ⚠️ REQUIRED HERE, BECAUSE NULL IS "NEVER CONFIGURED" AND 0 IS A REAL
       // CHOICE. `Restaurant.self_delivery_fee_paise` is nullable precisely so
@@ -306,6 +310,7 @@ export function draftToInput(
   input.support_name = text(draft.support_name);
   input.support_email = text(draft.support_email);
   input.owner_phone = text(draft.owner_phone);
+  if (draft.bank_account_number.trim()) Object.assign(input, normalizeBank(draft));
 
   if (draft.timezone.trim()) input.timezone = draft.timezone.trim();
 

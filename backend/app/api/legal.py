@@ -68,18 +68,15 @@ DOCUMENTS: tuple[Document, ...] = (
         title="Customer Terms of Service",
         audience="customer",
         directory="customer-terms",
-        version="v1",
+        version="v2",
     ),
     Document(
         slug="customer-privacy",
         title="Customer Privacy Policy",
         audience="customer",
         directory="customer-privacy",
-        # v2 (2026-09-14) adds promotional messages and voice transcription.
-        # ⚠️ v1.md STAYS ON DISK. A diner who consented under v1 agreed to what
-        # v1 said, and a policy whose earlier versions are deleted cannot
-        # evidence that. It is simply no longer the version served.
-        version="v2",
+        # v3 names Cashfree and payment records; older versions stay intact.
+        version="v3",
     ),
     Document(
         slug="customer-deletion",
@@ -93,7 +90,7 @@ DOCUMENTS: tuple[Document, ...] = (
         title="Restaurant Privacy Policy",
         audience="restaurant",
         directory="restaurant-privacy",
-        version="v1",
+        version="v2",
     ),
     Document(
         slug="restaurant-deletion",

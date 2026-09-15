@@ -593,6 +593,25 @@ class CartNavigation:
         if address is not None:
             await AddressBook(self._db).touch(address)
 
+        # ⚠️ **AN UNPAID ORDER IS NOT WITH THE KITCHEN, AND MUST NOT SAY IT
+        # IS.** Where diner payments are on, `place_order` produces a
+        # `pending_payment` order that no console can see. Telling somebody it
+        # is being cooked and then never cooking it is the worst message this
+        # system could send, so the payment ask replaces the confirmation
+        # rather than following it.
+        #
+        # ⚠️ AND THIS IS THE ONE PLACE IT IS DONE, because every checkout
+        # surface — the static flow, v2, v3, fast checkout and the chat prompt
+        # — converges here. A payment link wired into one of them would leave
+        # the others placing orders nobody can pay for.
+        from app.models.order import OrderStatus
+
+        if order.status is OrderStatus.pending_payment:
+            return await self._done(
+                restaurant.id, diner_wa_id,
+                await self._ask_for_payment(restaurant, order, address),
+            )
+
         return await self._done(
             restaurant.id,
             diner_wa_id,
@@ -609,6 +628,41 @@ class CartNavigation:
                 )
             ],
         )
+
+    async def _ask_for_payment(self, restaurant, order, address) -> list[dict]:
+        """The link that takes the money. Cashfree, opened from the chat.
+
+        ⚠️ **NOT AN IN-CHAT PAYMENT, AND THAT IS META'S CONSTRAINT RATHER THAN
+        A CHOICE.** WhatsApp's native `order_details` payments in India support
+        BillDesk, Razorpay, PayU and Zaakpay — Cashfree is not on that list. So
+        the diner taps into the in-app browser and comes back; the webhook is
+        what moves the order, not their return.
+
+        ⚠️ AND A FAILURE HERE LEAVES A PLACED, UNPAID ORDER. That is recoverable
+        — the diner can be sent the link again, and the expiry sweep will
+        release it if they never pay — whereas raising would lose an order that
+        is already committed with its cart closed behind it.
+        """
+        from app.orders import payments
+
+        try:
+            checkout = await payments.checkout(self._db, order, restaurant)
+        except Exception:  # noqa: BLE001 — the order exists; say so honestly
+            log.exception("could not start payment for order %s", order.code)
+            return [payloads.text(
+                "",
+                f"Order *{order.code}* is saved, but I couldn't open the "
+                f"payment page just now. Say *pay* and I'll try again — "
+                f"nothing has been charged.",
+            )]
+
+        where = f", going to {address.line}" if address is not None else ""
+        return [payloads.text(
+            "",
+            f"Order *{order.code}* — {rupees(order.total_paise)}{where}.\n\n"
+            f"Pay here to send it to the kitchen:\n{checkout['link']}\n\n"
+            f"_The kitchen sees your order once the payment is through._",
+        )]
 
     async def _price_delivery(
         self, restaurant: Restaurant, diner_wa_id: str, address

@@ -6,6 +6,7 @@ import {
   type Draft,
 } from "./draft";
 import { Choice, Fields, Text } from "./fields";
+import BankFields from "../BankFields";
 
 /**
  * Who carries the food, and what the kitchen owes before it can.
@@ -49,6 +50,7 @@ export default function MoneyStep({
 
   return (
     <Fields>
+      <BankFields bank={draft} set={set} />
       <Choice
         label="Who delivers"
         value={draft.delivery_mode}

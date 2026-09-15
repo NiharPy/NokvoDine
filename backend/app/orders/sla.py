@@ -46,7 +46,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.observability import beat, capture_loop_error, register_loop
@@ -58,6 +58,14 @@ log = logging.getLogger("nokvo.orders.sla")
 
 # Namespaced like the relay's, and a DIFFERENT namespace so the two locks cannot
 # collide on the same restaurant id.
+#: How long a diner has to finish paying before the order is let go.
+#:
+#: ⚠️ GENEROUS RATHER THAN TIGHT. The diner leaves WhatsApp for a UPI app and
+#: may be interrupted; cancelling underneath somebody mid-payment would refuse
+#: money already in flight. An abandoned row costing an hour is the cheaper
+#: mistake of the two.
+PAYMENT_WINDOW_MINUTES = 60
+
 LOCK_NAMESPACE = 0x4E4B5301 & 0x7FFFFFFF
 
 # How long past the SLA an order may sit in `preparing` before it is called
@@ -150,7 +158,7 @@ class SLASweeper:
     # ------------------------------------------------------------------ work
     async def sweep_once(self) -> dict[str, int]:
         """One pass. Returns what it did, so tests can drive it deterministically."""
-        result = {"warned": 0, "cancelled": 0, "stuck": 0}
+        result = {"warned": 0, "cancelled": 0, "stuck": 0, "expired": 0}
         now = datetime.now(UTC)
 
         async with self._sessions() as db:
@@ -166,7 +174,7 @@ class SLASweeper:
                             Order.accepted_at.is_(None),
                             Order.is_demo.is_(False),
                         )
-                        .order_by(Order.created_at)
+                        .order_by(func.coalesce(Order.paid_at, Order.created_at))
                         .limit(self._batch)
                         .with_for_update(skip_locked=True, of=Order)
                     )
@@ -174,6 +182,12 @@ class SLASweeper:
                 .all()
             )
 
+            # ⚠️ COLLECTED, NOT REFUNDED IN THE LOOP. This transaction holds
+            # `FOR UPDATE` row locks and an advisory lock per restaurant, and a
+            # Cashfree call inside it would hold both for the length of an HTTP
+            # round trip — across a whole batch, on a loop that runs every
+            # minute. `_auto_cancel` is synchronous for the same reason.
+            refundable: list[Order] = []
             owned: dict[int, bool] = {}
             for order, restaurant in rows:
                 if restaurant.id not in owned:
@@ -182,10 +196,13 @@ class SLASweeper:
                     continue
 
                 sla = timedelta(minutes=restaurant.acceptance_sla_minutes)
-                age = now - _aware(order.created_at)
+                age = now - _aware(order.paid_at or order.created_at)
 
                 if age >= sla:
                     self._auto_cancel(db, order, restaurant)
+                    # Refunded after the commit below, never here — see
+                    # `_refund_cancelled`.
+                    refundable.append(order)
                     result["cancelled"] += 1
                     self.cancelled_count += 1
                 elif age >= sla / 2 and order.sla_warned_at is None:
@@ -196,13 +213,35 @@ class SLASweeper:
                     result["warned"] += 1
                     self.warned_count += 1
 
+            result["expired"] = await self._expire_unpaid(db, now)
             result["stuck"] = await self._flag_stuck(db, now)
             await db.commit()
 
+            # ⚠️ **THE THIRD CANCELLATION PATH, AND THE ONE THAT WOULD HAVE
+            # BEEN MISSED.** A restaurant rejecting and a diner cancelling both
+            # run through `OrderService.set_status`, which settles money itself.
+            # This sweeper deliberately bypasses `set_status` — so a refund
+            # wired only there would silently never fire for an order nobody
+            # answered, which is precisely the case where the diner is most
+            # owed their money and least likely to be told.
+            await self._refund_cancelled(db, refundable)
+            # Also recover late-payment refunds and prior gateway failures.
+            # The obligation remains on the order until a refund is accepted.
+            retry = (await db.execute(
+                select(Order).where(
+                    Order.status == OrderStatus.cancelled,
+                    Order.paid_at.is_not(None),
+                    Order.payment_txnid.is_not(None),
+                    Order.refunded_at.is_(None),
+                    Order.is_demo.is_(False),
+                ).order_by(Order.paid_at, Order.id).limit(self._batch)
+            )).scalars().all()
+            await self._refund_cancelled(db, [o for o in retry if o not in refundable])
+
         if any(result.values()):
             log.info(
-                "SLA sweep: warned=%d auto-cancelled=%d stuck=%d",
-                result["warned"], result["cancelled"], result["stuck"],
+                "SLA sweep: warned=%d auto-cancelled=%d stuck=%d expired=%d",
+                result["warned"], result["cancelled"], result["stuck"], result["expired"],
             )
         return result
 
@@ -233,6 +272,81 @@ class SLASweeper:
             "auto-cancelled %s: %s did not respond within %d minutes",
             order.code, restaurant.name, restaurant.acceptance_sla_minutes,
         )
+
+    async def _expire_unpaid(self, db, now: datetime) -> int:
+        """Expire abandoned checkouts, with one cancellation event and message.
+
+        A conditional write arbitrates with payment capture even on SQLite,
+        where SKIP LOCKED is omitted. A late success is recorded and refunded
+        by payments.apply_payment, never resurrected into a kitchen order.
+        The closed cart stays historical: a reorder must recheck today's menu.
+        """
+        window = timedelta(minutes=PAYMENT_WINDOW_MINUTES)
+        rows = (
+            await db.execute(
+                select(Order, Restaurant)
+                .join(Restaurant, Restaurant.id == Order.restaurant_id)
+                .where(
+                    Order.status == OrderStatus.pending_payment,
+                    Order.paid_at.is_(None),
+                    Order.created_at <= now - window,
+                    Order.is_demo.is_(False),
+                )
+                .order_by(Order.created_at, Order.id)
+                .limit(self._batch)
+                .with_for_update(skip_locked=True, of=Order)
+            )
+        ).all()
+
+        from app.models.outbox import OutboxEvent
+        from app.orders.events import order_cancelled
+
+        expired = 0
+        for order, restaurant in rows:
+            claimed = await db.execute(
+                update(Order).where(
+                    Order.id == order.id,
+                    Order.status == OrderStatus.pending_payment,
+                    Order.paid_at.is_(None),
+                ).values(
+                    status=OrderStatus.cancelled,
+                    cancelled_by=CancelledBy.system,
+                    cancellation_reason="payment was not completed",
+                ).execution_options(synchronize_session=False)
+            )
+            if not claimed.rowcount:
+                continue
+            await db.refresh(order)
+            db.add(OutboxEvent(**order_cancelled(order)))
+            message = notify.for_status_change(
+                order, restaurant.name, restaurant.prep_time_minutes
+            )
+            if message is not None:
+                db.add(message)
+            expired += 1
+            log.info("expired unpaid order %s", order.code)
+        return expired
+
+    async def _refund_cancelled(self, db, orders: list[Order]) -> None:
+        """Give back the money for orders nobody answered.
+
+        One at a time and never raising: a gateway refusing one refund must not
+        stop the next, and must not fail the sweep — the cancellations are
+        already committed and the diners already told. `payments.refund_for`
+        records its own failure on the row, and the deterministic `refund_id`
+        means the next tick asks for the same refund rather than a second one.
+        """
+        if not orders:
+            return
+        from app.orders import payments
+
+        for order in orders:
+            try:
+                await payments.refund_for(
+                    db, order, reason=order.cancellation_reason or "order cancelled"
+                )
+            except Exception:  # noqa: BLE001 — one bad refund must not stop the rest
+                log.exception("could not refund auto-cancelled order %s", order.code)
 
     async def _flag_stuck(self, db, now: datetime) -> int:
         """Count orders stuck mid-cook. Counted and logged; NEVER acted on.

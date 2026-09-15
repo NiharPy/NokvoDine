@@ -4,11 +4,15 @@ import { useEffect, useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
 import PlacesAutocomplete from "@/components/PlacesAutocomplete";
+import SettlementCard from "@/components/admin/SettlementCard";
 import {
   ApiError,
   getDeliverySettings,
   setDeliveryLocation,
   type DeliverySettings,
+  getSettlementSettings,
+  setSettlementSettings,
+  type SettlementSettings,
 } from "@/lib/api";
 
 /**
@@ -34,6 +38,19 @@ export default function SettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [settlement, setSettlement] = useState<SettlementSettings | null>(null);
+  const [settlementError, setSettlementError] = useState<string | null>(null);
+  const [settlementAttempt, setSettlementAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    getSettlementSettings().then((next) => {
+      if (active) setSettlement(next);
+    }).catch((err) => {
+      if (active) setSettlementError(errorMessage(err, "Could not load your settlement account."));
+    });
+    return () => { active = false; };
+  }, [settlementAttempt]);
 
   useEffect(() => {
     let active = true;
@@ -82,7 +99,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        subtitle="Where you deliver from, and how far."
+        subtitle="Your delivery area and settlement bank account."
       />
 
       {error && (
@@ -170,6 +187,19 @@ export default function SettingsPage() {
           )}
         </div>
       )}
+      <div className="mt-8 max-w-xl">
+        {settlement ? <SettlementCard restaurant={settlement} onSave={async (input) => {
+          const updated = await setSettlementSettings(input);
+          setSettlement(updated);
+          return updated;
+        }} /> : settlementError ? <div role="alert" className="text-sm text-red-700 dark:text-red-300">
+          <p>{settlementError}</p>
+          <button className="mt-2 underline" onClick={() => {
+            setSettlementError(null);
+            setSettlementAttempt(attempt => attempt + 1);
+          }}>Retry loading bank details</button>
+        </div> : <p className="text-sm text-neutral-500">Loading settlement account…</p>}
+      </div>
     </>
   );
 }

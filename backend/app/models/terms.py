@@ -48,7 +48,9 @@ from app.core.db import Base, as_utc
 #: consent date), and the absence of any statement that service starts on
 #: payment. Editing v1 would have changed what a past accepter agreed to, which
 #: is the one thing a versioned agreement exists to prevent.
-CURRENT_VERSION = "v2"
+# v3 adds Cashfree diner collections and settlement authorisation (§132).
+# Previous acceptances still point at their immutable original documents.
+CURRENT_VERSION = "v3"
 
 
 class TermsAcceptance(Base):

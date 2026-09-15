@@ -90,6 +90,8 @@ CONFIG_NOT_CREDENTIAL = {
     # you turn it on" both true and visible — the same argument PAYU_MODE is
     # here on.
     "INBOUND_QUEUE_ENABLED", "VOICE_ORDERING_ENABLED",
+    # §132: an opt-in feature switch, not a credential. Templates keep it off.
+    "DINER_PAYMENTS_ENABLED",
     "DEEPGRAM_LANGUAGE", "ORDERING_PILOT_RESTAURANT_IDS",
 }
 

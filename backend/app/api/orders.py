@@ -62,9 +62,18 @@ async def list_orders(
     status_filter: Annotated[OrderStatus | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> list[Order]:
+    # ⚠️ **AN UNPAID ORDER IS NOT THE KITCHEN'S BUSINESS.** It exists so it can
+    # be paid for — it is what mints the gateway id and what the webhook comes
+    # back to — but showing it here would put food on a pass that nobody has
+    # paid for, which is the single thing `pending_payment` exists to prevent.
+    # Excluded here rather than in a caller, because this is the only query the
+    # console board is built from.
     query = (
         select(Order)
-        .where(Order.restaurant_id == rid)
+        .where(
+            Order.restaurant_id == rid,
+            Order.status != OrderStatus.pending_payment,
+        )
         .options(
             selectinload(Order.items),
             selectinload(Order.deliveries),

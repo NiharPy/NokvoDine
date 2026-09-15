@@ -16,6 +16,7 @@ from app.models.order import (
     COUNTED,
     IN_FLIGHT,
     LIFECYCLE,
+    NOT_PLACED,
     STATUS_LABELS,
     OrderStatus,
     next_status,
@@ -361,8 +362,23 @@ def test_a_new_kitchen_state_counts_for_revenue_without_being_added_anywhere():
     revenue, its order count and its top-items list. `ready` is the third state
     added since, and it needed no edit anywhere.
     """
-    assert set(COUNTED) == set(OrderStatus) - {OrderStatus.cancelled}
+    assert set(COUNTED) == set(OrderStatus) - {OrderStatus.cancelled} - NOT_PLACED
     assert OrderStatus.ready in COUNTED
+    # The property itself: anything on the kitchen's path is counted, always.
+    assert set(LIFECYCLE) <= set(COUNTED)
+
+
+def test_a_state_that_is_not_an_order_yet_is_excluded_by_name():
+    """⚠️ `NOT_PLACED` IS WHY `COUNTED` IS STILL A DERIVATION.
+
+    Diner payments added `pending_payment`, the first state that is not a
+    cancellation and also not a real order. The lazy fix was to spell `COUNTED`
+    as a literal again; that is precisely the shape this file exists to forbid.
+    Naming the exclusion keeps one definition of "real" for all three sets.
+    """
+    assert OrderStatus.pending_payment in NOT_PLACED
+    assert OrderStatus.pending_payment not in COUNTED
+    assert OrderStatus.pending_payment not in IN_FLIGHT
 
 
 def test_in_flight_is_every_live_state_and_notices_new_ones():

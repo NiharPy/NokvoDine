@@ -9431,6 +9431,10 @@ be kept full somehow.
 
 ### 73.1 The money does not pass through NOKVO
 
+**Historical decision:** §132 reverses this for diner food payments through
+Cashfree Easy Split. The restaurant-owned Pidge wallet described below still
+works this way; diner collections and courier-wallet funding are separate.
+
 Pidge's own terms are explicit: *"The Delivery Service charge shall accrue to
 Pidge from the time of placement of order, and deducted immediately from the
 Digital Wallet."* An account with an empty wallet does not book. Pidge
@@ -16166,3 +16170,123 @@ evidence to tidy away a shape no longer on the wire.
   created either way.
 * **The delivery wallet is still on Razorpay**, and is still equally un-live.
   §124 said the wallet should follow; it still should.
+
+
+---
+
+## 132. Diner payments now pass through NOKVO: settlement onboarding and expiry (2026-09-15)
+
+**This reverses §73.1 for diner food payments.** NOKVO collects the order total
+through Cashfree and instructs Easy Split to allocate the restaurant's share
+when the kitchen accepts. The restaurant remains the food seller. Its share is
+`order.total_paise - order.service_paise`; NOKVO retains the ₹7.50 service charge.
+The food, tax and quoted delivery amount go in that share. A split instruction
+is not proof that a bank settlement has completed.
+
+**The restaurant-owned Pidge wallet remains separate.** We have not added a
+Pidge recharge API or moved courier funding into diner checkout. The restaurant
+still funds that wallet directly; receiving a Cashfree settlement does not
+recharge it. §73.1 and §82's courier-wallet decision survives in that scope.
+
+### Registering the account that receives the restaurant's share
+
+Onboarding's Money step and the staff restaurant page collect the account
+number, IFSC and account holder together, or leave all three unset for later.
+The API normalises formatting before validating length, preserves leading
+zeros, rejects partial details and whitespace-only holders, and limits the
+holder name to Cashfree's 100-character boundary. These are format checks;
+they cannot establish account ownership.
+
+`orders.payments.ensure_vendor` registers the account with Cashfree, requesting
+bank verification. Its stable vendor id and UUID idempotency key survive a
+retry. If a request failed after Cashfree created the vendor, recovery links
+only a remote vendor whose id and bank details match exactly. A registered
+account cannot be changed through a generic restaurant PATCH: support must
+coordinate and verify its replacement so the local record cannot silently
+name a different destination from Cashfree.
+
+The full account number is write-only at the restaurant API boundary. It is
+not copied into staff audit logs or the browser's saved onboarding draft.
+Reloading the draft requires re-entering bank details. The staff page shows the
+holder and IFSC, and can retry a saved account without displaying its number.
+
+**A gateway outage after creation does not hide the created restaurant.** The
+create response still carries its id, terms link and a settlement warning.
+Returning 503 after committing used to invite a second create and a slug
+collision. Updates use the known id and remain retryable. Registration is not
+verification: checkout reads Cashfree's current vendor status and refuses
+anything other than ACTIVE.
+
+### An abandoned payment has a deadline
+
+The existing SLA loop expires non-demo `pending_payment` orders after 60
+minutes, in bounded batches. A conditional update requires the order still to
+be unpaid, and the cancellation, outbox event and diner notification commit
+together. Repeated sweeps produce no duplicate cancellation. The message names
+the payment timeout, not a kitchen that never saw the order, and does not claim
+that an in-flight payment could not have happened.
+
+The payment session receives the same expiry timestamp, and both checkout and
+the public payment page refuse an expired window. The closed cart remains an
+historical snapshot; a fresh order must recheck current menu availability and
+prices rather than silently reopening the old cart.
+
+A verified success arriving after cancellation is recorded and refunded in
+full, including the service charge, without sending the order to the kitchen.
+Expiry and capture use conditional writes so either winner leaves a coherent
+state. Capture and the move to `new` commit in one transaction. The kitchen's
+acceptance timer starts at `paid_at`, falling back to `created_at` for legacy
+orders, so time spent paying does not consume the kitchen's response window.
+Cancelled paid orders with no accepted refund are retried by the SLA loop;
+refund ids remain deterministic across attempts.
+
+### New legal versions, old evidence preserved
+
+The restaurant agreement is **v3**, customer terms **v2**, customer privacy
+**v3**, and restaurant privacy **v2**, effective 15 September 2026. They name
+Cashfree Payments India Private Limited, explain diner collections and Easy
+Split, disclose bank and payment record processing, and describe full refunds
+for pre-acceptance cancellations and payments arriving after cancellation.
+Restaurant privacy still names Razorpay for the separate delivery wallet.
+
+Old markdown files and acceptance rows are unchanged. New acceptance links use
+v3; this change does not fabricate acceptance by an existing restaurant or send
+any messages asking it to accept. Operators must arrange acceptance of the
+new collection terms before enabling diner payments for existing restaurants.
+
+### Rollout and verification
+
+The schema additions are in migration `c9f1e7b4a253`; existing orders receive no
+invented payment history. `DINER_PAYMENTS_ENABLED` remains off by default and
+`ORDERING_PILOT_RESTAURANT_IDS` scopes rollout (an empty list means all eligible
+restaurants). Vendor registration and ACTIVE bank verification are separate
+requirements. This work does not enable the production flag or take a payment.
+
+Regression coverage exercises HTTP bank validation, saved-creation recovery,
+matching and mismatching remote vendors, protected account edits, audit
+redaction, abandoned-payment expiry, late successes, refund retries, and the
+kitchen timer. Gateway calls in these tests are stubbed; successful tests are
+not evidence of a live bank settlement.
+
+API references used for the added request fields:
+[Cashfree Create Vendor](https://www.cashfree.com/docs/api-reference/payments/latest/easy-split/create-vendor)
+and [Cashfree Create Order](https://www.cashfree.com/docs/api-reference/payments/latest/orders/create-order).
+
+
+### 132.1 The restaurant can add its settlement account in Settings
+
+The restaurant dashboard's `/settings` page now includes the same account
+holder, account number and IFSC form as staff onboarding, along with saved
+registration details and a retry for accounts waiting to be registered.
+`GET/PATCH /api/settlement` derive the restaurant from the authenticated session;
+the request cannot select another restaurant or update unrelated settings.
+The full account number remains write-only, and audit events record only which
+fields changed. Bank validation, the registered-account edit guard and vendor
+registration are shared with the staff routes. Existing registered accounts
+still require a coordinated, verified replacement through support.
+
+Delivery and settlement settings load independently, so an error loading one
+section does not hide the other. Both screens use the same settlement card;
+each supplies its own save endpoint so the merchant screen never calls a
+staff-only API. HTTP regression tests cover unauthenticated access, tenant
+isolation, validation, registration, saved-account retries and audit redaction.

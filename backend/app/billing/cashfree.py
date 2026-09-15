@@ -120,7 +120,10 @@ def _headers() -> dict[str, str]:
     }
 
 
-async def _call(method: str, path: str, *, json: dict | None = None) -> dict:
+async def _call(
+    method: str, path: str, *, json: dict | None = None,
+    idempotency_key: str | None = None,
+) -> dict:
     """One authenticated call. Never raises anything but `CashfreeError`.
 
     ⚠️ THE REFUSAL BODY IS KEPT VERBATIM, for `subscription_charges.last_error`'s
@@ -129,9 +132,12 @@ async def _call(method: str, path: str, *, json: dict | None = None) -> dict:
     template rejections and the 2026-08-27 currency incident settled first.
     """
     url = f"{base_url()}{path}"
+    headers = _headers()
+    if idempotency_key:
+        headers["x-idempotency-key"] = idempotency_key
     try:
         async with httpx.AsyncClient(timeout=20.0) as http:
-            response = await http.request(method, url, headers=_headers(), json=json)
+            response = await http.request(method, url, headers=headers, json=json)
     except httpx.HTTPError as exc:
         raise CashfreeError(f"could not reach Cashfree: {exc}") from exc
 
@@ -165,6 +171,7 @@ async def create_order(
     customer_name: str | None = None,
     return_url: str | None = None,
     note: str = "",
+    expires_at: str | None = None,
 ) -> dict:
     """An ordinary single payment. Returns the order, with a session id.
 
@@ -193,6 +200,8 @@ async def create_order(
         payload["customer_details"]["customer_name"] = customer_name
     if note:
         payload["order_note"] = note[:200]
+    if expires_at:
+        payload["order_expiry_time"] = expires_at
     if return_url:
         payload["order_meta"] = {"return_url": return_url}
     return await _call("POST", "/orders", json=payload)
@@ -348,6 +357,163 @@ def read_payment(body: dict, payment_id: str) -> dict | None:
         if isinstance(row, dict) and str(row.get("payment_id") or "") == payment_id:
             return row
     return None
+
+
+# ------------------------------------------------- refunds, vendors and splits
+#
+# ⚠️ **EVERY PATH HERE WAS PROVEN AGAINST THE SANDBOX, NOT READ OFF A PAGE.**
+# `/easy-split/vendors` answers `email_missing` to an empty POST and
+# `/easy-split/orders/{id}/split` answers `order_not_found` — field and object
+# errors, which is how a live route refuses. The paths that do not exist answer
+# `"endpoint or method is not valid"`, and four plausible spellings of the split
+# endpoint did exactly that. Guessing one would have failed in production with a
+# message naming nothing.
+
+
+async def refund(
+    order_id: str, refund_id: str, amount_paise: int, *, note: str = ""
+) -> dict:
+    """Give a diner their money back. Returns the refund, with its status.
+
+    ⚠️ **`refund_id` IS OURS AND MUST BE DETERMINISTIC.** Cashfree treats it as
+    the idempotency key, so deriving it from the order code means a retried
+    rejection — a redelivered webhook, a second tap, a reconciler tick — asks
+    for the same refund rather than a second one. A random id here is how a
+    diner is paid back twice.
+
+    ⚠️ AND A REFUND BEFORE THE SPLIT IS A DIFFERENT THING FROM ONE AFTER IT.
+    Cashfree: *"If the refund is initiated before the vendor split is shared,
+    Cashfree Payments directly refunds the money to the customer payment
+    instrument."* That is the whole reason `orders/service.py` splits on
+    ACCEPTANCE rather than at capture — a rejected order has no vendor share to
+    claw back, so this call is all there is to it.
+    """
+    payload: dict[str, Any] = {
+        "refund_id": refund_id,
+        "refund_amount": rupees(amount_paise),
+    }
+    if note:
+        payload["refund_note"] = note[:200]
+    return await _call("POST", f"/orders/{order_id}/refunds", json=payload)
+
+
+async def get_refund(order_id: str, refund_id: str) -> dict:
+    """What Cashfree says became of one refund. The poll leg, as `get_order`."""
+    return await _call("GET", f"/orders/{order_id}/refunds/{refund_id}")
+
+
+async def create_vendor(
+    *,
+    vendor_id: str,
+    name: str,
+    email: str,
+    phone: str,
+    account_number: str,
+    ifsc: str,
+    account_holder: str,
+    pan: str | None = None,
+    gstin: str | None = None,
+) -> dict:
+    """Register a restaurant as a settlement destination.
+
+    ⚠️ **THIS IS THE FIRST THING IN THIS SYSTEM THAT SENDS MONEY OUTWARD.**
+    Everything else in `app/billing/` collects. README §73.1 recorded NOKVO
+    custody of a restaurant's money as considered and REJECTED, for the Pidge
+    wallet; a diner's payment is a different question and §132 decides it
+    differently. Read that section before changing anything here.
+
+    ⚠️ `verify_account` IS ON. Cashfree does a penny-drop against the account
+    before accepting it, which is the only thing standing between a typo in an
+    IFSC and a restaurant's takings going to a stranger. It makes onboarding
+    slower and that is the correct trade.
+    """
+    # ⚠️ ONE OF CASHFREE'S OWN 36 STRINGS, NOT A DESCRIPTION. "Food" is refused
+    # with the whole accepted list in the message; this is the entry for a
+    # kitchen. Changing it to anything not on that list breaks every onboarding.
+    from uuid import NAMESPACE_URL, uuid5
+
+    kyc: dict[str, Any] = {
+        "account_type": "BUSINESS",
+        "business_type": "Food and Beverages",
+    }
+    if pan:
+        kyc["pan"] = pan
+    if gstin:
+        kyc["gst"] = gstin
+    return await _call(
+        "POST",
+        "/easy-split/vendors",
+        idempotency_key=str(uuid5(NAMESPACE_URL, f"nokvo:vendor:{vendor_id}")),
+        json={
+            "vendor_id": vendor_id,
+            "status": "ACTIVE",
+            "name": name[:100],
+            "email": email,
+            "phone": phone,
+            "verify_account": True,
+            "dashboard_access": False,
+            "bank": {
+                "account_number": account_number,
+                "account_holder": account_holder[:100],
+                "ifsc": ifsc,
+            },
+            "kyc_details": kyc,
+        },
+    )
+
+
+#: A vendor that may actually be settled to.
+#:
+#: ⚠️ **A NEWLY CREATED VENDOR IS NOT ONE.** Measured against the sandbox: a
+#: successful `create_vendor` returns `IN_BANK_VALIDATION`, not `ACTIVE` — the
+#: penny-drop runs asynchronously and takes as long as it takes. So onboarding
+#: cannot treat a 200 from `create_vendor` as "this kitchen can be paid", and
+#: checkout must read the CURRENT status rather than the fact a row exists.
+#:
+#: The failure this prevents is the expensive one: collecting a diner's money
+#: for a restaurant whose account was never validated, and discovering it at
+#: settlement rather than at checkout.
+VENDOR_ACTIVE = "ACTIVE"
+
+
+async def get_vendor(vendor_id: str) -> dict:
+    return await _call("GET", f"/easy-split/vendors/{vendor_id}")
+
+
+async def vendor_ready(vendor_id: str) -> bool:
+    """Can this restaurant be settled to right now? Fails closed on anything."""
+    try:
+        return str((await get_vendor(vendor_id)).get("status") or "") == VENDOR_ACTIVE
+    except CashfreeError:
+        log.warning("could not read vendor %s; treating as not ready", vendor_id)
+        return False
+
+
+async def split_order(order_id: str, *, vendor_id: str, vendor_paise: int) -> dict:
+    """Send the restaurant's share on, keeping NOKVO's fee as the remainder.
+
+    ⚠️ **THE REMAINDER IS THE COMMISSION, AND IT IS NEVER SENT EXPLICITLY.**
+    Cashfree refuses a split totalling more than the order and settles whatever
+    is left to the platform merchant. So this splits ONLY the restaurant's share
+    — `subtotal + tax + delivery` — and the ₹7.50 in `orders.service_paise` stays
+    with NOKVO by arithmetic rather than by a second entry that could disagree
+    with the first.
+
+    ⚠️ `disable_split` CLOSES THE ORDER TO FURTHER SPLITS. One order is settled
+    once; leaving it open means a retry could split the same money twice.
+
+    ⚠️ AND CASHFREE WANTS ~2 MINUTES AFTER THE PAYMENT BEFORE THIS IS CALLED.
+    The caller schedules it; calling it on the payment webhook itself is too
+    early and is refused.
+    """
+    return await _call(
+        "POST",
+        f"/easy-split/orders/{order_id}/split",
+        json={
+            "split": [{"vendor_id": vendor_id, "amount": rupees(vendor_paise)}],
+            "disable_split": True,
+        },
+    )
 
 
 # -------------------------------------------------------------- the webhook

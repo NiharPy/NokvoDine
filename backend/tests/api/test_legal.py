@@ -66,6 +66,34 @@ async def test_the_restaurant_agreement_is_not_served_here(client: AsyncClient):
 
 # ------------------------------------------------- what the consent rests on
 
+@pytest.mark.parametrize("slug,version", [
+    ("customer-terms", "v2"), ("customer-privacy", "v3"),
+    ("restaurant-privacy", "v2"),
+])
+async def test_cashfree_versions_are_published(client, slug, version):
+    body = (await client.get(f"/api/legal/{slug}")).json()
+    assert body["version"] == version
+    assert "Cashfree Payments India Private Limited" in body["markdown"].replace("\n", " ")
+
+
+async def test_customer_refund_terms_include_the_service_charge(client):
+    body = (await client.get("/api/legal/customer-terms")).json()["markdown"]
+    assert "full amount paid, including the ₹7.50 service charge" in body
+    assert "**non-refundable** once" not in body
+    assert "**60 minutes**" in body
+
+
+async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
+    from pathlib import Path
+    from app.models.terms import CURRENT_VERSION
+    from app.api import terms
+
+    assert CURRENT_VERSION == "v3"
+    directory = Path(terms.__file__).resolve().parent.parent / "legal" / "terms"
+    for version in ("v1", "v2", "v3"):
+        assert (directory / f"{version}.md").exists()
+    assert "Easy Split" in (directory / "v3.md").read_text()
+
 
 async def test_the_privacy_policy_describes_cross_restaurant_sharing(
     client: AsyncClient,

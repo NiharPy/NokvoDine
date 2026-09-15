@@ -202,6 +202,20 @@ async def apply_response(
     # be mistaken for a mandate — which is the direction that would matter,
     # because `_apply_consent` REGISTERS A TWELVE-MONTH STANDING INSTRUCTION.
     from app.marketing.campaigns import is_campaign_txnid
+    from app.orders.payments import apply_payment, is_order_txnid
+
+    # ⚠️ THREE PRODUCTS SHARE THIS ENDPOINT NOW, NOT TWO. `dk…` is a diner
+    # paying for food, and it is checked FIRST because it is the one that will
+    # carry the volume — a restaurant subscribes once and runs a campaign
+    # occasionally, while diners order all day.
+    #
+    # ⚠️ AND IT RETURNS None LIKE THE CAMPAIGN BRANCH DOES. This function's
+    # return value is the SUBSCRIPTION the verdict applied to, read by the
+    # billing callers; an order payment has no subscription and must not be
+    # mistaken for one.
+    if is_order_txnid(txnid):
+        await apply_payment(db, txnid, fields)
+        return None
 
     if is_campaign_txnid(txnid):
         await _apply_campaign(db, txnid, fields)

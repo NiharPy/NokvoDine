@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from app.api.analytics import router as analytics_router
 from app.core.db import get_session
 from app.core.tenancy import current_restaurant_id
-from app.models.order import COUNTED, OrderStatus
+from app.models.order import COUNTED, LIFECYCLE, NOT_PLACED, OrderStatus
 
 from .test_popular import place
 
@@ -44,9 +44,23 @@ def test_counted_is_derived_from_the_enum_not_listed():
     except `cancelled`, so inserting one into `OrderStatus` includes it here by
     construction rather than by somebody remembering.
     """
-    assert set(COUNTED) == set(OrderStatus) - {OrderStatus.cancelled}
+    assert set(COUNTED) == set(OrderStatus) - {OrderStatus.cancelled} - NOT_PLACED
     assert OrderStatus.preparing in COUNTED
     assert OrderStatus.out_for_delivery in COUNTED
+    # ⚠️ EVERY KITCHEN STATE COUNTS, WHICH IS THE ORIGINAL PROPERTY.
+    assert set(LIFECYCLE) <= set(COUNTED)
+
+
+def test_an_unpaid_order_is_not_revenue():
+    """⚠️ THE SAME BUG, POINTING THE OTHER WAY.
+
+    `COUNTED` used to mean "not cancelled", which was true while every state was
+    a real order. `pending_payment` is not one — it is a cart abandoned at the
+    payment page, and there are far more of those than there are orders. Left in
+    the derivation it would have booked every abandonment as revenue.
+    """
+    assert OrderStatus.pending_payment not in COUNTED
+    assert OrderStatus.pending_payment not in LIFECYCLE
 
 
 @pytest.mark.asyncio

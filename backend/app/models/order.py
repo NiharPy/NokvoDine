@@ -20,6 +20,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -40,6 +41,18 @@ class OrderStatus(str, enum.Enum):
     Inserting a state means inserting it in the right place.
     """
 
+    #: Placed, priced and waiting for the diner's money. **The kitchen cannot
+    #: see it.** Added 2026-09-15 with diner payments: an order has to exist
+    #: before it can be paid for — it is what mints the `dk…` gateway id and
+    #: what the payment webhook comes back to — but it is not an order anybody
+    #: should cook.
+    #:
+    #: ⚠️ **DELIBERATELY OUTSIDE `LIFECYCLE`.** It is not a step in the kitchen's
+    #: path; it is what happens before that path starts. Putting it in would
+    #: have swept it into `COUNTED` and `IN_FLIGHT` by derivation — see the
+    #: comments on both — and an abandoned unpaid cart would have counted as
+    #: revenue and answered "yes" to "do I have an order in progress".
+    pending_payment = "pending_payment"
     new = "new"
     preparing = "preparing"
     #: The food exists and is waiting for somebody to carry it. Added
@@ -79,8 +92,19 @@ LIFECYCLE: tuple[OrderStatus, ...] = (
 # A literal tuple cannot notice a new state; a derivation cannot miss one. Any
 # question of the form "did this order count?" — revenue, analytics, popularity
 # — asks here, so there is one answer to keep true.
+#: States in which an order is not yet an order — placed, but not paid for and
+#: never shown to a kitchen. Named rather than inlined so the three derivations
+#: below cannot disagree about what "real" means.
+#:
+#: ⚠️ A CART ABANDONED AT THE PAYMENT PAGE SITS HERE FOREVER. That is the whole
+#: reason this set exists: `COUNTED` used to mean "not cancelled", which would
+#: have booked every abandoned checkout as revenue the moment diner payments
+#: shipped.
+NOT_PLACED: frozenset[OrderStatus] = frozenset({OrderStatus.pending_payment})
+
 COUNTED: tuple[OrderStatus, ...] = tuple(
-    s for s in OrderStatus if s is not OrderStatus.cancelled
+    s for s in OrderStatus
+    if s is not OrderStatus.cancelled and s not in NOT_PLACED
 )
 
 # Orders that are HAPPENING RIGHT NOW — placed, not finished, not cancelled.
@@ -102,6 +126,7 @@ IN_FLIGHT: tuple[OrderStatus, ...] = tuple(
 # What a diner is told. The enum values are wire format and appear in events and
 # the console; these are the words that reach a phone.
 STATUS_LABELS: dict[OrderStatus, str] = {
+    OrderStatus.pending_payment: "waiting for payment",
     OrderStatus.new: "received, waiting for the kitchen to start",
     OrderStatus.preparing: "being cooked now",
     OrderStatus.ready: "ready, waiting to be picked up",
@@ -177,6 +202,17 @@ assert set(STATUS_LABELS) == set(OrderStatus), (
 class Order(Base):
     __tablename__ = "orders"
 
+    # ⚠️ **THE PAYMENT IDEMPOTENCY, AND IT IS THE DATABASE'S JOB RATHER THAN
+    # THIS CODE'S.** A redelivered Cashfree webhook is the ordinary case — they
+    # retry anything they are told failed — and the browser return can arrive
+    # alongside it. Both constraints are partial in effect because NULL repeats
+    # freely in SQL, so every unpaid order coexists happily while any two paid
+    # ones cannot claim the same money. Same reasoning as `uq_campaign_txnid`.
+    __table_args__ = (
+        UniqueConstraint("payment_txnid", name="uq_order_payment_txnid"),
+        UniqueConstraint("gateway_payment_id", name="uq_order_gateway_payment"),
+    )
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     restaurant_id: Mapped[int] = mapped_column(
         ForeignKey("restaurants.id", ondelete="CASCADE"), index=True
@@ -207,6 +243,38 @@ class Order(Base):
     #: would make `sum()` over a month's revenue return null.
     service_paise: Mapped[int] = mapped_column(BigInteger, default=0)
     total_paise: Mapped[int] = mapped_column(BigInteger)
+
+    # ---------------------------------------------------------- the money
+    #
+    # ⚠️ **BEFORE THIS, A DINER'S MONEY NEVER MOVED.** Orders were quoted,
+    # snapshotted and settled off-platform; `Order` carried five money columns
+    # and no payment state at all. These are what make "has this been paid for"
+    # a question with an answer.
+
+    #: Our id at the gateway, `dk…`, minted once and echoed back by the webhook.
+    #: Unique because it is the key the webhook routes on — two orders sharing
+    #: one would apply a payment to whichever was found first.
+    payment_txnid: Mapped[str | None] = mapped_column(String(40))
+    #: Cashfree's id for the payment. ⚠️ UNIQUE, AND THAT CONSTRAINT IS THE
+    #: IDEMPOTENCY. A redelivered webhook is the ordinary case, not the
+    #: exception, and the database refusing the second insert is cheaper and
+    #: more reliable than any check-then-write this code could perform.
+    gateway_payment_id: Mapped[str | None] = mapped_column(String(64))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    #: When the restaurant's share was sent on. ⚠️ NULL IS LOAD-BEARING: a
+    #: refund before the split goes straight back to the diner's own
+    #: instrument, and one after it has to be clawed back out of a settlement.
+    #: `app/orders/service.py` reads this to tell those two cases apart.
+    split_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    #: Our refund id, derived from the order code so a retried rejection asks
+    #: for the SAME refund rather than a second one.
+    refund_id: Mapped[str | None] = mapped_column(String(40))
+    refunded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: Why a refund has not happened, kept verbatim from the gateway. A failed
+    #: refund is money owed to a person, so it must not vanish into a log line.
+    refund_error: Mapped[str | None] = mapped_column(String(500))
 
     # ------------------------------------------------------ where it is going
     #

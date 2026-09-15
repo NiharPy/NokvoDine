@@ -52,6 +52,15 @@ class Settings(BaseSettings):
     # sends can never be edited once it is.
     ordering_flow_v2_enabled: bool = False
     ordering_batch_enabled: bool = False
+    #: Take a diner's money before the kitchen sees the order, and settle the
+    #: restaurant's share by Cashfree Easy Split.
+    #:
+    #: ⚠️ THIS CHANGES WHAT `place_order` PRODUCES. With it on, an order is born
+    #: `pending_payment` and no console sees it until Cashfree says it is paid.
+    #: A restaurant without a settlement account would simply stop receiving
+    #: orders — see `app/orders/payments.enabled`, which requires a vendor id on
+    #: the row as well as this switch.
+    diner_payments_enabled: bool = False
     # Minutes of diner silence after which an in-progress order is forgotten
     # and the next message starts fresh — see `app/chat/idle.py`. A setting
     # rather than a constant because it is a judgement about diners, not about
