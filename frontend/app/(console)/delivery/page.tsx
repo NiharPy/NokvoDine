@@ -33,10 +33,16 @@ import {
  * money. Confusing the two is the one mistake this page exists to make
  * impossible.
  *
- * ⚠️ THE API KEY IS NEVER READ BACK. `DeliverySettings.partner` carries the
- * key's last four characters and nothing else — see `lib/api.ts`'s comment on
- * `DeliveryPartnerAccount`. Pidge's key authenticates every call on its own,
- * so there is no username, no login and no token for this page to know about.
+ * ⚠️ THE PASSWORD IS NEVER READ BACK. `DeliverySettings.partner` carries its
+ * last four characters and nothing else — see `lib/api.ts`'s comment on
+ * `DeliveryPartnerAccount`. Pidge exchanges the username and password at
+ * `/login` for a token the server caches; neither the password nor that token
+ * is anything this page knows about.
+ *
+ * ⚠️ THIS ASKED FOR A SINGLE API KEY UNTIL 2026-09-15, on the belief that one
+ * authenticates every call on its own. That was never measured against Pidge,
+ * and the STAFF connect form never changed — so the two paths disagreed and
+ * this one posted a body the API refused.
  *
  * Same conventions as the rest of this console: plain `useState`/`useEffect`,
  * no optimistic updates — every mutation replaces state with what the server
@@ -433,28 +439,36 @@ function ConnectForm({
   /** The restaurant's own address, or null when it has not set one. */
   pickup: string | null;
 }) {
-  const [apiKey, setApiKey] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Both halves: a key to send, and somewhere for a rider to collect from.
   // The server enforces the second too — this only avoids offering a button
   // whose only possible outcome is a 400.
-  const valid = apiKey.trim() !== "" && pickup !== null;
+  const valid =
+    username.trim() !== "" && password.trim() !== "" && pickup !== null;
 
   async function connect() {
     if (!valid || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const next = await connectDeliveryPartner({ api_key: apiKey.trim() });
+      const next = await connectDeliveryPartner({
+        username: username.trim(),
+        password: password.trim(),
+      });
       onConnected(next);
-      // Cleared on success only. A rejected key stays in the box — retyping
-      // forty characters because the first attempt failed is a punishment for
-      // the wrong mistake.
-      setApiKey("");
+      // Cleared on success only, and only the secret. A rejected password
+      // stays in the box — retyping it because the first attempt failed is a
+      // punishment for the wrong mistake — and the username stays either way,
+      // since it is almost never the half that was wrong.
+      setPassword("");
     } catch (err) {
-      setError(errorMessage(err, "Pidge would not accept that API key."));
+      setError(
+        errorMessage(err, "Pidge would not accept that username and password."),
+      );
     } finally {
       setBusy(false);
     }
@@ -469,20 +483,33 @@ function ConnectForm({
       </p>
 
       <div className="mt-4 grid max-w-md gap-3 sm:grid-cols-2">
-        <label className="text-sm sm:col-span-2">
+        <label className="text-sm">
           <span className="text-neutral-600 dark:text-neutral-400">
-            Pidge API key
+            Pidge username
           </span>
           <input
-            // `password`, even though it is not one: it keeps the key off a
-            // shoulder-surfer's screen and out of the browser's saved-value
-            // dropdown, where a credential has no business being.
-            type="password"
-            value={apiKey}
-            onChange={(event) => setApiKey(event.target.value)}
+            type="text"
+            value={username}
+            onChange={(event) => setUsername(event.target.value)}
             autoComplete="off"
             spellCheck={false}
-            placeholder="Paste the key from your Pidge dashboard"
+            placeholder="The login you use on Pidge"
+            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
+          />
+        </label>
+        <label className="text-sm">
+          <span className="text-neutral-600 dark:text-neutral-400">
+            Pidge password
+          </span>
+          <input
+            // ⚠️ A REAL PASSWORD THIS TIME. Pidge exchanges the pair at
+            // `/login` for a token; nothing is stored that can be read back.
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Your Pidge password"
             className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
           />
           {topupUrl && (
@@ -492,7 +519,7 @@ function ConnectForm({
               rel="noopener noreferrer"
               className="mt-1.5 inline-block text-xs text-neutral-500 underline underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-200"
             >
-              Open your Pidge dashboard to copy it →
+              Open your Pidge dashboard →
             </a>
           )}
         </label>

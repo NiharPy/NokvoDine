@@ -81,11 +81,18 @@ class PartnerConnectIn(BaseModel):
     row, and `set_location` rewrites it when the address changes.
     """
 
-    #: ⚠️ WRITE-ONLY, AND THE ONLY CREDENTIAL. This replaced a username and a
-    #: password: Pidge's key authenticates every call on its own, so there is
-    #: no login to make, no opaque token to cache and no expiry to discover.
-    #: Nothing this module returns ever contains it — see the module docstring.
-    api_key: str = Field(min_length=1, max_length=400)
+    #: ⚠️ **WRITE-ONLY, AND THE PAIR PIDGE ACTUALLY AUTHENTICATES.** Neither
+    #: ever comes back — see the module docstring.
+    #:
+    #: A single `api_key` replaced these for a while, on the belief that Pidge's
+    #: dashboard key authenticates every call on its own. That was never
+    #: measured, and `/login` was: as of 2026-09-15 it still exists and still
+    #: answers an empty body with `"username" is required, "password" is
+    #: required`, while any unrecognised bearer value is a flat
+    #: `401 invalid token`. The login exchange is the contract this file can
+    #: demonstrate, so it is the one asked for.
+    username: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
 
 
 class PartnerEnableIn(BaseModel):

@@ -1760,11 +1760,18 @@ export const setDeliveryLocation = (body: {
 
 /** Connect, or replace, this restaurant's own Pidge account.
  *
- *  ⚠️ `api_key` NEVER COMES BACK. Nothing this call — or any other in this
- *  section — returns contains it; the server proves it against Pidge's own
- *  API before storing anything. */
+ *  ⚠️ `password` NEVER COMES BACK. Nothing this call — or any other in this
+ *  section — returns contains it; the server proves the pair against Pidge's
+ *  own API before storing anything.
+ *
+ *  ⚠️ A USERNAME AND A PASSWORD, NOT A SINGLE KEY. Pidge authenticates by
+ *  `POST /login {username, password} -> {data: {token}}`; a single key was
+ *  asked for here for a while on an unmeasured assumption, and this form then
+ *  disagreed with the staff one — which still sent the pair — so one of the
+ *  two connect paths was a 422. */
 export const connectDeliveryPartner = (body: {
-  api_key: string;
+  username: string;
+  password: string;
   radius_km?: number;
   latitude?: number;
   longitude?: number;

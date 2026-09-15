@@ -151,13 +151,14 @@ class Pidge(Courier):
     @property
     def configured(self) -> bool:
         return bool(
-            self.api_key
-            # ⚠️ LEGACY, AND ONLY UNTIL THE ACCOUNT IS RECONNECTED. The console
-            # asks for an API key now and nothing writes a username again, but
-            # an account attached before this change still has one stored and
-            # must keep booking until somebody re-enters a key. Removing this
-            # branch is a migration, not a cleanup.
-            or (self.credentials.get("username") and self.credentials.get("password"))
+            (self.credentials.get("username") and self.credentials.get("password"))
+            # ⚠️ **SECOND, AND ONLY FOR ACCOUNTS ATTACHED DURING THE API-KEY
+            # WINDOW.** A single key was asked for for a while, on the belief
+            # that it authenticates every call on its own. That was never
+            # measured — and `/login` was. Kept because an account storing only
+            # a key must not stop booking the moment this changed back;
+            # removing it is a migration, not a cleanup.
+            or self.api_key
         )
 
     # --------------------------------------------------------------- coverage
@@ -217,12 +218,18 @@ class Pidge(Courier):
 
     # ------------------------------------------------------------------ auth
     async def _token(self) -> str:
-        # An API key IS the credential — there is no login, no cache and no
-        # expiry to discover. Checked first so a reconnected account stops
-        # calling `/login` the moment a key is stored.
-        if self.api_key:
-            return self.api_key
+        """The `Authorization` value for one call — logged in, or cached.
 
+        ⚠️ **`/login` IS THE PATH THIS FILE CAN DEMONSTRATE.** Measured again on
+        2026-09-15: it still exists and still answers an empty body with
+        `"username" is required, "password" is required`, while an unrecognised
+        bearer value is a flat `401 invalid token` on every route. Whether a
+        dashboard API key is accepted as that bearer was never established, and
+        an unverified credential path fails with food already cooking.
+
+        The key branch stays BELOW the login one, for accounts attached while it
+        was being asked for. It is a fallback, not the contract.
+        """
         cached = self.credentials.get("token")
         fetched = self.credentials.get("token_fetched_at")
         if cached and fetched:
@@ -236,7 +243,13 @@ class Pidge(Courier):
                 if when + TOKEN_TTL > datetime.now(UTC):
                     return str(cached)
 
-        if not self.configured:
+        if not (
+            self.credentials.get("username") and self.credentials.get("password")
+        ):
+            # No pair to log in with. A key on its own is all this account has,
+            # so send it and let Pidge judge it.
+            if self.api_key:
+                return self.api_key
             raise CourierUnavailable("pidge credentials are not configured")
 
         try:

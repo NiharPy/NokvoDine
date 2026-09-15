@@ -80,7 +80,10 @@ def pidge_http(monkeypatch):
 
 # ⚠️ THE KEY, AND NOTHING ELSE. The address used to travel with it; it now
 # comes off the restaurant row — see `_located` below and README §113.
-CONNECT_BODY = {"api_key": "pk_live_test_9c1a4f2a"}
+# ⚠️ THE PAIR `/login` ACTUALLY WANTS. A single key was asked for for a
+# while on an unmeasured assumption; `/login` still answers an empty body
+# with `"username" is required, "password" is required`.
+CONNECT_BODY = {"username": "nokvo-dine", "password": "pk_live_test_9c1a4f2a"}
 
 
 async def _located(db, restaurant):
@@ -192,7 +195,7 @@ async def test_a_second_connect_replaces_the_first_and_clears_stale_state(
     await db.commit()
 
     response = await client.put(
-        "/api/delivery/partner", json={**CONNECT_BODY, "api_key": "pk_live_replaced_e777"}
+        "/api/delivery/partner", json={**CONNECT_BODY, "password": "pk_live_replaced_e777"}
     )
 
     assert response.status_code == 200

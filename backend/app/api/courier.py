@@ -114,9 +114,14 @@ async def _settings_out(
     if account is not None and account.credentials_encrypted:
         try:
             stored = crypto.decrypt_json(account.credentials_encrypted)
-            # `username` is the legacy shape, still stored on accounts attached
-            # before the key replaced it — see `Pidge.configured`.
-            credential = stored.get("api_key") or stored.get("username")
+            # ⚠️ THE SECRET IS WHAT IS MASKED, NOT THE USERNAME. The point of
+            # this field is to let an owner tell WHICH credential is stored and
+            # see it change when they replace it — and on a reconnect the
+            # username is usually the same while the password is not. Masking
+            # the username would show them an unchanged string after a
+            # successful replacement. `api_key` is read second, for accounts
+            # attached during the window when a key was asked for instead.
+            credential = stored.get("password") or stored.get("api_key")
         except crypto.CredentialsUnavailable:
             # A rotated key, not a reason to fail the whole page — the same
             # call `app/delivery/registry.py:build_courier` makes and logs
@@ -339,7 +344,7 @@ async def connect_pidge(
 
     restaurant = await _restaurant(db, restaurant_id)
 
-    credentials = {"api_key": body.api_key}
+    credentials = {"username": body.username, "password": body.password}
 
     # ⚠️ FROM THE RESTAURANT, NEVER FROM THE REQUEST. The form used to ask for
     # a centre, a radius and a city/state/pincode that the settings page had
