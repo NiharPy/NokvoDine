@@ -577,3 +577,82 @@ async def test_a_refund_verdict_never_sends_an_order_to_the_kitchen(
     })
     await db.refresh(order)
     assert order.status is OrderStatus.pending_payment, "a refund paid an order"
+
+
+# ------------------------------------------- one gate, not two, before paying
+
+
+async def test_a_paying_diner_is_not_asked_to_confirm_first(
+    db, restaurant, menu, monkeypatch, gateway
+):
+    """⚠️ THE FORM ENDS WITH "Pay ₹466.50" — THE NEXT MESSAGE MUST TAKE MONEY.
+
+    Fast checkout puts a total in front of somebody before an order is
+    committed. The payment page does the same thing and does it harder: a tap
+    is reversible inattention, a payment is not. Running both gave the diner a
+    total, a confirm button, another total and a pay button for one order, and
+    read as the bot having forgotten what it just asked.
+    """
+    from app.chat.navigation import AddressNavigation
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_fast_checkout", True)
+    monkeypatch.setattr(settings, "diner_payments_enabled", True)
+    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
+    restaurant.cashfree_vendor_id = "rest1"
+    await db.commit()
+
+    reviewed = []
+
+    async def review(*args, **kwargs):
+        reviewed.append(1)
+        return []
+
+    import app.chat.checkout as checkout_mod
+    monkeypatch.setattr(checkout_mod, "review", review)
+
+    placed = []
+
+    async def place(self, restaurant_, diner, address, **kw):
+        placed.append(1)
+        return []
+
+    from app.chat.navigation import CartNavigation
+    monkeypatch.setattr(CartNavigation, "place", place)
+
+    await AddressNavigation(db)._review_or_place(restaurant, "919000000099", None)
+
+    assert placed == [1], "a paying diner should go straight to placement"
+    assert reviewed == [], "the confirm step ran as well as the payment ask"
+
+
+async def test_fast_checkout_still_confirms_when_nobody_is_paying(
+    db, restaurant, monkeypatch
+):
+    """⚠️ THE UNPAID PATH MUST NOT MOVE. Fast checkout is the only total a
+    diner sees there."""
+    from app.chat.navigation import AddressNavigation, CartNavigation
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_fast_checkout", True)
+    monkeypatch.setattr(settings, "diner_payments_enabled", False)
+    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
+
+    reviewed, placed = [], []
+
+    async def review(*a, **kw):
+        reviewed.append(1)
+        return []
+
+    async def place(self, *a, **kw):
+        placed.append(1)
+        return []
+
+    import app.chat.checkout as checkout_mod
+    monkeypatch.setattr(checkout_mod, "review", review)
+    monkeypatch.setattr(CartNavigation, "place", place)
+
+    await AddressNavigation(db)._review_or_place(restaurant, "919000000099", None)
+
+    assert reviewed == [1]
+    assert placed == []

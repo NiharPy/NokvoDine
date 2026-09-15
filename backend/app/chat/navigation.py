@@ -1772,8 +1772,26 @@ class AddressNavigation:
         return await self._review_or_place(restaurant, diner_wa_id, address)
 
     async def _review_or_place(self, restaurant, diner_wa_id, address):
+        """Confirm first, or place now.
+
+        ⚠️ **PAYING IS CONFIRMING, SO A DINER WHO IS ABOUT TO PAY IS NOT ASKED
+        TWICE.** Fast checkout exists to put a total in front of somebody before
+        an order is committed — which is exactly what the payment page does, and
+        it does it harder: a tap is reversible inattention, a payment is not.
+
+        Leaving both in sequence gave the diner a total, a confirm button,
+        another total, and a pay button, for one order. It also read as broken:
+        the form had just ended with "Pay ₹466.50" and the next message asked
+        them to confirm instead of taking the money.
+
+        ⚠️ AND NOTHING IS SKIPPED BY DOING THIS. `place` runs the same radius
+        check before the order exists (`too_far`, above) and the same delivery
+        pricing; `review`'s extra work is the confirmation itself.
+        """
         from app.chat.checkout import enabled, review
-        if enabled(restaurant.id):
+        from app.orders import payments
+
+        if enabled(restaurant.id) and not payments.enabled(restaurant):
             return await review(self._db, restaurant, diner_wa_id, address)
         return await self._cart.place(restaurant, diner_wa_id, address)
 
