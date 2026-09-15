@@ -51,6 +51,17 @@ class NotificationKind(str, enum.Enum):
     """What happened. Drives the wording, and makes the log readable."""
 
     order_accepted = "order_accepted"
+    #: The diner's money arrived and the order is now with the kitchen.
+    #:
+    #: ⚠️ **THE CONFIRMATION THAT PLACEMENT USED TO CARRY.** Before diner
+    #: payments, `CartNavigation.place` told the diner their order was with the
+    #: kitchen and `new` therefore earned no message — they already had it.
+    #: With payments on, placement sends a PAYMENT LINK instead, so without
+    #: this a diner pays and hears nothing at all.
+    #:
+    #: Not `order_accepted`: that is the restaurant taking the order, which
+    #: happens later and means something different.
+    order_paid = "order_paid"
     order_preparing = "order_preparing"
     #: The food is cooked and waiting for a rider. Added 2026-08-30 with the
     #: `ready` kitchen state — the same argument that added `order_preparing`:

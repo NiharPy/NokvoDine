@@ -656,3 +656,78 @@ async def test_fast_checkout_still_confirms_when_nobody_is_paying(
 
     assert reviewed == [1]
     assert placed == []
+
+
+# ----------------------------------------- the diner hears something after paying
+
+
+async def test_paying_sends_a_confirmation(db, restaurant, gateway):
+    """⚠️ THE MESSAGE PLACEMENT USED TO CARRY, AND BRIEFLY NOBODY DID.
+
+    `_KINDS` has no entry for `new` because, before diner payments, placement
+    already told the diner their order was with the kitchen. With payments on,
+    placement sends a payment LINK instead — so a diner paid and heard nothing
+    at all until the kitchen started cooking.
+    """
+    from sqlalchemy import select
+    from app.models.notification import Notification, NotificationKind
+
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+
+    await payments.apply_payment(
+        db, order.payment_txnid, {"status": "SUCCESS", "payment_id": "cf1"}
+    )
+
+    notes = (await db.execute(
+        select(Notification).where(Notification.order_code == order.code)
+    )).scalars().all()
+
+    paid = [n for n in notes if n.kind is NotificationKind.order_paid]
+    assert len(paid) == 1, "paying sent the diner nothing"
+    # It is the only receipt they get — the payment page is gone by now.
+    assert "466.50" in paid[0].body
+    assert order.code in paid[0].body
+
+
+async def test_an_unpaid_order_reaching_the_kitchen_is_not_told_it_paid(
+    db, restaurant, gateway
+):
+    """⚠️ THE UNPAID PATH STILL HAS ITS PLACEMENT CONFIRMATION.
+
+    An order born `new` must not get a second message claiming money arrived —
+    none did.
+    """
+    from sqlalchemy import select
+    from app.models.notification import Notification, NotificationKind
+    from app.orders.service import OrderService
+
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=False)
+    await OrderService(db).set_status(
+        restaurant.id, order.code, OrderStatus.preparing
+    )
+
+    notes = (await db.execute(
+        select(Notification).where(Notification.order_code == order.code)
+    )).scalars().all()
+    assert not [n for n in notes if n.kind is NotificationKind.order_paid]
+
+
+async def test_a_redelivered_payment_webhook_confirms_once(db, restaurant, gateway):
+    """⚠️ CASHFREE REDELIVERS. Two receipts for one payment is alarming."""
+    from sqlalchemy import select
+    from app.models.notification import Notification, NotificationKind
+
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+    fields = {"status": "SUCCESS", "payment_id": "cf1"}
+
+    await payments.apply_payment(db, order.payment_txnid, fields)
+    await payments.apply_payment(db, order.payment_txnid, fields)
+
+    notes = (await db.execute(
+        select(Notification).where(Notification.order_code == order.code)
+    )).scalars().all()
+    assert len([n for n in notes if n.kind is NotificationKind.order_paid]) == 1

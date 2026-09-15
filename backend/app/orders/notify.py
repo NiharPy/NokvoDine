@@ -185,6 +185,37 @@ def for_status_change(
     )
 
 
+def payment_received(
+    order: Order, restaurant_name: str, prep_time_minutes: int
+) -> Notification:
+    """The diner paid. Tell them the order is actually with the kitchen now.
+
+    ⚠️ **NOT IN `_KINDS`, BECAUSE IT IS A TRANSITION AND NOT A STATUS.** Every
+    other message here is keyed on where the order IS; this one is about how it
+    got there. An order born `new` on the unpaid path already had its
+    confirmation at placement and must not get a second one — only
+    `pending_payment -> new` earns this, which is why `OrderService.set_status`
+    decides it rather than `for_status_change`.
+
+    ⚠️ AND IT NAMES THE AMOUNT. It is the only receipt the diner gets for money
+    that has actually left their account; the payment page they came from is
+    gone by the time they read this.
+    """
+    return Notification(
+        event_key=Notification.key_for(order.code, NotificationKind.order_paid),
+        diner_wa_id=order.diner_wa_id,
+        restaurant_id=order.restaurant_id,
+        order_code=order.code,
+        kind=NotificationKind.order_paid,
+        body=(
+            f"✅ Payment received — {_rupees(order.total_paise)}.\n\n"
+            f"Order *{order.code}* is with {restaurant_name} now. I'll let you "
+            f"know as soon as they start cooking — usually about "
+            f"{prep_time_minutes} minutes once they do."
+        ),
+    )
+
+
 def slow_order_warning(order: Order, restaurant_name: str) -> Notification:
     """Sent at SLA half-time, before any auto-cancel can happen.
 

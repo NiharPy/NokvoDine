@@ -703,7 +703,9 @@ class OrderService:
         )
         return found.scalar_one_or_none() is not None
 
-    async def _queue_notification(self, order: Order) -> None:
+    async def _queue_notification(
+        self, order: Order, previous: OrderStatus | None = None
+    ) -> None:
         """Queue the diner's message in the CALLER'S transaction.
 
         Deliberately not committed here: it belongs to the same unit of work as
@@ -717,6 +719,27 @@ class OrderService:
         restaurant = await self._db.get(Restaurant, order.restaurant_id)
         if restaurant is None:
             return
+
+        # ⚠️ **PAYING IS A TRANSITION, NOT A STATUS, AND `new` DELIBERATELY
+        # EARNS NO MESSAGE.** Before diner payments, `CartNavigation.place`
+        # told the diner their order was with the kitchen, so `_KINDS` has no
+        # entry for `new` — they already had the confirmation. With payments
+        # on, placement sends a PAYMENT LINK instead, and without this the
+        # diner pays and hears nothing at all until the kitchen starts cooking.
+        #
+        # ⚠️ ONLY FROM `pending_payment`. An order born `new` on the unpaid
+        # path still has its placement confirmation and must not get a second.
+        if (
+            previous is OrderStatus.pending_payment
+            and order.status is OrderStatus.new
+        ):
+            self._db.add(
+                notify.payment_received(
+                    order, restaurant.name, restaurant.prep_time_minutes
+                )
+            )
+            return
+
         message = notify.for_status_change(
             order, restaurant.name, restaurant.prep_time_minutes
         )
@@ -774,7 +797,7 @@ class OrderService:
         # Same transaction as the status change and the event. Four writes, one
         # unit of work: the analytics stream, the diner's phone, the courier
         # request, and the row they all describe.
-        await self._queue_notification(order)
+        await self._queue_notification(order, previous)
         await self._queue_delivery(order, previous)
         await self._queue_self_delivery(order, previous)
         await self._issue_invoice(order, status)
