@@ -61,6 +61,21 @@ class Settings(BaseSettings):
     #: orders — see `app/orders/payments.enabled`, which requires a vendor id on
     #: the row as well as this switch.
     diner_payments_enabled: bool = False
+    #: Whether Cashfree allocates the restaurant's share, or a human does.
+    #:
+    #: ⚠️ **TRUE IS THE DESIGNED SYSTEM. FALSE IS A STOPGAP WITH A LEDGER.**
+    #: Easy Split is not enabled on the production merchant account — Cashfree
+    #: refuses vendor creation with "Merchant not enabled with easy splits" —
+    #: and activation is an account-manager conversation with no timeline. With
+    #: this false, NOKVO collects the whole order total and OWES the restaurant
+    #: its share, which `GET /api/ultra/settlements` reports and a human pays
+    #: by bank transfer.
+    #:
+    #: ⚠️ THAT MEANS NOKVO HOLDS THE RESTAURANT'S MONEY, which is exactly the
+    #: arrangement §132 avoided by having Cashfree do the allocating. It is a
+    #: deliberate temporary trade, not the design. Flip this true the day Easy
+    #: Split is enabled and the manual ledger empties itself.
+    diner_payments_split_enabled: bool = True
     # Minutes of diner silence after which an in-progress order is forgotten
     # and the next message starts fresh — see `app/chat/idle.py`. A setting
     # rather than a constant because it is a judgement about diners, not about

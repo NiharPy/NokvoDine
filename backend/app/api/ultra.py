@@ -1018,3 +1018,102 @@ async def _queue_health(db, since: datetime) -> QueueHealth:
         ),
         median_lag_seconds=round(lags[len(lags) // 2], 2) if lags else None,
     )
+
+
+# ------------------------------------------------- what NOKVO owes restaurants
+#
+# ⚠️ ON THE ULTRA SURFACE, NOT THE RESTAURANT CONSOLE. This is NOKVO's payable.
+# A restaurant seeing "you are owed ₹4,200" invites a conversation about when,
+# which is a support load NOKVO should carry by paying rather than by explaining.
+#
+# ⚠️ AND IT IS A STOPGAP. It exists only while `DINER_PAYMENTS_SPLIT_ENABLED` is
+# false — Easy Split is not enabled on the production merchant account. With it
+# true, Cashfree allocates the share and this report is permanently empty, which
+# is the point: the day it is switched on, nothing here needs removing.
+
+
+class SettlementRow(BaseModel):
+    restaurant_id: int
+    restaurant_name: str
+    orders: int
+    owed_paise: int
+    oldest_paid_at: datetime | None
+
+
+class SettlementOrderRow(BaseModel):
+    code: str
+    paid_at: datetime | None
+    #: The restaurant's share, not the order total — what to transfer.
+    share_paise: int
+
+
+class SettleIn(BaseModel):
+    #: The order codes one bank transfer covered.
+    #:
+    #: ⚠️ NAMED, NEVER "EVERYTHING OWED". Settling by outstanding balance would
+    #: absorb an order paid between reading the report and pressing the button:
+    #: money marked as sent that nobody sent.
+    codes: list[str] = Field(min_length=1, max_length=500)
+
+
+class SettleOut(BaseModel):
+    settled: int
+    settled_paise: int
+    #: Codes that were not owed — already settled, refunded, or never accepted.
+    skipped: list[str]
+
+
+@router.get("/settlements", response_model=list[SettlementRow])
+async def settlements(db: SessionDep) -> list[SettlementRow]:
+    """Every restaurant owed money, oldest debt first."""
+    from app.orders.settlements import owed_by_restaurant
+
+    return [SettlementRow(**row) for row in await owed_by_restaurant(db)]
+
+
+@router.get(
+    "/settlements/{restaurant_id}", response_model=list[SettlementOrderRow]
+)
+async def settlement_orders(
+    restaurant_id: int, db: SessionDep
+) -> list[SettlementOrderRow]:
+    """The orders behind one balance, to check before transferring."""
+    from app.orders.settlements import owed_orders
+
+    return [
+        SettlementOrderRow(
+            code=o.code,
+            paid_at=o.paid_at,
+            share_paise=int(o.total_paise) - int(o.service_paise or 0),
+        )
+        for o in await owed_orders(db, restaurant_id)
+    ]
+
+
+@router.post("/settlements/{restaurant_id}", response_model=SettleOut)
+async def settle(
+    restaurant_id: int, body: SettleIn, db: SessionDep, actor: UltraAdmin
+) -> SettleOut:
+    """Record a bank transfer against the orders it covered.
+
+    ⚠️ AUDITED, BECAUSE IT IS AN ASSERTION ABOUT MONEY LEAVING A BANK ACCOUNT
+    THAT THIS SYSTEM CANNOT VERIFY. Nothing here checks the transfer happened;
+    a person is saying it did, and the audit row is who said so and when.
+    """
+    from app.orders.settlements import mark_settled
+
+    result = await mark_settled(db, restaurant_id, body.codes)
+    if result["settled"]:
+        record(
+            db,
+            actor=actor,
+            action="restaurant.settled_manually",
+            target_type="restaurant",
+            target_id=restaurant_id,
+            detail={
+                "orders": result["settled"],
+                "paise": result["settled_paise"],
+            },
+        )
+        await db.commit()
+    return SettleOut(**result)

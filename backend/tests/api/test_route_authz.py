@@ -168,14 +168,57 @@ def _parameter_names(route: APIRoute) -> set[str]:
 
 ROUTES = sorted(_flatten(app.routes), key=lambda r: r.path)
 ADMIN = [r for r in ROUTES if r.path.startswith("/api/admin")]
+
+# ⚠️ **`/api/ultra` IS NOT TENANT-SCOPED, AND CLASSIFYING IT AS SUCH WAS A GAP
+# WAITING FOR A ROUTE TO EXPOSE IT.** It is NOKVO's own surface, guarded at the
+# router level by `require_ultraadmin` — a strictly higher bar than either of
+# the buckets above — and it acts ACROSS restaurants by design: listing every
+# tenant, and now reporting what each is owed.
+#
+# Until 2026-09-15 no ultra route took a `restaurant_id`, so the default bucket
+# never mattered. The first one that did failed
+# `test_no_tenant_route_accepts_a_restaurant_id` — a rule about merchants not
+# reaching each other's data, applied to a surface only NOKVO staff can open.
+# The rule is right; the classification was wrong.
+ULTRA = [r for r in ROUTES if r.path.startswith("/api/ultra")]
+
 PUBLIC = [r for r in ROUTES if r.path.startswith(PUBLIC_PREFIXES)]
-TENANT = [r for r in ROUTES if r not in ADMIN and r not in PUBLIC]
+TENANT = [
+    r for r in ROUTES
+    if r not in ADMIN and r not in PUBLIC and r not in ULTRA
+]
 
 
 def test_there_are_admin_routes_to_check():
     """Guard against the suite passing because the walk found nothing."""
     assert ADMIN, "no /api/admin routes discovered — the walk is broken"
     assert TENANT, "no tenant-scoped routes discovered — the walk is broken"
+    assert ULTRA, "no /api/ultra routes discovered — the walk is broken"
+
+
+@pytest.mark.parametrize("route", ULTRA, ids=lambda r: r.path)
+def test_every_ultra_route_requires_an_ultraadmin(route):
+    """The bar that replaces tenant scoping on this surface.
+
+    An ultra route may name any restaurant it likes — that is its job — so the
+    only thing standing between it and every tenant's data is this dependency.
+    Declared once on the router; asserted here on the assembled app, because a
+    route added to the wrong router is exactly the failure reading the file
+    would not catch.
+    """
+    assert "require_ultraadmin" in _dependency_names(route)
+
+
+@pytest.mark.parametrize("route", ULTRA, ids=lambda r: r.path)
+def test_no_ultra_route_falls_back_to_the_callers_own_restaurant(route):
+    """The same trap `test_no_admin_route_falls_back...` closes, one surface up.
+
+    An ultra route depending on `current_restaurant_id` would quietly act on
+    whichever restaurant the staff member happens to be attached to while
+    appearing to work — and on this surface that is a settlement being marked
+    paid against the wrong business.
+    """
+    assert "current_restaurant_id" not in _dependency_names(route)
 
 
 @pytest.mark.parametrize("route", ADMIN, ids=lambda r: r.path)
@@ -225,7 +268,13 @@ def test_every_tenant_route_is_authenticated(route):
 
 
 def test_every_route_is_accounted_for():
-    """No route may be none of public, admin, or tenant-scoped."""
-    classified = {id(r) for r in (*ADMIN, *PUBLIC, *TENANT)}
+    """No route may be none of public, admin, ultra, or tenant-scoped.
+
+    The point of this one is that a NEW bucket cannot be added without every
+    route landing in exactly one — which is how the `/api/ultra` gap was found:
+    its routes were silently defaulting into `TENANT` and inheriting a rule
+    written for merchants.
+    """
+    classified = {id(r) for r in (*ADMIN, *PUBLIC, *ULTRA, *TENANT)}
     missing = [r.path for r in ROUTES if id(r) not in classified]
     assert not missing, f"unclassified routes: {missing}"

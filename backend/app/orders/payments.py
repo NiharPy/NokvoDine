@@ -62,7 +62,10 @@ def enabled(restaurant: Restaurant) -> bool:
     """
     if not settings.diner_payments_enabled:
         return False
-    if not restaurant.cashfree_vendor_id:
+    # ⚠️ ONLY WHEN CASHFREE IS DOING THE SPLITTING. While it is not, a kitchen
+    # without a settlement account is still perfectly able to take orders and
+    # be paid — by bank transfer, against the ledger.
+    if settings.diner_payments_split_enabled and not restaurant.cashfree_vendor_id:
         return False
     return (
         not settings.ordering_pilot_restaurant_ids
@@ -244,14 +247,20 @@ async def checkout(db: AsyncSession, order: Order, restaurant: Restaurant) -> di
     expires = as_utc(order.created_at) + timedelta(minutes=PAYMENT_WINDOW_MINUTES)
     if datetime.now(UTC) >= expires:
         raise cashfree.CashfreeError("The payment window has closed. Start a fresh order.")
-    if not restaurant.cashfree_vendor_id:
-        raise cashfree.CashfreeError(
-            "this restaurant has no settlement account configured"
-        )
-    if not await cashfree.vendor_ready(restaurant.cashfree_vendor_id):
-        raise cashfree.CashfreeError(
-            "this restaurant's bank account is still being verified"
-        )
+    # ⚠️ **A VENDOR IS ONLY NEEDED IF CASHFREE IS GOING TO PAY THEM.** With
+    # `DINER_PAYMENTS_SPLIT_ENABLED` false there is no share to route, so
+    # demanding a settlement account would refuse every order for a state the
+    # order does not depend on. What replaces the guard is the ledger: the
+    # money is owed, recorded, and reported until somebody transfers it.
+    if settings.diner_payments_split_enabled:
+        if not restaurant.cashfree_vendor_id:
+            raise cashfree.CashfreeError(
+                "this restaurant has no settlement account configured"
+            )
+        if not await cashfree.vendor_ready(restaurant.cashfree_vendor_id):
+            raise cashfree.CashfreeError(
+                "this restaurant's bank account is still being verified"
+            )
 
     if not order.payment_txnid:
         order.payment_txnid = txnid_for(order.id)
@@ -365,6 +374,11 @@ async def split_on_accept(db: AsyncSession, order: Order) -> None:
     is still sitting in NOKVO's Cashfree balance and can be split later. Same
     rule `_issue_invoice` follows on completion.
     """
+    if not settings.diner_payments_split_enabled:
+        # ⚠️ NOT AN ERROR, AND `split_at` STAYS NULL ON PURPOSE. That NULL is
+        # what puts this order on the settlement report — it is the record that
+        # the restaurant is owed. Stamping it here would mark the debt paid.
+        return
     if order.split_at or not order.paid_at or not order.payment_txnid:
         return
     restaurant = await db.get(Restaurant, order.restaurant_id)
