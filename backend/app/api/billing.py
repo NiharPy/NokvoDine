@@ -278,6 +278,24 @@ def _verdict_from(payload: dict) -> dict:
     order = data.get("order") or {}
     payment = data.get("payment") or {}
     subscription = data.get("subscription") or {}
+    refund = data.get("refund") or {}
+
+    # ⚠️ **A REFUND IS A THIRD SHAPE, AND IT IS NOT A PAYMENT VERDICT.** It
+    # carries `data.refund.order_id` — not `data.order.order_id` — and a
+    # `refund_status` whose vocabulary overlaps payments' (`SUCCESS`,
+    # `PENDING`) while meaning the opposite thing about the order. Routed as a
+    # payment, a successful refund would read as a successful PAYMENT and could
+    # send a cancelled order to the kitchen. `kind` is what stops that.
+    if refund:
+        return {
+            "kind": "refund",
+            "txnid": str(refund.get("order_id") or ""),
+            "status": str(refund.get("refund_status") or ""),
+            "payment_id": str(refund.get("cf_refund_id") or ""),
+            "amount": str(refund.get("refund_amount") or ""),
+            "instrument": "",
+            "reason": str(refund.get("refund_note") or ""),
+        }
 
     txnid = (
         str(order.get("order_id") or "")
@@ -292,6 +310,7 @@ def _verdict_from(payload: dict) -> dict:
         instrument = str(method or "")
 
     return {
+        "kind": "payment",
         "txnid": txnid,
         "status": str(
             payment.get("payment_status")

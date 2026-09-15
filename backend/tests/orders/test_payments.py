@@ -482,3 +482,98 @@ async def test_a_gateway_failure_says_nothing_has_been_charged(
     r = await _get(db, "/api/pay/dk78-2609-bbbb2222")
     assert "Nothing has been charged" in r.text
     assert "cashfree.js" not in r.text
+
+
+# --------------------------------------- refunds are asynchronous, and settle late
+
+
+async def test_an_accepted_refund_is_not_a_settled_one(db, restaurant, monkeypatch):
+    """⚠️ THE BUG THIS PREVENTS LOSES SOMEBODY'S MONEY SILENTLY.
+
+    Cashfree refunds are asynchronous and this call commonly returns PENDING.
+    Stamping `refunded_at` on acceptance meant a refund that was accepted and
+    then FAILED read as settled forever: the order said the diner was paid
+    back, their bank disagreed, and nothing reconciled the two.
+    """
+    async def refund(*a, **kw):
+        return {"refund_status": "PENDING"}
+    monkeypatch.setattr(cashfree, "refund", refund)
+
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await payments.refund_for(db, order)
+    await db.refresh(order)
+
+    assert order.refund_id == f"rf{order.code}"   # asked for
+    assert order.refunded_at is None              # not yet given back
+
+
+async def test_the_webhook_settles_a_pending_refund(db, restaurant, gateway):
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await payments.refund_for(db, order)
+    await db.refresh(order)
+
+    await payments.apply_refund(
+        db, order.payment_txnid, {"kind": "refund", "status": "SUCCESS"}
+    )
+    await db.refresh(order)
+    assert order.refunded_at is not None
+    assert order.refund_error is None
+
+
+async def test_a_failed_refund_reopens_the_debt(db, restaurant, monkeypatch):
+    """⚠️ `refunded_at` IS CLEARED, SO SOMEBODY LOOKS AT THIS ORDER AGAIN."""
+    async def refund(*a, **kw):
+        return {"refund_status": "SUCCESS"}
+    monkeypatch.setattr(cashfree, "refund", refund)
+
+    order = await make_order(db, restaurant, status=OrderStatus.new, paid=True)
+    await payments.refund_for(db, order)
+    await db.refresh(order)
+    assert order.refunded_at is not None
+
+    await payments.apply_refund(
+        db, order.payment_txnid,
+        {"kind": "refund", "status": "REJECTED", "reason": "bank returned it"},
+    )
+    await db.refresh(order)
+    assert order.refunded_at is None
+    assert "rejected" in (order.refund_error or "")
+
+
+def test_a_refund_webhook_is_not_read_as_a_payment():
+    """⚠️ "SUCCESS" MEANS OPPOSITE THINGS IN THE TWO PAYLOADS.
+
+    A successful refund routed as a payment would read as a successful payment
+    on that order — and could send a cancelled order to the kitchen.
+    """
+    from app.api.billing import _verdict_from
+
+    refund = _verdict_from({"type": "REFUND_STATUS_WEBHOOK", "data": {"refund": {
+        "order_id": "dk42-2609-abcd", "refund_status": "SUCCESS",
+        "cf_refund_id": "rf1", "refund_amount": 466.50,
+    }}})
+    assert refund["kind"] == "refund"
+    assert refund["txnid"] == "dk42-2609-abcd"
+
+    payment = _verdict_from({"type": "PAYMENT_SUCCESS_WEBHOOK", "data": {
+        "order": {"order_id": "dk42-2609-abcd"},
+        "payment": {"payment_status": "SUCCESS", "cf_payment_id": "p1"},
+    }})
+    assert payment["kind"] == "payment"
+
+
+async def test_a_refund_verdict_never_sends_an_order_to_the_kitchen(
+    db, restaurant, gateway
+):
+    """The whole point of `kind`, end to end through the router."""
+    from app.billing.service import apply_response
+
+    order = await make_order(db, restaurant)
+    order.payment_txnid = payments.txnid_for(order.id)
+    await db.commit()
+
+    await apply_response(db, {
+        "kind": "refund", "txnid": order.payment_txnid, "status": "SUCCESS",
+    })
+    await db.refresh(order)
+    assert order.status is OrderStatus.pending_payment, "a refund paid an order"

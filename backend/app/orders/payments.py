@@ -354,8 +354,22 @@ async def refund_for(db: AsyncSession, order: Order, *, reason: str = "") -> Non
     ⚠️ AND A FAILED REFUND IS RECORDED, NOT RAISED. Money owed to a person must
     not disappear into a log line, and raising here would roll back the
     cancellation the diner has already been told about.
+
+    ⚠️ **ACCEPTED IS NOT REFUNDED, AND CONFLATING THEM LOSES SOMEBODY'S MONEY
+    SILENTLY.** Cashfree refunds are asynchronous: this call commonly returns
+    `PENDING`, and the terminal answer arrives later on the refund webhook. An
+    earlier version stamped `refunded_at` the moment the request was accepted,
+    so a refund that was accepted and then FAILED read as settled forever — the
+    diner never got their money and no row said otherwise. Only `SUCCESS` here
+    settles it; anything else leaves `refund_id` set and `refunded_at` NULL,
+    which reads as "asked for, not yet given back". `apply_refund` closes it.
     """
     if not order.paid_at or order.refunded_at or not order.payment_txnid:
+        return
+    if order.refund_id and not order.refund_error:
+        # Already in flight. Asking again is harmless — `refund_id` is
+        # deterministic and Cashfree is idempotent on it — but it is also
+        # pointless, and the webhook is what will finish this.
         return
     try:
         body = await cashfree.refund(
@@ -373,10 +387,51 @@ async def refund_for(db: AsyncSession, order: Order, *, reason: str = "") -> Non
         log.error("refund failed for order %s: %s", order.code, str(exc)[:200])
         return
 
+    status = str(body.get("refund_status") or "").upper()
     order.refund_id = refund_id_for(order)
-    order.refunded_at = datetime.now(UTC)
     order.refund_error = None
+    if status in REFUND_SETTLED:
+        order.refunded_at = datetime.now(UTC)
     await db.commit()
-    log.info(
-        "refunded order %s (%s)", order.code, str(body.get("refund_status") or "")
-    )
+    log.info("refund requested for order %s: %s", order.code, status or "accepted")
+
+
+#: Cashfree refund states that mean the money is genuinely on its way back.
+#: Everything else — `PENDING`, `ONHOLD`, `PENDING_APPROVAL` — is in flight, and
+#: `CANCELLED` / `REJECTED` are failures that must not read as success.
+REFUND_SETTLED = frozenset({"SUCCESS"})
+REFUND_FAILED = frozenset({"CANCELLED", "REJECTED", "FAILED"})
+
+
+async def apply_refund(db: AsyncSession, txnid: str, fields) -> None:
+    """Cashfree's terminal word on a refund. Never raises.
+
+    ⚠️ **THIS IS WHAT MAKES A REFUND TRUE RATHER THAN REQUESTED.** Without it
+    `refunded_at` is set on acceptance and a failed refund is invisible: the
+    order says the diner was paid back, the diner's bank disagrees, and nothing
+    reconciles the two. The refund webhook must be subscribed for this to fire
+    — if it is not, refunds silently stay pending forever, which is at least an
+    honest state rather than a false one.
+    """
+    order = await db.scalar(select(Order).where(Order.payment_txnid == txnid))
+    if order is None:
+        log.info("payments: refund verdict for unknown txnid %s", txnid)
+        return
+
+    status = str(fields.get("status") or "").upper()
+    if status in REFUND_SETTLED:
+        order.refunded_at = order.refunded_at or datetime.now(UTC)
+        order.refund_error = None
+        log.info("refund settled for order %s", order.code)
+    elif status in REFUND_FAILED:
+        # ⚠️ CLEARED, SO THE MONEY IS OWED AGAIN. Leaving `refunded_at` set
+        # would mean nobody ever looks at this order again.
+        order.refunded_at = None
+        order.refund_error = f"refund {status.lower()}: {fields.get('reason') or ''}"[:500]
+        log.error("REFUND %s for order %s — the diner has not been paid back",
+                  status, order.code)
+    else:
+        # Still in flight. Nothing to record but the fact it moved.
+        log.info("refund for order %s is %s", order.code, status or "pending")
+        return
+    await db.commit()

@@ -214,7 +214,16 @@ async def apply_response(
     # billing callers; an order payment has no subscription and must not be
     # mistaken for one.
     if is_order_txnid(txnid):
-        await apply_payment(db, txnid, fields)
+        # ⚠️ A REFUND AND A PAYMENT ARRIVE ON THE SAME ENDPOINT, FOR THE SAME
+        # ORDER ID, WITH OVERLAPPING STATUS WORDS. `kind` is set by
+        # `_verdict_from` from the payload's SHAPE rather than its wording,
+        # because "SUCCESS" means opposite things in the two.
+        from app.orders.payments import apply_refund
+
+        if fields.get("kind") == "refund":
+            await apply_refund(db, txnid, fields)
+        else:
+            await apply_payment(db, txnid, fields)
         return None
 
     if is_campaign_txnid(txnid):
