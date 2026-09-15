@@ -201,7 +201,13 @@ async def db(sessions) -> AsyncSession:
 
 @pytest_asyncio.fixture
 async def restaurant(db: AsyncSession) -> Restaurant:
-    r = Restaurant(slug="victim", name="Victim Biryani House")
+    # ⚠️ A PHONE, BECAUSE EVERY ONBOARDED RESTAURANT HAS ONE. Cashfree needs it
+    # to register a settlement account, and a fixture without one is not a
+    # restaurant this system can actually produce — see the onboarding fixture
+    # below, which has always set it.
+    r = Restaurant(
+        slug="victim", name="Victim Biryani House", owner_phone="919000000001"
+    )
     db.add(r)
     await db.commit()
     await db.refresh(r)

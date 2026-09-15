@@ -83,6 +83,20 @@ SUCCESS = "SUCCESS"
 class CashfreeError(RuntimeError):
     """Cashfree refused, or is not configured."""
 
+    #: HTTP status Cashfree answered with, or None when it was never reached.
+    #:
+    #: ⚠️ **"REFUSED" AND "UNREACHABLE" NEED DIFFERENT ANSWERS AND USED TO GET
+    #: THE SAME ONE.** A 4xx means the data is wrong and will still be wrong in
+    #: a minute; no status at all means the call never landed and retrying is
+    #: exactly right. Telling an operator to "try again in a moment" when
+    #: Cashfree has rejected a restaurant's NAME sends them round a loop that
+    #: cannot terminate — which is what happened on 2026-09-15.
+    status_code: int | None = None
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class NotConfigured(CashfreeError):
     """No credentials on this deployment. Never reaches a restaurant."""
@@ -153,7 +167,7 @@ async def _call(
         log.error(
             "Cashfree refused %s %s (%s): %s", method, path, response.status_code, detail
         )
-        raise CashfreeError(detail)
+        raise CashfreeError(detail, status_code=response.status_code)
 
     return body if isinstance(body, dict) else {"data": body}
 

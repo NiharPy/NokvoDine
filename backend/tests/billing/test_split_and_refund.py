@@ -155,3 +155,35 @@ async def test_readiness_fails_closed_when_cashfree_cannot_be_reached(monkeypatc
         raise cashfree.CashfreeError("could not reach Cashfree")
     monkeypatch.setattr(cashfree, "_call", _call)
     assert await cashfree.vendor_ready("rest7") is False
+
+
+# ------------------------------------------- what Cashfree will actually accept
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Domino's Pizza", "Dominos Pizza"),
+    ("Kumar's (Jubilee Hills)", "Kumars Jubilee Hills"),
+    ("Cafe #1, Road No.5", "Cafe 1 Road No.5"),
+    ("Biryani & Co.", "Biryani & Co."),      # `. / - &` are allowed, kept
+    ("!!!", "NOKVO Dine restaurant"),        # nothing left is not a name
+])
+def test_a_vendor_name_is_stripped_to_what_the_gateway_takes(raw, expected):
+    """⚠️ REAL RESTAURANTS ARE FULL OF APOSTROPHES, AND CASHFREE REFUSES THEM.
+
+    Their vendor API allows letters, digits and `. / - &` — nothing else. A
+    name with an apostrophe is rejected outright, and before 2026-09-15 that
+    surfaced to the operator as "try again in a moment", which could never
+    succeed.
+    """
+    from app.orders.payments import _vendor_name
+
+    assert _vendor_name(raw) == expected
+
+
+async def test_a_refusal_and_an_outage_are_different_errors():
+    """⚠️ RETRYING A 400 CANNOT SUCCEED, SO IT MUST NOT SAY "TRY AGAIN"."""
+    refused = cashfree.CashfreeError("name : invalid", status_code=400)
+    unreachable = cashfree.CashfreeError("could not reach Cashfree")
+
+    assert refused.status_code == 400
+    assert unreachable.status_code is None

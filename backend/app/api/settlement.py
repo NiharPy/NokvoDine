@@ -56,11 +56,28 @@ async def register_vendor(db: AsyncSession, restaurant) -> None:
         log.info("no Cashfree credentials; restaurant %s has no vendor", restaurant.id)
     except cashfree.CashfreeError as exc:
         log.error("could not register vendor for %s: %s", restaurant.id, str(exc)[:200])
+        # ⚠️ **CASHFREE'S OWN WORDS, NOT A PARAPHRASE.** `cashfree._call` keeps
+        # the refusal verbatim precisely because it is addressed to whoever has
+        # to fix it, and this handler used to throw that away — so an operator
+        # whose restaurant NAME contained an apostrophe was told to "try again
+        # in a moment", forever. The gateway names the field; we must pass that
+        # on or the person holding the form cannot act.
+        #
+        # ⚠️ AND A REFUSAL IS NOT AN OUTAGE. A 4xx is a 400 to the caller: the
+        # data is wrong and retrying changes nothing. Only an unreachable
+        # gateway earns a 503 and the word "again".
+        refused = exc.status_code is not None and 400 <= exc.status_code < 500
         raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "The details are saved, but the payment provider could not register "
-            "the bank account just now. Try saving again in a moment — nothing "
-            "has been lost.",
+            status.HTTP_400_BAD_REQUEST if refused
+            else status.HTTP_503_SERVICE_UNAVAILABLE,
+            (
+                f"The details are saved, but the payment provider would not "
+                f"accept this account: {exc}"
+                if refused else
+                "The details are saved, but the payment provider could not be "
+                "reached just now. Try saving again in a moment — nothing has "
+                "been lost."
+            ),
         ) from exc
 
 

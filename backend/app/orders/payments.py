@@ -109,6 +109,21 @@ def vendor_id_for(restaurant_id: int) -> str:
     return f"rest{restaurant_id}"
 
 
+#: What Cashfree accepts in a vendor name besides letters and digits. Their
+#: refusal names the set explicitly, so it is copied rather than guessed at.
+_VENDOR_NAME_OK = set(" ./-&")
+
+
+def _vendor_name(raw: str) -> str:
+    """A restaurant's name, in the characters Cashfree will take.
+
+    Falls back to a generic label rather than an empty string: a name of pure
+    punctuation leaves nothing, and an empty name is refused outright.
+    """
+    kept = "".join(c for c in (raw or "") if c.isalnum() or c in _VENDOR_NAME_OK)
+    return " ".join(kept.split())[:100] or "NOKVO Dine restaurant"
+
+
 def restaurant_share_paise(order: Order) -> int:
     """What the kitchen is owed: everything except NOKVO's fee.
 
@@ -144,13 +159,39 @@ async def ensure_vendor(db: AsyncSession, restaurant: Restaurant) -> str | None:
     ):
         return None
 
+    # ⚠️ **CASHFREE REFUSES A NAME WITH ANYTHING BUT `. / - &`, AND REAL
+    # RESTAURANTS ARE FULL OF APOSTROPHES.** "Domino's", "Kumar's (Jubilee
+    # Hills)" — both rejected outright, with a message naming the field that
+    # until 2026-09-15 reached the operator as "try again in a moment", forever.
+    #
+    # Stripped rather than refused: this name is a label in Cashfree's own
+    # dashboard, not something a diner sees and not something money is matched
+    # on, so losing an apostrophe costs nothing. Refusing onboarding over
+    # punctuation would cost a restaurant.
+    name = _vendor_name(restaurant.legal_name or restaurant.name)
+
+    # ⚠️ AND A MISSING PHONE IS CAUGHT HERE RATHER THAN BY THE GATEWAY. `[-10:]`
+    # of an empty string is an empty string, which Cashfree rejects as
+    # `phone_missing` — a network round trip to learn something the row already
+    # knew, reported as an outage.
+    digits = "".join(
+        c for c in (restaurant.owner_phone or restaurant.whatsapp_phone or "")
+        if c.isdigit()
+    )[-10:]
+    if len(digits) != 10:
+        raise cashfree.CashfreeError(
+            "This restaurant has no usable phone number, and Cashfree needs one "
+            "to register a settlement account. Set the owner's phone first.",
+            status_code=400,
+        )
+
     vendor_id = vendor_id_for(restaurant.id)
     try:
         await cashfree.create_vendor(
             vendor_id=vendor_id,
-            name=restaurant.legal_name or restaurant.name,
+            name=name,
             email=restaurant.support_email or "support@nokvo.org",
-            phone=(restaurant.owner_phone or restaurant.whatsapp_phone or "")[-10:],
+            phone=digits,
             account_number=restaurant.bank_account_number,
             ifsc=restaurant.bank_ifsc,
             account_holder=restaurant.bank_account_holder,
