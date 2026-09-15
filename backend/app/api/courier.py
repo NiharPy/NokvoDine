@@ -362,6 +362,24 @@ async def connect_pidge(
     try:
         await probe.verify_credentials()
     except CourierError as exc:
+        # ⚠️ **LOGGED, BECAUSE THIS USED TO HAPPEN INVISIBLY.** The 400 below
+        # carries Pidge's own words to whoever is standing at the form — and
+        # `from None` then dropped the chain, so a rejected connect left NO
+        # trace on the server at all. The only record was a toast the operator
+        # had already dismissed, and answering "why did Pidge refuse?" an hour
+        # later meant asking them what they remembered seeing.
+        #
+        # ⚠️ THE REASON IS KEPT VERBATIM AND THE CREDENTIALS ARE NOT LOGGED.
+        # Pidge distinguishes "username does not exist" from a wrong password,
+        # and those need completely different answers — one is the wrong KIND
+        # of credential, the other a typo. The same rule `_call` states for
+        # Cashfree: the refusal is addressed to whoever has to fix it, and a
+        # paraphrase loses the specificity.
+        log.warning(
+            "pidge refused credentials for restaurant %s: %s",
+            restaurant_id,
+            str(exc)[:300],
+        )
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             f"Pidge would not accept those credentials: {exc}",

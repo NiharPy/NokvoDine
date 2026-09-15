@@ -662,3 +662,39 @@ async def test_the_console_reads_the_address_back(
     assert body["pickup_address"] == "Road No 12, Banjara Hills, Hyderabad"
     assert body["city"] == "Hyderabad"
     assert body["postal_code"] == "500034"
+
+
+async def test_a_refused_connect_is_logged_with_pidges_own_reason(
+    client, db, restaurant, make_user, sign_in, pidge_http, caplog
+):
+    """⚠️ THIS USED TO FAIL INVISIBLY, WHICH IS WHY THE TEST EXISTS.
+
+    The 400 carries Pidge's words to whoever is at the form, and `from None`
+    then dropped the chain — so a rejected connect left NO trace on the server.
+    Answering "why did Pidge refuse?" an hour later meant asking the operator
+    what they remembered seeing.
+
+    Pidge distinguishes "username does not exist" from a wrong password, and
+    those need different answers: one is the wrong KIND of credential, the
+    other a typo. So the reason is kept verbatim — and the secret is not
+    logged beside it.
+    """
+    import logging
+
+    await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
+    pidge_http.fails_with(400, "username does not exist.")
+
+    with caplog.at_level(logging.WARNING, logger="nokvo.api.courier"):
+        response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    assert response.status_code == 400
+    assert "username does not exist" in response.text
+
+    refusals = [
+        r.getMessage() for r in caplog.records if "pidge refused" in r.getMessage()
+    ]
+    assert refusals, "a refused connect wrote nothing to the log"
+    assert "username does not exist" in refusals[0]
+    # ⚠️ THE REASON TRAVELS, THE CREDENTIAL DOES NOT.
+    assert CONNECT_BODY["password"] not in refusals[0]
