@@ -20,6 +20,11 @@ from app.models.delivery import (
 )
 from app.models.diner import CONSENT_VERSION, Diner
 from app.models.exemplar_vector import EMBEDDING_DIM, ExemplarVector
+from app.models.feedback import (
+    FeedbackKind,
+    FeedbackStatus,
+    RestaurantFeedback,
+)
 from app.models.login_code import LoginCode
 from app.models.campaign import (
     REFUNDABLE,
@@ -196,6 +201,8 @@ __all__ = [
     "DocumentKind",
     "EMBEDDING_DIM",
     "ExemplarVector",
+    "FeedbackKind",
+    "FeedbackStatus",
     "HANDLED",
     "ImportStatus",
     "Invoice",
@@ -253,6 +260,7 @@ __all__ = [
     "RejectionReason",
     "REQUIRED_KINDS",
     "Restaurant",
+    "RestaurantFeedback",
     "RestaurantDocument",
     "RunStatus",
     "SERVING",

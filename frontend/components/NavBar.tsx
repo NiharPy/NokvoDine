@@ -4,6 +4,7 @@ import Link from "next/link";
 import { NokvoLockup } from "@/components/Logo";
 import { usePathname } from "next/navigation";
 
+import FeedbackButton from "@/components/FeedbackButton";
 import { useAuth } from "@/components/AuthContext";
 
 const LINKS = [
@@ -54,6 +55,7 @@ export default function NavBar() {
         </nav>
 
         <div className="flex items-center gap-3">
+          <FeedbackButton />
           {/* The name is the way into `/account`, which is where the second
               factor is managed. A separate nav item would have to live in
               both shells and belongs to neither. */}

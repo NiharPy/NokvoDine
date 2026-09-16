@@ -2420,6 +2420,37 @@ export type LeadPage = {
   by_status: Partial<Record<LeadStatus, number>>;
 };
 
+export type FeedbackKind = "feedback" | "feature";
+export type FeedbackStatus = "new" | "reviewing" | "planned" | "done" | "closed";
+
+export type RestaurantFeedback = {
+  id: number;
+  restaurant_id: number;
+  restaurant_name: string;
+  kind: FeedbackKind;
+  status: FeedbackStatus;
+  submitted_by: string;
+  message: string;
+  page_path: string | null;
+  admin_notes: string | null;
+  triaged_by: string | null;
+  triaged_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type FeedbackPage = {
+  feedback: RestaurantFeedback[];
+  total: number;
+  by_status: Partial<Record<FeedbackStatus, number>>;
+};
+
+export type FeedbackInput = {
+  kind: FeedbackKind;
+  message: string;
+  page_path?: string | null;
+};
+
 export const ultraConfig = () => request<UltraConfig>("/api/ultra/config");
 
 export const ultraStaff = () => request<Staff[]>("/api/ultra/staff");
@@ -2460,6 +2491,34 @@ export const ultraMessages = (days = 30) =>
 
 export const ultraVoice = (days = 30) =>
   request<VoiceUsage>(`/api/ultra/voice?days=${days}`);
+
+export const submitFeedback = (body: FeedbackInput) =>
+  request<RestaurantFeedback>("/api/feedback", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const ultraFeedback = (options: {
+  status?: FeedbackStatus;
+  limit?: number;
+  offset?: number;
+} = {}) => {
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  if (options.limit) params.set("limit", String(options.limit));
+  if (options.offset) params.set("offset", String(options.offset));
+  const query = params.size ? `?${params.toString()}` : "";
+  return request<FeedbackPage>(`/api/ultra/feedback${query}`);
+};
+
+export const updateUltraFeedback = (
+  id: number,
+  body: { status?: FeedbackStatus; admin_notes?: string | null },
+) =>
+  request<RestaurantFeedback>(`/api/ultra/feedback/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
 
 export const marketingReady = () => request<MarketingReady>("/api/marketing/ready");
 

@@ -25,6 +25,7 @@ from app.api import (
     delivery,
     discovery,
     diner,
+    feedback,
     history,
     legal,
     menu,
@@ -381,6 +382,8 @@ app.include_router(self_delivery.router)
 # widest such token in the system; see `app/api/history.py`.
 app.include_router(history.router)
 app.include_router(support.router)
+app.include_router(feedback.router)
+app.include_router(feedback.ultra_router)
 app.include_router(terms.router)
 # The published policies — customer terms, both privacy policies, both deletion
 # policies. Public, beside `terms.router` because they are the same kind of

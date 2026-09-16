@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
 import AuditTable from "@/components/ultra/AuditTable";
+import FeedbackTable from "@/components/ultra/FeedbackTable";
 import LeadTable from "@/components/ultra/LeadTable";
 import MessageTracker from "@/components/ultra/MessageTracker";
 import StaffTable from "@/components/ultra/StaffTable";
@@ -31,7 +32,13 @@ import { isUltraAdmin } from "@/lib/api";
 export default function UltraPage() {
   const { user } = useAuth();
   const [tab, setTab] = useState<
-    "staff" | "tenants" | "messages" | "voice" | "leads" | "audit"
+    | "staff"
+    | "tenants"
+    | "messages"
+    | "voice"
+    | "feedback"
+    | "leads"
+    | "audit"
   >("staff");
 
   if (!isUltraAdmin(user.role)) {
@@ -58,6 +65,7 @@ export default function UltraPage() {
     // `needs_review` had no surface anywhere in the product before this. See
     // `components/ultra/VoiceTracker.tsx`.
     { key: "voice" as const, label: "Voice" },
+    { key: "feedback" as const, label: "Feedback" },
     { key: "leads" as const, label: "Leads" },
     { key: "audit" as const, label: "Activity" },
   ];
@@ -89,6 +97,7 @@ export default function UltraPage() {
       {tab === "tenants" && <TenantTable />}
       {tab === "messages" && <MessageTracker />}
       {tab === "voice" && <VoiceTracker />}
+      {tab === "feedback" && <FeedbackTable />}
       {tab === "leads" && <LeadTable />}
       {tab === "audit" && <AuditTable />}
     </>
