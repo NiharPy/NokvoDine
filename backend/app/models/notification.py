@@ -69,6 +69,21 @@ class NotificationKind(str, enum.Enum):
     #: asked to guess for the longest stretch of the order.
     order_ready = "order_ready"
     order_out_for_delivery = "order_out_for_delivery"
+    #: The food is cooked and NO COURIER WILL CARRY IT. Added 2026-09-16.
+    #:
+    #: ⚠️ **THIS IS NOT A RE-ADDED PROGRESS PING.** `app/orders/notify.py`
+    #: deleted `ready` and `out_for_delivery` because the tracker is a live
+    #: flow that shows them, and kept `cancelled` and `order_slow` because they
+    #: are "the product reaching out to say something the diner cannot
+    #: otherwise learn". This is the second kind: the tracker reads the ORDER,
+    #: which stays `preparing` when dispatch gives up, so it says "being cooked
+    #: now" indefinitely and the failure is visible only in the console.
+    #:
+    #: ⚠️ AND IT ANNOUNCES NOTHING ABOUT THE ORDER'S FATE, because nothing has
+    #: been decided. `dispatcher._give_up` deliberately leaves the order alone
+    #: — "only a human can decide what happened to real food" — so this says
+    #: what is true and promises only that somebody will follow up.
+    order_undeliverable = "order_undeliverable"
     order_completed = "order_completed"
     order_cancelled = "order_cancelled"
     # Sent at SLA half-time, before any auto-cancel. Mandatory rather than

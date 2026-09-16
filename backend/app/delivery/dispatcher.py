@@ -30,6 +30,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.observability import beat, capture_loop_error, register_loop
@@ -48,6 +49,7 @@ from app.models.delivery import (
 )
 from app.models.order import Order
 from app.models.restaurant import Restaurant
+from app.orders import notify
 from app.wallet import service as wallet_service
 
 log = logging.getLogger("nokvo.delivery.dispatcher")
@@ -352,7 +354,9 @@ class DeliveryDispatcher:
             order_value_paise=order.total_paise,
         )
         if not selection.found:
-            return self._give_up(delivery, selection, "no courier would take it")
+            return await self._give_up(
+                db, delivery, order, selection, "no courier would take it"
+            )
 
         return await self._place(db, delivery, order, selection)
 
@@ -403,7 +407,9 @@ class DeliveryDispatcher:
             # the circuit breaker means a courier that is genuinely down drops
             # out of the fan-out rather than being retried forever.
             if delivery.attempts >= MAX_ATTEMPTS:
-                return self._give_up(delivery, selection, str(exc))
+                return await self._give_up(
+                    db, delivery, order, selection, str(exc)
+                )
             return False
 
         registry.record_success(account)
@@ -467,8 +473,13 @@ class DeliveryDispatcher:
         )
         return True
 
-    def _give_up(
-        self, delivery: Delivery, selection: Selection, reason: str
+    async def _give_up(
+        self,
+        db: AsyncSession,
+        delivery: Delivery,
+        order: Order,
+        selection: Selection,
+        reason: str,
     ) -> bool:
         """No courier, or too many attempts. THE ORDER IS NOT TOUCHED.
 
@@ -480,6 +491,19 @@ class DeliveryDispatcher:
         The delivery is `failed`, the reason is on the row, and the console
         shows it. `RejectionReason.cannot_deliver` already exists for the human
         decision that follows.
+
+        ⚠️ **AND THE DINER IS NOW TOLD, WHICH THEY WERE NOT.** Everything above
+        was true and entirely invisible to them: the order stays `preparing`, so
+        the tracker — which reads the ORDER — says "being cooked now" for as
+        long as the problem lasts, and somebody who never opens it learns
+        nothing at all. That is the test `app/orders/notify.py` applies to every
+        push it kept: *"the product reaching out to say something the diner
+        cannot otherwise learn"*. A cooked meal with no rider passes it.
+
+        ⚠️ IT STILL DECIDES NOTHING. The message says what is true and promises
+        a person, because this method has deliberately refused to decide
+        anything — announcing a cancellation here would be the system making the
+        call it just declined to make.
         """
         delivery.status = DeliveryStatus.failed
         delivery.last_error = reason[:500]
@@ -488,7 +512,44 @@ class DeliveryDispatcher:
             "order %s could not be dispatched after %d attempt(s): %s",
             delivery.order_id, delivery.attempts, reason,
         )
+        await self._tell_the_diner(db, order)
         return False
+
+    async def _tell_the_diner(self, db: AsyncSession, order: Order) -> None:
+        """Queue the undeliverable notice, at most once per order.
+
+        ⚠️ A SAVEPOINT, NOT A PRE-CHECK ALONE. `notifications.event_key` is
+        UNIQUE and that constraint IS the deduplication — `deliveries` is one
+        row per ATTEMPT, so a second dispatch for the same order reaches here a
+        second time, and two replicas can reach it at once. A bare `add` would
+        turn the expected duplicate into an `IntegrityError` that rolls back the
+        whole tick, losing the `failed` write beside it. The idiom is
+        `app/cart/idempotency.py`'s, for the same reason it gives.
+
+        ⚠️ AND NOT FOR A DEMO ORDER. `app/orders/sla.py` excludes them from
+        every sweep; a rehearsal must not put a real message on a real phone.
+        """
+        if order.is_demo:
+            return
+
+        # ⚠️ LOADED HERE RATHER THAN THREADED THROUGH. The two callers reach
+        # this from different frames — one has the restaurant in scope and one
+        # does not — and passing it would mean either a parameter that is
+        # sometimes wrong or the same lookup written twice. `db.get` on a row
+        # this session already holds is the identity map, not a query.
+        restaurant = await db.get(Restaurant, order.restaurant_id)
+        if restaurant is None:  # pragma: no cover — the FK holds
+            return
+
+        savepoint = await db.begin_nested()
+        db.add(notify.undeliverable_warning(order, restaurant.name))
+        try:
+            await savepoint.commit()
+        except IntegrityError:
+            await savepoint.rollback()
+            log.info(
+                "order %s already has an undeliverable notice", order.code
+            )
 
 
 async def _manifest_for(db: AsyncSession, order: Order) -> list[str]:

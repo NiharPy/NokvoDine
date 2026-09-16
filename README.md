@@ -814,6 +814,9 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **Phase three of courier tracking is gated on one measurement, not on a design.** Whether Pidge's order response carries rider coordinates cannot be provoked from an empty request — it only appears on a live delivery — so the poll now reports it once per process instead of a parser being written from a guess. See [§137](#137-phase-three-is-blocked-on-a-fact-so-the-fact-is-now-measurable-2026-09-16). |
 | 2026-09-16 | **"No coordinates" is a result, not a failure.** It closes the map question rather than leaving it pending, which is what stops it being re-proposed by somebody who assumes it was never tried. |
 | 2026-09-16 | **Uber's dropped `courier_update` is not a shortcut to a courier map.** Uber is not in `delivery_providers_enabled`, so building against its feed would be a feature verified against a payload this deployment never receives. |
+| 2026-09-16 | **The pickup push stays deleted.** It was removed when the tracker became a live flow, and [§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16) — which put the courier's rider on that tracker — made the case against it stronger, not weaker. Recorded so the dead `order_out_for_delivery` kind is not mistaken for an oversight. |
+| 2026-09-16 | **A dispatch that gives up now tells the diner.** The order stays `preparing` by design, so the tracker says "being cooked now" indefinitely and the failure was visible only in the console. See [§138](#138-phase-four-was-already-decided-against-and-the-real-gap-was-next-door-2026-09-16). |
+| 2026-09-16 | **That message names no money and announces no cancellation.** The order is paid for, and `_give_up` deliberately decides nothing — so the notice states what is true and promises a person. |
 
 ---
 
@@ -16839,3 +16842,110 @@ five polls, a malformed payload not failing the poll, five parametrised shapes
 including the two false positives above, and `track()` actually asking.
 
 Full suite: 3723 passed, 21 skipped.
+
+
+---
+
+## 138. Phase four was already decided against, and the real gap was next door (2026-09-16)
+
+[§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16) listed a fourth
+phase: tell the diner their rider has picked the food up, citing the 24-hour
+window and an approved template as what it would cost. **Both halves of that
+were wrong, and looking at why found a gap worth more than the feature.**
+
+### It was not blocked. It was removed, on purpose
+
+`app/orders/notify.py` says so:
+
+> ⚠️ THREE OF THESE WERE REMOVED WHEN THE TRACKER BECAME LIVE … `ready` and
+> `out_for_delivery` used to arrive as their own messages because the tracker
+> was baked at send time and could not show them. It is now a data-exchange
+> flow that reads the order on every open, so those two said nothing the diner
+> could not already see — notification for its own sake, three pings for one
+> meal.
+
+`NotificationKind.order_out_for_delivery` still exists; nothing queues it. And
+the rule for the two that stayed is stated in the same breath: *"`cancelled` and
+`order_slow` STAY, AND MUST … the product reaching out to say something the
+diner cannot otherwise learn."*
+
+⚠️ **§134 STRENGTHENED THAT ARGUMENT RATHER THAN WEAKENING IT.** A pickup push
+would have said "your rider is on the way, here is where they are" — which is
+now precisely what the tracker shows. The feature was obsoleted by the phase
+that preceded it.
+
+And the template premise was wrong too: pickup lands thirty to sixty minutes
+after the diner ordered, comfortably inside the customer-service window.
+`schemas/order.py`'s "a courier is assigned hours after a diner last typed"
+describes the tracking LINK at booking time, not a pickup on a live order.
+
+### What the same rule does point at
+
+Apply the test honestly and one delivery event passes it, the one nobody was
+looking at. When no courier will take an order, `dispatcher._give_up`:
+
+* marks the delivery `failed` and writes the reason on the row,
+* logs an error,
+* and **deliberately does not touch the order** — `app/orders/sla.py`'s
+  precedent, "only a human can decide what happened to real food".
+
+All correct. All invisible. The order stays `preparing`, and the tracker reads
+the ORDER — so a diner who opens it sees *"being cooked now"* for as long as the
+problem lasts, and one who does not open it learns nothing at all. The food is
+cooked, nobody is coming, and the only surface that says so is a console the
+diner cannot see.
+
+⚠️ **THAT IS THE SHAPE §28 CALLED MANDATORY**, applied one stage later: a diner
+whose order quietly stops moving has been ambushed by the system's silence.
+
+### What it says, and what it refuses to say
+
+`NotificationKind.order_undeliverable`, queued from `_give_up`.
+
+⚠️ **IT MAKES NO CLAIM ABOUT MONEY.** `slow_order_warning` can say "you haven't
+been charged" because nothing had been; with diner payments on this order IS
+paid for, and a false reassurance is worse than none. A test greps the body for
+`charge`, `refund` and `₹`.
+
+⚠️ **AND IT DOES NOT SAY THE ORDER IS CANCELLED**, because it is not.
+`_give_up` explicitly refuses to decide, so a message announcing a decision
+would be the system making the call it just declined to make. It states what is
+true and promises a person — which is exactly what leaving the decision to one
+arranges.
+
+### Two mechanics worth keeping
+
+⚠️ **A SAVEPOINT, NOT A BARE `add`.** `notifications.event_key` is UNIQUE and
+that constraint IS the deduplication, but `deliveries` is one row per ATTEMPT —
+a second dispatch for the same order reaches `_give_up` again, and two replicas
+can reach it at once. A plain insert would turn the EXPECTED duplicate into an
+`IntegrityError` that rolls back the whole tick and loses the `failed` write
+beside it. The idiom is `app/cart/idempotency.py`'s, for the reason it gives.
+
+⚠️ **AND NOT FOR A DEMO ORDER**, the exclusion every sweep in `sla.py` already
+makes: a rehearsal must not put a real message on a real phone.
+
+**No migration.** `notification_kind` is `Enum(native_enum=False)` — a plain
+VARCHAR with no CHECK constraint, verified against the live database by
+`d5b83f1c9a47` and relied on again by `c9f1e7b4a253`. The column is sized from
+the longest member, which is `order_out_for_delivery` at 22; `order_undeliverable`
+is 19 and fits in what is already there.
+
+### Verified
+
+`tests/delivery/test_undeliverable_notice.py` — seven tests: the diner is told,
+the body names no money, it does not announce a cancellation and the order is
+genuinely untouched, a second failed dispatch does not ping them again, the
+`failed` write survives beside the notice, a demo order reaches nobody, and a
+successful dispatch stays silent.
+
+⚠️ SIX OF THE SEVEN FAIL AGAINST THE PRE-CHANGE CODE. The seventh asserts the
+delivery is still recorded as failed — unchanged behaviour, and kept because it
+stops being free the moment a notice is queued in the same transaction.
+
+### What is NOT built, and will not be
+
+The pickup push. It is recorded here as **decided against twice** — once when
+the tracker became live, and once today — so that the next person to notice
+that `order_out_for_delivery` exists and fires nothing finds the reason rather
+than the absence.

@@ -216,6 +216,43 @@ def payment_received(
     )
 
 
+def undeliverable_warning(order: Order, restaurant_name: str) -> Notification:
+    """Cooked, and no courier will carry it.
+
+    ⚠️ **THE ONE THING A TRACKER CANNOT SHOW.** It reads the ORDER, and
+    `dispatcher._give_up` leaves the order at `preparing` on purpose — so a
+    diner who opens the tracker sees "being cooked now" for as long as the
+    problem lasts, and a diner who does not open it learns nothing at all. That
+    is the same test `order_slow` and `cancelled` pass and `out_for_delivery`
+    failed: does the product need to reach out, or is somebody merely not
+    looking at something that already says it.
+
+    ⚠️ IT MAKES NO CLAIM ABOUT MONEY. `slow_order_warning` can say "you haven't
+    been charged" because nothing was; with diner payments on, this order IS
+    paid for, and a reassurance that is false is worse than none. Nothing is
+    promised except that a person will follow up, which is exactly what
+    `_give_up` arranges by leaving the decision to one.
+
+    ⚠️ AND IT DOES NOT SAY THE ORDER IS CANCELLED, because it is not. Saying so
+    would be the system announcing a decision it has explicitly refused to make.
+    """
+    return Notification(
+        event_key=Notification.key_for(
+            order.code, NotificationKind.order_undeliverable
+        ),
+        diner_wa_id=order.diner_wa_id,
+        restaurant_id=order.restaurant_id,
+        order_code=order.code,
+        kind=NotificationKind.order_undeliverable,
+        body=(
+            f"Order *{order.code}* is ready at {restaurant_name}, but I'm "
+            f"having trouble finding a rider for it. We're still trying — I'll "
+            f"let you know the moment someone is on the way, and if we can't, "
+            f"someone will be in touch to sort it out."
+        ),
+    )
+
+
 def slow_order_warning(order: Order, restaurant_name: str) -> Notification:
     """Sent at SLA half-time, before any auto-cancel can happen.
 
