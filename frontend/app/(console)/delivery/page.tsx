@@ -16,6 +16,7 @@ import {
   removeRider,
   updateRider,
   probeDeliveryPartner,
+  regenerateDeliveryCallback,
   setDeliveryMode,
   setDeliveryPartnerEnabled,
   type DeliveryPartnerAccount,
@@ -393,6 +394,8 @@ function PartnerCard({
             </p>
           )}
 
+          <CallbackUrl partner={partner} busy={busy} run={run} />
+
           <div className="mt-4 flex flex-wrap gap-2">
             <button
               onClick={() => run(() => setDeliveryPartnerEnabled(!partner.enabled))}
@@ -426,6 +429,100 @@ function PartnerCard({
         </>
       )}
     </section>
+  );
+}
+
+/** Where Pidge should POST this restaurant's status updates.
+ *
+ * ⚠️ ONE URL PER RESTAURANT, AND THAT IS THE WHOLE REASON THIS EXISTS. The
+ * platform has a single courier-callback secret, which is the right shape for
+ * Uber — our account, registered once by us — and the wrong shape for a
+ * provider whose account belongs to the restaurant. Showing a restaurant the
+ * platform token would hand every tenant a key that pushes a status onto any
+ * other tenant's delivery, so this one names their account alone.
+ *
+ * ⚠️ THE URL IS A SECRET AND IS NOT RENDERED IN FULL. Copy puts it on the
+ * clipboard without it ever being on screen to be photographed or shared — the
+ * same reason the stored credential is shown as `••••4f2a` rather than in full.
+ */
+function CallbackUrl({
+  partner,
+  busy,
+  run,
+}: {
+  partner: DeliveryPartnerAccount;
+  busy: boolean;
+  run: (action: () => Promise<DeliverySettings>) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const url = partner.callback_url;
+
+  return (
+    <div className="mt-4 rounded-lg border border-black/10 bg-black/[0.02] px-3 py-3 dark:border-white/10 dark:bg-white/[0.03]">
+      <p className="text-sm font-medium">Status updates from Pidge</p>
+      <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+        {url
+          ? "Give this address to Pidge and ask them to send order status updates to it. Until they do, we find out by asking them on a timer instead — your diners see the rider later than they could."
+          : "Generate an address to give Pidge, so order updates reach your diners as they happen rather than on our next check."}
+      </p>
+
+      {url ? (
+        <>
+          <p className="mt-2 font-mono text-xs text-neutral-500">
+            {`${url.slice(0, url.lastIndexOf("/") + 1)}••••${url.slice(-4)}`}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              onClick={() => {
+                void navigator.clipboard?.writeText(url);
+                setCopied(true);
+              }}
+              className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
+            >
+              {copied ? "Copied" : "Copy address"}
+            </button>
+            {confirming ? (
+              <>
+                <button
+                  onClick={() => {
+                    setConfirming(false);
+                    setCopied(false);
+                    run(regenerateDeliveryCallback);
+                  }}
+                  disabled={busy}
+                  className="rounded-lg px-3 py-1.5 text-sm text-red-600 transition hover:bg-red-500/10 disabled:opacity-50"
+                >
+                  Replace it — updates stop until Pidge has the new one
+                </button>
+                <button
+                  onClick={() => setConfirming(false)}
+                  className="rounded-lg px-3 py-1.5 text-sm text-neutral-500 transition hover:bg-black/5 dark:hover:bg-white/5"
+                >
+                  Keep it
+                </button>
+              </>
+            ) : (
+              <button
+                onClick={() => setConfirming(true)}
+                disabled={busy}
+                className="rounded-lg px-3 py-1.5 text-sm text-neutral-500 transition hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
+              >
+                Replace
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <button
+          onClick={() => run(regenerateDeliveryCallback)}
+          disabled={busy}
+          className="mt-2 rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
+        >
+          Generate address
+        </button>
+      )}
+    </div>
   );
 }
 

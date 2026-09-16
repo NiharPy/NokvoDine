@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.geo import distance_km
+from app.models.delivery import LIVE, CourierProvider, Delivery, DeliveryStatus
 from app.models.order import Order, OrderStatus
 from app.models.self_delivery import LIVE_RUN, DeliveryRun, OrderFeedback
 from app.self_delivery import runs, tokens
@@ -105,6 +106,99 @@ async def position_of(
         return None
     ping = await runs.last_ping(db, run.id)
     return (ping.lat, ping.lng) if ping else None
+
+
+# ------------------------------------------------------- somebody else's rider
+#
+# ⚠️ `live_run` ANSWERS "WHO IS CARRYING THIS" FOR THE RESTAURANT'S OWN RIDER
+# AND CANNOT ANSWER IT FOR A COURIER, because a Pidge or Uber order writes a
+# `deliveries` row and never a `DeliveryRun`. Every diner-facing surface asked
+# only `live_run`, so an aggregator delivery showed no rider anywhere — under a
+# button that says "Track your rider" — while the row beside it already held the
+# courier's name and the provider's own tracking link, refreshed by
+# `dispatcher._recheck` on every poll whether or not the status moved.
+#
+# ⚠️ AND NO COORDINATES, DELIBERATELY: WE HAVE NONE. Nothing stores a courier's
+# position (Uber sends one and `app/api/delivery.py` drops it; Pidge's measured
+# API has no location endpoint at all), so the provider's page is the only live
+# answer that exists and this hands the diner a link to it rather than inventing
+# a marker for our own map.
+
+
+#: A courier delivery only has a PERSON on it once one is assigned. Before that
+#: the row is a dispatch nobody has picked up, and "Ramesh is on the way" about
+#: it would be a lie with a name in it.
+NAMED: tuple[DeliveryStatus, ...] = (
+    DeliveryStatus.assigned,
+    DeliveryStatus.picked_up,
+)
+
+#: What a diner is told a provider is called. ⚠️ THE ENUM VALUE IS WIRE FORMAT,
+#: the same rule `TrackOut.status_label` states for order status: `uber_direct`
+#: on a phone is a database column, not a company.
+COURIER_LABELS: dict[CourierProvider, str] = {
+    CourierProvider.pidge: "Pidge",
+    CourierProvider.uber_direct: "Uber",
+    CourierProvider.shadowfax: "Shadowfax",
+    CourierProvider.fake: "the courier",
+}
+
+
+async def courier_for(db: AsyncSession, order_id: int) -> Delivery | None:
+    """The aggregator carrying this order, while one still is.
+
+    `LIVE` is the tuple the dispatcher's own candidate query uses, so "is this
+    order still being delivered" keeps one answer. A delivered or failed row
+    returns nothing: a finished journey has no rider to point at, which is the
+    rule `position_of` already applies to a run.
+    """
+    return (
+        await db.execute(
+            select(Delivery).where(
+                Delivery.order_id == order_id,
+                Delivery.status.in_(LIVE),
+            )
+        )
+    ).scalars().first()
+
+
+def rider_name_of(delivery: Delivery | None) -> str | None:
+    """The courier's rider, first name only, once one is actually assigned.
+
+    First name only is the same courtesy `read_tracking` extends to a
+    restaurant's own rider: the diner needs somebody to greet at the door, not
+    a personnel record.
+
+    ⚠️ AND NEVER THE PHONE NUMBER, though `deliveries.courier_phone` holds one.
+    The self-delivery page does not publish a rider's number either, and a
+    courier's own tracking page carries a masked call button — handing out the
+    raw mobile of somebody who never agreed to that is a worse trade than one
+    extra tap.
+    """
+    if delivery is None or delivery.status not in NAMED:
+        return None
+    name = (delivery.courier_name or "").strip()
+    return name.split()[0] if name else None
+
+
+def courier_link_of(delivery: Delivery | None) -> str | None:
+    """The provider's own live tracking page, when it gave us one.
+
+    ⚠️ UNVERIFIED AGAINST PIDGE. `pidge._booking` reads `trip.tracking_url`,
+    which is a guess-shaped line in the one file whose header insists every
+    contract was measured rather than remembered. If Pidge returns no such
+    field this is simply `None` and the diner still gets the rider's name and
+    the status — so the unknown costs a feature, not a page.
+    """
+    if delivery is None:
+        return None
+    return (delivery.tracking_url or "").strip() or None
+
+
+def courier_label_of(delivery: Delivery | None) -> str | None:
+    if delivery is None or delivery.provider is None:
+        return None
+    return COURIER_LABELS.get(delivery.provider, delivery.provider.value)
 
 
 def distance_to_door(

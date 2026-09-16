@@ -184,6 +184,28 @@ class CourierAccount(Base):
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(String(500))
 
+    # ------------------------------------------------- this account's callback
+    #
+    # ⚠️ **ONE URL PER RESTAURANT, BECAUSE THERE IS ONE PIDGE ACCOUNT PER
+    # RESTAURANT.** `DELIVERY_CALLBACK_TOKEN` is platform-wide, and it is the
+    # right shape for Uber — one app-level account, registered once by us. It is
+    # the wrong shape for a provider each restaurant holds its own account with:
+    # somebody has to put a URL into THEIR Pidge account, and handing them the
+    # platform token would give every tenant a key that pushes a status onto any
+    # other tenant's delivery.
+    #
+    # ⚠️ AND IT IS WHAT MAKES THE LOOKUP TENANT-SAFE. `handle_callback` resolved
+    # a delivery by `(provider, external_id)` alone — correct while external ids
+    # come from ONE account and are therefore globally unique, and unsound the
+    # moment there are many, because a provider's ids need only be unique within
+    # an account. A token that names the account lets the lookup say which
+    # restaurant it is for instead of trusting an id to be unique across
+    # accounts it was never unique across.
+    #
+    # Null on accounts connected before this existed and on providers that do
+    # not need it; minted on connect, and re-mintable without reconnecting.
+    callback_token: Mapped[str | None] = mapped_column(String(64), unique=True)
+
     # ------------------------------------------------------------- the wallet
     #
     # This is a wallet on the PROVIDER'S OWN account — Pidge's, funded by the

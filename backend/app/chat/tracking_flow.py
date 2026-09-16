@@ -370,6 +370,21 @@ async def exchange(db, request) -> dict:
     if distance is not None:
         # The one live fact a Flow can express without a map: how far away.
         status = f"{status} \u00b7 about {distance} km away"
+    else:
+        # ⚠️ THE SAME QUESTION, ASKED OF A COURIER. `live_run` answers only for
+        # the restaurant's own rider, so an aggregator delivery reached this
+        # line with nothing to add and the screen said only "out for delivery"
+        # — under a button labelled "Track your rider".
+        #
+        # ⚠️ IT GOES IN `status`, NOT A NEW DATA KEY, AND THAT IS LOAD-BEARING.
+        # A screen's `data` keys are declared in the flow JSON, and this flow is
+        # PUBLISHED — Meta cannot update a published flow, so a new key means a
+        # new flow object and every tenant repointed at it. Four strings are
+        # bound here and this reuses one of them, which keeps the whole change
+        # inside the endpoint.
+        rider = tracking.rider_name_of(await tracking.courier_for(db, order.id))
+        if rider:
+            status = f"{status} \u00b7 {rider} is on the way"
 
     return {
         "screen": TRACK,

@@ -800,6 +800,17 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **The checkout form quotes a saved address before its pay button names a total**, and pins the quote through to placement. `place` was the only place a delivery was ever priced, which was safe only while `checkout.review` stood between the form and the money — and diner payments removed it. See [§133](#133-the-pay-button-named-a-price-nobody-had-asked-a-courier-about-2026-09-16). |
 | 2026-09-16 | **A screen only names an amount it can be held to.** A typed address is not final until the candidate is picked on CONFIRM, so that path says "(estimated)" and "Place order" instead. Exactness there needs CONFIRM to stop being terminal — a new flow object and an irreversible publish — and is deferred as its own decision. |
 | 2026-09-16 | **"Can a courier move this number" is `registry.couriers_for`, not the two restaurant flags.** No usable courier is the normal state here, and hedging on it would mark every exact bill an estimate until one is connected. |
+| 2026-09-16 | **The diner can see a courier's rider.** Every tracking surface read `live_run`, which only ever answers for a restaurant's own rider, so an aggregator order showed none — under a button saying "Track your rider". See [§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16). |
+| 2026-09-16 | **The courier's rider goes in the `status` string, not a new flow data key.** The tracker flow is published and Meta cannot update a published flow; a fifth key would cost a new flow object and every tenant repointed at it. |
+| 2026-09-16 | **A courier gets no marker on our map, deliberately.** We store no coordinates for one — Uber sends a position we drop, Pidge's measured API has none — so the provider's own page is the live answer rather than a marker we would have to invent. |
+| 2026-09-16 | **`courier_phone` stays in the console.** The self-delivery page publishes no rider's number either, and a courier's own tracking page carries a masked call button. |
+| 2026-09-16 | **Pidge callbacks are read instead of silently dropped.** `_read` returned `None, None, None` for every provider but two, with no log line, so a Pidge push looked identical to no push at all. See [§135](#135-pidges-callbacks-were-being-thrown-away-without-a-word-2026-09-16). |
+| 2026-09-16 | **An unmeasured contract is instrumented, not guessed.** The parser assumes only Pidge's measured order object, and logs the SHAPE — keys and types, never values — of anything it cannot read, so the first live callback measures the contract for us. |
+| 2026-09-16 | **A push status is mapped explicitly, never through `_booking`'s `booked` default.** That default is right for a poll asking about a known order and wrong for an event we do not recognise. |
+| 2026-09-16 | **Registering the callback URL is a Pidge-side step and cannot be automated** — their measured API has no webhook endpoint. The token is platform-wide, so it must never appear in the merchant console. |
+| 2026-09-16 | **A courier callback URL is per restaurant, not per platform.** Each restaurant holds its own Pidge account, so the URL goes in their dashboard — and the platform token in a tenant's hands is a key to every other tenant's deliveries. See [§136](#136-one-callback-url-per-restaurant-and-the-lookup-that-could-have-crossed-tenants-2026-09-16). |
+| 2026-09-16 | **An ambiguous callback is refused, never resolved by taking the first row.** Resolving by the provider's id alone is sound only while those ids are globally unique, which stops being true the moment each restaurant has its own account. |
+| 2026-09-16 | **The callback token is minted once and never rotated by a reconnect.** Re-entering a password must not silently break a URL already registered with the provider; replacing it is its own deliberate action. |
 
 ---
 
@@ -16399,3 +16410,330 @@ checkout.
 restaurant has a working courier: `quote_at_checkout` returns `None` after one
 indexed query and the flat fee stands, exactly as before. It starts mattering
 the moment a courier account goes live.
+
+
+---
+
+## 134. The rider a courier sent was invisible (2026-09-16)
+
+"In track order, when ordered with Pidge, is the rider tracked?"
+
+No. Every diner-facing surface read the rider from one place —
+`tracking.live_run()` and `position_of()`, which are `DeliveryRun` and
+`DeliveryPing` rows written only by `app/self_delivery/runs.py` for a
+restaurant's OWN rider. An aggregator order writes a `deliveries` row and never
+a run, so all three surfaces resolved to nothing:
+
+| | own rider | courier |
+|---|---|---|
+| flow TRACK screen | "out for delivery · about 1.4 km away" | status alone |
+| `/t/<token>` | "Ravi is on the way", km away | nothing — `riderVisible` false |
+| `map.png` | door **D** + rider **R** | door marker only |
+
+⚠️ **AND THE BUTTON THAT LEADS THERE SAYS "TRACK YOUR RIDER".** A surface that
+names a thing it structurally cannot show is worse than one that omits it.
+
+The data was already there. `deliveries` carries `courier_name`,
+`courier_phone` and `tracking_url`, and `dispatcher._recheck` → `apply_status`
+→ `_refresh` keeps them current on every poll tick *even when the status has not
+moved* — a line written for exactly this and read by nothing but the merchant
+console. `schemas/order.py` says so outright: *"THIS IS WHERE THE TRACKING
+LINK LIVES, AND WHY IT IS NOT SENT TO THE DINER … the restaurant reads the link
+off the console."*
+
+### What now happens
+
+`tracking.py` gains the courier half of the question it could only answer for
+own riders: `courier_for` (the live `deliveries` row, gated on `LIVE` — the
+dispatcher's own tuple, so "is this still being delivered" keeps one answer),
+`rider_name_of`, `courier_link_of` and `courier_label_of`. The tracker screen
+appends "Ramesh is on the way" to its status line, and `/t/<token>` renders a
+courier card with the provider's own live page behind it.
+
+⚠️ **THE RIDER GOES INTO `status`, AND THAT IS WHAT KEPT THIS OFF META'S
+PUBLISH PATH.** A screen's `data` keys are declared in the flow JSON, this flow
+is PUBLISHED, and Meta cannot update a published flow — a new key would mean a
+new flow object and every tenant repointed at it. Four strings are bound on
+TRACK and this reuses one, so the whole change lives in the endpoint. A test
+asserts the screen gains no fifth key.
+
+Three rules carried over from the own-rider path rather than reinvented:
+
+* **First name only.** Somebody to greet at the door, not a personnel record.
+* **Never the phone**, though `courier_phone` holds one. The self-delivery page
+  publishes no rider's number either, and a courier's own page carries a masked
+  call button. A test greps the whole response body for it.
+* **Nothing after the journey ends**, which is `position_of`'s rule applied to
+  a `deliveries` row: `LIVE` excludes `delivered`, `cancelled` and `failed`.
+
+And one rule that is new: **a booking is not a person.** `rider_name_of`
+requires `assigned` or `picked_up`, because `courier_name` on a job no rider has
+accepted is either absent or the provider's placeholder, and "Ramesh is on the
+way" about it would be a lie with a name in it. A link without a rider is still
+offered — it is where the provider says what is happening — and it does not
+invent someone to go with it.
+
+### Still not done, and none of it is in this change
+
+⚠️ **THERE ARE NO COURIER COORDINATES ANYWHERE, SO THERE IS NO MARKER ON OUR
+MAP.** `rider_lat`/`rider_lng` stay null for every aggregator delivery, and not
+because the trip ended. Uber Direct *does* send a position —
+`event.courier_update` — and `app/api/delivery.py` deliberately drops it:
+*"Rendering it is a frontend project; it is not a status change."* Pidge's
+measured API surface (`/login`, `/quote`, `POST /order`, `GET /order/{id}`,
+`PUT /order/{id}`) has no location endpoint at all, and whether its order
+response carries rider coordinates is unknown and answerable only against a live
+delivery. The provider's page is therefore the only live position an aggregator
+order has, which is what this hands over.
+
+**Pidge callbacks are still dropped on the floor.** `app/api/delivery.py:_read`
+handles shadowfax and uber_direct and returns `None, None, None` for everything
+else, so every Pidge update waits for a poll tick. A Pidge branch needs their
+callback contract MEASURED, not remembered — `pidge.py`'s header is a list of
+what guessing cost.
+
+**Nothing is pushed to the diner.** "Your rider has picked up your order" needs
+an approved template, for the reason `schemas/order.py` gives: the courier is
+assigned hours after the diner last typed, outside Meta's 24-hour window.
+`self_delivery/notify.py` is the proven shape — platform number, URL button
+carrying a token, positional body parameters.
+
+⚠️ **AND ONE READ IN THIS CHANGE IS UNVERIFIED.** `pidge._booking` takes
+`trip.tracking_url or data.tracking_url`, a guess-shaped line in the one file
+whose header insists every contract was measured. If Pidge returns no such
+field, `courier_link_of` is simply `None` and the diner still gets the rider's
+name and the status — the unknown costs a feature, not a page. It cannot be
+settled until Pidge is connected at all, which
+[§133](#133-the-pay-button-named-a-price-nobody-had-asked-a-courier-about-2026-09-16)'s
+closing note also waits on.
+
+### Verified
+
+`tests/self_delivery/test_courier_tracking.py` — ten tests across both
+surfaces: the rider reaching the page and the flow screen, first-name-only, the
+phone absent from the whole response body, no invented position, an unaccepted
+dispatch naming nobody, a link offered before assignment without a rider
+attached, a finished delivery showing none, an order with no courier unchanged,
+and the screen gaining no fifth data key.
+
+Full suite: 3680 passed, 21 skipped. Frontend builds and type-checks.
+
+
+---
+
+## 135. Pidge's callbacks were being thrown away without a word (2026-09-16)
+
+[§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16)'s phase two.
+`app/api/delivery.py:_read` handled shadowfax and uber_direct and then said:
+
+```python
+    if provider is not CourierProvider.uber_direct:
+        return None, None, None
+```
+
+Pidge is a `CourierProvider`, so `POST /api/webhooks/delivery/pidge/<token>`
+authenticated, acked, reached the handler — and was dropped there **with no log
+line at all**. Every Pidge update therefore waited for `dispatcher._recheck`'s
+next poll, and no evidence that a callback had ever arrived existed anywhere.
+That is the failure the credential refusal had two days earlier: *"two greps
+across the API logs, 30 minutes and 2 hours, both empty, for a failure that had
+definitely happened."*
+
+### The contract is still unmeasured, so the parser measures it
+
+⚠️ **NOTHING HERE INVENTS AN ENVELOPE.** `pidge.py`'s header is a list of what
+guessing that provider cost — *"EVERY CONTRACT BELOW WAS MEASURED, NOT
+REMEMBERED"* — and Pidge has never sent us a callback to read. So `_read_pidge`
+assumes only the one Pidge shape that WAS measured, the order object
+`GET /order/{id}` returns and `_booking` already parses, in the two ways a push
+could plausibly carry it: wrapped in `data`, or posted bare. Accepting both is
+cheap; picking one and being wrong is a provider that looks connected and never
+updates anything.
+
+**And when it cannot read a payload, it logs the payload's SHAPE.** Key names
+and value types, nested five deep — because Pidge's own object hides the
+interesting part at `data.trips[].rider.name` and a shallower walk would print
+`{'data': {'trips': ['…']}}` and answer nothing. ⚠️ **THE KEYS, NEVER THE
+VALUES**: this payload carries a diner's address and a rider's mobile, the names
+are what identify the contract, and the contents are what must not reach a log.
+The first real callback therefore tells us what to fix rather than vanishing,
+which is how an unmeasured contract becomes a measured one without a document.
+
+### Three details that are not obvious
+
+⚠️ **THE STATUS IS MAPPED EXPLICITLY, NOT THROUGH `_booking`.** That helper
+defaults an unrecognised status to `booked`, which is right for a poll —
+`track()` is asking about an order it knows exists — and wrong for a push, where
+an unknown event is not a status change and must be ignored the way Uber's and
+Shadowfax's are. The DETAILS still come from `_booking`, so there remains one
+reading of a Pidge order in this codebase rather than two.
+
+⚠️ **`source_order_id` IS NOT A KEY TO MATCH ON.** It is the reference we sent —
+our own order code — while `deliveries.external_id` holds Pidge's id, which is
+what `book()` stored and `track()` polls. Exactly the trap `_read_shadowfax`
+documents about `order_id`: matching on ours would resolve the wrong column
+while looking like it worked.
+
+⚠️ **`fallback_fee=0`, BECAUSE A PUSH IS NOT A PRICE.** `status._refresh` skips
+a falsy value, so a callback that omits the fee cannot blank what booking
+actually charged.
+
+**No signature.** Whether Pidge signs a callback is unknown, so the high-entropy
+path token is the whole check — the Shadowfax position, stated rather than left
+as an apparent omission beside `_signed`. If they do sign, that check is added
+beside the token and never instead of it.
+
+### It cannot fire yet, and that is a Pidge-side step
+
+⚠️ **NOTHING IN PIDGE'S MEASURED API REGISTERS A CALLBACK URL.** `/login`,
+`/quote`, `POST /order`, `GET /order/{id}`, `PUT /order/{id}` — there is no
+webhook endpoint to call, so this cannot be automated from here the way a Meta
+subscription can. The URL has to be given to Pidge:
+
+```
+POST {PUBLIC_BASE_URL}/api/webhooks/delivery/pidge/{DELIVERY_CALLBACK_TOKEN}
+```
+
+`DELIVERY_CALLBACK_TOKEN` is in Key Vault as `delivery-callback-token`. ⚠️ **IT
+IS PLATFORM-WIDE, NOT PER-TENANT**, so it must not be surfaced in the merchant
+console — a restaurant operator holding it could push a status for any other
+restaurant's delivery. It belongs to NOKVO staff and to whoever talks to Pidge.
+
+Until that registration happens this branch never runs, and the poll remains the
+only path — which is the same state the code was in, minus the silence.
+
+### Verified
+
+`tests/delivery/test_pidge_callback.py` — twelve tests: the wrapped and bare
+carriages, assignment and pickup advancing the row, redelivery changing nothing
+twice, a late event not walking it backwards, an omitted price not blanking the
+booked fee, our own reference refused as a key, an unmapped event ignored rather
+than read as `booked`, a callback for a delivery we never booked dropped, and an
+unreadable payload naming its keys while its address and phone number stay out
+of the log.
+
+⚠️ **EIGHT OF THE TWELVE FAIL AGAINST THE PRE-CHANGE CODE.** The four that pass
+both ways assert that nothing changed — which the old silent drop also satisfied,
+by doing nothing at all. They are kept because they stop being free the moment
+this parser exists.
+
+Full suite: 3692 passed, 21 skipped.
+
+### Still ahead
+
+Phase 3 — a courier's position on our own map — remains blocked on the same
+unknown [§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16) records:
+nothing stores one, Uber sends one we drop, and Pidge's measured surface has no
+location endpoint. Phase 4 — telling a diner their rider has the food — still
+needs an approved template for the 24-hour window. And all of it still waits on
+Pidge being connected at all.
+
+
+---
+
+## 136. One callback URL per restaurant, and the lookup that could have crossed tenants (2026-09-16)
+
+"Each restaurant has its own Pidge account, so that has to be connected. How
+does the callback look per restaurant?"
+
+It did not. [§135](#135-pidges-callbacks-were-being-thrown-away-without-a-word-2026-09-16)
+shipped one URL with one platform token, and asking that question exposed two
+independent problems with it — one of which was already latent.
+
+### The secret was the wrong shape
+
+`app/api/delivery.py`'s docstring defends a single URL, and it is right about
+the case it describes: *"Uber registers a single callback per app and knows
+nothing about our tenants."* That account is OURS and there is one of it.
+
+Pidge is not that. The URL has to go INSIDE the restaurant's own Pidge account,
+so whoever registers it holds the secret — and `DELIVERY_CALLBACK_TOKEN` is
+platform-wide. Handing it to a restaurant gives that tenant a key that can push
+a status, a rider's name and a tracking URL onto **any other restaurant's**
+delivery.
+
+### And the lookup was already unsound
+
+```python
+    ).scalars().first()
+```
+
+`handle_callback` resolved a delivery by `(provider, external_id)` alone. That
+is correct exactly while a provider's ids are globally unique — true of one
+Uber account. ⚠️ **A PROVIDER EACH RESTAURANT HOLDS ITS OWN ACCOUNT WITH NEED
+ONLY MAKE IDS UNIQUE WITHIN AN ACCOUNT**, so two restaurants holding the same
+Pidge order id is not a freak collision, it is the expected consequence of an
+account each — and `.first()` would have picked one and written to it.
+
+This was latent before today: Shadowfax accounts are per-restaurant too. AWBs
+are probably globally unique, which is luck rather than design.
+
+### What now happens
+
+`courier_accounts.callback_token` (migration `d4a1c7e93b58`, UNIQUE, nullable,
+nothing backfilled — a token is a credential and minting one nobody asked for
+creates a live URL no one knows exists). The route accepts either kind of
+token: the platform one, which names no tenant and keeps Uber exactly as it
+was, or an account's, which resolves to a `restaurant_id` the handler then
+scopes its lookup by. The lookup is **by provider as well**, so a Pidge
+account's token cannot authenticate a Shadowfax callback.
+
+⚠️ **AND AMBIGUITY IS NOW REFUSED RATHER THAN RESOLVED BY GUESSING.** Two rows
+matching means the update is dropped and an error logged that says to register
+the account's own URL. Dropping an update is recoverable — the poll still runs.
+A cross-tenant write is not. **This is the half that is right whatever Pidge
+answers about per-account URLs**, and it is why it was not left until they do.
+
+⚠️ **THE TOKEN IS MINTED ONCE AND IS NOT ROTATED ON A RECONNECT.** A reconnect
+is usually somebody retyping a password; rotating there would silently break a
+URL they registered with Pidge weeks ago, and updates would stop with nothing on
+either side saying why. `POST /api/delivery/partner/callback` is the explicit
+replace — the old URL dies immediately, which is what makes a leaked one
+revocable, and it is also how an account connected before today gets a token
+without retyping verified credentials.
+
+### In the console
+
+The Pidge card on the delivery settings page shows the restaurant **their** URL,
+truncated to `…/pidge/••••abcd` with a Copy button, the same reasoning that
+shows a stored credential as `••••4f2a`: copying puts it on the clipboard
+without it ever being on screen to be photographed. Replace is a two-step
+confirm that says what it costs. The platform token appears nowhere in this
+surface and must not.
+
+### Verified
+
+`tests/delivery/test_callback_scope.py` — nine tests: an account token naming
+its restaurant, the platform token naming none, a token refused across
+providers, an unknown token refused, a null token unreachable, two restaurants
+sharing one external id not crossing, an unscoped ambiguous callback moving
+neither row, one row still applied when nothing is ambiguous, and a scoped
+callback for the wrong restaurant matching nothing.
+
+Five more in `tests/api/test_delivery_settings.py`: connecting mints a URL that
+is not the platform secret, reconnecting does not invalidate it, replacing is
+explicit and changes it, replacing without an account is a 404, and no
+`PUBLIC_BASE_URL` yields no half-built address.
+
+Four more in `tests/delivery/test_callback_token_migration.py`, run against a
+real engine: the column arrives, two accounts cannot share a token, every
+account without one coexists (which is what makes "backfill nothing" possible),
+and the downgrade takes it away again. ⚠️ THE MIGRATION USES
+`batch_alter_table`, the idiom `c3d81f6a4e29` set for exactly this job: SQLite
+has no ALTER for constraints, so the first version of it would have worked on
+Postgres and failed against the database this repo tests with.
+
+`tests/delivery/test_callback.py`'s client fixture now needs a session, which is
+itself the honest signal that authenticating a per-account token costs a
+database read on a request the route may still refuse.
+
+Full suite: 3712 passed, 21 skipped. Frontend builds and type-checks.
+
+### Still unknown
+
+Whether Pidge supports a per-account callback URL at all. If they only accept
+one URL per integration, the per-account token buys nothing for them and we fall
+back to the platform URL — at which point the ambiguity refusal is the only
+thing standing between us and a cross-tenant write, and their order ids being
+globally unique stops being a detail and becomes a requirement. That question is
+now in the registration note alongside the payload shape and the signature.

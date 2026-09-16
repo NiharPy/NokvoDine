@@ -124,6 +124,15 @@ class PartnerOut(BaseModel):
     balance_checked_at: datetime | None = None
     topup_url: str | None = None
 
+    #: THIS RESTAURANT'S OWN callback URL, to be registered inside its own Pidge
+    #: account. ⚠️ NEVER THE PLATFORM ONE: `DELIVERY_CALLBACK_TOKEN` is a single
+    #: secret for the whole deployment, and a restaurant holding it could push a
+    #: status onto any other restaurant's delivery. This URL names one account,
+    #: so it is theirs to see and theirs to leak. Null when no token has been
+    #: minted or `PUBLIC_BASE_URL` is unset — the console shows nothing rather
+    #: than a URL that goes nowhere.
+    callback_url: str | None = None
+
 
 class DeliveryWalletHold(BaseModel):
     """Why the console renders the in-house switch disabled, when it is.
@@ -188,6 +197,7 @@ def partner_out(
     *,
     credential: str | None,
     topup_url: str | None,
+    callback_url: str | None = None,
 ) -> PartnerOut | None:
     """`credential` is decrypted by the caller — this module never imports
     `app.core.crypto`, so a schema file is never the place a credential could
@@ -208,4 +218,5 @@ def partner_out(
         balance_paise=account.balance_paise,
         balance_checked_at=account.balance_checked_at,
         topup_url=topup_url,
+        callback_url=callback_url,
     )

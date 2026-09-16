@@ -22,6 +22,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api import delivery as delivery_api
 from app.core.config import settings
+from app.core.db import get_session
 from app.delivery.status import apply_status
 from app.models.delivery import CourierProvider, CourierStat, DeliveryStatus
 from app.models.order import OrderStatus
@@ -41,17 +42,22 @@ def callback(delivery_id="del_xyz", status="pickup_complete", **extra):
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, db):
     """A bare app with only the courier route.
 
     Not `app.main:app` — importing that starts six background loops and opens
     the real engine, none of which this suite is about.
+
+    ⚠️ IT NEEDS A SESSION NOW. The route reads `courier_accounts` to resolve a
+    per-account callback token, so a request that is NOT the platform token
+    touches the database before it can be refused.
     """
     monkeypatch.setattr(settings, "delivery_callback_token", TOKEN)
     monkeypatch.setattr(settings, "uber_webhook_secret", "")
 
     api = FastAPI()
     api.include_router(delivery_api.router)
+    api.dependency_overrides[get_session] = lambda: db
     return AsyncClient(transport=ASGITransport(app=api), base_url="http://test")
 
 
@@ -59,8 +65,8 @@ def client(monkeypatch):
 def captured(monkeypatch):
     calls: list[tuple[CourierProvider, dict]] = []
 
-    async def _fake(provider, payload):
-        calls.append((provider, payload))
+    async def _fake(provider, payload, restaurant_id=None):
+        calls.append((provider, payload, restaurant_id))
 
     monkeypatch.setattr(delivery_api, "handle_callback", _fake)
     return calls

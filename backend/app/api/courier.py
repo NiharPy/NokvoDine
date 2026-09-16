@@ -19,6 +19,7 @@ would make this probe worthless for the one thing it exists to catch.
 from __future__ import annotations
 
 import logging
+import secrets
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -80,6 +81,38 @@ async def _pidge_account(db: AsyncSession, restaurant_id: int) -> CourierAccount
             )
         )
     ).scalar_one_or_none()
+
+
+def _mint_callback_token() -> str:
+    """A secret for one restaurant's courier callback URL.
+
+    `token_urlsafe(32)` is 43 characters of base64url over 256 bits of entropy,
+    the same shape `checkout` and the tracking tokens use, and it fits the
+    column with room to spare.
+    """
+    return secrets.token_urlsafe(32)
+
+
+def callback_url_for(account: CourierAccount | None) -> str | None:
+    """Where this account's provider should POST its status updates.
+
+    ⚠️ BUILT HERE RATHER THAN IN THE SCHEMA, because it is assembled out of a
+    deployment setting and a secret, and `app/schemas/courier.py` says of itself
+    that it is never the place a credential could be mishandled.
+
+    None when there is no token yet or no `PUBLIC_BASE_URL`: the console then
+    shows nothing, which is better than a URL that 404s inside somebody else's
+    dashboard.
+    """
+    if account is None or not account.callback_token:
+        return None
+    base = (settings.public_base_url or "").rstrip("/")
+    if not base:
+        return None
+    return (
+        f"{base}/api/webhooks/delivery/"
+        f"{account.provider.value}/{account.callback_token}"
+    )
 
 
 def _coverage_from(restaurant: Restaurant) -> dict:
@@ -150,7 +183,10 @@ async def _settings_out(
         self_delivery=restaurant.self_delivery,
         self_delivery_fee_paise=restaurant.self_delivery_fee_paise,
         partner=partner_out(
-            account, credential=credential, topup_url=settings.pidge_topup_url
+            account,
+            credential=credential,
+            topup_url=settings.pidge_topup_url,
+            callback_url=callback_url_for(account),
         ),
         wallet_hold=hold,
         latitude=restaurant.latitude,
@@ -398,6 +434,14 @@ async def connect_pidge(
     # token for a legacy account, which is what stops the first real dispatch
     # paying for a second login.
     account.credentials_encrypted = crypto.encrypt_json(probe.credentials)
+    # ⚠️ **MINTED ONCE, AND DELIBERATELY NOT ROTATED ON A RECONNECT.** This token
+    # is half of a URL that lives inside the restaurant's Pidge account. Somebody
+    # re-entering their password — which is what a reconnect usually is — must
+    # not silently invalidate a callback URL they already registered there, or
+    # updates would stop arriving with nothing on either side saying why.
+    # Rotation is its own explicit action; see `regenerate_callback`.
+    if not account.callback_token:
+        account.callback_token = _mint_callback_token()
     account.coverage = coverage
     account.verified_at = _now()
     account.last_error = None
@@ -475,6 +519,50 @@ async def disconnect_partner(
         await db.commit()
 
     return await _settings_out(db, restaurant, None)
+
+
+@router.post("/partner/callback", response_model=DeliverySettingsOut)
+async def regenerate_callback(
+    db: SessionDep, restaurant_id: RestaurantId, user: CurrentUser
+) -> DeliverySettingsOut:
+    """Mint a fresh callback URL for this restaurant's own courier account.
+
+    ⚠️ **THE OLD URL STOPS WORKING THE MOMENT THIS RETURNS, AND THE PROVIDER
+    STILL HOLDS IT.** Status updates therefore stop arriving until the new one
+    is registered inside their Pidge account. That is exactly what makes a
+    leaked URL revocable, and exactly why `connect_pidge` does NOT rotate on a
+    reconnect — re-entering a password must not quietly break a registration
+    somebody made weeks ago.
+
+    It is also how an account connected before callback tokens existed gets one,
+    without asking its owner to retype credentials that are already verified.
+    """
+    restaurant = await _restaurant(db, restaurant_id)
+    account = await _pidge_account(db, restaurant_id)
+    if account is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "Connect your Pidge account first — there is nothing for a callback "
+            "to be about yet.",
+        )
+
+    account.callback_token = _mint_callback_token()
+    record(
+        db,
+        actor=user,
+        action="courier_account.callback_regenerated",
+        target_type="courier_account",
+        target_id=account.id,
+        # ⚠️ THE TOKEN IS NOT IN THE DETAIL. An audit row is read by more people
+        # than hold the secret, and "it changed" is the whole fact worth
+        # recording — `app/core/audit.py`'s rule about `last_error` never
+        # carrying credentials, applied to the thing itself.
+        detail={"provider": CourierProvider.pidge.value},
+    )
+    await db.commit()
+    await db.refresh(account)
+
+    return await _settings_out(db, restaurant, account)
 
 
 @router.post("/partner/probe", response_model=DeliverySettingsOut)

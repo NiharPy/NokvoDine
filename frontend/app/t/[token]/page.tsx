@@ -109,6 +109,13 @@ export default function TrackingPage({
   }
 
   const riderVisible = order.rider_lat !== null && order.rider_lng !== null;
+  // ⚠️ A COURIER HAS NO COORDINATES, so the card above cannot speak for one:
+  // `riderVisible` is false for every aggregator delivery, and this page showed
+  // them no rider at all. The provider's own page is the live answer, and the
+  // rider's name is what can be said without one.
+  const courierVisible =
+    !riderVisible &&
+    (order.rider_name !== null || order.courier_tracking_url !== null);
   const mappable = riderVisible || order.address !== null;
 
   return (
@@ -136,6 +143,26 @@ export default function TrackingPage({
           )}
           .
         </p>
+      )}
+
+      {courierVisible && (
+        <div className="mt-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-base text-emerald-800 dark:text-emerald-300">
+          <p>
+            {order.rider_name
+              ? `${order.rider_name} is on the way.`
+              : `${order.courier_label ?? "A courier"} is bringing your order.`}
+          </p>
+          {order.courier_tracking_url && (
+            <a
+              href={order.courier_tracking_url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="mt-2 inline-block font-medium underline underline-offset-4"
+            >
+              Track live{order.courier_label ? ` with ${order.courier_label}` : ""}
+            </a>
+          )}
+        </div>
       )}
 
       {mappable && !mapBroken && (

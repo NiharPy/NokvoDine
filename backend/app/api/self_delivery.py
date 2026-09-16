@@ -230,6 +230,17 @@ async def read_tracking(token: str, db: SessionDep) -> TrackOut:
         # a personnel record.
         rider_name = partner.name.split()[0] if partner and partner.name else None
 
+    # ⚠️ AND THE OTHER KIND OF RIDER. A courier delivery has no `DeliveryRun`,
+    # so everything above resolves to None for one and this page showed an
+    # aggregator order no rider at all. Asked second, never instead: a live run
+    # is the restaurant's own rider and it wins, because we have their actual
+    # position and a courier's we do not.
+    carrier = await tracking.courier_for(db, order.id)
+    courier_rider = tracking.rider_name_of(carrier)
+    courier_url = tracking.courier_link_of(carrier)
+    if rider_name is None:
+        rider_name = courier_rider
+
     given = await tracking.feedback_for(db, order.id)
 
     return TrackOut(
@@ -243,6 +254,13 @@ async def read_tracking(token: str, db: SessionDep) -> TrackOut:
         rider_lng=position[1] if position else None,
         rider_km_away=tracking.distance_to_door(order, position),
         rider_name=rider_name,
+        courier_tracking_url=courier_url,
+        # Named only when it buys the diner something — a page to open or a
+        # person to expect. A `pending` row is a dispatch no courier has taken.
+        courier_label=(
+            tracking.courier_label_of(carrier)
+            if (courier_url or courier_rider) else None
+        ),
         can_review=tracking.can_review(order),
         my_rating=given.rating if given else None,
         my_comment=given.comment if given else None,

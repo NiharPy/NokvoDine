@@ -1286,7 +1286,15 @@ export type Tracking = {
   rider_lng: number | null;
   /** Straight-line, and named so — "is it close" is answered by either. */
   rider_km_away: number | null;
+  /** Whoever is carrying it — the restaurant's own rider or a courier's. */
   rider_name: string | null;
+  /** The courier's own live page. ⚠️ THE ONLY LIVE POSITION AN AGGREGATOR
+   *  ORDER HAS: `rider_lat`/`rider_lng` are null for every one of them, and
+   *  not because the trip ended — nothing stores a courier's coordinates. */
+  courier_tracking_url: string | null;
+  /** "Pidge", "Uber". Null unless there is a link to open or a rider to
+   *  expect, so a dispatch nobody has accepted renders no card. */
+  courier_label: string | null;
   /** Only once the food arrived: a rating collected mid-cook rates the wait. */
   can_review: boolean;
   my_rating: number | null;
@@ -1651,6 +1659,15 @@ export type DeliveryPartnerAccount = {
   balance_paise: number | null;
   balance_checked_at: string | null;
   topup_url: string | null;
+  /** THIS restaurant's own courier callback URL, to paste into its own Pidge
+   *  account so status updates arrive in seconds instead of on our next poll.
+   *
+   *  ⚠️ IT IS A SECRET, AND IT IS THEIRS — one account's, never the platform's.
+   *  Show it behind a copy button, never in a screenshot-friendly block of
+   *  page furniture, and do not log it. `null` means no token has been minted
+   *  yet (or the deployment has no public base URL), in which case render the
+   *  "generate" action rather than an empty field. */
+  callback_url: string | null;
 };
 
 export type DeliveryWalletHold = {
@@ -1798,6 +1815,14 @@ export const disconnectDeliveryPartner = () =>
  *  wait out the dispatcher's own retry cooldown. */
 export const probeDeliveryPartner = () =>
   request<DeliverySettings>("/api/delivery/partner/probe", { method: "POST" });
+
+/** Mint a fresh callback URL for this restaurant's courier account.
+ *
+ *  ⚠️ THE OLD URL DIES IMMEDIATELY AND PIDGE STILL HOLDS IT, so updates stop
+ *  arriving until the new one is registered with them. Confirm before calling
+ *  it: this is the revoke button, not a refresh. */
+export const regenerateDeliveryCallback = () =>
+  request<DeliverySettings>("/api/delivery/partner/callback", { method: "POST" });
 
 /** One rider a self-delivery restaurant sends orders to.
  *

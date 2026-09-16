@@ -698,3 +698,83 @@ async def test_a_refused_connect_is_logged_with_pidges_own_reason(
     assert "username does not exist" in refusals[0]
     # ⚠️ THE REASON TRAVELS, THE CREDENTIAL DOES NOT.
     assert CONNECT_BODY["password"] not in refusals[0]
+
+
+# --------------------------------------------- this restaurant's own callback
+#
+# ⚠️ ONE URL PER RESTAURANT, BECAUSE THERE IS ONE PIDGE ACCOUNT PER RESTAURANT.
+# `DELIVERY_CALLBACK_TOKEN` is platform-wide — the right shape for Uber, which
+# is our account registered once by us, and the wrong shape for a provider whose
+# account belongs to the restaurant. The URL has to go into THEIR dashboard, so
+# the secret in it must not be able to touch anybody else's deliveries.
+
+
+async def _connected(client, db, restaurant, make_user, sign_in, monkeypatch):
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.example")
+    monkeypatch.setattr(settings, "delivery_callback_token", "PLATFORM-SECRET")
+    await _owner(client, make_user, restaurant, sign_in)
+    await _located(db, restaurant)
+    response = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+    assert response.status_code == 200
+    return response.json()
+
+
+async def test_connecting_mints_this_restaurants_own_callback_url(
+    client, db, restaurant, make_user, sign_in, pidge_http, monkeypatch
+):
+    body = await _connected(client, db, restaurant, make_user, sign_in, monkeypatch)
+
+    url = body["partner"]["callback_url"]
+    assert url.startswith("https://dine.example/api/webhooks/delivery/pidge/")
+    # ⚠️ AND IT IS NOT THE PLATFORM SECRET. A restaurant holding that could push
+    # a status onto any other restaurant's delivery.
+    assert "PLATFORM-SECRET" not in url
+
+
+async def test_reconnecting_does_not_invalidate_a_registered_url(
+    client, db, restaurant, make_user, sign_in, pidge_http, monkeypatch
+):
+    """⚠️ A RECONNECT IS USUALLY SOMEBODY RETYPING A PASSWORD. Rotating the
+    token there would silently break a URL they registered with Pidge weeks
+    ago, and updates would stop with nothing on either side saying why."""
+    first = await _connected(client, db, restaurant, make_user, sign_in, monkeypatch)
+
+    again = await client.put("/api/delivery/partner", json=CONNECT_BODY)
+
+    assert again.status_code == 200
+    assert again.json()["partner"]["callback_url"] == first["partner"]["callback_url"]
+
+
+async def test_replacing_the_url_is_an_explicit_act(
+    client, db, restaurant, make_user, sign_in, pidge_http, monkeypatch
+):
+    """The revoke button. The old URL dies immediately, which is the point."""
+    first = await _connected(client, db, restaurant, make_user, sign_in, monkeypatch)
+
+    replaced = await client.post("/api/delivery/partner/callback")
+
+    assert replaced.status_code == 200
+    new_url = replaced.json()["partner"]["callback_url"]
+    assert new_url != first["partner"]["callback_url"]
+    assert new_url.startswith("https://dine.example/api/webhooks/delivery/pidge/")
+
+
+async def test_replacing_without_an_account_is_a_404(
+    client, db, restaurant, make_user, sign_in
+):
+    await _owner(client, make_user, restaurant, sign_in)
+
+    assert (await client.post("/api/delivery/partner/callback")).status_code == 404
+
+
+async def test_no_public_base_url_means_no_half_built_address(
+    client, db, restaurant, make_user, sign_in, pidge_http, monkeypatch
+):
+    """⚠️ NOTHING IS BETTER THAN A URL THAT 404s INSIDE SOMEBODY ELSE'S
+    DASHBOARD. The console renders the generate action instead."""
+    await _connected(client, db, restaurant, make_user, sign_in, monkeypatch)
+    monkeypatch.setattr(settings, "public_base_url", "")
+
+    body = (await client.get("/api/delivery")).json()
+
+    assert body["partner"]["callback_url"] is None

@@ -122,12 +122,30 @@ class TrackOut(BaseModel):
     #: Where the rider is, and ONLY while the trip is live. Null before they
     #: start and null the moment they finish — a named worker's position is
     #: shown for the length of the delivery they agreed to, and not after.
+    #:
+    #: ⚠️ NULL FOR EVERY COURIER DELIVERY, AND NOT BECAUSE THE TRIP IS OVER. We
+    #: store no coordinates for an aggregator at all — see
+    #: `courier_tracking_url`, which is the only live position such an order
+    #: has. A page that reads "is there a rider" off these two fields will show
+    #: none for a Pidge delivery, which is exactly how this was missed.
     rider_lat: float | None = None
     rider_lng: float | None = None
     #: Straight-line, and named so. A road distance needs a routing call per
     #: poll, and "is it close" is answered by either.
     rider_km_away: float | None = None
+    #: WHOEVER IS CARRYING IT — the restaurant's own rider or a courier's. First
+    #: name only either way; the diner needs somebody to greet at the door.
     rider_name: str | None = None
+
+    #: The courier's own live page. ⚠️ THE ONLY LIVE POSITION AN AGGREGATOR
+    #: ORDER HAS, because nothing here stores one: Uber sends coordinates that
+    #: `app/api/delivery.py` deliberately drops, and Pidge's measured API has no
+    #: location endpoint. Null when the provider gave us no link.
+    courier_tracking_url: str | None = None
+    #: "Pidge", "Uber" — never the enum value, for `status_label`'s reason.
+    #: Present only when there is a link to open or a rider to expect, so a
+    #: dispatch nobody has accepted yet does not render an empty card.
+    courier_label: str | None = None
 
     #: Whether the feedback form should be open — only once the food arrived. A
     #: rating collected mid-cook is a rating of the wait.
