@@ -236,3 +236,111 @@ async def test_a_scoped_callback_for_another_restaurant_matches_nothing(
 
     await db.refresh(row)
     assert row.status is DeliveryStatus.booked
+
+
+# ------------------------------------------- the secret in a header, not a URL
+#
+# ⚠️ **THE PROVIDER'S FORM DECIDES THE SHAPE.** Pidge asks for a webhook URL and
+# an auth token as two separate fields, so an operator pastes the clean URL —
+# and a route that only matches with a token segment answers 404 to every
+# callback while the integration looks configured on their side. Measured in
+# production: `POST /api/webhooks/delivery/pidge/` returned 404.
+#
+# It is also the better place for a secret. A token in a path reaches access
+# logs, proxy logs and error reports, and cannot be redacted afterwards.
+
+
+async def test_the_clean_url_works_with_the_token_in_a_header(
+    client, captured, account, restaurant
+):
+    async with client as http:
+        answer = await http.post(
+            "/api/webhooks/delivery/pidge",
+            json=_order_object(),
+            headers={"X-Auth-Token": ACCOUNT_TOKEN},
+        )
+
+    assert answer.status_code == 200
+    assert captured[0][2] == restaurant.id
+
+
+async def test_the_trailing_slash_form_works_too(client, captured, account):
+    """What a dashboard field actually contains, trailing slash and all."""
+    async with client as http:
+        answer = await http.post(
+            "/api/webhooks/delivery/pidge/",
+            json=_order_object(),
+            headers={"Authorization": PLATFORM},
+        )
+
+    assert answer.status_code == 200
+    assert captured[0][2] is None
+
+
+async def test_a_bearer_prefix_is_stripped(client, captured, account, restaurant):
+    """⚠️ PIDGE'S OWN LOGIN TOKEN ALREADY CARRIES "Bearer " — see `pidge.py`'s
+    first trap — so a provider echoing one back is entirely plausible."""
+    async with client as http:
+        answer = await http.post(
+            "/api/webhooks/delivery/pidge",
+            json=_order_object(),
+            headers={"Authorization": f"Bearer {ACCOUNT_TOKEN}"},
+        )
+
+    assert answer.status_code == 200
+    assert captured[0][2] == restaurant.id
+
+
+async def test_the_token_in_the_path_still_works(client, captured, account, restaurant):
+    """Uber and Shadowfax are registered that way already, and a working
+    integration is not worth breaking for tidiness."""
+    async with client as http:
+        answer = await http.post(
+            f"/api/webhooks/delivery/pidge/{ACCOUNT_TOKEN}", json=_order_object()
+        )
+
+    assert answer.status_code == 200
+    assert captured[0][2] == restaurant.id
+
+
+async def test_a_header_token_nobody_minted_is_refused(client, captured, account):
+    """The token Pidge's dashboard generates is not ours. Same length, same
+    alphabet, and authentication is by VALUE — so it does not get in."""
+    async with client as http:
+        answer = await http.post(
+            "/api/webhooks/delivery/pidge",
+            json=_order_object(),
+            headers={"X-Auth-Token": "ihwrPt9o_JVkPkaGrrMEZH3rlZ5KsLEC0W9vIxRxVSA"},
+        )
+
+    assert answer.status_code == 403
+    assert captured == []
+
+
+async def test_nothing_at_all_is_refused(client, captured, account):
+    async with client as http:
+        answer = await http.post(
+            "/api/webhooks/delivery/pidge", json=_order_object()
+        )
+
+    assert answer.status_code == 403
+    assert captured == []
+
+
+async def test_the_refusal_names_the_fields_it_tried_not_their_contents(
+    client, captured, account, caplog
+):
+    """⚠️ THE DIAGNOSTIC IS "WHICH FIELDS DID IT TRY", and the values are exactly
+    what must not be logged — this request failed BECAUSE one of them was a live
+    secret that did not match."""
+    secret = "not-the-right-token-but-still-a-secret"
+    with caplog.at_level(logging.WARNING, logger="nokvo.api.delivery"):
+        async with client as http:
+            await http.post(
+                "/api/webhooks/delivery/pidge",
+                json=_order_object(),
+                headers={"X-Auth-Token": secret},
+            )
+
+    assert "x-auth-token" in caplog.text
+    assert secret not in caplog.text

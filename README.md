@@ -817,6 +817,8 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **The pickup push stays deleted.** It was removed when the tracker became a live flow, and [§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16) — which put the courier's rider on that tracker — made the case against it stronger, not weaker. Recorded so the dead `order_out_for_delivery` kind is not mistaken for an oversight. |
 | 2026-09-16 | **A dispatch that gives up now tells the diner.** The order stays `preparing` by design, so the tracker says "being cooked now" indefinitely and the failure was visible only in the console. See [§138](#138-phase-four-was-already-decided-against-and-the-real-gap-was-next-door-2026-09-16). |
 | 2026-09-16 | **That message names no money and announces no cancellation.** The order is paid for, and `_give_up` deliberately decides nothing — so the notice states what is true and promises a person. |
+| 2026-09-16 | **A courier's webhook secret may arrive in a header, not only in the URL.** Pidge's dashboard has separate URL and Auth Token fields, so the clean URL an operator pastes 404'd against a route that demanded a token segment — silently, on their side and ours. See [§139](#139-pidges-form-has-two-fields-and-our-url-only-had-one-2026-09-16). |
+| 2026-09-16 | **Every plausible header is read, because authentication is by value.** The token must equal one we minted, so widening where we look for it cannot admit anyone — it only decides whether a correctly configured provider is understood. The one that authenticates is logged by NAME. |
 
 ---
 
@@ -16949,3 +16951,90 @@ The pickup push. It is recorded here as **decided against twice** — once when
 the tracker became live, and once today — so that the next person to notice
 that `order_out_for_delivery` exists and fires nothing finds the reason rather
 than the absence.
+
+
+---
+
+## 139. Pidge's form has two fields, and our URL only had one (2026-09-16)
+
+The webhook was configured on Pidge's side, and it could never have worked.
+Their dashboard asks for two things:
+
+```
+URL         https://dine.nokvo.org/api/webhooks/delivery/pidge/
+Auth Token  ihwrPt9o_JVkPkaG…
+```
+
+Both halves were wrong against what
+[§136](#136-one-callback-url-per-restaurant-and-the-lookup-that-could-have-crossed-tenants-2026-09-16)
+built, and neither would have announced itself.
+
+### The URL 404s
+
+⚠️ **MEASURED AGAINST PRODUCTION, NOT REASONED ABOUT.** `POST` to that address
+returns **404**, with and without the trailing slash, because the route only
+matched `/{provider}/{path_token}` and a clean URL has no token segment. Every
+callback Pidge sent would have vanished into a 404 while their dashboard showed
+the integration as configured and our logs showed nothing at all — the same
+shape of silence [§135](#135-pidges-callbacks-were-being-thrown-away-without-a-word-2026-09-16)
+was written to end.
+
+⚠️ **AND THE PROVIDER'S FORM DECIDES THE SHAPE, NOT US.** A form with separate
+URL and token fields will be filled in with a clean URL by anybody; expecting an
+operator to paste `…/pidge/<43-character-secret>` into a field labelled "URL"
+while leaving the field labelled "Auth Token" empty is a design that loses.
+
+### The token is not one we minted
+
+Same length, same alphabet, different value — checked against Key Vault rather
+than assumed. Authentication here is by VALUE, so it would have been refused
+even with the URL corrected. Whatever produced it, our side has never seen it.
+
+### What changed
+
+The clean URL is now a route, and the secret may arrive in a header.
+
+⚠️ **A SECRET IN A URL IS THE WEAKER PLACE FOR IT** — path segments reach access
+logs, proxy logs and error reports, and cannot be redacted after the fact. So
+the header form is supported rather than merely tolerated. The path form stays
+because Uber and Shadowfax are registered that way already and a working
+integration is not worth breaking for tidiness.
+
+⚠️ **EVERY PLAUSIBLE HEADER IS READ, AND THAT COSTS NOTHING.** Pidge does not
+document which one carries the token. Authentication is by value — it must equal
+a secret we minted — so widening where we look cannot admit anybody; it only
+decides whether a correctly configured provider is understood or 404s in
+silence. `Bearer ` is stripped, because Pidge's own login token already carries
+that prefix (this file's first trap) and a provider echoing one back is entirely
+plausible.
+
+⚠️ **AND THE SUCCESSFUL CALLBACK NAMES ITS HEADER.** Which field a provider uses
+is exactly the sort of undocumented contract this integration keeps being bitten
+by, so the first one that authenticates writes the header name down — the same
+instrument-instead-of-guess move `_read_pidge` and `_note_position_contract`
+already make.
+
+A refusal logs WHICH FIELDS WERE TRIED and never their contents: a request that
+failed because a token was wrong is precisely the one whose token must not be
+written to a log.
+
+### What an operator has to paste
+
+Today, the platform token — it is the only one that exists until a Pidge account
+is connected in the console, because a per-account token is minted on connect.
+
+⚠️ **THAT IS AN INTERIM AND IT IS THE EXPOSURE §136 EXISTS TO REMOVE.** The
+platform token sitting in one restaurant's Pidge dashboard can push a status
+onto ANY restaurant's delivery. Acceptable with a single pilot restaurant;
+not acceptable at ten. The swap is one paste, and the console shows the
+per-restaurant URL the moment the account connects.
+
+### Verified
+
+Seven tests in `tests/delivery/test_callback_scope.py`: the clean URL with a
+header token, the trailing-slash form, a `Bearer` prefix stripped, the path form
+still working, the token from the dashboard above refused, nothing at all
+refused, and a refusal naming the fields it tried while the secret it tried
+stays out of the log.
+
+Full suite: 3743 passed, 21 skipped.

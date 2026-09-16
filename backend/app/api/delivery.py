@@ -71,6 +71,80 @@ router = APIRouter(prefix="/api/webhooks/delivery", tags=["webhooks"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
+#: Header names a provider might put a webhook secret in. ⚠️ **THE LIST COSTS
+#: NOTHING SECURITY-WISE AND SAVES A ROUND TRIP WITH SUPPORT.** Authentication
+#: is by VALUE — the token has to equal a secret we minted — so widening where
+#: we look for it cannot let anybody in; it only decides whether a correctly
+#: configured provider is understood or 404s in silence.
+#:
+#: Pidge's dashboard has a "Webhook URL" field and a separate "Auth Token"
+#: field, and does not say which header carries the second. Rather than ask and
+#: wait, every plausible one is read and `_authenticated` logs WHICH ONE
+#: arrived — the same instrument-instead-of-guess move `_read_pidge` and
+#: `pidge._note_position_contract` make.
+_TOKEN_HEADERS: tuple[str, ...] = (
+    "authorization",
+    "x-auth-token",
+    "auth-token",
+    "x-webhook-token",
+    "x-webhook-auth",
+    "x-pidge-token",
+    "x-api-key",
+    "token",
+)
+
+
+def _offered_tokens(request: Request, path_token: str) -> list[tuple[str, str]]:
+    """Every (source, token) this request could be authenticating with.
+
+    ⚠️ A SECRET IN A URL IS THE WEAKER PLACE FOR IT, which is why the header
+    form is supported rather than merely tolerated: path segments reach access
+    logs, proxy logs and error reports, and a token in one cannot be redacted
+    after the fact. The path form stays because Uber and Shadowfax are already
+    registered that way and a working integration is not worth breaking.
+
+    `Bearer ` is stripped when present. Pidge's own API returns a login token
+    that ALREADY carries that prefix — see `pidge.py`'s first trap — so a
+    provider echoing one back is entirely plausible.
+    """
+    offered: list[tuple[str, str]] = []
+    if path_token:
+        offered.append(("path", path_token))
+    for name in _TOKEN_HEADERS:
+        raw = (request.headers.get(name) or "").strip()
+        if not raw:
+            continue
+        if raw.lower().startswith("bearer "):
+            raw = raw[len("bearer ") :].strip()
+        if raw:
+            offered.append((name, raw))
+    return offered
+
+
+@router.post("/{provider}")
+@router.post("/{provider}/")
+async def courier_callback_tokenless(
+    provider: str,
+    request: Request,
+    background: BackgroundTasks,
+    db: SessionDep,
+    x_postmates_signature: str | None = Header(default=None),
+) -> PlainTextResponse:
+    """The same callback, with the secret in a header instead of the URL.
+
+    ⚠️ **THIS EXISTS BECAUSE A PROVIDER'S FORM DECIDES THE SHAPE, NOT US.**
+    Pidge asks for a URL and an auth token as two fields, so a URL with a token
+    glued on the end is not what an operator will type into it — they will paste
+    the clean URL, and every callback will 404 against a route that only matches
+    with a token segment. Measured: `POST /api/webhooks/delivery/pidge/`
+    returned 404 in production while the integration looked configured on their
+    side.
+    """
+    return await courier_callback(
+        provider, "", request, background, db, x_postmates_signature
+    )
+
+
 @router.post("/{provider}/{path_token}")
 async def courier_callback(
     provider: str,
@@ -109,16 +183,7 @@ async def courier_callback(
         log.warning("rejected courier webhook: unknown provider %r", provider)
         raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown provider") from None
 
-    restaurant_id: int | None = None
-    if not secrets.compare_digest(path_token, settings.delivery_callback_token):
-        # Not the platform secret. It may still be one account's — and the
-        # lookup is scoped BY PROVIDER, so a Pidge account's token cannot
-        # authenticate a Shadowfax callback.
-        account = await _account_for_token(db, known, path_token)
-        if account is None:
-            log.warning("rejected courier webhook: bad path token")
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "bad token")
-        restaurant_id = account.restaurant_id
+    restaurant_id = await _authenticated(db, known, request, path_token)
 
     raw = await request.body()
     if known is CourierProvider.uber_direct and not _signed(raw, x_postmates_signature):
@@ -126,6 +191,52 @@ async def courier_callback(
 
     background.add_task(handle_callback, known, _parse(raw), restaurant_id)
     return PlainTextResponse("EVENT_RECEIVED")
+
+
+async def _authenticated(
+    db: AsyncSession,
+    provider: CourierProvider,
+    request: Request,
+    path_token: str,
+) -> int | None:
+    """The restaurant this callback speaks for, or a 403. `None` is platform.
+
+    Tries every token the request offers, in the URL and then in the headers,
+    and stops at the first that matches something we minted. The platform token
+    names no tenant — Uber's shape, one account that is ours. An account token
+    names one restaurant, which is what `handle_callback` scopes its lookup by.
+
+    ⚠️ AND IT LOGS THE HEADER NAME, NEVER THE TOKEN. Which field a provider puts
+    its secret in is undocumented for Pidge, so the first successful callback is
+    what makes it known; the secret itself has no business in a log line.
+    """
+    offered = _offered_tokens(request, path_token)
+
+    for source, token in offered:
+        if secrets.compare_digest(token, settings.delivery_callback_token):
+            if source != "path":
+                log.info("courier webhook authenticated by %s header", source)
+            return None
+
+        account = await _account_for_token(db, provider, token)
+        if account is not None:
+            if source != "path":
+                log.info(
+                    "%s account %s authenticated by %s header",
+                    provider.value, account.restaurant_id, source,
+                )
+            return account.restaurant_id
+
+    # ⚠️ THE SOURCES, NOT THE VALUES. "which fields did it try" is the whole
+    # diagnostic when a provider's form has been filled in and nothing arrives;
+    # printing what it tried with would put a live secret in the log of a
+    # request that failed BECAUSE the secret was wrong.
+    log.warning(
+        "rejected %s webhook: no usable token (offered: %s)",
+        provider.value,
+        ", ".join(name for name, _ in offered) or "nothing",
+    )
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "bad token")
 
 
 async def _account_for_token(
