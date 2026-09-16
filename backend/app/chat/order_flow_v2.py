@@ -35,6 +35,7 @@ available.
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 
 from app.core.money import rupees
 
@@ -242,7 +243,7 @@ def confirm_data(
     }
 
 
-def money_lines(totals, *, paying: bool) -> dict:
+def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
     """The four strings the CONFIRM screen shows, from one set of totals.
 
     ⚠️ **EVERY NUMBER COMES FROM `CartTotals`, WHICH IS THE ONLY PLACE THEY ARE
@@ -253,19 +254,151 @@ def money_lines(totals, *, paying: bool) -> dict:
     ⚠️ AND `EMPTY`, NOT `""`. Flow JSON 6.0 rejects an empty string, so a line
     with nothing to say says "-" — the same rule §44 records for every other
     optional string on these screens.
+
+    ⚠️ **`exact` IS WHETHER A COURIER CAN STILL MOVE THIS NUMBER, AND IT IS THE
+    ONLY THING THAT LETS THE BUTTON NAME AN AMOUNT.** "Pay ₹466.50" is a
+    promise, and making it against a flat fee that `place` is about to re-quote
+    is how the bill a diner accepted stopped being the bill they were sent.
+    Where the fee is still an estimate the footer says "Place order", both
+    money lines say so, and the payment link that follows names the settled
+    total — which is a number they read before paying rather than after.
     """
+    estimated = "" if exact else " (estimated)"
     return {
         "items_line": f"Items {rupees(totals.subtotal_paise + totals.tax_paise)}",
         "delivery_line": (
-            f"Delivery {rupees(totals.delivery_paise)}"
+            f"Delivery {rupees(totals.delivery_paise)}{estimated}"
             if totals.delivery_paise else "Delivery included"
         ),
         "fee_line": f"NOKVO fee {rupees(totals.service_paise)}",
-        "total_line": f"Total {rupees(totals.total_paise)}",
+        "total_line": f"Total {rupees(totals.total_paise)}{estimated}",
         "pay_label": (
-            f"Pay {rupees(totals.total_paise)}" if paying else "Place order"
+            f"Pay {rupees(totals.total_paise)}"
+            if paying and exact else "Place order"
         ),
     }
+
+
+def quotable(restaurant) -> bool:
+    """Is there a courier in this restaurant's pricing path at all?
+
+    The same two guards `navigation._price_delivery` opens with, asked before
+    the screen is built rather than after it is answered: the restaurant's own
+    rider means there is no courier to ask, and a flat fee means the restaurant
+    absorbs whatever a courier says. In both, `delivery_fee_paise` IS the final
+    number and CONFIRM can name it without qualifying it.
+
+    THE CONFIGURATION HALF OF THE QUESTION ONLY. `settled` is the whole of it —
+    a restaurant that is quotable on paper still has nothing to ask when no
+    courier account is usable.
+    """
+    return not restaurant.self_delivery and not restaurant.flat_delivery_fee
+
+
+async def settled(db, restaurant) -> bool:
+    """Is `delivery_fee_paise` ALREADY the final number, with no address?
+
+    Three ways to be certain: the restaurant's own rider, a flat fee it absorbs
+    the difference on, or no usable courier account at all — where
+    `quote_at_checkout` returns `None` after one indexed query and `place`
+    therefore bills the flat fee too.
+
+    ⚠️ **THE THIRD IS NOT AN OPTIMISATION, IT IS THE COMMON CASE.** No
+    restaurant has a working courier today. Without this, every screen on this
+    deployment would mark an exact price "(estimated)" and refuse to name it on
+    the button — a promise withdrawn because of a dependency nobody has
+    connected, which is the failure `app/chat/places.py` refuses to cause from
+    the other direction: *"a missing dependency becoming a restaurant that
+    cannot take orders"*.
+
+    ⚠️ AND IT ASKS `couriers_for`, NOT THE ACCOUNT TABLE. A disabled account, an
+    open circuit and an undecryptable credential all mean the same thing here —
+    nothing will answer a quote — and the registry is where that judgement is
+    already made. Asking it twice, differently, is how the screen and `place`
+    would come to disagree.
+    """
+    if not quotable(restaurant):
+        return True
+    from app.delivery import registry
+
+    return not await registry.couriers_for(db, restaurant.id)
+
+
+async def _priced_for(db, restaurant, diner: str, address, totals):
+    """The bill for THIS address, courier already asked. `(totals, fee)`.
+
+    ⚠️ **THIS IS THE QUOTE THAT USED TO HAPPEN AFTER THE FORM CLOSED**, and
+    moving it here is the whole point: `navigation.place` was the only place a
+    delivery was ever priced, so the diner accepted one number in the form and
+    `place` minted a payment link for another.
+
+    A `None` fee means nothing was quoted — no courier, no coverage, or the
+    2-second deadline — and it is NOT pinned. `place` will ask again, which may
+    yet succeed, and its `confirm_higher_delivery` still guards the direction
+    that costs somebody money. The screen says "estimated" rather than
+    pretending the flat fee was a quote.
+    """
+    from app.cart.service import CartService
+    from app.delivery.pricing import quote_at_checkout
+
+    if not quotable(restaurant):
+        return totals, None
+
+    quote = await quote_at_checkout(
+        db, restaurant, diner, address, order_value_paise=totals.total_paise
+    )
+    if quote is None:
+        return totals, None
+
+    # ⚠️ RECOMPUTED, NOT ARITHMETIC AT THE RENDER LAYER — `calculate_totals` is
+    # "the only place these numbers are produced", the same rule
+    # `_price_delivery` follows when it reprices for the confirmation.
+    carts = CartService(db)
+    cart = await carts.get_cart(restaurant.id, diner)
+    priced = await carts.calculate_totals(
+        cart, restaurant.id, delivery_paise_override=quote.fee_paise
+    )
+    return priced, int(quote.fee_paise)
+
+
+def _pin(fee_paise: int | None) -> dict:
+    """The slot fields that carry a quote from the screen to the placement.
+
+    ⚠️ IT EXPIRES, AND `navigation._QUOTE_HOLD` IS THE ONE DEFINITION OF HOW
+    LONG. A quote is a third party's number with a TTL; honouring a stale one
+    because it happens to be written down is how a diner gets billed last
+    hour's price for this hour's journey.
+    """
+    if fee_paise is None:
+        return {}
+    from app.chat.navigation import _QUOTE_HOLD
+
+    return {
+        "fee_paise": int(fee_paise),
+        "fee_expires_at": (datetime.now(UTC) + _QUOTE_HOLD).isoformat(),
+    }
+
+
+def _pinned_fee(pending: dict) -> int | None:
+    """The fee CONFIRM named, if it is still honourable. `None` re-quotes.
+
+    Unreadable or expired is `None` rather than a raise: the fallback is the
+    behaviour that shipped for months, and a malformed slot must not be the
+    thing that stops an order.
+    """
+    fee = (pending or {}).get("fee_paise")
+    if fee is None:
+        return None
+    try:
+        until = datetime.fromisoformat(str(pending.get("fee_expires_at") or ""))
+        fee = int(fee)
+    except (TypeError, ValueError):
+        log.warning("unreadable pinned delivery fee on a v2 submission")
+        return None
+    if until <= datetime.now(UTC):
+        log.info("pinned delivery quote expired before the form was submitted")
+        return None
+    return fee
 
 
 # --------------------------------------------------------------- the callback
@@ -280,11 +413,19 @@ async def exchange(db, account, session, request) -> dict:
     will need back on submission — the same rule `tracking_flow.exchange`
     follows for the same reason.
 
-    ⚠️ NO COURIER QUOTE HERE, DELIBERATELY. §44's objection to an endpoint was
-    partly that "the address is resolved after submission, where nobody is
-    watching a spinner". Geocoding is one fast call and worth the wait;
-    a courier quote is a second network hop against live supply and is not.
-    Pricing stays where `app/chat/checkout.py` already does it.
+    ⚠️ A COURIER IS QUOTED HERE WHEN — AND ONLY WHEN — THE ADDRESS IS ALREADY
+    FINAL, which is the saved-address branch. This reverses the rule that stood
+    while the flow only placed an order: quoting was "a second network hop
+    against live supply" bought to avoid a confirmation that already existed.
+    The confirmation stopped existing. `_review_or_place` skips
+    `checkout.review` wherever diner payments are on, so CONFIRM's footer is
+    now the last number read before a payment link is minted, and an estimate
+    on it is a promise this application cannot keep. The hop is deadlined at
+    two seconds (`dispatch.QUOTE_DEADLINE_SECONDS`) and fails soft.
+
+    A TYPED address is NOT final here — Google's candidates are chosen on the
+    next screen — so it keeps the flat estimate, says so, and is priced by
+    `place` exactly as before.
     """
     from app.chat.address import AddressBook, AddressResolver
     from app.chat.navigation import _put_slot
@@ -321,23 +462,16 @@ async def exchange(db, account, session, request) -> dict:
     carts = CartService(db)
     cart = await carts.get_cart(account.restaurant_id, diner)
     totals = await carts.calculate_totals(cart, account.restaurant_id)
-    total_line = (
-        f"Total {rupees(totals.total_paise)}, including tax, delivery and "
-        f"the {rupees(totals.service_paise)} service fee."
-    )
-    # ⚠️ **STILL NO COURIER QUOTE HERE, AND THE RULE ABOVE STILL HOLDS.** A pay
-    # button wants an exact number, which looks like an argument for quoting on
-    # this screen — but `navigation._price_delivery` already guarantees a diner
-    # is never billed above the number they last saw, and asks when a quote
-    # comes back higher. So the estimate shown here is safe to pay against, and
-    # the payment link minted after placement carries the settled total.
-    #
-    # Quoting inside the spinner would trade a real invariant for a cosmetic
-    # one: a second network hop against live supply, on the screen a diner is
-    # staring at, to avoid a confirmation that already exists.
     from app.orders import payments
 
-    lines = money_lines(totals, paying=payments.enabled(restaurant))
+    paying = payments.enabled(restaurant)
+    # Whether the flat fee is already the answer — own rider, flat fee, or no
+    # courier that could be asked. Read once: it is a query, and every branch
+    # below needs it.
+    certain = await settled(db, restaurant)
+    # What every branch that does NOT know the final address falls back to: the
+    # flat fee, marked as an estimate only where a courier could still move it.
+    lines = money_lines(totals, paying=paying, exact=certain)
 
     data = request.data or {}
     typed = str(data.get("new_address") or "").strip()
@@ -360,17 +494,35 @@ async def exchange(db, account, session, request) -> dict:
             saved_id = 0
         address = await book.get(account.restaurant_id, diner, saved_id)
         if address is not None:
+            # ⚠️ THE ONE BRANCH WHERE THE ADDRESS IS ALREADY FINAL, so it is the
+            # one branch that can name a price somebody can be held to. The
+            # quote is PINNED into the slot and `submitted` hands it back to
+            # `place` as `delivery_paise_override`, which suppresses the second
+            # quote — "asking a courier a second time would produce a second
+            # number and bill something other than what was just agreed to".
+            priced, fee = await _priced_for(
+                db, restaurant, diner, address, totals
+            )
             _put_slot(session, SLOT, {
                 "flow_token": request.flow_token,
                 "saved_id": address.id,
                 "terms": bool(data.get("terms")),
+                **_pin(fee),
             })
             await db.commit()
             return {"screen": CONFIRM, "data": confirm_data(
                 heading="Ready to order",
                 resolved=address.line,
                 candidates=[],
-                **lines,
+                **money_lines(
+                    priced,
+                    paying=paying,
+                    # A quote that did not come back leaves the flat fee, which
+                    # `place` may still replace when a courier answers it and
+                    # not this one — so unless the fee was settled anyway, it
+                    # is an estimate and the screen says so.
+                    exact=fee is not None or certain,
+                ),
             )}
 
     if not typed:
@@ -515,7 +667,13 @@ async def submitted(db, restaurant, diner: str, response: dict, session) -> list
             restaurant.id, diner, int(pending["saved_id"])
         )
         if address is not None:
-            return await nav.use_saved(restaurant, diner, address)
+            # The fee CONFIRM named, carried through so the bill equals the
+            # button. `None` — nothing quoted, or the quote went stale while
+            # the form sat open — re-quotes in `place` exactly as before.
+            return await nav.use_saved(
+                restaurant, diner, address,
+                delivery_paise_override=_pinned_fee(pending),
+            )
 
     picked = str(response.get("pick") or "").strip()
     typed = str(pending.get("typed") or "")

@@ -1461,9 +1461,20 @@ class AddressNavigation:
         return None
 
     async def use_saved(
-        self, restaurant: Restaurant, diner_wa_id: str, address
+        self,
+        restaurant: Restaurant,
+        diner_wa_id: str,
+        address,
+        *,
+        delivery_paise_override: int | None = None,
     ) -> list[dict]:
         """Deliver to a saved address — geocoding it first if it never was.
+
+        `delivery_paise_override` is a quote ALREADY SHOWN TO THIS DINER for
+        THIS address — `order_flow_v2.exchange` prices the saved-address branch
+        so its pay button can name a real number. Passing it on is what stops
+        `place` quoting a second time and billing a third number. Every other
+        caller passes nothing and quotes at placement exactly as before.
 
         ⚠️ README §75 SAYS A GOOGLE-VERIFIED PICK IS REQUIRED TO PLACE AN ORDER,
         AND SAVED ADDRESSES NEVER HONOURED IT. Verification was enforced only
@@ -1480,7 +1491,10 @@ class AddressNavigation:
         few rows that need it.
         """
         if address.latitude is not None and address.longitude is not None:
-            return await self._review_or_place(restaurant, diner_wa_id, address)
+            return await self._review_or_place(
+                restaurant, diner_wa_id, address,
+                delivery_paise_override=delivery_paise_override,
+            )
 
         # ⚠️ AND IF THERE IS NO PLACES KEY, PLACE IT ANYWAY. An ungeocoded row
         # is the NORMAL state on a deployment with no key — README §75's "Not
@@ -1499,6 +1513,9 @@ class AddressNavigation:
             from app.chat.checkout import enabled
             if enabled(restaurant.id):
                 return [render.address_not_verified()]
+            # ⚠️ NO PIN ON THIS PATH, and there cannot be one: a quote is made
+            # against coordinates and this row has none, so nothing was priced
+            # for it upstream either.
             return await self._cart.place(restaurant, diner_wa_id, address)
 
         log.info(
@@ -1771,7 +1788,10 @@ class AddressNavigation:
 
         return await self._review_or_place(restaurant, diner_wa_id, address)
 
-    async def _review_or_place(self, restaurant, diner_wa_id, address):
+    async def _review_or_place(
+        self, restaurant, diner_wa_id, address, *,
+        delivery_paise_override: int | None = None,
+    ):
         """Confirm first, or place now.
 
         ⚠️ **PAYING IS CONFIRMING, SO A DINER WHO IS ABOUT TO PAY IS NOT ASKED
@@ -1792,8 +1812,14 @@ class AddressNavigation:
         from app.orders import payments
 
         if enabled(restaurant.id) and not payments.enabled(restaurant):
-            return await review(self._db, restaurant, diner_wa_id, address)
-        return await self._cart.place(restaurant, diner_wa_id, address)
+            return await review(
+                self._db, restaurant, diner_wa_id, address,
+                delivery_paise_override=delivery_paise_override,
+            )
+        return await self._cart.place(
+            restaurant, diner_wa_id, address,
+            delivery_paise_override=delivery_paise_override,
+        )
 
 
 async def awaiting_address(

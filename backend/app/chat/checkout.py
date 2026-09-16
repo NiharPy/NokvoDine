@@ -33,7 +33,17 @@ async def _fingerprint(db, restaurant, diner, address, fee):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-async def review(db, restaurant, diner, address) -> list[dict]:
+async def review(
+    db, restaurant, diner, address, *, delivery_paise_override: int | None = None
+) -> list[dict]:
+    """The confirmation screen, and the quote it is confirming.
+
+    `delivery_paise_override` is a quote this diner HAS ALREADY BEEN SHOWN for
+    this address — today only from `order_flow_v2.exchange`, which prices its
+    saved-address branch so the form's own button can name a real total.
+    Re-quoting here would put a second number in front of somebody who just
+    read the first one, which is the mismatch this parameter exists to close.
+    """
     from app.chat.navigation import CartNavigation, _put_slot, _session
 
     nav = CartNavigation(db)
@@ -60,7 +70,9 @@ async def review(db, restaurant, diner, address) -> list[dict]:
         return [render.too_far_to_deliver(restaurant, distance)]
 
     fee = totals.delivery_paise
-    if not restaurant.self_delivery and not restaurant.flat_delivery_fee:
+    if delivery_paise_override is not None:
+        fee = max(0, int(delivery_paise_override))
+    elif not restaurant.self_delivery and not restaurant.flat_delivery_fee:
         quote = await quote_at_checkout(
             db, restaurant, diner, address, order_value_paise=totals.total_paise
         )

@@ -797,6 +797,9 @@ refusing preflight, not a flag day).
 | 2026-09-14 | **`error` is why a row ENDED, not a log of its attempts.** A retryable failure that later succeeded kept its error, which nothing read — until a tracker would have read it as a refusal and counted a working voice note as a broken one. Cleared on the success path. |
 | 2026-09-14 | **The queue panel is not windowed and not voice-only.** A row parked three weeks ago is still parked, and turning voice on is what put EVERY inbound message on that queue — so `needs_review` is the price of the feature and belongs on its tab. |
 | 2026-09-14 | **`viz-fill-*` moved to `components/charts/Palette.tsx`.** Tailwind cannot generate an interpolated class name, so a `<style>` block inside `MessageTracker` was the only thing defining them — and any second chart using the palette would have rendered with no fill unless that tab happened to be open. |
+| 2026-09-16 | **The checkout form quotes a saved address before its pay button names a total**, and pins the quote through to placement. `place` was the only place a delivery was ever priced, which was safe only while `checkout.review` stood between the form and the money — and diner payments removed it. See [§133](#133-the-pay-button-named-a-price-nobody-had-asked-a-courier-about-2026-09-16). |
+| 2026-09-16 | **A screen only names an amount it can be held to.** A typed address is not final until the candidate is picked on CONFIRM, so that path says "(estimated)" and "Place order" instead. Exactness there needs CONFIRM to stop being terminal — a new flow object and an irreversible publish — and is deferred as its own decision. |
+| 2026-09-16 | **"Can a courier move this number" is `registry.couriers_for`, not the two restaurant flags.** No usable courier is the normal state here, and hedging on it would mark every exact bill an estimate until one is connected. |
 
 ---
 
@@ -16290,3 +16293,109 @@ section does not hide the other. Both screens use the same settlement card;
 each supplies its own save endpoint so the merchant screen never calls a
 staff-only API. HTTP regression tests cover unauthenticated access, tenant
 isolation, validation, registration, saved-account retries and audit redaction.
+
+
+---
+
+## 133. The pay button named a price nobody had asked a courier about (2026-09-16)
+
+*"Delivery fee is being calculated after the WhatsApp flow, so the bill that the
+user is accepting is different."*
+
+It was. `order_flow_v2.exchange` built the CONFIRM screen from
+`calculate_totals` with no override — `restaurant.delivery_fee_paise`, the flat
+fee — and that screen's footer is data-bound to `pay_label`, so the button read
+**"Pay ₹466.50"** against an estimate. The courier was asked afterwards, in
+`navigation.place` → `_price_delivery`, which describes itself as *"THE ONLY
+PLACE A DELIVERY IS QUOTED"*.
+
+### The estimate was defensible until 15 September, and stopped being so that afternoon
+
+Two comments in `exchange` refused to quote there, both resting on one
+guarantee: *"`navigation._price_delivery` already guarantees a diner is never
+billed above the number they last saw, and asks when a quote comes back
+higher."* That was true, and it held because a flow submission ran through
+`checkout.review` — a screen that quotes BEFORE it shows its confirm button.
+
+[§132](#132-diner-payments-now-pass-through-nokvo-settlement-onboarding-and-expiry-2026-09-15)'s
+rollout turned `DINER_PAYMENTS_ENABLED` on in production at 18:55 IST on
+15 September. The commit that shipped 52 minutes earlier — *"a diner who is
+about to pay is not asked to confirm first"* — had made that review conditional
+on payments being **off**. Neither change was wrong. Together they removed the
+only screen that priced a delivery before anybody agreed to it, and left the
+form's estimate as the last number a diner reads before a payment link is
+minted:
+
+    quote lower    applied silently    the link bills less than the button promised
+    quote higher   a chat question     put to somebody who just pressed "Pay ₹466.50"
+
+⚠️ **A NUMBER ON A BUTTON THAT TAKES MONEY IS A PROMISE.**
+[§105](#105-the-last-thing-read-before-money-moves-did-not-name-the-money-2026-09-10)
+already stated the general form of it — the last thing read before money moves
+must name the money — and this is that rule one screen earlier.
+
+### Where the price can honestly be asked
+
+A courier needs a destination, so this is decided by when the address becomes
+final.
+
+**A saved address is final on the ADDRESS screen.** It is quoted there now, the
+result recomputed through `calculate_totals` — still the only place a bill is
+produced — and CONFIRM names the real total. The quote is **pinned** into the
+session slot, and `submitted` hands it back as `delivery_paise_override`, whose
+meaning does not change: *"already quoted, already confirmed"*. `place`
+therefore does not ask a second time and cannot bill a third number. The pin
+expires on `navigation._QUOTE_HOLD`, the existing single definition of how long
+a quote is honoured; a stale one is dropped and re-quoted rather than billed.
+
+**A typed address is not final** — Google's candidates are chosen on the CONFIRM
+screen itself. So it keeps the flat estimate, both money lines say
+"(estimated)", the footer says "Place order" rather than naming an amount, and
+`place` prices it exactly as before, `confirm_higher_delivery` included.
+
+⚠️ **AND A FEE THAT NOTHING CAN MOVE IS NOT AN ESTIMATE.** `settled()` asks
+`registry.couriers_for`, not the account table: a restaurant on its own riders,
+on a flat fee it absorbs the difference for, or with no usable courier — the
+state of every restaurant on this deployment today — gets its exact amount on
+the button, because `place` reaches the flat fee through that same call. The
+first cut of this hedged on `self_delivery` and `flat_delivery_fee` alone and
+would have marked every live bill "(estimated)" until a courier was connected:
+a promise withdrawn because of a dependency nobody has plugged in, which is the
+failure `app/chat/places.py` refuses to cause from the other direction.
+
+The quote is deadlined at two seconds (`dispatch.QUOTE_DEADLINE_SECONDS`) and
+fails soft, on a screen that already waits for Google.
+
+### Verified
+
+`tests/cart/test_flow_quote.py` — ten tests: the quote on the button, the same
+number on the order row, the courier asked exactly once, a dearer quote NOT
+re-confirmed after it was accepted, an expired pin re-quoted, a refusing
+courier not reported as a price, the typed path promising nothing, the
+no-courier and open-circuit deployments still naming their amount, and a
+crafted `fee_paise` in the submission ignored — the fee is read from the
+session slot the server wrote, never from the payload.
+
+⚠️ **SEVEN OF THEM FAIL AGAINST THE PRE-CHANGE CODE**, checked by reverting the
+three application files and running them. The two that pass both ways are the
+flat-fee and no-courier cases, whose behaviour is deliberately unchanged.
+
+Full suite: 3670 passed, 21 skipped.
+
+### Not done, and deliberately
+
+**A first-time diner's pay button still does not name an amount.** Making it
+exact means CONFIRM stops being terminal: the candidate pick fires a
+`data_exchange`, the server adopts the address and quotes, and a new terminal
+PAY screen carries the settled total. That is a flow JSON change, so a new flow
+object and `publish-flows.yml` — *"the one irreversible act in this
+repository"* — plus one more round trip for the diner. Held as its own decision
+rather than folded into a fix, and
+[§116](#116-the-flow-was-fine-the-wabas-payment-method-was-not-2026-09-11)'s
+payment-method block is still open, which is a poor moment to be republishing
+checkout.
+
+**This changes nothing about what production bills today**, because no
+restaurant has a working courier: `quote_at_checkout` returns `None` after one
+indexed query and the flat fee stands, exactly as before. It starts mattering
+the moment a courier account goes live.
