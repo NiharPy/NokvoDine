@@ -37,6 +37,7 @@ on:
           - flow-message   # can the checkout message already in the chat still be answered
           - flow-published # diff the published flow object against the code that answers it
           - pidge          # what Pidge has actually told us: callbacks, and whether its orders carry a rider position
+          - courier        # could a courier order be quoted and booked right now - read from STATE, not logs
 
 permissions:
   contents: read
@@ -69,6 +70,11 @@ jobs:
             flows-status) CMD="python -m app.onboarding.flows status" ;;
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
             settings)     CMD="python -m app.diagnose settings" ;;
+            # ⚠️ STATE, NOT LOGS, AND THAT IS THE POINT. `pidge` below reads
+            # `docker compose logs`, which covers the CURRENT container only -
+            # after a deploy it reports silence whatever happened. This one
+            # survives a restart because it asks the database.
+            courier)      CMD="python -m app.diagnose courier" ;;
             checkout)     CMD="python -m app.diagnose checkout" ;;
             flow-message) CMD="python -m app.diagnose flow-message" ;;
             flow-published) CMD="python -m app.diagnose flow-published" ;;
@@ -107,11 +113,17 @@ jobs:
             # position appears when a real rider is moving. Both are logged as
             # KEY NAMES with no values, so this is safe to read here.
             #
+            # ⚠️ IT STILL REPORTS SILENCE AFTER A DEPLOY NO MATTER WHAT
+            # HAPPENED, because `logs` covers the CURRENT container only. A
+            # recreate throws the old one's output away, so "nothing in 24h"
+            # two minutes after a release means "nothing in two minutes".
+            # Use `courier` for anything that must survive a restart.
+            #
             # 24h, because the position line is said ONCE PER PROCESS — it lands
             # just after a deploy or a restart, not on every poll, and a shorter
             # window would usually miss it entirely.
             $COMPOSE logs --since 24h --no-color api 2>&1 \
-              | grep -aiE "nokvo\.delivery\.pidge|pidge callback|pidge order payload|pidge refused" \
+              | grep -aiE "nokvo\.delivery\.pidge|pidge callback|pidge order payload|pidge refused|pidge account|authenticated by" \
               | tail -60 || echo "pidge has said nothing in the last 24h"
             echo "::endgroup::"
             exit 0

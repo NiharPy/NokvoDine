@@ -924,9 +924,143 @@ def _settings_report() -> int:
     return 1
 
 
+async def _courier() -> int:
+    """Every courier account, and whether it could carry an order right now.
+
+    ⚠️ **THIS EXISTS BECAUSE "IS PIDGE WORKING" HAD NO ANSWERABLE FORM.** The
+    log-based task next door reads `docker compose logs`, which only covers the
+    CURRENT container — after a deploy it reports silence no matter what
+    happened, and the position-contract line is said once per process, so a
+    restart is exactly when it is least likely to be there. Reading the state
+    instead of the logs is the only check that survives a deployment.
+
+    ⚠️ AND CONNECTED IS NOT ENABLED. `courier_accounts.enabled`'s own docstring
+    draws that line — "a courier account that exists is not one a restaurant has
+    agreed to use" — and an account that is connected, verified and disabled
+    looks healthy everywhere except in the one place it matters:
+    `registry.couriers_for` skips it, so nothing is ever quoted.
+    """
+    from sqlalchemy import func, select
+
+    from app.core.db import SessionLocal
+    from app.delivery import registry
+    from app.models.delivery import Delivery, DeliveryStatus, CourierAccount
+    from app.models.restaurant import Restaurant
+
+    problems: list[str] = []
+    async with SessionLocal() as db:
+        accounts = (
+            await db.execute(select(CourierAccount).order_by(CourierAccount.id))
+        ).scalars().all()
+
+        if not accounts:
+            print("no courier_accounts rows — no restaurant has connected one")
+            return 1
+
+        for account in accounts:
+            restaurant = await db.get(Restaurant, account.restaurant_id)
+            name = restaurant.name if restaurant else "?"
+            print(f"restaurant {account.restaurant_id} — {name}")
+            print(f"  provider            {account.provider.value}")
+
+            print(f"  1. enabled          {account.enabled}"
+                  f"{'' if account.enabled else '   <-- CONNECTED BUT NOT IN USE'}")
+            if not account.enabled:
+                problems.append(
+                    f"restaurant {account.restaurant_id}: the account is connected "
+                    "but not enabled, so nothing will ever be quoted"
+                )
+
+            print(f"  2. verified_at      {as_utc(account.verified_at)}")
+            if account.verified_at is None:
+                problems.append(
+                    f"restaurant {account.restaurant_id}: credentials have never "
+                    "been proven against the provider"
+                )
+
+            open_until = account.circuit_open_until
+            print(f"  3. circuit          "
+                  f"{'OPEN until ' + str(as_utc(open_until)) if account.circuit_open() else 'closed'}"
+                  f"  ({account.consecutive_failures} consecutive failures)")
+            if account.circuit_open():
+                problems.append(
+                    f"restaurant {account.restaurant_id}: the circuit is open, so "
+                    "this courier is out of rotation"
+                )
+
+            print(f"  4. funds            "
+                  f"{'EXHAUSTED at ' + str(as_utc(account.funds_exhausted_at)) if account.funds_exhausted_at else 'no refusal recorded'}")
+            if account.funds_exhausted_at is not None:
+                problems.append(
+                    f"restaurant {account.restaurant_id}: the provider refused a "
+                    "booking for lack of funds — the wallet is theirs to top up"
+                )
+
+            # ⚠️ THE TOKEN, NOT ITS VALUE. Whether a callback can reach us is the
+            # question; the secret itself has no business in a workflow log.
+            print(f"  5. callback token   "
+                  f"{'set' if account.callback_token else 'NOT SET — the provider has no per-restaurant URL to call'}")
+
+            print(f"  6. last_error       {account.last_error or 'none'}")
+
+            # Is it actually usable, by the same call the dispatcher makes?
+            usable = await registry.couriers_for(db, account.restaurant_id)
+            names = ", ".join(c.name for _, c in usable) or "NOTHING"
+            print(f"  7. registry says    {names}")
+            if not usable:
+                problems.append(
+                    f"restaurant {account.restaurant_id}: `couriers_for` returns "
+                    "nothing, so no order can be quoted or booked"
+                )
+            print()
+
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(Delivery.status, func.count())
+                .group_by(Delivery.status)
+            )
+        ).all()
+        print("deliveries ever created:")
+        if not rows:
+            print("  NONE — no order has reached dispatch at all")
+            problems.append(
+                "no deliveries exist: either no order was placed with a courier "
+                "restaurant, or `_queue_delivery` refused every one"
+            )
+        for status, count in rows:
+            print(f"  {getattr(status, 'value', status):<10} {count}")
+
+        recent = (
+            await db.execute(
+                select(Delivery).order_by(Delivery.id.desc()).limit(5)
+            )
+        ).scalars().all()
+        if recent:
+            print("\nlast 5:")
+            for d in recent:
+                print(f"  #{d.id} restaurant={d.restaurant_id} "
+                      f"{getattr(d.status, 'value', d.status)} "
+                      f"provider={d.provider.value if d.provider else '-'} "
+                      f"external={d.external_id or '-'} "
+                      f"rider={d.courier_name or '-'} "
+                      f"error={(d.last_error or '')[:60]}")
+
+    print("\n" + "=" * 60)
+    if problems:
+        print("WHY A COURIER ORDER WOULD NOT WORK, first cause first:")
+        for problem in problems:
+            print(f"  • {problem}")
+        return 1
+    print("Every gate is open. A courier order would be quoted and booked.")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
+    if len(argv) >= 2 and argv[1] == "courier":
+        return asyncio.run(_courier())
     if len(argv) >= 2 and argv[1] == "checkout":
         return asyncio.run(_checkout())
     if len(argv) >= 2 and argv[1] == "flow-exchange":
