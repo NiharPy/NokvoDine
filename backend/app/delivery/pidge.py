@@ -538,7 +538,86 @@ class Pidge(Courier):
 
     async def track(self, external_id: str) -> Booking | None:
         payload = await self._request("GET", f"/order/{external_id}")
+        _note_position_contract(payload)
         return _booking(payload, fallback_fee=0, reference=external_id)
+
+
+# ------------------------------------------------- does it carry a position?
+#
+# ⚠️ **ONE FACT BLOCKS DRAWING A COURIER'S RIDER ON OUR OWN MAP, AND IT IS NOT
+# A DESIGN QUESTION.** README §134 and §136 record the rest of the work as done;
+# what is missing is whether Pidge's order object contains coordinates at all.
+# The endpoints in this file's header were measured by sending deliberately
+# incomplete bodies and reading the validation back — there is no equivalent
+# trick for a field that only appears once a real rider is moving, so the only
+# way to learn this is to look at a live delivery.
+#
+# ⚠️ AND WRITING THE PARSER FIRST WOULD BE THE MISTAKE THIS FILE'S HEADER IS A
+# LIST OF. §53: "a test written from a guess tests the guess". So this does not
+# parse a position, store one, or render one. It says, once, whether one is
+# there — and the moment a real Pidge delivery is polled, the answer is in the
+# log and the feature is either buildable or it is not.
+#
+# ⚠️ THE PATHS, NEVER THE VALUES, for the reason `app/api/delivery.py:_shape`
+# gives: a rider's live location is a named worker's position and a diner's
+# address sits in the same payload. A key path identifies the contract; the
+# numbers behind it must not reach a log.
+
+#: Keys that would hold a coordinate, whatever the surrounding shape.
+_COORD_KEYS = frozenset(
+    {"lat", "latitude", "lng", "lon", "long", "longitude"}
+)
+
+#: Said once per process, not once per poll. The dispatcher re-checks every live
+#: delivery on a tick; the same line on every one of them would bury the answer
+#: in the noise it created. One line per replica is enough to read it.
+_contract_noted = False
+
+
+def _coordinate_paths(value: Any, prefix: str = "") -> list[str]:
+    """Where a coordinate-shaped key sits in this payload. Names only."""
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            here = f"{prefix}.{key}" if prefix else str(key)
+            if str(key).lower() in _COORD_KEYS and isinstance(item, (int, float, str)):
+                found.append(here)
+            else:
+                found.extend(_coordinate_paths(item, here))
+    elif isinstance(value, list) and value:
+        # The first element only: a list of trips describes one shape, and
+        # walking all of them would repeat every path per element.
+        found.extend(_coordinate_paths(value[0], f"{prefix}[]"))
+    return found
+
+
+def _note_position_contract(payload: dict) -> None:
+    """Log, once, whether a tracked Pidge order carries a rider position."""
+    global _contract_noted
+    if _contract_noted:
+        return
+    _contract_noted = True
+
+    try:
+        paths = _coordinate_paths(payload)
+    except Exception:  # noqa: BLE001 — a diagnostic may never fail a poll
+        log.exception("could not inspect a pidge order for coordinates")
+        return
+
+    if paths:
+        log.info(
+            "pidge order payload CARRIES coordinate-shaped keys at %s — a "
+            "courier position is available and the map work in README §134 "
+            "is unblocked",
+            ", ".join(sorted(paths)[:12]),
+        )
+    else:
+        log.info(
+            "pidge order payload carries NO coordinate-shaped keys — a rider "
+            "cannot be drawn on our own map from this response, and the "
+            "provider's tracking link stays the only live position an "
+            "aggregator order has"
+        )
 
 
 # ----------------------------------------------------------------- parsing

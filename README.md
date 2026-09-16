@@ -811,6 +811,9 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **A courier callback URL is per restaurant, not per platform.** Each restaurant holds its own Pidge account, so the URL goes in their dashboard — and the platform token in a tenant's hands is a key to every other tenant's deliveries. See [§136](#136-one-callback-url-per-restaurant-and-the-lookup-that-could-have-crossed-tenants-2026-09-16). |
 | 2026-09-16 | **An ambiguous callback is refused, never resolved by taking the first row.** Resolving by the provider's id alone is sound only while those ids are globally unique, which stops being true the moment each restaurant has its own account. |
 | 2026-09-16 | **The callback token is minted once and never rotated by a reconnect.** Re-entering a password must not silently break a URL already registered with the provider; replacing it is its own deliberate action. |
+| 2026-09-16 | **Phase three of courier tracking is gated on one measurement, not on a design.** Whether Pidge's order response carries rider coordinates cannot be provoked from an empty request — it only appears on a live delivery — so the poll now reports it once per process instead of a parser being written from a guess. See [§137](#137-phase-three-is-blocked-on-a-fact-so-the-fact-is-now-measurable-2026-09-16). |
+| 2026-09-16 | **"No coordinates" is a result, not a failure.** It closes the map question rather than leaving it pending, which is what stops it being re-proposed by somebody who assumes it was never tried. |
+| 2026-09-16 | **Uber's dropped `courier_update` is not a shortcut to a courier map.** Uber is not in `delivery_providers_enabled`, so building against its feed would be a feature verified against a payload this deployment never receives. |
 
 ---
 
@@ -16737,3 +16740,102 @@ back to the platform URL — at which point the ambiguity refusal is the only
 thing standing between us and a cross-tenant write, and their order ids being
 globally unique stops being a detail and becomes a requirement. That question is
 now in the registration note alongside the payload shape and the signature.
+
+
+---
+
+## 137. Phase three is blocked on a fact, so the fact is now measurable (2026-09-16)
+
+[§134](#134-the-rider-a-courier-sent-was-invisible-2026-09-16) left one thing
+open: a courier's rider on OUR map, with a marker and a distance, the way a
+restaurant's own rider already has. Everything that question depends on is
+decided except one fact, and it is not a design fact.
+
+**Nothing stores a courier position, and there is currently nowhere to get one.**
+
+* Uber Direct sends one — `event.courier_update` — and `app/api/delivery.py`
+  drops it deliberately: *"Rendering it is a frontend project; it is not a
+  status change."* ⚠️ **BUT UBER IS NOT IN ROTATION.**
+  `delivery_providers_enabled` is `["pidge", "shadowfax"]`, so building the
+  store and the rendering against Uber's feed would be a working feature for a
+  provider no restaurant uses, verified against a payload this deployment never
+  receives.
+* Pidge's measured endpoints — `/login`, `/quote`, `POST /order`,
+  `GET /order/{id}`, `PUT /order/{id}` — contain no location call at all.
+
+So the whole of phase three rests on: **does `GET /order/{id}` carry
+coordinates once a real rider is moving?**
+
+### Why that could not simply be looked up
+
+Every other Pidge contract in this codebase was measured by sending a
+deliberately incomplete body and reading the provider's own validation back.
+⚠️ **THERE IS NO EQUIVALENT TRICK FOR A FIELD THAT ONLY EXISTS ONCE SOMEBODY IS
+RIDING A BIKE.** It cannot be provoked from an empty request, and writing the
+parser first is precisely the mistake `pidge.py`'s header is a list of — §53:
+*"a test written from a guess tests the guess."*
+
+### What was built instead
+
+`_note_position_contract`, called from the `track()` poll the dispatcher already
+makes on every live delivery. It parses no position, stores none and renders
+none. It says, **once per process**, whether coordinate-shaped keys are in the
+payload and WHERE:
+
+```
+pidge order payload CARRIES coordinate-shaped keys at
+  data.trips[].rider.location.latitude, data.trips[].rider.location.longitude
+  — a courier position is available and the map work in §134 is unblocked
+```
+
+…or that there are none, and that the provider's tracking link therefore stays
+the only live position an aggregator order has.
+
+⚠️ **THE PATHS, NEVER THE VALUES**, for the reason `_shape` gives one file over:
+a rider's live location is a named worker's position and the diner's address is
+in the same payload. Key paths identify a contract; the numbers behind them must
+not reach a log.
+
+⚠️ **ONCE PER PROCESS, NOT ONCE PER POLL.** The dispatcher re-checks every live
+delivery on a tick, and the same line on each would bury the answer in noise it
+created itself.
+
+⚠️ **AND A KEY HOLDING A DICT IS NOT A COORDINATE.** Neither is a string that
+merely mentions one. Both would answer "yes, buildable" for a payload no rider
+can be drawn from — a false positive here costs a schema and a render path
+built on nothing.
+
+### Reading it without SSH
+
+`Diagnose -> pidge` is a new closed-choice task: 24 hours of everything Pidge
+has said — this contract line, [§135](#135-pidges-callbacks-were-being-thrown-away-without-a-word-2026-09-16)'s
+callback shapes, and a refused credential. Twenty-four hours because the
+position line is said once per process: it lands just after a deploy or a
+restart, never on a routine tick, and a shorter window would usually miss it.
+
+Read-only, and safe to read precisely because both instruments log key names
+rather than contents.
+
+### What happens next, and it is a fork
+
+**If the answer is yes:** a position store (the `DeliveryPing` shape is already
+the right one), a writer on the poll and on Uber's dropped `courier_update`, and
+`tracking.position_of` generalised to answer for either kind of rider — at which
+point §134's map and its "about 1.4 km away" line work for a courier with no
+further decisions.
+
+**If the answer is no:** phase three is closed rather than pending, the
+provider's tracking link stays the answer, and §134's courier card is the
+finished feature rather than an interim one. **That outcome is worth as much as
+the other**, because it stops the map being re-proposed every few weeks by
+somebody who assumes it was never tried.
+
+### Verified
+
+`tests/delivery/test_pidge_position_contract.py` — eleven tests: coordinates
+found and their paths named, none found and the consequence stated, the numbers
+and the rider's name and phone absent from the log, said exactly once across
+five polls, a malformed payload not failing the poll, five parametrised shapes
+including the two false positives above, and `track()` actually asking.
+
+Full suite: 3723 passed, 21 skipped.
