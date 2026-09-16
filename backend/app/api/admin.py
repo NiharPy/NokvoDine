@@ -681,6 +681,11 @@ _CASCADES: tuple[str, ...] = (
     # A diner's complaints about this restaurant. They go with it: a ticket
     # about a kitchen that no longer exists describes nothing.
     "support_tickets",
+    # What this restaurant told US — feedback and feature requests raised from
+    # the console. Same reasoning as `support_tickets` one line up, pointing the
+    # other way: a request from a business no longer on the platform describes
+    # nothing either.
+    "restaurant_feedback",
     # Permission to market to a diner, and the record of anyone who said STOP.
     #
     # ⚠️ THE CASCADE IS RIGHT AND IT STILL DESERVES THE COUNT. A consent to

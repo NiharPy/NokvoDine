@@ -130,6 +130,11 @@ _TABLES = [
         # Diners' complaints about this restaurant. Counted by the delete
         # route, and read on every discovery search as a ranking input.
         "support_tickets",
+        # Counted by the delete route since `restaurant_feedback` joined
+        # `_CASCADES`. Named here for this list's stated reason: a table
+        # `_tally` queries and the schema lacks is a "no such table" 500,
+        # not a silent under-count.
+        "restaurant_feedback",
         # Counted by `_tally` on delete, so a missing table here is a 500
         # rather than an under-count — exactly what the note above warns of.
         "diner_marketing_consent",
