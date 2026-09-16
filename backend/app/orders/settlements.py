@@ -23,10 +23,11 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.order import NOT_PLACED, Order, OrderStatus
+from app.models.payout import PayoutItem
 from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.orders.settlements")
@@ -49,6 +50,21 @@ def _owed(query):
         Order.status != OrderStatus.cancelled,
         Order.status.not_in(tuple(NOT_PLACED)),
         Order.is_demo.is_(False),
+        # ⚠️ **AND NOT ALREADY SPOKEN FOR BY A PAYOUT BATCH.** `split_at` is
+        # stamped when a transfer SUCCEEDS, never when one is queued — a queued
+        # batch that fails has to leave its orders owed. That correct choice
+        # leaves a window where an order is both `split_at IS NULL` and already
+        # counted in a batch somebody is about to release, and without this
+        # clause every surface built on `_owed` would show it a second time:
+        # the Settler tab would offer it, and the next build would queue it into
+        # a second batch. `payout_items.live` is the one flag that says "spoken
+        # for", and it is cleared when a batch fails.
+        ~exists(
+            select(PayoutItem.id).where(
+                PayoutItem.order_id == Order.id,
+                PayoutItem.live.is_(True),
+            )
+        ),
     )
 
 

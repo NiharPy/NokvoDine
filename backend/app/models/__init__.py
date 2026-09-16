@@ -68,6 +68,12 @@ from app.models.notification import (
     NotificationKind,
     NotificationStatus,
 )
+from app.models.payout import (  # noqa: F401
+    LIVE_PAYOUT,
+    Payout,
+    PayoutItem,
+    PayoutStatus,
+)
 from app.models.order import (
     COUNTED,
     LIFECYCLE,

@@ -44,6 +44,13 @@ _TABLES = [
         "diner_sessions",
         "diner_addresses",
         "orders",
+        # ⚠️ `settlements._owed` JOINS THESE ON EVERY "WHAT DO WE OWE" QUERY.
+        # `split_at` is stamped when a payout SUCCEEDS, so a queued batch is the
+        # only thing keeping its orders out of the owed report — the exclusion
+        # reads `payout_items.live`, which means any suite that touches orders
+        # needs the tables to exist even when it never writes one.
+        "payouts",
+        "payout_items",
         "order_items",
         "whatsapp_accounts",
         # `place_order` writes an outbox row and a taste signal in the SAME

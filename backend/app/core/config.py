@@ -490,6 +490,37 @@ class Settings(BaseSettings):
     # against a real owner, which is the worse of the two.
     cashfree_mode: Literal["sandbox", "production"] = "sandbox"
 
+    # ------------------------------------------------------------- payouts
+    #
+    # ⚠️ **A DIFFERENT CASHFREE PRODUCT, WITH ITS OWN CREDENTIALS.** Payments
+    # collects from a diner; Payouts sends money to a restaurant's bank. They
+    # share a vendor and nothing else: separate activation, separate client id
+    # and secret, a separate host, and usually an IP allow-list the sending
+    # server has to be registered in. Reusing `cashfree_app_id` here would fail
+    # authentication at the transfer, with a batch already queued.
+    #
+    # Unset means payouts are INERT — batches still build and wait, because the
+    # queue is useful on its own and a missing credential must not lose the
+    # record of what is owed.
+    cashfree_payout_client_id: str = ""
+    cashfree_payout_client_secret: str = ""
+    #: Same both-directions refusal `cashfree_mode` gets, for a worse reason:
+    #: production credentials against the sandbox host quietly pay nobody, and
+    #: sandbox credentials against production is a live transfer from a laptop.
+    cashfree_payout_mode: Literal["sandbox", "production"] = "sandbox"
+
+    #: ⚠️ THE SWITCH THAT LETS MONEY LEAVE AT ALL. Off by default and checked
+    #: before a release, not before a build: a deployment with this false still
+    #: computes what it owes, which is the report §138's argument says must
+    #: never go dark.
+    payouts_enabled: bool = False
+
+    #: Hold a balance back until it is worth a transfer fee. ⚠️ DEFAULT ZERO,
+    #: DELIBERATELY — a minimum withholds money a restaurant has earned, which
+    #: is a commercial decision rather than an optimisation, and the default
+    #: should never quietly make it.
+    payout_minimum_paise: int = 0
+
 
     # Uber signs each callback with `X-Postmates-Signature`, an HMAC-SHA256 of
     # the raw body. Verified WHEN SET, in addition to the path token — never

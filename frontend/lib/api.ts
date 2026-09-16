@@ -2483,6 +2483,99 @@ export const grantGrace = (id: number, days: number) =>
 
 export const ultraTenants = () => request<Tenant[]>("/api/ultra/restaurants");
 
+/** What NOKVO owes one restaurant, and why.
+ *
+ *  ⚠️ THIS IS A PAYABLE, NOT A DASHBOARD. `app/orders/settlements.py` says the
+ *  quiet part: "an order that is paid, cooked and never transferred is
+ *  invisible unless somebody looks", and calls that the weakest part of the
+ *  arrangement. The tab exists so looking is not optional. */
+export type SettlementRow = {
+  restaurant_id: number;
+  restaurant_name: string;
+  orders: number;
+  owed_paise: number;
+  /** The oldest unsettled order. How late this payable is, in one field. */
+  oldest_paid_at: string | null;
+};
+
+export type SettlementOrderRow = {
+  code: string;
+  paid_at: string | null;
+  /** The restaurant's SHARE — the order total minus NOKVO's service charge.
+   *  What to transfer, never what the diner paid. */
+  share_paise: number;
+};
+
+export type SettleResult = {
+  settled: number;
+  settled_paise: number;
+  /** Codes that were not owed: already settled, refunded, or never accepted. */
+  skipped: string[];
+};
+
+/** One batch of money on its way to a restaurant's bank.
+ *
+ *  ⚠️ `queued` IS A PROPOSAL AND NOTHING HAS MOVED. The decision on payouts was
+ *  that everything is automated except the moment money leaves: a loop builds
+ *  these, a person releases one. */
+export type Payout = {
+  id: number;
+  restaurant_id: number;
+  restaurant_name: string;
+  status: "queued" | "released" | "paid" | "failed";
+  amount_paise: number;
+  order_count: number;
+  created_at: string;
+  released_at: string | null;
+  paid_at: string | null;
+  /** Verbatim from the gateway — "beneficiary not found", "IP not
+   *  whitelisted" and "insufficient balance" need three different people to do
+   *  three different things, so it is never paraphrased. */
+  last_error: string | null;
+  beneficiary_id: string | null;
+};
+
+export type PayoutsPage = {
+  payouts: Payout[];
+  /** ⚠️ THE COST OF ABSORBING REFUNDS ON ALREADY-SETTLED ORDERS. Uncapped by
+   *  decision, so it is shown rather than discovered in a bank statement. */
+  absorbed_refund_orders: number;
+  absorbed_refund_paise: number;
+  payouts_enabled: boolean;
+  gateway_configured: boolean;
+};
+
+export const ultraPayouts = () => request<PayoutsPage>("/api/ultra/payouts");
+
+/** Compute batches now instead of waiting for the loop. Queues only. */
+export const ultraBuildPayouts = () =>
+  request<PayoutsPage>("/api/ultra/payouts/build", { method: "POST" });
+
+/** ⚠️ THIS MOVES MONEY AND CANNOT BE UNDONE. */
+export const ultraReleasePayout = (id: number) =>
+  request<Payout>(`/api/ultra/payouts/${id}/release`, { method: "POST" });
+
+export const ultraSettlements = () =>
+  request<SettlementRow[]>("/api/ultra/settlements");
+
+export const ultraSettlementOrders = (restaurantId: number) =>
+  request<SettlementOrderRow[]>(`/api/ultra/settlements/${restaurantId}`);
+
+/** Record a bank transfer against the orders it covered.
+ *
+ *  ⚠️ NAMED CODES, NEVER "EVERYTHING OWED" — the server enforces it and the UI
+ *  must not pretend otherwise. Settling by balance would absorb an order paid
+ *  between the report being read and the button being pressed: money marked as
+ *  sent that nobody sent.
+ *
+ *  ⚠️ AND IT ASSERTS SOMETHING THIS SYSTEM CANNOT VERIFY. Nothing checks that a
+ *  transfer happened; a person is saying it did, and the audit row is who. */
+export const ultraSettle = (restaurantId: number, codes: string[]) =>
+  request<SettleResult>(`/api/ultra/settlements/${restaurantId}`, {
+    method: "POST",
+    body: JSON.stringify({ codes }),
+  });
+
 export const ultraAudit = (limit = 100) =>
   request<AuditRow[]>(`/api/ultra/audit?limit=${limit}`);
 

@@ -819,6 +819,11 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **That message names no money and announces no cancellation.** The order is paid for, and `_give_up` deliberately decides nothing — so the notice states what is true and promises a person. |
 | 2026-09-16 | **A courier's webhook secret may arrive in a header, not only in the URL.** Pidge's dashboard has separate URL and Auth Token fields, so the clean URL an operator pastes 404'd against a route that demanded a token segment — silently, on their side and ours. See [§139](#139-pidges-form-has-two-fields-and-our-url-only-had-one-2026-09-16). |
 | 2026-09-16 | **Every plausible header is read, because authentication is by value.** The token must equal one we minted, so widening where we look for it cannot admit anyone — it only decides whether a correctly configured provider is understood. The one that authenticates is logged by NAME. |
+| 2026-09-16 | **Restaurants are paid by Cashfree Payouts, not Easy Split.** A loop computes batches; a person releases them. Fully automatic transfers were rejected: a bug in the share calculation would pay every restaurant the wrong amount before anybody saw a screen. See [§140](#140-paying-restaurants-cashfree-payouts-and-a-button-a-person-presses-2026-09-16). |
+| 2026-09-16 | **`split_at` is stamped when a transfer SUCCEEDS, never when one is queued**, so a failed batch leaves its orders owed. `payout_items.live` is what stops those same orders being queued twice in the meantime. |
+| 2026-09-16 | **An unreachable gateway leaves a batch queued, not failed.** No status means the call never landed and a transfer may be in flight; failing it would return the orders for a second batch to pay. |
+| 2026-09-16 | **A refund on an already-settled order is absorbed by NOKVO and counted.** Uncapped by decision, so `refunded_after_payout()` puts it on the Settler tab rather than in a bank statement. |
+| 2026-09-16 | **Postgres forbids a subquery in an index predicate**, so "one live batch per order" is enforced by a flag on the item row rather than by a partial index over `payouts.status`. |
 
 ---
 
@@ -17038,3 +17043,143 @@ refused, and a refusal naming the fields it tried while the secret it tried
 stays out of the log.
 
 Full suite: 3743 passed, 21 skipped.
+
+
+---
+
+## 140. Paying restaurants: Cashfree Payouts, and a button a person presses (2026-09-16)
+
+Easy Split is not coming. `7b7e473` made NOKVO hold each restaurant's share and
+`app/orders/settlements.py` turned that into a payable somebody reads off a
+screen and types into a bank. This replaces the typing.
+
+### Most of it already existed, which is the first thing to know
+
+* **The restaurant's bank details** — [§132.1](#1321-the-restaurant-can-add-its-settlement-account-in-settings)
+  collects holder, account number and IFSC in the console, write-only at the
+  API boundary, with a guard against silent replacement.
+* **The calculation** — `settlements.py`. The debt is `orders.split_at IS NULL`,
+  the share is the total minus NOKVO's ₹7.50, and refunded or unaccepted orders
+  are excluded because *"paying a restaurant for an order they refused is the
+  mistake this arrangement makes easy and Easy Split made impossible"*.
+* **The API** — three `/api/ultra/settlements` routes, settling by NAMED codes.
+
+What was missing was a screen and a gateway. ⚠️ **A REPORT NOBODY OPENS IS THE
+SAME AS NO REPORT** — `settlements.py` said so about itself, and then lived for
+a day behind an API with nothing rendering it.
+
+### The shape, and the one decision that set it
+
+**Everything is automated except the moment money leaves.** A loop computes
+batches; a person releases one. The alternative — a fully automatic transfer —
+was considered and rejected on a single argument: a bug in the share
+calculation pays every restaurant on the platform the wrong amount before
+anybody sees a screen. The same reasoning `publish-flows.yml` applies to
+publishing a flow: the irreversible act stays behind a deliberate human action.
+
+    PayoutBuilder (900s)   builds `queued` batches, confirms released ones
+    a person               releases
+    Cashfree Payouts       moves the money
+    PayoutBuilder          asks how it ended, stamps `split_at` on success
+
+### What the schema had to get right
+
+**The amount is FROZEN at queue time.** `settlements` can always recompute what
+is owed now; a transfer has to keep meaning what it meant when it was sent, or
+the money that left and the money we think left stop matching.
+
+⚠️ **`split_at` IS STAMPED ON SUCCESS, NEVER ON QUEUE.** A batch that fails must
+leave its orders owed — stamping early marks money settled that no bank moved,
+and the debt vanishes from the only report that shows it.
+
+That correct choice creates a window where an order is both `split_at IS NULL`
+and already inside a batch somebody is about to release. Without a second
+mechanism every surface built on `_owed` shows it again: the Settler tab offers
+it, and the next build queues it twice. Hence `payout_items.live`, and
+`settlements._owed` now excludes anything a live item claims.
+
+⚠️ **AND THE OBVIOUS WAY TO ENFORCE "ONE LIVE BATCH PER ORDER" DOES NOT EXIST IN
+POSTGRES.** A partial unique index over `payouts.status` — `WHERE payout_id IN
+(SELECT … FROM payouts …)` — is rejected: **subqueries are not allowed in index
+predicates.** It reads correctly, passes review, and fails at the production
+migration. `live` is a flag the predicate can evaluate without leaving the row,
+written in exactly one place, and the item row SURVIVES a failure because "what
+was in the batch that failed" is the first question anybody asks about one.
+
+### What the gateway code admits about itself
+
+⚠️ **CASHFREE PAYOUTS IS A DIFFERENT PRODUCT FROM CASHFREE PAYMENTS.** Different
+host, different credentials, different activation, usually an IP allow-list.
+`restaurants.cashfree_vendor_id` is an Easy Split VENDOR and is NOT reused — a
+beneficiary is a different object, and an id minted by one product handed to the
+other fails at the transfer, with money in flight.
+
+⚠️ **AND EVERY CONTRACT IN `app/payouts/cashfree.py` IS UNVERIFIED.** No NOKVO
+deployment has Payouts credentials, so unlike `pidge.py` — whose header is a
+list of things it MEASURED — nothing there has been sent to a live endpoint. The
+module says so in its own docstring rather than letting a reader assume
+otherwise, and three things reduce what that costs: the refusal body is kept
+verbatim, an unexpected SUCCESS is logged by its KEYS, and `transfer` is
+idempotent on our own id so a call whose answer we never saw can be repeated.
+
+The auth shape is the likeliest thing to be wrong. Cashfree has shipped two —
+an older `/payout/v1/authorize` bearer exchange and a newer header pair. The
+newer one is used because it matches the client next door; the symptom of
+guessing wrong is a 401 on the first call, and the alternative is named in the
+docstring.
+
+### The three states money can be in, and the one that would hurt
+
+    queued     computed, nothing sent, orders spoken for
+    released   at the gateway, NOT ours to cancel, orders still unstamped
+    paid       confirmed, `split_at` stamped
+    failed     orders returned to the owed pool
+
+⚠️ **AN UNREACHABLE GATEWAY IS NOT A FAILED PAYOUT**, and this is the most
+dangerous line in the feature. `CashfreeError` carries a status only when
+Cashfree actually answered; without one the call never landed and a transfer may
+yet be in flight. Failing the batch there would return its orders to the owed
+pool for a second batch to pay. So it stays `queued`, with the same
+`transfer_id`, which is what makes the retry safe rather than a second payment.
+
+⚠️ **AND "STILL MOVING" IS THE DEFAULT VERDICT.** `cashfree.settled` returns
+`None` for any status it does not recognise, which leaves the batch released. An
+in-flight transfer read as failed is the same duplicate payment by another
+route.
+
+### Refunds after a payout are absorbed, and counted
+
+The decision on this feature was that a refund on an already-settled order is
+NOKVO's to eat rather than netted off the restaurant's next batch. ⚠️ **THAT IS
+UNCAPPED, SO THE ONE THING IT MUST NOT ALSO BE IS INVISIBLE** — which is exactly
+the criticism `settlements.py` makes of the payable this replaces.
+`refunded_after_payout()` counts it and the Settler tab shows it.
+
+### Verified
+
+`tests/orders/test_payouts.py` — twenty-five tests. Building: the total equals
+the items, nothing is sent, a restaurant with no bank details is skipped rather
+than failed, an unaccepted order is never in a batch, a minimum holds a small
+balance back. Claiming: a queued order leaves the owed report, and building
+twice does not queue it twice. Closing: paying stamps, a redelivered
+confirmation stamps nothing twice, releasing stamps nothing at all, a failed
+batch gives the orders back and can be rebuilt with a NEW transfer id.
+Releasing: an unreachable gateway leaves it queued, a refusal fails it, a
+released batch cannot be released again, the stored beneficiary is not
+re-derived, an unrecognised status waits. And the boundary itself: the loop
+queues and confirms and never sends.
+
+⚠️ **THE GATEWAY IS STUBBED IN ALL OF THEM, AND THE FILE SAYS SO.** These prove
+the ledger behaves, not that the contract is right.
+
+Full suite: 3774 passed, 21 skipped. Frontend builds and type-checks.
+
+### What this still needs before a rupee moves
+
+1. **Cashfree Payouts credentials** — a separate client id and secret, separate
+   activation, and the droplet's egress IP registered in their allow-list. None
+   of it exists; Key Vault holds only the Payments pair.
+2. `PAYOUTS_ENABLED=true`, which is off by default and checked before a release
+   rather than before a build.
+3. A first release watched by somebody, because item 1 is also what turns every
+   unverified contract above into a measured one.

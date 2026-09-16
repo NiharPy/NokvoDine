@@ -49,6 +49,7 @@ from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core import deployment, observability
 from app.core.db import SessionLocal
+from app.payouts.loop import PayoutBuilder
 from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
 from app.messaging.notifier import Notifier
@@ -301,10 +302,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         log.exception("billing reconciler failed to start; NO SUBSCRIPTION WILL "
                       "BE COLLECTED until this process is restarted")
 
+    # ⚠️ IT QUEUES AND CONFIRMS, AND SENDS NOTHING. The decision on payouts was
+    # that everything is automated except the moment money leaves — so this loop
+    # computes batches and asks about released ones, and a person releases. A
+    # deployment with no Payouts credentials still builds the queue, which is
+    # the report that must never go dark.
+    payout_builder = PayoutBuilder(SessionLocal)
+    app.state.payout_builder = payout_builder
+    try:
+        await payout_builder.start()
+    except Exception:  # noqa: BLE001
+        log.exception("payout builder failed to start; NOTHING WILL BE QUEUED "
+                      "FOR SETTLEMENT until this process is restarted")
+
     try:
         yield
     finally:
         await inbox.stop()
+        # Moves no money and writes no orders, so it stops first.
+        await payout_builder.stop()
         # Writes no orders, so it stops early — reverse start order.
         await billing_reconciler.stop()
         await pidge_wallet_monitor.stop()

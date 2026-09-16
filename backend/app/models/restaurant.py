@@ -310,6 +310,18 @@ class Restaurant(Base):
     #: failed validation is discovered at settlement, which is far too late.
     cashfree_vendor_id: Mapped[str | None] = mapped_column(String(64))
 
+    #: Who a PAYOUT is sent to, as Cashfree Payouts knows them.
+    #:
+    #: ⚠️ **NOT `cashfree_vendor_id`, AND SHARING ONE COLUMN IS THE TRAP.** That
+    #: one is an Easy Split VENDOR — a different Cashfree product, a different
+    #: API, a different object. A beneficiary is the destination of a transfer.
+    #: An id minted by one product and handed to the other fails at the least
+    #: useful possible moment: the transfer itself, with money in flight.
+    #:
+    #: Null until the restaurant's bank details have been registered with
+    #: Payouts, which is what `payouts.service` does before its first transfer.
+    cashfree_beneficiary_id: Mapped[str | None] = mapped_column(String(64))
+
     #: The photograph a kitchen is shown by on the marketplace.
     #:
     #: ⚠️ A SEPARATE FIELD FROM ANY DISH PHOTO, and not a convenience. The best

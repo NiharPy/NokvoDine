@@ -7,6 +7,7 @@ import AuditTable from "@/components/ultra/AuditTable";
 import FeedbackTable from "@/components/ultra/FeedbackTable";
 import LeadTable from "@/components/ultra/LeadTable";
 import MessageTracker from "@/components/ultra/MessageTracker";
+import SettlerTable from "@/components/ultra/SettlerTable";
 import StaffTable from "@/components/ultra/StaffTable";
 import TenantTable from "@/components/ultra/TenantTable";
 import VoiceTracker from "@/components/ultra/VoiceTracker";
@@ -38,6 +39,7 @@ export default function UltraPage() {
     | "voice"
     | "feedback"
     | "leads"
+    | "settler"
     | "audit"
   >("staff");
 
@@ -67,6 +69,11 @@ export default function UltraPage() {
     { key: "voice" as const, label: "Voice" },
     { key: "feedback" as const, label: "Feedback" },
     { key: "leads" as const, label: "Leads" },
+    // ⚠️ A PAYABLE, NOT A REPORT. While Easy Split is off NOKVO holds each
+    // restaurant's share, and `app/orders/settlements.py` calls an unwatched
+    // balance the weakest part of that arrangement. The numbers had an API and
+    // no screen.
+    { key: "settler" as const, label: "Settler" },
     { key: "audit" as const, label: "Activity" },
   ];
 
@@ -99,6 +106,7 @@ export default function UltraPage() {
       {tab === "voice" && <VoiceTracker />}
       {tab === "feedback" && <FeedbackTable />}
       {tab === "leads" && <LeadTable />}
+      {tab === "settler" && <SettlerTable />}
       {tab === "audit" && <AuditTable />}
     </>
   );

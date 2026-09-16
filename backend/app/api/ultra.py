@@ -1063,6 +1063,164 @@ class SettleOut(BaseModel):
     skipped: list[str]
 
 
+class PayoutRow(BaseModel):
+    id: int
+    restaurant_id: int
+    restaurant_name: str
+    status: str
+    amount_paise: int
+    order_count: int
+    created_at: datetime
+    released_at: datetime | None = None
+    paid_at: datetime | None = None
+    last_error: str | None = None
+    #: Whether a destination is registered. A queued batch for a restaurant with
+    #: no beneficiary can still be released — registration happens then — but
+    #: the screen should say which is which.
+    beneficiary_id: str | None = None
+
+
+class PayoutsOut(BaseModel):
+    payouts: list[PayoutRow]
+    #: ⚠️ THE COST OF "ABSORB IT", ON THE SCREEN. The decision on this feature
+    #: was that a refund on an already-settled order is NOKVO's to eat rather
+    #: than netted off the restaurant's next batch. That is uncapped, so it is
+    #: shown rather than left to be discovered in a bank statement.
+    absorbed_refund_orders: int
+    absorbed_refund_paise: int
+    #: Whether this deployment could send anything at all.
+    payouts_enabled: bool
+    gateway_configured: bool
+
+
+@router.get("/payouts", response_model=PayoutsOut)
+async def payouts(db: SessionDep, limit: int = 100) -> PayoutsOut:
+    """Batches waiting to be released, and what has happened recently."""
+    from sqlalchemy.orm import selectinload
+
+    from app.models.payout import Payout
+    from app.payouts import cashfree as payout_gateway
+    from app.payouts.service import refunded_after_payout
+
+    rows = (
+        await db.execute(
+            select(Payout, Restaurant.name)
+            .join(Restaurant, Restaurant.id == Payout.restaurant_id)
+            .options(selectinload(Payout.items))
+            .order_by(Payout.id.desc())
+            .limit(min(limit, 500))
+        )
+    ).all()
+
+    absorbed = await refunded_after_payout(db)
+    return PayoutsOut(
+        payouts=[
+            PayoutRow(
+                id=p.id,
+                restaurant_id=p.restaurant_id,
+                restaurant_name=name,
+                status=p.status.value,
+                amount_paise=int(p.amount_paise),
+                order_count=int(p.order_count),
+                created_at=p.created_at,
+                released_at=p.released_at,
+                paid_at=p.paid_at,
+                last_error=p.last_error,
+                beneficiary_id=p.beneficiary_id,
+            )
+            for p, name in rows
+        ],
+        absorbed_refund_orders=absorbed["orders"],
+        absorbed_refund_paise=absorbed["paise"],
+        payouts_enabled=settings.payouts_enabled,
+        gateway_configured=payout_gateway.configured(),
+    )
+
+
+@router.post("/payouts/build", response_model=PayoutsOut)
+async def build_payouts(db: SessionDep, actor: UltraAdmin) -> PayoutsOut:
+    """Compute batches now, rather than waiting for the loop.
+
+    Queues only — nothing is sent. Safe to press twice: an order already in a
+    live batch cannot be claimed by a second one.
+    """
+    from app.payouts.service import build_batches
+
+    built = await build_batches(db, minimum_paise=settings.payout_minimum_paise)
+    if built:
+        record(
+            db,
+            actor=actor,
+            action="payouts.built",
+            target_type="payout",
+            target_id=None,
+            detail={
+                "batches": len(built),
+                "paise": sum(int(p.amount_paise) for p in built),
+            },
+        )
+        await db.commit()
+    return await payouts(db)
+
+
+@router.post("/payouts/{payout_id}/release", response_model=PayoutRow)
+async def release_payout(
+    payout_id: int, db: SessionDep, actor: UltraAdmin
+) -> PayoutRow:
+    """Send one batch. ⚠️ THIS MOVES MONEY AND CANNOT BE UNDONE.
+
+    ⚠️ **AUDITED BEFORE THE CALL, NOT AFTER.** Who pressed it is the fact worth
+    keeping even when the transfer then fails — especially then. The audit row
+    is written in the same transaction the release runs in, so there is no
+    outcome in which money moved and nobody is recorded as having sent it.
+    """
+    from app.models.payout import Payout
+    from app.payouts import cashfree as payout_gateway
+    from app.payouts.service import release
+
+    payout = await db.get(Payout, payout_id)
+    if payout is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such payout.")
+
+    record(
+        db,
+        actor=actor,
+        action="payout.released",
+        target_type="payout",
+        target_id=payout.id,
+        detail={
+            "restaurant_id": payout.restaurant_id,
+            "paise": int(payout.amount_paise),
+            "orders": int(payout.order_count),
+            "transfer_id": payout.transfer_id,
+        },
+    )
+    await db.commit()
+
+    try:
+        await release(db, payout)
+    except payout_gateway.CashfreeError as exc:
+        # Verbatim: "beneficiary not found", "IP not whitelisted" and
+        # "insufficient balance" need three different people to do three
+        # different things, and a paraphrase loses which.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+
+    restaurant = await db.get(Restaurant, payout.restaurant_id)
+    return PayoutRow(
+        id=payout.id,
+        restaurant_id=payout.restaurant_id,
+        restaurant_name=restaurant.name if restaurant else "",
+        status=payout.status.value,
+        amount_paise=int(payout.amount_paise),
+        order_count=int(payout.order_count),
+        created_at=payout.created_at,
+        released_at=payout.released_at,
+        paid_at=payout.paid_at,
+        last_error=payout.last_error,
+        beneficiary_id=payout.beneficiary_id,
+    )
+
+
 @router.get("/settlements", response_model=list[SettlementRow])
 async def settlements(db: SessionDep) -> list[SettlementRow]:
     """Every restaurant owed money, oldest debt first."""

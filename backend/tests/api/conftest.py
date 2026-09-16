@@ -105,6 +105,13 @@ _TABLES = [
         # restaurant really took its orders with it rather than trusting the
         # model definitions to mean what they say.
         "orders",
+        # ⚠️ `settlements._owed` JOINS THESE ON EVERY "WHAT DO WE OWE" QUERY.
+        # `split_at` is stamped when a payout SUCCEEDS, so a queued batch is the
+        # only thing keeping its orders out of the owed report — the exclusion
+        # reads `payout_items.live`, which means any suite that touches orders
+        # needs the tables to exist even when it never writes one.
+        "payouts",
+        "payout_items",
         "order_items",
         "carts",
         "cart_items",

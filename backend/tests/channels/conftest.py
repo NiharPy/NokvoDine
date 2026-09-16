@@ -87,6 +87,13 @@ _TABLES = [
         # foreign key to `diner_addresses`, so the two are created together.
         "diner_addresses",
         "orders",
+        # ⚠️ `settlements._owed` JOINS THESE ON EVERY "WHAT DO WE OWE" QUERY.
+        # `split_at` is stamped when a payout SUCCEEDS, so a queued batch is the
+        # only thing keeping its orders out of the owed report — the exclusion
+        # reads `payout_items.live`, which means any suite that touches orders
+        # needs the tables to exist even when it never writes one.
+        "payouts",
+        "payout_items",
         "order_items",
         # The message-type tracker's ledger, written by
         # `app/messaging/usage.py` on every delivery status.

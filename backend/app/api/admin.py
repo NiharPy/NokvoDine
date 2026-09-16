@@ -686,6 +686,17 @@ _CASCADES: tuple[str, ...] = (
     # other way: a request from a business no longer on the platform describes
     # nothing either.
     "restaurant_feedback",
+    # ⚠️ DELETING A RESTAURANT DESTROYS ITS PAYOUT HISTORY, and that is money
+    # that left NOKVO's bank for theirs. The cascade is right — a batch that
+    # names no restaurant reconciles nothing — but the count is what the
+    # response and the audit row report, and `admin_audit_log` carries no FK to
+    # `restaurants` precisely so it survives to say the transfers happened.
+    # Same reasoning as the wallet and invoice tables.
+    #
+    # `payout_items` is deliberately absent, for `order_items`' reason: it has
+    # no link to `restaurants` at all and cascades off `payouts`, one level
+    # further down.
+    "payouts",
     # Permission to market to a diner, and the record of anyone who said STOP.
     #
     # ⚠️ THE CASCADE IS RIGHT AND IT STILL DESERVES THE COUNT. A consent to
