@@ -156,7 +156,22 @@ async def issue(
             supplier_state_code=restaurant.state_code or restaurant.gstin[:2],
             recipient_name=order.diner_name,
             recipient_address=order.delivery_address_text,
-            taxable_paise=int(order.subtotal_paise),
+            # ⚠️ **THE TAXABLE VALUE IS NOT ALWAYS THE SUBTOTAL.** On a menu
+            # whose prices already contain the GST, the subtotal IS the
+            # tax-inclusive figure, so the taxable value is what is left
+            # after the tax comes out — and `taxable + cgst + sgst` must
+            # equal the line total on the face of the document.
+            #
+            # ⚠️ READ FROM THE ORDER, NEVER FROM THE RESTAURANT. The flag on
+            # the restaurant is today's answer; `orders.tax_included` is
+            # what was true when this money changed hands, and an issued
+            # invoice must not restate itself because somebody flipped a
+            # switch afterwards.
+            taxable_paise=(
+                int(order.subtotal_paise) - int(order.tax_paise or 0)
+                if getattr(order, "tax_included", False)
+                else int(order.subtotal_paise)
+            ),
             cgst_paise=split.cgst_paise,
             sgst_paise=split.sgst_paise,
             delivery_paise=int(order.delivery_paise or 0),

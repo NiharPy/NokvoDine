@@ -132,6 +132,26 @@ class Restaurant(Base):
     # for one. Existing rows are untouched — a column default applies to new
     # inserts only, which is the intended blast radius.
     tax_rate: Mapped[float] = mapped_column(Numeric(5, 4), default=GST_RATE)
+
+    #: Whether the prices on this restaurant's menu ALREADY contain the GST.
+    #:
+    #: ⚠️ **IT CHANGES WHERE THE TAX COMES FROM, NEVER WHETHER THERE IS ANY.**
+    #: False adds `tax_rate` on top of the menu price; True says the menu price
+    #: already contains it and the tax is EXTRACTED from what is there:
+    #:
+    #:     exclusive   tax = subtotal × rate
+    #:     inclusive   tax = subtotal − subtotal ÷ (1 + rate)
+    #:
+    #: ⚠️ SETTING `tax_paise` TO ZERO FOR AN INCLUSIVE MENU WOULD BE THE OBVIOUS
+    #: IMPLEMENTATION AND A FILING ERROR. `app/invoicing/service.py` builds a
+    #: real tax invoice from `orders.tax_paise`, splits it into CGST and SGST
+    #: and prints it under the restaurant's own GSTIN — so a zero there is a
+    #: document understating the tax collected, in the restaurant's name.
+    #:
+    #: ⚠️ DEFAULTS FALSE, WHICH IS WHAT EVERY EXISTING ROW ALREADY DOES. Today
+    #: every restaurant has tax added on top; a default of True would silently
+    #: reduce the price of every order on the platform.
+    prices_include_gst: Mapped[bool] = mapped_column(Boolean, default=False)
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)
 
     # ------------------------------------------------------ operating rules

@@ -132,6 +132,11 @@ class TotalsOut(BaseModel):
     #: answers a complaint about, for a fee that is not even theirs.
     service_paise: int
     total_paise: int
+    #: ⚠️ CARRIED BECAUSE A RENDERER READS IT. On a menu whose prices already
+    #: contain the GST, the tax is inside `subtotal_paise` rather than added to
+    #: it — so a surface that lists it as another line shows a column that does
+    #: not sum to the total. `app/chat/render.py` words it from this.
+    tax_included: bool = False
     item_count: int
     meets_minimum: bool
     minimum_paise: int

@@ -283,7 +283,16 @@ def cart_summary(lines: list, totals) -> dict:
     body = f"*Your order*\n\n{body}\n\n"
     body += f"Subtotal {rupees(totals.subtotal_paise)}\n"
     if totals.tax_paise:
-        body += f"Tax {rupees(totals.tax_paise)}\n"
+        # ⚠️ WORDED FROM `tax_included`, BECAUSE ON AN INCLUSIVE MENU THE
+        # LINES DO NOT SUM TO THE TOTAL. The tax is already inside the
+        # subtotal, so listing it as another addition invites a diner to add
+        # the column up, get a bigger number than the total, and stop
+        # believing the receipt.
+        body += (
+            f"(includes GST {rupees(totals.tax_paise)})\n"
+            if totals.tax_included
+            else f"Tax {rupees(totals.tax_paise)}\n"
+        )
     if totals.delivery_paise:
         body += f"Delivery {rupees(totals.delivery_paise)}\n"
     # ⚠️ NAMED AND SHOWN BEFORE THEY CONFIRM. A charge a diner meets for the

@@ -836,6 +836,9 @@ refusing preflight, not a flag day).
 | 2026-09-17 | **Marketing consent is NOT required to place an order, and will not be.** Consent conditioned on a service it is not needed for is not freely given under DPDP, a coerced opt-in is not an opt-in at Meta, and complaints land on the integration the product runs on. `terms` is required because it is the contract for the service itself. |
 | 2026-09-17 | **One implementation of checkout consent, in `navigation.record_checkout_consent`.** Two copies is precisely how the second flow shipped without any. |
 | 2026-09-17 | **v2 and v3 must be re-provisioned and republished** before the new ticks reach a diner — Meta cannot update a published flow. Until then the code is correct and the form on a phone is the old one, which consents to nothing. |
+| 2026-09-17 | **A restaurant can declare its menu prices GST-inclusive.** The flag changes where the tax comes from — added on top, or extracted from the price — and NEVER whether there is any. See [§144](#144-menus-priced-with-the-gst-already-in-them-2026-09-17). |
+| 2026-09-17 | **Setting `tax_paise` to zero for an inclusive menu would be a filing error**, not a simplification: the tax invoice is built from it, split CGST/SGST, and issued under the restaurant's own GSTIN. |
+| 2026-09-17 | **`invoices.taxable_paise` is no longer always the subtotal**, and `orders.tax_included` is a snapshot — reading today's flag would restate documents already issued. |
 
 ---
 
@@ -17502,3 +17505,86 @@ needed a real restaurant fixture, because the shared function writes BOTH
 permissions and the marketing row has a foreign key.
 
 Full suite: 3801 passed, 21 skipped.
+
+
+---
+
+## 144. Menus priced with the GST already in them (2026-09-17)
+
+`restaurants.prices_include_gst`. False — the default, and what every existing
+row already does — adds `tax_rate` on top of the menu price. True says the price
+already contains it.
+
+    exclusive   tax = subtotal × 5%            total = subtotal + tax + delivery + service
+    inclusive   tax = subtotal − subtotal÷1.05 total = subtotal + delivery + service
+
+On ₹500 of food: exclusive bills ₹525 with ₹25 of tax; inclusive bills ₹500 with
+₹23.81 of tax already inside it.
+
+### ⚠️ THE OBVIOUS IMPLEMENTATION IS A FILING ERROR
+
+"Prices include GST" reads like "set the tax to zero", and it is not.
+`app/invoicing/service.py` builds a REAL tax invoice from `orders.tax_paise`,
+splits it into CGST and SGST, and prints it under the RESTAURANT'S OWN GSTIN. A
+zero there is a document understating the tax collected, issued in their name,
+against their registration.
+
+So the flag never changes WHETHER there is tax — only where it comes from. It is
+added, or it is extracted; it is always broken out.
+
+Three consequences, all of them load-bearing:
+
+**The taxable value stops being the subtotal.** `invoices.taxable_paise` was
+`order.subtotal_paise` unconditionally. On an inclusive menu the subtotal IS the
+tax-inclusive figure, so the taxable value is what remains after the tax comes
+out — otherwise `taxable + cgst + sgst` does not equal the line total on the
+face of the document.
+
+**The tax is derived by SUBTRACTION, not a second multiplication.** `subtotal −
+subtotal÷(1+rate)` and `subtotal × rate÷(1+rate)` are algebraically identical
+and only the first guarantees `taxable + tax == subtotal` to the paisa. An
+invoice whose parts do not add up to its own line total is one a tax officer
+asks about. A test walks several quantities, because an odd subtotal is the case
+that does not divide cleanly.
+
+**`orders.tax_included` is a snapshot, not a join.** Reading the restaurant's
+CURRENT flag when an invoice is built would restate an already-issued document
+every time somebody flipped the switch — the failure
+`invoices.tax_rate_percent` and `orders.delivery_address_text` are both frozen
+copies to prevent.
+
+### The receipts had to change too, and that is not cosmetic
+
+⚠️ **ON AN INCLUSIVE MENU THE LINES DO NOT SUM TO THE TOTAL.** The tax is inside
+the subtotal, so a receipt listing it as another line shows a column that adds
+up to more than the amount charged. `CartTotals.tax_included` exists so a
+renderer can tell, and two surfaces read it:
+
+* the WhatsApp receipt says `(includes GST ₹23.81)` rather than `Tax ₹23.81`;
+* the flow's CONFIRM screen stops adding the tax to its Items line.
+
+A diner who adds up a receipt and gets a different number stops believing the
+next one.
+
+### Defaults
+
+⚠️ **FALSE EVERYWHERE, AND NOTHING IS BACKFILLED.** Every restaurant today has
+tax added on top; a default of True would silently reduce the price of every
+order on the platform and understate the tax on every invoice issued afterwards.
+`false` is the historically accurate answer for every row that exists.
+
+### Verified
+
+Four tests in `tests/cart/test_service.py`: exclusive adds it on top and the
+total is the sum of its parts; inclusive extracts it, keeps a real tax figure
+and does NOT add it again; taxable and tax sum to the menu price across several
+quantities; and the same cart is cheaper by exactly the tax when the flag is on.
+
+Full suite: 3807 passed, 21 skipped.
+
+### Not built
+
+A console control. The flag is reachable only through
+`PATCH /api/admin/restaurants/{id}` — deliberate for one deploy, because getting
+it wrong on a live menu changes every price, and staff can set it while the
+behaviour is watched.

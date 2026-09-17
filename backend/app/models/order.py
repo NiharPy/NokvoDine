@@ -231,6 +231,18 @@ class Order(Base):
 
     subtotal_paise: Mapped[int] = mapped_column(BigInteger)
     tax_paise: Mapped[int] = mapped_column(BigInteger)
+
+    #: Whether `tax_paise` was EXTRACTED from the menu price rather than
+    #: added to it — `restaurants.prices_include_gst` at the moment this
+    #: order was placed.
+    #:
+    #: ⚠️ **SNAPSHOT, NOT A JOIN.** The tax invoice's taxable value is
+    #: `subtotal − tax` for an inclusive menu and `subtotal` for an
+    #: exclusive one. Reading the restaurant's CURRENT flag at invoice
+    #: time would restate a document every time somebody flipped a
+    #: switch — the same reason `delivery_address_text` and
+    #: `invoices.tax_rate_percent` are frozen copies.
+    tax_included: Mapped[bool] = mapped_column(Boolean, default=False)
     delivery_paise: Mapped[int] = mapped_column(BigInteger)
 
     #: ⚠️ NOKVO'S REVENUE, NOT THE RESTAURANT'S. Its own column rather than part

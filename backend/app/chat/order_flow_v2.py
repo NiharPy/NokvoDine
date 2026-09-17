@@ -328,7 +328,15 @@ def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
     """
     estimated = "" if exact else " (estimated)"
     return {
-        "items_line": f"Items {rupees(totals.subtotal_paise + totals.tax_paise)}",
+        # ⚠️ ADDING THE TAX HERE IS RIGHT ONLY WHEN IT WAS ADDED TO THE
+        # PRICE. On an inclusive menu `subtotal_paise` already contains it,
+        # so this sum would overstate the food by the tax and disagree with
+        # the total on the same screen.
+        "items_line": (
+            f"Items {rupees(totals.subtotal_paise)}"
+            if totals.tax_included
+            else f"Items {rupees(totals.subtotal_paise + totals.tax_paise)}"
+        ),
         "delivery_line": (
             f"Delivery {rupees(totals.delivery_paise)}{estimated}"
             if totals.delivery_paise else "Delivery included"

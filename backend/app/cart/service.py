@@ -73,6 +73,12 @@ class CartTotals:
     #: GST return.
     service_paise: int
     total_paise: int
+    #: Whether `tax_paise` was EXTRACTED from `subtotal_paise` rather than added
+    #: to it. ⚠️ A RENDERER MUST READ THIS BEFORE LISTING TAX AS A LINE: on an
+    #: inclusive menu the lines do not sum to the total, because the tax is
+    #: already inside the subtotal, and a receipt that adds it up on screen is
+    #: one a diner will not trust again.
+    tax_included: bool
     item_count: int
     meets_minimum: bool
     minimum_paise: int
@@ -208,9 +214,31 @@ class CartService:
         # subtotal — matching agent.py — rather than per line, which would
         # accumulate a different total.
         rate = Decimal(str(restaurant.tax_rate or 0))
-        tax = int(
-            (Decimal(subtotal) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        )
+        inclusive = bool(getattr(restaurant, "prices_include_gst", False))
+        if inclusive:
+            # ⚠️ **EXTRACTED, NOT ZEROED.** The menu price already contains the
+            # tax, so the taxable value is `subtotal ÷ (1 + rate)` and the tax
+            # is the remainder. Setting it to zero would be the obvious
+            # implementation and a filing error:
+            # `app/invoicing/service.py` builds a real tax invoice from
+            # `orders.tax_paise`, splits it CGST/SGST and prints it under the
+            # restaurant's own GSTIN.
+            #
+            # ⚠️ AND THE SUBTRACTION, NOT `subtotal × rate ÷ (1 + rate)`
+            # DIRECTLY. Both are algebraically the same; only this one
+            # guarantees `taxable + tax == subtotal` to the paisa, and an
+            # invoice whose parts do not sum to its own line total is one a
+            # tax officer asks about.
+            taxable = (Decimal(subtotal) / (Decimal(1) + rate)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+            tax = subtotal - int(taxable)
+        else:
+            tax = int(
+                (Decimal(subtotal) * rate).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
         # An empty cart is never charged for delivery, quote or no quote —
         # there is nothing to carry, and the override must not resurrect a fee
         # the flat path would not have charged either.
@@ -249,7 +277,12 @@ class CartService:
             tax_paise=tax,
             delivery_paise=delivery,
             service_paise=service,
-            total_paise=subtotal + tax + delivery + service,
+            # ⚠️ THE TAX IS ADDED ONLY WHEN IT WAS NOT ALREADY IN THE PRICE.
+            # On an inclusive menu `subtotal` carries it, so adding `tax` here
+            # would charge it twice — the one bug in this whole change that a
+            # diner would notice and nobody would be able to explain.
+            total_paise=subtotal + (0 if inclusive else tax) + delivery + service,
+            tax_included=inclusive,
             item_count=sum(i.quantity for i in items),
             meets_minimum=subtotal >= minimum,
             minimum_paise=minimum,

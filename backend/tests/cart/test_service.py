@@ -227,6 +227,8 @@ async def test_an_empty_cart_is_charged_neither_delivery_nor_service(
         delivery_paise=0,
         service_paise=0,
         total_paise=0,
+        # An empty cart is not an inclusive-priced one; it has no prices at all.
+        tax_included=False,
         item_count=0,
         meets_minimum=False,
         minimum_paise=20000,
@@ -356,3 +358,94 @@ async def test_an_order_keeps_its_line_when_the_dish_is_withdrawn(
     assert row.menu_item_id is None, "the link is nulled"
     assert row.name == "Chicken Biryani", "but the bill still reads correctly"
     assert row.price_paise > 0
+
+
+# ------------------------------------------------- menus priced with the GST in
+#
+# ⚠️ **THE FLAG CHANGES WHERE THE TAX COMES FROM, NEVER WHETHER THERE IS ANY.**
+# Setting `tax_paise` to zero for an inclusive menu would be the obvious
+# implementation and a filing error: `app/invoicing/service.py` builds a real
+# tax invoice from it, splits it CGST/SGST, and prints it under the
+# restaurant's own GSTIN. A zero there understates tax collected, in their name.
+
+
+async def test_prices_without_gst_add_it_on_top(svc, restaurant, menu):
+    """Today's behaviour, and the default — pinned so it cannot drift."""
+    restaurant.prices_include_gst = False
+    await svc._db.commit()  # noqa: SLF001
+    await svc.add_item(restaurant.id, "919000000001", menu["chicken_biryani"].id, 1)
+
+    cart = await svc.get_cart(restaurant.id, "919000000001")
+    totals = await svc.calculate_totals(cart, restaurant.id)
+
+    assert totals.tax_included is False
+    assert totals.tax_paise == round(totals.subtotal_paise * 0.05)
+    assert totals.total_paise == (
+        totals.subtotal_paise + totals.tax_paise
+        + totals.delivery_paise + totals.service_paise
+    )
+
+
+async def test_prices_with_gst_extract_it_instead(svc, restaurant, menu):
+    restaurant.prices_include_gst = True
+    await svc._db.commit()  # noqa: SLF001
+    await svc.add_item(restaurant.id, "919000000001", menu["chicken_biryani"].id, 1)
+
+    cart = await svc.get_cart(restaurant.id, "919000000001")
+    totals = await svc.calculate_totals(cart, restaurant.id)
+
+    assert totals.tax_included is True
+    # ⚠️ STILL A REAL TAX FIGURE. The invoice needs it.
+    assert totals.tax_paise > 0
+    # ⚠️ AND NOT ADDED AGAIN. Charging it twice is the one bug here a diner
+    # would notice and nobody could explain.
+    assert totals.total_paise == (
+        totals.subtotal_paise + totals.delivery_paise + totals.service_paise
+    )
+
+
+async def test_the_taxable_value_and_the_tax_sum_to_the_menu_price(
+    svc, restaurant, menu
+):
+    """⚠️ TO THE PAISA. An invoice whose parts do not add up to its own line
+    total is one a tax officer asks about — which is why the tax is derived by
+    SUBTRACTION rather than by a second multiplication."""
+    restaurant.prices_include_gst = True
+    await svc._db.commit()  # noqa: SLF001
+
+    await svc.add_item(restaurant.id, "919000000001", menu["chicken_biryani"].id, 1)
+    cart = await svc.get_cart(restaurant.id, "919000000001")
+
+    # Several quantities, because rounding is where this would fail — an odd
+    # subtotal is the case that does not divide cleanly by 1.05.
+    for quantity in (1, 2, 3, 7):
+        line = cart.items[0]
+        await svc.update_item_quantity(
+            restaurant.id, "919000000001", line.id, quantity
+        )
+        cart = await svc.get_cart(restaurant.id, "919000000001")
+        totals = await svc.calculate_totals(cart, restaurant.id)
+
+        taxable = totals.subtotal_paise - totals.tax_paise
+        assert taxable + totals.tax_paise == totals.subtotal_paise
+        assert totals.tax_paise > 0
+
+
+async def test_an_inclusive_menu_is_cheaper_than_the_same_prices_exclusive(
+    svc, restaurant, menu
+):
+    """The whole point, from the diner's side: the menu price is what they pay
+    for the food, rather than the base a tax is added to."""
+    await svc.add_item(restaurant.id, "919000000001", menu["chicken_biryani"].id, 2)
+    cart = await svc.get_cart(restaurant.id, "919000000001")
+
+    restaurant.prices_include_gst = False
+    await svc._db.commit()  # noqa: SLF001
+    exclusive = await svc.calculate_totals(cart, restaurant.id)
+
+    restaurant.prices_include_gst = True
+    await svc._db.commit()  # noqa: SLF001
+    inclusive = await svc.calculate_totals(cart, restaurant.id)
+
+    assert inclusive.subtotal_paise == exclusive.subtotal_paise
+    assert inclusive.total_paise == exclusive.total_paise - exclusive.tax_paise

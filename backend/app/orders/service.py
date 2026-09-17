@@ -395,6 +395,12 @@ class OrderService:
             status=born,
             subtotal_paise=totals.subtotal_paise,
             tax_paise=totals.tax_paise,
+            # ⚠️ FROZEN WITH THE MONEY IT DESCRIBES. The tax invoice's
+            # taxable value is `subtotal − tax` for an inclusive menu and
+            # `subtotal` for an exclusive one; reading the restaurant's
+            # CURRENT flag at invoice time would restate an issued document
+            # every time somebody flipped a switch.
+            tax_included=totals.tax_included,
             delivery_paise=totals.delivery_paise,
             service_paise=totals.service_paise,
             total_paise=totals.total_paise,

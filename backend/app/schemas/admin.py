@@ -94,6 +94,11 @@ class _RestaurantFields(BankDetailsIn):
 
     # The column is Numeric(5, 4) — a rate, not a percentage. 0.05, not 5.
     tax_rate: float | None = Field(default=None, ge=0, le=1)
+    #: Whether the menu's prices already contain the GST. False adds
+    #: `tax_rate` on top; True extracts it from what is already there.
+    #: ⚠️ IT NEVER CHANGES WHETHER THERE IS TAX, only where it comes from —
+    #: the tax invoice breaks it out either way.
+    prices_include_gst: bool | None = None
     prep_time_minutes: int | None = Field(default=None, ge=0, le=600)
     acceptance_sla_minutes: int | None = Field(default=None, ge=1, le=240)
 
@@ -501,6 +506,8 @@ class RestaurantDetail(BaseModel):
     delivery_fee_paise: int
     min_order_paise: int
     tax_rate: float
+    #: Where the tax comes from, not whether there is any. See `_RestaurantFields`.
+    prices_include_gst: bool
     prep_time_minutes: int
     acceptance_sla_minutes: int
     opens_at: time | None
