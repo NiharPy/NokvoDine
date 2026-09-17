@@ -167,3 +167,19 @@ class UserOut(BaseModel):
     # and a user only ever sees their OWN role, via /api/auth/me.
     role: str
     created_at: datetime
+
+    #: What this restaurant's plan unlocks, so the console can render the right
+    #: tabs on FIRST PAINT.
+    #:
+    #: ⚠️ ON THE SESSION RATHER THAN A SECOND REQUEST, and that is the whole
+    #: reason: a nav that fetches its own entitlements shows every tab for a
+    #: beat and then removes some, which reads as the page breaking. `/me` is
+    #: already fetched before anything renders.
+    #:
+    #: ⚠️ AND IT DECIDES WHAT IS DRAWN, NEVER WHAT IS ALLOWED — the same
+    #: sentence `role` above carries. `campaigns.require_plan` and
+    #: `analytics.require_analytics` refuse the requests; this only tidies a
+    #: toolbar.
+    #:
+    #: Empty for staff accounts, which have no restaurant and no plan.
+    features: dict[str, bool] = Field(default_factory=dict)

@@ -16,7 +16,7 @@ itself from the enum — a literal tuple cannot notice a new state.
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,9 +26,47 @@ from app.models import COUNTED, Order, OrderItem, OrderStatus
 from app.schemas.order import AnalyticsSummary, TopItem
 from app.schemas.taste_analytics import TasteAnalyticsOut
 
-router = APIRouter(prefix="/api/analytics", tags=["analytics"])
-
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+async def require_analytics(db: SessionDep, rid: RestaurantId) -> None:
+    """Refuse a restaurant whose plan does not include analytics.
+
+    ⚠️ **THE PRICING SHEET SOLD THIS FROM `marketing_3` UPWARD AND NOTHING WAS
+    CHECKING.** Every restaurant could read its analytics regardless of what it
+    paid for — the same gap `campaigns.require_plan` was written to close for
+    marketing, in the surface next door.
+
+    ⚠️ **AND IT TAKES SOMETHING AWAY FROM `basic_1` RESTAURANTS THAT HAVE IT
+    TODAY.** That is the deliberate consequence of making the sheet true rather
+    than an oversight; anyone on the cheapest plan who has been reading these
+    pages stops being able to. Worth saying to them rather than letting them
+    discover it.
+
+    ⚠️ IT READS `Plan.analytics`, NOT `Plan.marketing`, even though the two
+    cover the same plans today. One flag meaning two things works until a plan
+    sells one without the other, and on that day the bug is a restaurant losing
+    a feature it pays for.
+
+    ⚠️ AT THE ROUTER LEVEL, so a route added later cannot forget it — the
+    arrangement `/api/ultra` uses, and for the reason it gives: a convention
+    decays, a dependency does not.
+    """
+    from app.billing.entitlements import features_for
+
+    if not (await features_for(db, rid)).analytics:
+        raise HTTPException(
+            status.HTTP_402_PAYMENT_REQUIRED,
+            "Customer activity and performance analytics are included from the "
+            "3-month plan upward. Your current plan does not include them.",
+        )
+
+
+router = APIRouter(
+    prefix="/api/analytics",
+    tags=["analytics"],
+    dependencies=[Depends(require_analytics)],
+)
 
 
 @router.get("/summary", response_model=AnalyticsSummary)

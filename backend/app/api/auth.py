@@ -167,8 +167,32 @@ async def logout(response: Response) -> None:
 
 
 @router.get("/me", response_model=UserOut)
-async def me(user: CurrentUser) -> User:
-    return user
+async def me(user: CurrentUser, db: SessionDep) -> UserOut:
+    """Who is signed in, and what their plan draws.
+
+    ⚠️ **THE FEATURES ARE COMPUTED HERE, NOT DERIVED IN THE BROWSER.**
+    `lib/api.ts` keeps a copy of the plan table for the pricing cards and it has
+    already drifted — its `Plan` type has no `marketing` field at all — so a
+    console deriving entitlement from it would be reading a table that cannot
+    answer. See `app/billing/entitlements.py`.
+    """
+    from app.billing.entitlements import features_for
+
+    features = await features_for(db, user.restaurant_id)
+    return UserOut(
+        id=user.id,
+        name=user.name,
+        restaurant_id=user.restaurant_id,
+        facebook_linked=user.facebook_linked,
+        google_bound=user.google_bound,
+        role=user.role.value if hasattr(user.role, "value") else str(user.role),
+        created_at=user.created_at,
+        features={
+            "marketing": features.marketing,
+            "analytics": features.analytics,
+            "priority": features.priority,
+        },
+    )
 
 
 # --------------------------------------------------------------- second factor

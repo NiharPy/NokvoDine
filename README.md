@@ -829,6 +829,9 @@ refusing preflight, not a flag day).
 | 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
 | 2026-09-17 | **A trial grants marketing and never `priority`.** §64's fairness rules constrain paid placement, and a free trial buying promoted ranking would rank an unpaid restaurant above paying ones. |
 | 2026-09-17 | **Once-only leaks through restaurant deletion, knowingly.** Closing it needs a key that outlives the restaurant; deferred until reps are known to hold delete rights. |
+| 2026-09-17 | **The console nav shows only what the plan bought**, computed server-side and carried on `/api/auth/me`. The frontend's own `PLANS` copy cannot answer it — its `Plan` type has no `marketing` field — so entitlement is never derived in the browser. See [§142](#142-the-nav-shows-what-the-plan-bought-2026-09-17). |
+| 2026-09-17 | **`/api/analytics` is gated for the first time.** It had no plan check at all while the sheet sold analytics from the 3-month plan upward; hiding the tab alone would have been theatre. ⚠️ This REMOVES access from `basic_1` restaurants that have it today. |
+| 2026-09-17 | **`Plan.analytics` is its own flag, not a reading of `Plan.marketing`**, even though the two cover the same plans today — one flag meaning two things breaks the day a plan sells one without the other. |
 
 ---
 
@@ -17320,3 +17323,82 @@ constraint — verified against the live database by `d5b83f1c9a47` — and the
 column is sized from `pending_mandate` at 15, where `trialing` is 8.
 
 Full suite: 3791 passed, 21 skipped.
+
+
+---
+
+## 142. The nav shows what the plan bought (2026-09-17)
+
+Marketing and Analytics are now hidden from a restaurant whose plan does not
+include them. Two things turned up on the way that mattered more than the nav.
+
+### The console could not answer the question, and the shortcut was already wrong
+
+`/api/auth/me` returned `id, name, restaurant_id, role, facebook_linked,
+google_bound`. No plan. The only subscription endpoint is staff-scoped, so a
+restaurant cannot read its own.
+
+The obvious shortcut is `lib/api.ts`'s copy of `PLANS`: given a code, derive the
+features in the browser. ⚠️ **THAT TABLE HAD ALREADY DRIFTED.** Its `Plan` type
+carries `priority` and **no `marketing`** — the flag that actually gates
+campaigns — so it could not answer the question at all, and would have answered
+a neighbouring one wrongly the moment somebody added the field by hand.
+
+So `app/billing/entitlements.py` computes it server-side and `/me` carries it.
+⚠️ ON THE SESSION RATHER THAN A SECOND REQUEST: a nav that fetches its own
+entitlements shows every tab for a beat and then removes some, which reads as
+the page breaking.
+
+⚠️ **AND HIDING IS AN AFFORDANCE, NEVER A BOUNDARY.** `campaigns.require_plan`
+and `analytics.require_analytics` refuse the requests and would still refuse
+them if `NavBar.tsx` were edited in a browser. A tab is not a permission, and
+the file says so where somebody changing it will read it.
+
+### Hiding the Analytics tab would have been theatre
+
+`app/api/analytics.py` had **no plan gate at all** — only tenant scoping. Every
+plan including `basic_1` could read it, while the pricing sheet sold "Customer
+activity/performance analytics" from the 3-month plan upward. Hiding the tab
+would have left the data one URL away and left the next maintainer believing a
+gate existed.
+
+So the gate is real now, at the router level — the `/api/ultra` arrangement, for
+the reason it gives: a convention decays, a dependency does not.
+
+⚠️ **THIS TAKES SOMETHING AWAY FROM `basic_1` RESTAURANTS THAT HAVE IT TODAY.**
+That is the deliberate consequence of making the sheet true, not an oversight.
+Anyone on the cheapest plan who has been reading those pages stops being able
+to, and that is worth saying to them rather than letting them find out.
+
+### A third flag, on purpose
+
+`Plan.analytics` is added rather than reading `Plan.marketing`, even though the
+two cover exactly the same plans today.
+
+⚠️ **THE MATCHING SETS ARE THE REASON, NOT THE COUNTER-ARGUMENT.** One flag
+meaning two things works right up until a plan sells one without the other, and
+on that day the bug is a restaurant losing a feature it pays for or gaining one
+it does not. It is the mistake this dataclass already warns about twice — never
+read `unlock` — reached from the other direction.
+
+### What the trial did for free
+
+A trialling restaurant carries `reminders_6`, so Marketing and Analytics appear
+for the week and go when it expires. Neither gate needed to know a trial exists.
+
+### Verified
+
+Three new tests in `tests/cart/test_analytics.py`: the cheapest plan gets 402,
+no subscription at all gets 402 (`require_plan`'s existing "an absent
+subscription is a refusal, not a pass"), and a trialling restaurant reads
+normally.
+
+⚠️ AND THE EXISTING ANALYTICS FIXTURE NOW STATES ITS PLAN. It had no
+subscription, so every test in that file began failing with a 402 the moment the
+gate existed — which is the gate working. The fixture says `reminders_6` out
+loud rather than inheriting an entitlement by accident.
+
+A group that empties disappears with its separator: filtering the links but
+keeping the group would leave a hairline divider with nothing either side of it.
+
+Full suite: 3794 passed, 21 skipped. Frontend builds and type-checks.

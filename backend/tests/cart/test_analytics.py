@@ -25,7 +25,24 @@ from .test_popular import place
 
 @pytest_asyncio.fixture
 async def api(db, restaurant):
+    """⚠️ THE RESTAURANT NEEDS A PLAN THAT BUYS ANALYTICS, and saying so is the
+    point rather than a chore. `/api/analytics` is gated on `Plan.analytics`
+    from the 3-month plan upward, so a fixture with no subscription now gets a
+    402 — which is what a `basic_1` restaurant gets, and what the test directly
+    below pins."""
     from fastapi import FastAPI
+
+    from app.models.subscription import Subscription, SubscriptionStatus
+
+    db.add(
+        Subscription(
+            restaurant_id=restaurant.id,
+            plan_code="reminders_6",
+            term_months=6,
+            status=SubscriptionStatus.active,
+        )
+    )
+    await db.commit()
 
     app = FastAPI()
     app.include_router(analytics_router)
@@ -130,3 +147,62 @@ async def test_top_items_group_by_name_so_history_survives_a_delisting(
 
     assert body["top_items"][0]["name"] == "Delisted Dish"
     assert body["top_items"][0]["qty"] == 4
+
+
+# ------------------------------------------------------------- the plan gate
+#
+# ⚠️ THE PRICING SHEET SOLD ANALYTICS FROM THE 3-MONTH PLAN UPWARD AND NOTHING
+# WAS CHECKING — the same gap `campaigns.require_plan` closed for marketing, in
+# the surface next door. Hiding the console tab would not have been a gate: the
+# data was one URL away.
+
+
+async def _client(db, restaurant, plan_code: str | None):
+    from fastapi import FastAPI
+
+    from app.models.subscription import Subscription, SubscriptionStatus
+
+    if plan_code is not None:
+        db.add(
+            Subscription(
+                restaurant_id=restaurant.id,
+                plan_code=plan_code,
+                term_months=1,
+                status=SubscriptionStatus.active,
+            )
+        )
+        await db.commit()
+
+    app = FastAPI()
+    app.include_router(analytics_router)
+    app.dependency_overrides[get_session] = lambda: db
+    app.dependency_overrides[current_restaurant_id] = lambda: restaurant.id
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://t")
+
+
+async def test_the_cheapest_plan_cannot_read_analytics(db, restaurant):
+    async with await _client(db, restaurant, "basic_1") as client:
+        answer = await client.get("/api/analytics/summary")
+
+    assert answer.status_code == 402
+    assert "3-month plan" in answer.json()["detail"]
+
+
+async def test_no_subscription_at_all_cannot_read_analytics(db, restaurant):
+    """⚠️ AN ABSENT SUBSCRIPTION IS A REFUSAL, NOT A PASS — `require_plan`'s
+    existing rule. `basic_1` is the cheapest real plan, so a restaurant with no
+    row has bought less than that, and failing open would make the gate
+    decorative for exactly the accounts most likely to be mid-onboarding."""
+    async with await _client(db, restaurant, None) as client:
+        answer = await client.get("/api/analytics/summary")
+
+    assert answer.status_code == 402
+
+
+async def test_a_trialling_restaurant_can_read_analytics(db, restaurant):
+    """A trial carries `reminders_6`, so the feature follows for the week
+    without analytics needing to know a trial exists."""
+    async with await _client(db, restaurant, "reminders_6") as client:
+        answer = await client.get("/api/analytics/summary")
+
+    assert answer.status_code == 200

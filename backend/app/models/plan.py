@@ -69,6 +69,18 @@ class Plan:
     #: Same shape, and same warning, as `priority` directly above.
     marketing: bool = False
 
+    #: ⚠️ TRUE WHERE THE SHEET PROMISES "Customer activity/performance
+    #: analytics" — every plan from the 3-month one upward, which is the same
+    #: set `marketing` covers TODAY.
+    #:
+    #: ⚠️ **AND IT IS A SEPARATE FLAG PRECISELY BECAUSE THE SETS MATCH.** Reusing
+    #: `marketing` would work until the day a plan sells one without the other,
+    #: and on that day the bug is a restaurant either losing a feature it pays
+    #: for or gaining one it does not. One flag meaning two things is the same
+    #: mistake as reading `unlock` — which this dataclass already warns about
+    #: twice — arrived at from the other direction.
+    analytics: bool = False
+
     @property
     def monthly_paise(self) -> int:
         return MONTHLY_PAISE
@@ -99,6 +111,7 @@ PLANS: tuple[Plan, ...] = (
             "Customer activity/performance analytics",
         ),
         marketing=True,
+        analytics=True,
     ),
     Plan(
         code="reminders_6",
@@ -112,6 +125,7 @@ PLANS: tuple[Plan, ...] = (
             "Customer activity/performance analytics",
         ),
         marketing=True,
+        analytics=True,
     ),
     Plan(
         code="visibility_9",
@@ -128,6 +142,7 @@ PLANS: tuple[Plan, ...] = (
         ),
         priority=True,
         marketing=True,
+        analytics=True,
     ),
     Plan(
         code="growth_12",
@@ -149,6 +164,7 @@ PLANS: tuple[Plan, ...] = (
         ),
         priority=True,
         marketing=True,
+        analytics=True,
     ),
 )
 

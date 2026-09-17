@@ -45,6 +45,16 @@ export type User = {
    *  once. Staff-only; always false for a restaurant account. */
   google_bound: boolean;
   created_at: string;
+  /** What this restaurant's plan unlocks.
+   *
+   *  ⚠️ COMPUTED SERVER-SIDE, NEVER DERIVED FROM `PLANS` BELOW. That table is
+   *  for the pricing cards and has already drifted — its `Plan` type has no
+   *  `marketing` field — so it cannot answer this and would answer a related
+   *  question wrongly if somebody added one by hand.
+   *
+   *  ⚠️ AND IT DECIDES WHAT IS DRAWN, NEVER WHAT IS ALLOWED. The API refuses
+   *  independently; hiding a tab tidies a toolbar and protects nothing. */
+  features: Partial<Record<"marketing" | "analytics" | "priority", boolean>>;
 };
 
 // All *_paise fields are integer paise. Format with lib/money.ts at the point

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 
 import FeedbackButton from "@/components/FeedbackButton";
 import { useAuth } from "@/components/AuthContext";
+import type { User } from "@/lib/api";
 
 /**
  * ⚠️ **GROUPED, NOT SHORTENED.** The obvious fix for a crowded nav is to hide
@@ -22,8 +23,26 @@ import { useAuth } from "@/components/AuthContext";
  *     run       Orders, Menu, Support      — during service, constantly
  *     grow      Analytics, Marketing       — between services
  *     set up    Delivery, WhatsApp, Settings — rarely, and usually once
+ *
+ * ⚠️ **AND THE "GROW" PAIR IS PLAN-GATED, WHICH IS A DIFFERENT THING FROM
+ * GROUPING.** A restaurant on `basic_1` cannot use either, so showing them is
+ * showing two doors that answer 402. They are hidden rather than locked: a
+ * permanently disabled control in a working operator's toolbar is something
+ * people learn to stop seeing, and the upsell converts better on the plan page
+ * than as grey text they pass every day.
+ *
+ * ⚠️ HIDING IS AN AFFORDANCE, NEVER A BOUNDARY. `campaigns.require_plan` and
+ * `analytics.require_analytics` refuse the requests, and would still refuse
+ * them if this file were edited in a browser. A tab is not a permission.
  */
-const GROUPS = [
+/** A feature flag the server computed. ⚠️ THE KEY IS TYPED RATHER THAN A
+ *  STRING, so a tab gated on a feature that does not exist is a build error
+ *  and not a tab that silently never appears. */
+type Gate = keyof NonNullable<User["features"]>;
+
+type NavLink = { href: string; label: string; needs?: Gate };
+
+const GROUPS: NavLink[][] = [
   [
     { href: "/orders", label: "Orders" },
     { href: "/menu", label: "Menu" },
@@ -32,19 +51,26 @@ const GROUPS = [
     { href: "/support", label: "Support" },
   ],
   [
-    { href: "/analytics", label: "Analytics" },
-    { href: "/marketing", label: "Marketing" },
+    { href: "/analytics", label: "Analytics", needs: "analytics" },
+    { href: "/marketing", label: "Marketing", needs: "marketing" },
   ],
   [
     { href: "/delivery", label: "Delivery" },
     { href: "/whatsapp", label: "WhatsApp" },
     { href: "/settings", label: "Settings" },
   ],
-] as const;
+];
 
 export default function NavBar() {
   const pathname = usePathname();
   const { user, signOut } = useAuth();
+
+  // ⚠️ A GROUP THAT EMPTIES DISAPPEARS WITH ITS SEPARATOR. Filtering the links
+  // but keeping the group would leave a hairline divider with nothing on either
+  // side of it — the sort of stray mark that reads as a rendering bug.
+  const groups = GROUPS.map((group) =>
+    group.filter((entry) => !entry.needs || user.features?.[entry.needs]),
+  ).filter((group) => group.length > 0);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -93,7 +119,7 @@ export default function NavBar() {
           aria-label="Console"
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {GROUPS.map((group, index) => (
+          {groups.map((group, index) => (
             <div key={index} className="flex items-center gap-1">
               {index > 0 && (
                 <span
