@@ -612,6 +612,16 @@ class RestaurantCreateIn(BaseModel):
     #: minutes later, on the same screen.
     plan_code: str = Field(min_length=1, max_length=32)
 
+    #: Start a 7-day free trial instead of collecting a first payment.
+    #:
+    #: ⚠️ **`plan_code` IS STILL REQUIRED WHEN THIS IS TRUE, AND IS NOT WHAT THE
+    #: TRIAL GRANTS.** It records what the rep actually sold — the plan the
+    #: owner is expected to convert to — while the trial itself always unlocks
+    #: `app/billing/trial.py:TRIAL_PLAN_CODE`. Dropping the field for trials
+    #: would lose the only record of what was agreed in the room, and every
+    #: conversion conversation a fortnight later starts from nothing.
+    free_trial: bool = False
+
     #: Determines which business documents are required. A sole proprietor is
     #: not incorporated, so requiring a certificate of incorporation there makes
     #: the form ask for a document that may not exist.

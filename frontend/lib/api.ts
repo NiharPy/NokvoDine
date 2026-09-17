@@ -1903,6 +1903,13 @@ export type CreateRestaurantInput = {
    *  gap that only surfaces when somebody tries to bill it. */
   plan_code: string;
   business_type: BusinessType;
+  /** Start a 7-day free trial instead of collecting a first payment.
+   *
+   *  ⚠️ `plan_code` IS STILL REQUIRED AND IS NOT WHAT THE TRIAL GRANTS. It
+   *  records what the rep sold — the plan the owner is expected to convert to —
+   *  while the trial always unlocks the 6-month features. Dropping it for
+   *  trials would lose the only record of what was agreed in the room. */
+  free_trial?: boolean;
   /** Signed handles from `stageDocument`. Required business documents depend on
    *  `business_type`; GSTIN is accepted and optional. */
   documents: string[];
@@ -1996,6 +2003,9 @@ export type SubscriptionView = {
   plan_label: string;
   status:
     | "pending_mandate"
+    /** Seven days of the 6-month plan's features, paid for by nobody. Serves
+     *  like `active`; reverts to `pending_mandate` when the window closes. */
+    | "trialing"
     | "active"
     | "past_due"
     | "cancelled"
@@ -2011,6 +2021,11 @@ export type SubscriptionView = {
   /** What is still stopping the kitchen opening, in words a rep can act on.
    *  Null when nothing is. */
   blocking: string | null;
+  /** Whole days left on a free trial, rounded up, null once it has closed.
+   *  ⚠️ NO MANDATE IS TAKEN FOR A TRIAL, so chasing this number is the only
+   *  thing that converts one. */
+  trial_days_left: number | null;
+  trial_ends_at: string | null;
 };
 
 export const getSubscription = (restaurantId: number) =>

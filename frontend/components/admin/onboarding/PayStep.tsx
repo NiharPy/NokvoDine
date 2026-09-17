@@ -63,7 +63,13 @@ export default function PayStep({
       try {
         const record = created ?? (await createRestaurant(input));
         if (!created) onCreated(record);
-        setCheckout(await startCheckout(record.restaurant.id));
+        // ⚠️ A TRIAL TAKES NO MANDATE AND OPENS NO CHECKOUT. Asking Cashfree to
+        // mint a session for a subscription nobody is paying for would either
+        // fail or, worse, succeed — and a rep who sees a payment form on a
+        // trial will hand the phone over and take money for a free week.
+        if (!input.free_trial) {
+          setCheckout(await startCheckout(record.restaurant.id));
+        }
       } catch (err) {
         setProblem(
           err instanceof ApiError

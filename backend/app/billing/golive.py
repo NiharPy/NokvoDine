@@ -62,9 +62,40 @@ def paid(subscription: Subscription | None) -> bool:
     return subscription.charges_collected >= 1 and subscription.status in SERVING
 
 
+def trialling(subscription: Subscription | None) -> bool:
+    """Inside an unexpired free trial.
+
+    ⚠️ ASKED OF THE SUBSCRIPTION, WHICH CHECKS BOTH THE STATUS AND THE CLOCK.
+    A late sweep must not extend an entitlement — see `Subscription.trialling`.
+    """
+    return subscription is not None and subscription.trialling
+
+
+def entitled(subscription: Subscription | None) -> bool:
+    """Whether this subscription may open a kitchen at all.
+
+    ⚠️ **THIS IS WHERE §124's RULE IS REVERSED, AND IT IS THE ONLY PLACE.**
+    "Nothing trades before the money has moved once" is still exactly what
+    `paid()` means and `paid()` is untouched; what this adds is a second,
+    time-boxed, once-per-restaurant way in.
+
+    ⚠️ SO DO NOT WIDEN `paid()` TO INCLUDE A TRIAL. Everything that asks "has
+    this restaurant actually paid us" — `why_not`, the reports, anything added
+    later — would start answering yes for a restaurant that has paid nothing,
+    and the distinction this function exists to draw would be gone.
+    """
+    return paid(subscription) or trialling(subscription)
+
+
 def ready_to_open(*, terms_accepted: bool, subscription: Subscription | None) -> bool:
-    """The whole gate, as one expression with no side effects."""
-    return terms_accepted and paid(subscription)
+    """The whole gate, as one expression with no side effects.
+
+    ⚠️ **TERMS ARE STILL REQUIRED ON A TRIAL.** Nothing about paying nothing
+    makes the agreement optional — it is the document that says what NOKVO may
+    do with their menu, their diners and their money, and a trial restaurant
+    takes real orders from real people.
+    """
+    return terms_accepted and entitled(subscription)
 
 
 async def terms_accepted(db: AsyncSession, restaurant_id: int) -> bool:
@@ -121,11 +152,15 @@ async def open_if_ready(
 
     restaurant.accepts_orders = True
     log.warning(
-        "restaurant %s now accepts orders — terms %s accepted and %d charge(s) "
-        "collected on %s",
+        "restaurant %s now accepts orders — terms %s accepted and %s on %s",
         restaurant.id,
         CURRENT_VERSION,
-        subscription.charges_collected if subscription else 0,
+        (
+            f"a free trial until {subscription.trial_ends_at}"
+            if trialling(subscription)
+            else f"{subscription.charges_collected if subscription else 0} "
+            "charge(s) collected"
+        ),
         subscription.plan_code if subscription else "?",
     )
     return True
@@ -143,7 +178,12 @@ def why_not(*, terms_accepted: bool, subscription: Subscription | None) -> str |
     missing = []
     if not terms_accepted:
         missing.append("the owner has not accepted the terms")
-    if not paid(subscription):
+    # ⚠️ `entitled`, NOT `paid` — a trialling restaurant is not missing a
+    # payment, it simply has not made one yet and is not required to. Reporting
+    # "the first payment has not been collected" at a rep standing in front of a
+    # trading restaurant is how somebody ends up taking a card over the phone
+    # for a week nobody is charging for.
+    if not entitled(subscription):
         # ⚠️ `pending_mandate` IS REPORTED AS A MISSING PAYMENT, NOT AS A
         # STATUS. It is not in `SERVING`, but naming it at a rep would be
         # jargon for "they have not paid yet" — which is the actionable thing

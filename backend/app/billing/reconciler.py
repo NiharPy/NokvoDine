@@ -45,7 +45,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.billing import cashfree, schedule, service
+from app.billing import cashfree, trial, schedule, service
 from app.core.db import as_utc
 from app.core.observability import beat, capture_loop_error, register_loop
 from app.models import (
@@ -191,7 +191,17 @@ class BillingReconciler:
             "scheduled": 0,
             "submitted": 0,
             "settled": 0,
+            "trials_expired": 0,
         }
+
+        # ⚠️ **BEFORE THE CASHFREE GATE, DELIBERATELY.** A free trial exists and
+        # expires whether or not this deployment can take money — it is a clock,
+        # not a charge. Putting it below the early return would mean a
+        # deployment without credentials kept every trial open forever, which is
+        # the one failure mode where an unpaid restaurant trades indefinitely.
+        async with self._sessions() as db:
+            if await self._owns(db):
+                counts["trials_expired"] = await trial.expire_due(db)
 
         if not cashfree.configured():
             # ⚠️ NOT AN ERROR, AND NOT A REASON NOT TO RUN. A deployment with no

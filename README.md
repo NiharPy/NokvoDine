@@ -824,6 +824,11 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **An unreachable gateway leaves a batch queued, not failed.** No status means the call never landed and a transfer may be in flight; failing it would return the orders for a second batch to pay. |
 | 2026-09-16 | **A refund on an already-settled order is absorbed by NOKVO and counted.** Uncapped by decision, so `refunded_after_payout()` puts it on the Settler tab rather than in a bank statement. |
 | 2026-09-16 | **Postgres forbids a subquery in an index predicate**, so "one live batch per order" is enforced by a flag on the item row rather than by a partial index over `payouts.status`. |
+| 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). |
+| 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
+| 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
+| 2026-09-17 | **A trial grants marketing and never `priority`.** §64's fairness rules constrain paid placement, and a free trial buying promoted ranking would rank an unpaid restaurant above paying ones. |
+| 2026-09-17 | **Once-only leaks through restaurant deletion, knowingly.** Closing it needs a key that outlives the restaurant; deferred until reps are known to hold delete rights. |
 
 ---
 
@@ -17183,3 +17188,135 @@ Full suite: 3774 passed, 21 skipped. Frontend builds and type-checks.
    rather than before a build.
 3. A first release watched by somebody, because item 1 is also what turns every
    unverified contract above into a measured one.
+
+
+---
+
+## 141. Seven days of a plan, paid for by nobody (2026-09-17)
+
+A restaurant may be onboarded onto a **7-day free trial** instead of a first
+payment. It unlocks the 6-month plan's features, it closes on day 7, and a
+restaurant may do it **once, ever**.
+
+⚠️ **THIS REVERSES TWO DECISIONS THIS CODEBASE ARGUES FOR AT LENGTH.** Both
+reversals are deliberate and narrow, and neither is routed around quietly —
+which is the point of writing them down here rather than leaving a reader to
+find them in a diff.
+
+### Reversal one: §124's hard gate
+
+> nothing trades before the money has moved once
+
+`golive.paid()` still means exactly that and is **untouched**. What changed is
+one line: `ready_to_open` now asks `entitled()`, which is
+`paid() OR trialling()`.
+
+⚠️ **DO NOT WIDEN `paid()` TO INCLUDE A TRIAL.** Everything that asks "has this
+restaurant actually paid us" — `why_not`, the reports, whatever is added next —
+would begin answering yes for a restaurant that has paid nothing, and the
+distinction `entitled` exists to draw would be gone. A test asserts `paid()` is
+still false for a trialling subscription, for that reason alone.
+
+### Reversal two: billing closing a kitchen
+
+`golive.py` says in capitals that `open_if_ready` writes `accepts_orders = True`
+and **nothing in `app/billing/` ever writes it false** — a rule protecting
+§71.6, where a failed charge does not switch a paying restaurant off because a
+bank outage is not a decision to stop paying and the diners notice first.
+
+`trial.expire_due` is the first thing in billing to write it false. The
+difference is the whole justification:
+
+    §71.6   a restaurant that HAS paid, whose gateway had a bad afternoon
+    here    a restaurant that has never paid, at the end of a window it was
+            told the length of before it started
+
+⚠️ **THE EXCEPTION MUST STAY THIS NARROW.** Widened to `past_due` or
+`cancelled`, it becomes precisely the branch §71.6 forbids.
+
+### Expiry reuses the state machine rather than extending it
+
+    status     trialing -> pending_mandate    (already outside `SERVING`)
+    kitchen    accepts_orders = False          (new orders stop)
+    in flight  untouched                       (cooking and delivery finish)
+
+`pending_mandate` is where a newly onboarded restaurant already sits, so
+**conversion needs no bespoke path**: the owner completes the ordinary checkout,
+the first charge lands, and `open_if_ready` reopens the kitchen through the gate
+that was always there. The trial is a seven-day detour that rejoins the road.
+
+⚠️ AND NOTHING IN FLIGHT IS TOUCHED. Cancelling live orders to enforce a billing
+state would put a real meal on the floor over a subscription question.
+
+### What it grants, and what it deliberately does not
+
+`TRIAL_PLAN_CODE = "reminders_6"`, because `campaigns.require_plan` reads
+`BY_CODE[plan_code].marketing` and nothing else — a trial that left the code
+alone would unlock nothing.
+
+⚠️ **`priority` STAYS FALSE, AND THAT IS LOAD-BEARING.** §64 constrains paid
+placement in discovery, and a free trial buying promoted ranking would put an
+unpaid restaurant above paying ones under fairness rules written for money. Only
+the 9- and 12-month plans carry it; a trial is not one of them.
+
+Marketing SPEND is unaffected: campaigns are charged per message
+(`marketing/pricing.py`), so a trial buys the ability to compose, not free
+messages. That keeps the abuse surface small.
+
+### Once, ever — and the one way it leaks
+
+`subscriptions.trial_started_at` is set once and **never cleared** — not on
+expiry, not on conversion, not on cancellation. `restaurant_id` is UNIQUE on
+that table, so the row IS the restaurant's record.
+
+⚠️ **IT LEAKS THROUGH DELETION, AND THAT IS KNOWN RATHER THAN OVERLOOKED.**
+Deleting a restaurant cascades its subscription, so delete-and-recreate earns a
+fresh trial. Closing that needs a key which outlives the restaurant — owner
+phone or GST in a table with no foreign key, the trick `admin_audit_log` uses to
+survive exactly this. **Deliberately not built until reps are known to hold
+delete rights**, because the cost of the wrong key is chasing a restaurant that
+legitimately re-onboarded.
+
+### No mandate, so conversion has to be chased
+
+The decision taken with this work was a genuinely free trial: no card, no UPI
+mandate, nothing registered. That removes the friction the trial exists to
+remove and it means **nothing converts on its own**. The staff subscription card
+therefore shows "3 days left — then new orders stop until a plan is paid for",
+and replaces the price line rather than sitting beside it: "₹7,500 a month for 6
+months" is what they will owe if they convert, not what is happening, and
+printing both invites a rep to read the wrong one to an owner who has paid
+nothing.
+
+### What is NOT built
+
+**WhatsApp reminders to the owner at day 5 and 6.** `wallet/warn.py` shows the
+shape — a template to `restaurant.owner_phone` — and it needs an APPROVED META
+TEMPLATE, which is a review cycle rather than a code change. The same wall
+[§138](#138-phase-four-was-already-decided-against-and-the-real-gap-was-next-door-2026-09-16)
+hit. Until then the countdown lives in the console and a person does the
+chasing.
+
+### Verified
+
+`tests/billing/test_trial.py` — sixteen tests: `paid()` did not widen, the
+status serves, the plan grants marketing and never priority, terms are still
+required, a second trial is refused, an EXPIRED trial still counts as used, a
+paid or cancelled subscription cannot take one, expiry stops new orders, an
+unexpired trial is left alone, orders in flight are untouched, expiring twice
+closes nothing twice, paying afterwards reopens through the ordinary gate, and
+the countdown never reads zero while the kitchen is open.
+
+⚠️ AND ONE EXISTING TEST CHANGED MEANING RATHER THAN BEING PATCHED.
+`test_an_unconfigured_deployment_does_nothing_quietly` asserted the billing tick
+does nothing without Cashfree credentials. Trial expiry runs ABOVE that gate —
+a trial is a clock, not a charge — so the tick still sweeps, and a companion
+test now pins that: without it, a deployment with no gateway would keep every
+trial open forever, and the restaurants most likely to be on one are exactly
+those a deployment is still being set up around.
+
+No enum migration for `trialing`: `Enum(native_enum=False)` creates no CHECK
+constraint — verified against the live database by `d5b83f1c9a47` — and the
+column is sized from `pending_mandate` at 15, where `trialing` is 8.
+
+Full suite: 3791 passed, 21 skipped.

@@ -28,6 +28,9 @@ import {
 
 const TONE: Record<SubscriptionView["status"], string> = {
   active: "border-emerald-500/30 bg-emerald-500/5",
+  // Serving, and on a clock. Blue rather than green: it is working, but it is
+  // not settled, and a rep should read those differently at a glance.
+  trialing: "border-sky-500/40 bg-sky-500/5",
   past_due: "border-amber-500/40 bg-amber-50 dark:bg-amber-950/25",
   pending_mandate: "border-amber-500/40 bg-amber-50 dark:bg-amber-950/25",
   cancelled: "border-black/10 bg-black/[0.03] dark:border-white/10 dark:bg-white/5",
@@ -36,11 +39,21 @@ const TONE: Record<SubscriptionView["status"], string> = {
 
 const LABEL: Record<SubscriptionView["status"], string> = {
   active: "Active",
+  trialing: "Free trial",
   past_due: "Payment failed — still serving",
   pending_mandate: "Waiting for the first payment",
   cancelled: "Cancelled",
   halted: "Halted",
 };
+
+function trialLine(view: SubscriptionView): string | null {
+  /* ⚠️ THE COUNTDOWN IS THE CONVERSION TOOL. No mandate is taken for a trial,
+     so nothing converts on its own — a rep chasing "two days left" is the
+     entire mechanism, and a date they have to subtract from today is not it. */
+  if (view.status !== "trialing" || view.trial_days_left === null) return null;
+  const days = view.trial_days_left;
+  return `${days} day${days === 1 ? "" : "s"} left — then new orders stop until a plan is paid for.`;
+}
 
 function day(iso: string | null): string {
   if (!iso) return "—";
@@ -113,11 +126,22 @@ export default function SubscriptionCard({
         <span className="text-sm font-medium">{LABEL[row.status]}</span>
       </div>
 
-      <p className="mt-3 text-base">
-        <strong>{row.plan_label}</strong> — {formatPaise(row.monthly_paise)} a
-        month for {row.term_months}{" "}
-        {row.term_months === 1 ? "month" : "months"}.
-      </p>
+      {trialLine(row) ? (
+        /* ⚠️ THE TRIAL REPLACES THE PRICE LINE RATHER THAN SITTING BESIDE IT.
+           "₹7,500 a month for 6 months" is what they will owe if they convert,
+           not what is happening — printing both invites a rep to read the wrong
+           one to an owner who has paid nothing. */
+        <p className="mt-3 text-base">
+          <strong>Free trial</strong> — {row.plan_label} features.{" "}
+          {trialLine(row)}
+        </p>
+      ) : (
+        <p className="mt-3 text-base">
+          <strong>{row.plan_label}</strong> — {formatPaise(row.monthly_paise)} a
+          month for {row.term_months}{" "}
+          {row.term_months === 1 ? "month" : "months"}.
+        </p>
+      )}
 
       <dl className="mt-4 grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
         <div className="flex justify-between sm:block">

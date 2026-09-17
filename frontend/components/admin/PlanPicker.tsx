@@ -28,9 +28,13 @@ const rupees = (paise: number) =>
 export default function PlanPicker({
   value,
   onChange,
+  trial,
+  onTrialChange,
 }: {
   value: string | null;
   onChange: (code: string) => void;
+  trial: boolean;
+  onTrialChange: (on: boolean) => void;
 }) {
   return (
     <div className="space-y-4">
@@ -53,6 +57,35 @@ export default function PlanPicker({
           />
         ))}
       </div>
+
+      {/* ⚠️ A MODIFIER ON THE SALE, NOT A SIXTH PLAN. It is deliberately not a
+          card in the grid above: a trial has no term, no price and no
+          commitment, and putting it beside five plans that have all three
+          invites a rep to present it as the cheap option rather than as a way
+          in. The plan chosen above still records what was actually sold. */}
+      <label
+        className={`flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition ${
+          trial
+            ? "border-sky-500/50 bg-sky-500/5"
+            : "border-black/10 hover:bg-black/[0.02] dark:border-white/10 dark:hover:bg-white/[0.03]"
+        }`}
+      >
+        <input
+          type="checkbox"
+          checked={trial}
+          onChange={(event) => onTrialChange(event.target.checked)}
+          className="mt-1"
+        />
+        <span className="text-sm">
+          <span className="font-medium">Start with a 7-day free trial</span>
+          <span className="mt-1 block text-neutral-600 dark:text-neutral-400">
+            The restaurant opens today with the 6-month plan&rsquo;s features —
+            marketing and reminders — and nothing is charged. After seven days
+            new orders stop until the plan above is paid for.{" "}
+            <strong>One trial per restaurant, ever.</strong>
+          </span>
+        </span>
+      </label>
     </div>
   );
 }

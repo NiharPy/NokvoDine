@@ -65,6 +65,10 @@ export default function NewRestaurantPage() {
 
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [plan, setPlan] = useState<string | null>(null);
+  // ⚠️ NOT PERSISTED WITH THE DRAFT, DELIBERATELY. A trial is a decision
+  // made with the owner in the room; a rep resuming a week-old draft should
+  // re-make it rather than inherit it from a session they have forgotten.
+  const [trial, setTrial] = useState(false);
   const [staged, setStaged] = useState<Record<string, StagedDocument>>({});
   const [stagedAt, setStagedAt] = useState<number | null>(null);
   const [step, setStep] = useState<StepId>("business");
@@ -276,7 +280,12 @@ export default function NewRestaurantPage() {
           nextDisabled={!plan}
           nextLabel={plan ? "Continue" : "Choose a plan"}
         >
-          <PlanPicker value={plan} onChange={setPlan} />
+          <PlanPicker
+            value={plan}
+            onChange={setPlan}
+            trial={trial}
+            onTrialChange={setTrial}
+          />
         </StepShell>
       )}
 
@@ -307,7 +316,11 @@ export default function NewRestaurantPage() {
       {step === "pay" && (
         <StepShell
           step={step}
-          subtitle="The first month, collected now. The owner enters their own card or UPI ID."
+          subtitle={
+            trial
+              ? "No payment today. The restaurant opens on a 7-day trial, and the owner pays when it ends."
+              : "The first month, collected now. The owner enters their own card or UPI ID."
+          }
           problem={problem}
           // ⚠️ NO WAY BACK ONCE THE RESTAURANT EXISTS. Every earlier step is a
           // question about a draft; this one has written a row with a frozen
@@ -323,6 +336,7 @@ export default function NewRestaurantPage() {
             input={{
               restaurant: draftToInput(draft),
               plan_code: plan!,
+              free_trial: trial,
               business_type: draft.business_type,
               documents: Object.values(staged).map((d) => d.handle),
             }}

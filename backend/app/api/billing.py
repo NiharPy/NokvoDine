@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import json as _json
 
+from app.billing import trial
 from app.billing import cashfree, golive, service
 from app.core.admin import SuperAdmin
 from app.core.config import settings
@@ -68,6 +69,13 @@ class SubscriptionOut(BaseModel):
     #: console shows the reason rather than a bare "not open yet", because the
     #: two outstanding facts have entirely different remedies.
     blocking: str | None = None
+
+    #: ⚠️ WHOLE DAYS, ROUNDED UP, AND NULL THE MOMENT THE WINDOW CLOSES. A rep
+    #: chasing a conversion needs "three days left", not a timestamp to subtract
+    #: in their head — and with no mandate taken up front, chasing is the only
+    #: thing that converts a trial.
+    trial_days_left: int | None = None
+    trial_ends_at: str | None = None
 
 
 class CheckoutOut(BaseModel):
@@ -123,6 +131,10 @@ async def _out(db: AsyncSession, row: Subscription) -> SubscriptionOut:
             row.mandate_instrument.value if row.mandate_instrument else None
         ),
         blocking=golive.why_not(terms_accepted=accepted, subscription=row),
+        trial_days_left=trial.days_left(row),
+        trial_ends_at=(
+            row.trial_ends_at.isoformat() if row.trial_ends_at else None
+        ),
     )
 
 

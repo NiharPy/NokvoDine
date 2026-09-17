@@ -68,6 +68,19 @@ class SubscriptionStatus(str, enum.Enum):
     #: for the decision this reverses.
     pending_mandate = "pending_mandate"
 
+    #: Seven days of a plan's features, paid for by nobody.
+    #:
+    #: ⚠️ **THIS REVERSES §124's RULE FOR A WEEK, DELIBERATELY.** That rule is
+    #: "nothing trades before the money has moved once", and `golive.paid()`
+    #: still enforces it exactly as written — what changed is that
+    #: `ready_to_open` now asks `entitled()`, which is `paid() OR trialling()`.
+    #: A reader who widens `paid()` to include this state has undone the
+    #: distinction rather than used it.
+    #:
+    #: ⚠️ AND IT IS ONCE PER RESTAURANT, FOREVER. `trial_started_at` is never
+    #: cleared, so this status can be entered exactly once — see `start_trial`.
+    trialing = "trialing"
+
     #: Mandate registered, charges landing.
     active = "active"
 
@@ -89,6 +102,11 @@ class SubscriptionStatus(str, enum.Enum):
 SERVING = (
     SubscriptionStatus.active,
     SubscriptionStatus.past_due,
+    # ⚠️ A TRIAL SERVES, WHICH IS THE ENTIRE FEATURE. It is here rather than in
+    # a special case at each reader for the reason `pending_mandate`'s absence
+    # is: this tuple is the one place "is the platform working for them" is
+    # answered, and a second answer elsewhere is how the two drift.
+    SubscriptionStatus.trialing,
 )
 
 
@@ -157,6 +175,29 @@ class Subscription(Base):
     term_months: Mapped[int] = mapped_column(Integer)
     term_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     term_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # --------------------------------------------------------- the free trial
+    #
+    # ⚠️ **`trial_started_at` IS THE ONCE-ONLY MARKER AND IS NEVER CLEARED.** Not
+    # on expiry, not on conversion, not on cancellation. Its presence is the
+    # whole enforcement of "a restaurant may do this once", so anything that
+    # resets it hands out a second trial — and `restaurant_id` is UNIQUE on this
+    # table, so this row IS the restaurant's record.
+    #
+    # ⚠️ IT LEAKS IN EXACTLY ONE WAY, AND THAT IS KNOWN RATHER THAN OVERLOOKED:
+    # `payouts`-style cascade means deleting a restaurant deletes this row, so
+    # delete-and-recreate earns a fresh trial. Closing that needs a key that
+    # outlives the restaurant — owner phone or GST in a table with no FK, the
+    # trick `admin_audit_log` uses — and is deliberately NOT built until reps
+    # are known to hold delete rights.
+    trial_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    #: ⚠️ FROZEN AT START, NEVER RECOMPUTED AS "started + 7 days". A window that
+    #: is derived on every read moves when the constant does, and a restaurant
+    #: mid-trial would silently gain or lose days because somebody edited a
+    #: number. The same reason `payouts.amount_paise` is frozen.
+    trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # ------------------------------------------------------------- the gateway
     #
@@ -247,6 +288,27 @@ class Subscription(Base):
     def serving(self) -> bool:
         """Whether the platform keeps working for this restaurant right now."""
         return self.status in SERVING
+
+    @property
+    def trialling(self) -> bool:
+        """Inside an unexpired free trial, right now.
+
+        ⚠️ BOTH HALVES. The status alone would keep returning True after the
+        window closed if a sweep were late or had never run, and the date alone
+        would be true of a restaurant that converted and is now paying. The
+        sweep is what CLOSES a kitchen; this is what decides entitlement, and it
+        must not depend on the sweep having got there first.
+        """
+        if self.status is not SubscriptionStatus.trialing:
+            return False
+        if self.trial_ends_at is None:
+            return False
+        ends = self.trial_ends_at
+        if ends.tzinfo is None:
+            # SQLite reads `DateTime(timezone=True)` back naive; Postgres does
+            # not. The same coercion `CourierAccount.circuit_open` makes.
+            ends = ends.replace(tzinfo=UTC)
+        return ends > datetime.now(UTC)
 
     @property
     def has_priority(self) -> bool:

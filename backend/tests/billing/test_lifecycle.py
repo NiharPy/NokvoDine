@@ -286,10 +286,57 @@ async def test_two_ticks_do_not_open_two_charges(db, restaurant, sessions, gatew
 async def test_an_unconfigured_deployment_does_nothing_quietly(
     db, restaurant, sessions, monkeypatch
 ):
-    """A deployment with no Cashfree credentials has nothing to collect."""
+    """A deployment with no Cashfree credentials has nothing to COLLECT.
+
+    ⚠️ "NOTHING TO COLLECT" IS NOT "NOTHING TO DO". Trial expiry runs above the
+    credentials gate on purpose — a trial is a clock, not a charge — so the tick
+    still sweeps. See the test directly below, which is the half that matters.
+    """
     monkeypatch.setattr(cashfree, "configured", lambda: False)
     counts = await BillingReconciler(sessions).drain_once()
-    assert counts == {"chased": 0, "scheduled": 0, "submitted": 0, "settled": 0}
+    assert counts == {
+        "chased": 0,
+        "scheduled": 0,
+        "submitted": 0,
+        "settled": 0,
+        "trials_expired": 0,
+    }
+
+
+async def test_a_trial_still_expires_without_cashfree_credentials(
+    db, restaurant, sessions, monkeypatch
+):
+    """⚠️ THE ONE FAILURE MODE WHERE AN UNPAID RESTAURANT TRADES FOREVER.
+
+    If expiry sat below the `configured()` early return, a deployment with no
+    gateway would keep every trial open indefinitely — and the restaurants most
+    likely to be on one are exactly those a deployment is still being set up
+    around.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from app.billing import trial
+    from app.models.subscription import Subscription, SubscriptionStatus
+
+    monkeypatch.setattr(cashfree, "configured", lambda: False)
+    db.add(
+        Subscription(
+            restaurant_id=restaurant.id,
+            plan_code=trial.TRIAL_PLAN_CODE,
+            term_months=6,
+            status=SubscriptionStatus.trialing,
+            trial_started_at=datetime.now(UTC) - timedelta(days=8),
+            trial_ends_at=datetime.now(UTC) - timedelta(days=1),
+        )
+    )
+    restaurant.accepts_orders = True
+    await db.commit()
+
+    counts = await BillingReconciler(sessions).drain_once()
+
+    assert counts["trials_expired"] == 1
+    await db.refresh(restaurant)
+    assert restaurant.accepts_orders is False
 
 
 # ------------------------------------------------------- NPCI's quiet windows

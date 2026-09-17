@@ -461,6 +461,26 @@ async def create_restaurant(
                 )
             )
 
+        # ⚠️ AFTER THE SUBSCRIPTION EXISTS, BECAUSE A TRIAL ATTACHES TO ONE.
+        # `plan_code` above records what the rep sold; the trial overwrites it
+        # with what a trial grants, and the owner picks again at checkout.
+        #
+        # ⚠️ AND IT OPENS NOTHING BY ITSELF. `ready_to_open` still takes BOTH
+        # facts, and the terms link below has not even been sent yet — whichever
+        # of the two lands second opens the kitchen, which is the property
+        # `golive.py` exists to keep.
+        if body.free_trial:
+            from app.billing import trial as trial_service
+
+            try:
+                await trial_service.start_trial(db, restaurant)
+            except trial_service.TrialRefused as exc:
+                # A fresh restaurant cannot normally refuse, so this is a
+                # genuine 422 rather than a state to paper over.
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)
+                ) from None
+
         terms_token, _ = await terms_api.mint(db, restaurant, sent_by_user_id=actor.id)
 
         record(
