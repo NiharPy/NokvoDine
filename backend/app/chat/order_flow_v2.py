@@ -76,6 +76,14 @@ def _address_screen() -> dict:
             },
             "has_saved": {"type": "boolean", "__example__": True},
             "policy_url": {"type": "string", "__example__": "https://example/legal"},
+            #: ⚠️ THE PROMOS LABEL NAMES THE RESTAURANT, because "we" is not a
+            #: party a diner can consent to. The label IS the agreement — see
+            #: `marketing/consent.py` — so widening what is sent means bumping
+            #: `MARKETING_CONSENT_VERSION`, not editing the string quietly.
+            "restaurant_name": {"type": "string", "__example__": "Nihar's Biriyani"},
+            #: What they answered last time, so the box reflects their current
+            #: state rather than silently revoking it.
+            "taste_default": {"type": "boolean", "__example__": False},
         },
         "layout": {"type": "SingleColumnLayout", "children": [{
             "type": "Form",
@@ -104,6 +112,36 @@ def _address_screen() -> dict:
                                      "url": "${data.policy_url}"}},
                 {"type": "OptIn", "name": "terms", "required": True,
                  "label": "I accept the Terms and Privacy Policy"},
+                # ⚠️ **THESE TWO WERE MISSING FROM THIS FLOW ENTIRELY**, and
+                # this is the form diners actually reach — the static flow in
+                # `app/chat/flow.py` has carried them since §26 while v2 and v3
+                # shipped with neither. `ConsentSource.checkout` therefore named
+                # a source nothing could produce.
+                #
+                # ⚠️ SEPARATE TICKS, NOT FOLDED INTO `terms`. Sharing tastes
+                # across restaurants is a different permission from agreeing to
+                # the terms of this order, and being MARKETED TO by a business
+                # is a third. DPDP requires consent specific and unbundled; Meta
+                # requires an opt-in that is demonstrable and names what will
+                # arrive. One box meaning three things satisfies neither.
+                #
+                # ⚠️ AND NEITHER IS `required`. Consent conditioned on getting
+                # dinner is not freely given, which is the pattern DPDP forbids
+                # and the reason a coerced opt-in is not an opt-in at Meta
+                # either — and marketing complaints land on the WhatsApp
+                # integration this whole product runs on.
+                {"type": "OptIn", "name": "taste",
+                 "init-value": "${data.taste_default}",
+                 "label": (
+                     "Remember what I like, so other NOKVO restaurants can "
+                     "suggest dishes for me"
+                 )},
+                {"type": "OptIn", "name": "promos",
+                 # ⚠️ NOT SEEDED FROM A PREVIOUS ANSWER, unlike `taste`. A
+                 # pre-ticked marketing box is a setting somebody has to notice
+                 # to escape; an affirmative action each time is what makes it
+                 # consent.
+                 "label": "Send me offers and new dishes from ${data.restaurant_name}"},
                 {"type": "OptIn", "name": "save", "required": False,
                  "label": "Save this address for next time"},
                 # ⚠️ `data_exchange`, NOT `complete`. This is the whole feature:
@@ -119,6 +157,8 @@ def _address_screen() -> dict:
                      "landmark": "${form.landmark}",
                      "terms": "${form.terms}",
                      "save": "${form.save}",
+                     "taste": "${form.taste}",
+                     "promos": "${form.promos}",
                  }}},
             ],
         }]},
@@ -200,8 +240,19 @@ def flow_json() -> dict:
     }
 
 
-def address_data(totals, saved, policy_url: str) -> dict:
-    """What the first screen is sent with. Saved addresses travel in the send."""
+def address_data(
+    totals,
+    saved,
+    policy_url: str,
+    *,
+    restaurant_name: str = "",
+    taste_consented: bool = False,
+) -> dict:
+    """What the first screen is sent with. Saved addresses travel in the send.
+
+    ⚠️ `restaurant_name` IS PART OF A CONSENT LABEL, not decoration: "offers
+    from us" is not something a diner can agree to, because "us" is not a party.
+    """
     rows = [
         {"id": str(a.id), "title": (a.label or a.raw)[:30], "description": a.line[:80]}
         for a in saved[:MAX_SAVED]
@@ -218,6 +269,10 @@ def address_data(totals, saved, policy_url: str) -> dict:
         "saved": rows or [{"id": EMPTY, "title": EMPTY, "description": EMPTY}],
         "has_saved": bool(rows),
         "policy_url": policy_url,
+        "restaurant_name": restaurant_name,
+        # Reflects their current state so the box does not silently revoke a
+        # permission they already gave. `promos` is deliberately NOT seeded.
+        "taste_default": taste_consented,
     }
 
 
@@ -404,6 +459,18 @@ def _pinned_fee(pending: dict) -> int | None:
 # --------------------------------------------------------------- the callback
 
 
+async def _taste_consented(db, diner: str) -> bool:
+    """What they answered last time. False on any failure — a checkout must not
+    fail because a consent row could not be read."""
+    from app.taste.consent import status as consent_status
+
+    try:
+        return bool((await consent_status(db, diner))["shares"])
+    except Exception:  # noqa: BLE001
+        log.exception("could not read taste consent for %s", diner)
+        return False
+
+
 async def exchange(db, account, session, request) -> dict:
     """One call from the open form. Returns the screen to show next.
 
@@ -507,6 +574,8 @@ async def exchange(db, account, session, request) -> dict:
                 "flow_token": request.flow_token,
                 "saved_id": address.id,
                 "terms": bool(data.get("terms")),
+                "taste": bool(data.get("taste")),
+                "promos": bool(data.get("promos")),
                 **_pin(fee),
             })
             await db.commit()
@@ -555,6 +624,12 @@ async def exchange(db, account, session, request) -> dict:
         "landmark": landmark,
         "save": save,
         "terms": bool(data.get("terms")),
+        # ⚠️ MISSING MEANS NO, for both. An old published flow object sends
+        # neither field, and `flow.py` already settled that reading: a missing
+        # tick is not a tick. Failing open here would consent every diner still
+        # holding a message from the previous flow.
+        "taste": bool(data.get("taste")),
+        "promos": bool(data.get("promos")),
         "session_token": token,
         "candidates": [c.place_id for c in candidates],
     })
@@ -627,7 +702,13 @@ async def offer(db, account, restaurant, diner: str):
         cta="Checkout",
         body=f"{restaurant.name} — confirm your order",
         screen=ADDRESS,
-        data=address_data(totals, saved, policy_link()),
+        data=address_data(
+            totals,
+            saved,
+            policy_link(),
+            restaurant_name=restaurant.name,
+            taste_consented=await _taste_consented(db, diner),
+        ),
         live=True,
         draft=False,
     )
@@ -659,6 +740,21 @@ async def submitted(db, restaurant, diner: str, response: dict, session) -> list
         # `terms` is `required` in the JSON, so this is a client that did not
         # honour it. Refused rather than assumed — a consent fails closed.
         return [render.address_not_understood()]
+
+    # ⚠️ RECORDED BEFORE THE ORDER IS PLACED, AND ON EVERY CHECKOUT. The diner
+    # just ticked or did not tick these on the screen they submitted, so this IS
+    # their current answer — and an order that then fails on an address problem
+    # must not also lose the permission they just gave. Unticking is how either
+    # is withdrawn; see `record_checkout_consent`.
+    from app.chat.navigation import record_checkout_consent
+
+    await record_checkout_consent(
+        db,
+        restaurant,
+        diner,
+        taste=bool(pending.get("taste")),
+        promos=bool(pending.get("promos")),
+    )
 
     nav = AddressNavigation(db)
 

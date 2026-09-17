@@ -620,11 +620,23 @@ async def _to_address(db, restaurant_id: int, diner: str, session, stored) -> di
     from app.chat.navigation import _put_slot
     from app.legal import policy_link
 
+    from app.models.restaurant import Restaurant
+
     _, totals = await _view(db, restaurant_id, diner)
     saved = await AddressBook(db).saved(restaurant_id, diner)
     _put_slot(session, SLOT, {**(stored or {}), "screen": ADDRESS, "slots": {}})
     await db.commit()
+    # ⚠️ THE SAME ARGUMENTS v2's OWN SEND USES. This screen IS v2's — delegated
+    # rather than copied — and a hand-off that dropped the consent data would
+    # render the marketing tick as "offers from " with nothing after it.
+    restaurant = await db.get(Restaurant, restaurant_id)
     return {
         "screen": ADDRESS,
-        "data": v2.address_data(totals, saved, policy_link()),
+        "data": v2.address_data(
+            totals,
+            saved,
+            policy_link(),
+            restaurant_name=restaurant.name if restaurant else "",
+            taste_consented=await v2._taste_consented(db, diner),  # noqa: SLF001
+        ),
     }

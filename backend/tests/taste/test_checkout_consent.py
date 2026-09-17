@@ -78,27 +78,34 @@ def test_an_absent_taste_box_is_a_no():
 # ---------------------------------------------------------------- recording it
 
 
-async def test_ticking_it_grants_and_unticking_it_withdraws(db):
+async def test_ticking_it_grants_and_unticking_it_withdraws(db, restaurant_a):
     """⚠️ A PERMISSION THAT COULD ONLY EVER BE GRANTED WOULD NOT BE CONSENT.
     The box shows their current answer, so unticking it on a later order is how
-    somebody takes it back without having to know a magic word."""
-    from app.chat.navigation import CartFlow
+    somebody takes it back without having to know a magic word.
+    ⚠️ ASKED OF `record_checkout_consent`, WHICH IS NOW THE ONLY IMPLEMENTATION.
+    It used to be a method on `CartFlow`, reachable from the static flow alone —
+    and v2/v3, the forms diners actually use, had no consent ticks at all. One
+    rule, one function, both flows.
+    """
+    from app.chat.navigation import record_checkout_consent
 
-    flow = CartFlow(db)
-
-    await flow._record_consent("919000000001", granted=True)  # noqa: SLF001
+    await record_checkout_consent(
+        db, restaurant_a, "919000000001", taste=True, promos=False
+    )
     assert (await consent.status(db, "919000000001"))["shares"] is True
 
-    await flow._record_consent("919000000001", granted=False)  # noqa: SLF001
+    await record_checkout_consent(
+        db, restaurant_a, "919000000001", taste=False, promos=False
+    )
     assert (await consent.status(db, "919000000001"))["shares"] is False
 
 
 async def test_a_failed_consent_write_never_costs_somebody_their_dinner(
-    db, monkeypatch
+    db, restaurant_a, monkeypatch
 ):
     """The order is the thing the diner came for. The permission can be asked
     again on the next one; the meal cannot."""
-    from app.chat.navigation import CartFlow
+    from app.chat.navigation import record_checkout_consent
 
     async def _boom(*args, **kwargs):
         raise RuntimeError("database on fire")
@@ -106,7 +113,9 @@ async def test_a_failed_consent_write_never_costs_somebody_their_dinner(
     monkeypatch.setattr(consent, "grant", _boom)
 
     # Must not raise.
-    await CartFlow(db)._record_consent("919000000002", granted=True)  # noqa: SLF001
+    await record_checkout_consent(
+        db, restaurant_a, "919000000002", taste=True, promos=False
+    )
 
 
 def test_the_box_is_seeded_from_what_they_answered_before():

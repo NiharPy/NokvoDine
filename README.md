@@ -832,6 +832,10 @@ refusing preflight, not a flag day).
 | 2026-09-17 | **The console nav shows only what the plan bought**, computed server-side and carried on `/api/auth/me`. The frontend's own `PLANS` copy cannot answer it — its `Plan` type has no `marketing` field — so entitlement is never derived in the browser. See [§142](#142-the-nav-shows-what-the-plan-bought-2026-09-17). |
 | 2026-09-17 | **`/api/analytics` is gated for the first time.** It had no plan check at all while the sheet sold analytics from the 3-month plan upward; hiding the tab alone would have been theatre. ⚠️ This REMOVES access from `basic_1` restaurants that have it today. |
 | 2026-09-17 | **`Plan.analytics` is its own flag, not a reading of `Plan.marketing`**, even though the two cover the same plans today — one flag meaning two things breaks the day a plan sells one without the other. |
+| 2026-09-17 | **The checkout flow diners actually use never asked for taste or marketing consent.** v2/v3 shipped with only `terms` and `save` while the static flow has carried four opt-ins since §26, so `ConsentSource.checkout` named a source nothing could produce. Restored. See [§143](#143-the-flow-diners-actually-use-never-asked-for-consent-2026-09-17). |
+| 2026-09-17 | **Marketing consent is NOT required to place an order, and will not be.** Consent conditioned on a service it is not needed for is not freely given under DPDP, a coerced opt-in is not an opt-in at Meta, and complaints land on the integration the product runs on. `terms` is required because it is the contract for the service itself. |
+| 2026-09-17 | **One implementation of checkout consent, in `navigation.record_checkout_consent`.** Two copies is precisely how the second flow shipped without any. |
+| 2026-09-17 | **v2 and v3 must be re-provisioned and republished** before the new ticks reach a diner — Meta cannot update a published flow. Until then the code is correct and the form on a phone is the old one, which consents to nothing. |
 
 ---
 
@@ -17402,3 +17406,99 @@ A group that empties disappears with its separator: filtering the links but
 keeping the group would leave a hairline divider with nothing either side of it.
 
 Full suite: 3794 passed, 21 skipped. Frontend builds and type-checks.
+
+
+---
+
+## 143. The flow diners actually use never asked for consent (2026-09-17)
+
+"In flows, are the users ticking to get their personalizations stored and also
+for marketing messages?"
+
+**No.** And it was a silent regression, not a decision.
+
+### What each form asked
+
+`app/chat/flow.py` — §44's static flow — has carried four opt-ins since §26:
+
+    terms    REQUIRED   I accept the Terms and Privacy Policy
+    taste    optional   Remember what I like, so other NOKVO restaurants…
+    promos   optional   Send me offers and new dishes from {restaurant}
+    save     optional   remember this address
+
+`order_flow_v2` and `order_flow_v3` had `terms` and `save`. **Zero occurrences of
+`taste` or `promos` in either file, and no comment anywhere explaining the
+omission** — so it reads as an oversight when the newer forms were written, not
+as a choice.
+
+⚠️ **AND V3 IS THE FORM DINERS REACH.** `diagnose checkout` shows restaurant 1
+on v3 flow `1787675402657355`, published; the static flow is the fallback rung
+of §103's ladder. So the consequence was concrete:
+`ConsentSource.checkout` — a value the model defines as *"Ticked in the cart
+Flow while placing an order"* — named a source **nothing could produce**.
+Marketing consent could only arrive from the chat opt-in prompt or a restaurant
+recording it by hand.
+
+### One implementation, because there being two is what caused this
+
+`CartFlow._record_consent` and the marketing block beside it lived on the static
+flow's submission path. Both moved to `navigation.record_checkout_consent`,
+which v2's `submitted` now calls too. Two implementations of one consent rule is
+exactly how the second flow shipped without it.
+
+### Required, and not required, and why the line is there
+
+⚠️ **THE TWO NEW TICKS ARE NOT `required`, AND THAT IS THE WHOLE COMPLIANCE
+POSITION.** The request that prompted this work was that a diner should have to
+accept both to place an order. That is the pattern **DPDP forbids** — consent
+conditioned on a service it is not needed to provide is not freely given — and
+a coerced opt-in is not an opt-in under Meta's rules either, where a marketing
+complaint lands on the WhatsApp integration this entire product runs on.
+
+`flow.py` already said so beside the same boxes, which is the strongest evidence
+it was a regression rather than a reversal:
+
+> *"Sharing tastes across restaurants is a different permission from agreeing to
+> the terms of this order, and DPDP requires consent to be specific and
+> unbundled — a single box meaning both is the exact pattern it forbids."*
+
+`terms` stays required because that is the contract for the service itself.
+Different kind of thing.
+
+### Three smaller rules carried across rather than reinvented
+
+⚠️ **MISSING MEANS NO.** A message minted by the PREVIOUS flow object sends
+neither field. Failing open there would consent every diner still holding one.
+
+⚠️ **`promos` IS NEVER PRE-TICKED**, though `taste` is seeded from the previous
+answer. A pre-ticked marketing box is a setting somebody has to notice to
+escape; `taste` reflecting what they already said is the opposite — it stops the
+screen silently revoking a permission they gave.
+
+⚠️ **THE LABEL NAMES THE RESTAURANT**, because "offers from us" is not something
+a diner can agree to — "us" is not a party. The label IS the agreement, so
+widening what is sent means bumping `MARKETING_CONSENT_VERSION`.
+
+### ⚠️ THIS NEEDS A REPUBLISH BEFORE ANY OF IT REACHES A DINER
+
+Two new fields and two new data keys on a PUBLISHED flow. Meta cannot update a
+published flow, so v2 and v3 must be re-provisioned as new objects and published
+— `publish-flows.yml`, *"the one irreversible act in this repository"* — and
+every tenant repointed. Until that happens the deployed code is correct and the
+form on a diner's phone is the old one, which sends neither field and therefore
+consents to nothing.
+
+### Verified
+
+Eight tests in `tests/cart/test_order_flow_v2.py`: the four ticks exist and are
+separate, ONLY `terms` is required, the marketing label names the restaurant,
+`promos` is never pre-ticked while `taste` is seeded, both answers travel in the
+exchange payload, a ticked box records consent, and a message from the old flow
+object consents to nothing.
+
+Two existing tests in `tests/taste/test_checkout_consent.py` now target
+`record_checkout_consent` rather than the method that no longer exists — and
+needed a real restaurant fixture, because the shared function writes BOTH
+permissions and the marketing row has a foreign key.
+
+Full suite: 3801 passed, 21 skipped.

@@ -364,3 +364,129 @@ async def test_submitting_the_address_screen_answers_rather_than_raising(
     # What it answers with is this screen's business; that it ANSWERS is what
     # the diner needs and what was broken.
     assert answer.get("screen")
+
+
+# ----------------------------------------------------- the two optional ticks
+#
+# ⚠️ **THEY WERE MISSING FROM THIS FLOW ENTIRELY, AND THIS IS THE FLOW DINERS
+# REACH.** `app/chat/flow.py`'s static form has collected taste and promos since
+# §26; v2 and v3 shipped with neither, so `ConsentSource.checkout` named a
+# source nothing could produce and nobody ordering through the live flow was
+# ever asked about marketing.
+#
+# ⚠️ AND NEITHER IS `required`. Consent conditioned on getting dinner is not
+# freely given — the pattern DPDP forbids, and a coerced opt-in is not an opt-in
+# at Meta either, where a marketing complaint lands on the integration this
+# product runs on. `terms` is required because that is the contract for the
+# service itself; these two are not the same kind of thing.
+
+
+def test_the_consent_ticks_exist_and_are_separate(screens):
+    """One box meaning three things satisfies neither DPDP nor Meta."""
+    form = screens[v2.ADDRESS]["layout"]["children"][0]["children"]
+    opt_ins = {c["name"]: c for c in form if c["type"] == "OptIn"}
+
+    assert {"terms", "taste", "promos", "save"} <= set(opt_ins)
+
+
+def test_only_the_terms_tick_is_required(screens):
+    """⚠️ THE ONE THAT MATTERS LEGALLY. Marketing consent required to place an
+    order is not consent."""
+    form = screens[v2.ADDRESS]["layout"]["children"][0]["children"]
+    opt_ins = {c["name"]: c for c in form if c["type"] == "OptIn"}
+
+    assert opt_ins["terms"].get("required") is True
+    assert opt_ins["taste"].get("required") is not True
+    assert opt_ins["promos"].get("required") is not True
+
+
+def test_the_marketing_tick_names_the_restaurant(screens):
+    """⚠️ "WE" IS NOT A PARTY A DINER CAN CONSENT TO. The label IS the
+    agreement — see `marketing/consent.py`."""
+    form = screens[v2.ADDRESS]["layout"]["children"][0]["children"]
+    promos = next(c for c in form if c.get("name") == "promos")
+
+    assert "${data.restaurant_name}" in promos["label"]
+
+
+def test_the_marketing_tick_is_never_pre_ticked(screens):
+    """A pre-ticked box is a setting somebody has to notice to escape. `taste`
+    may reflect a previous answer; `promos` asks again each time."""
+    form = screens[v2.ADDRESS]["layout"]["children"][0]["children"]
+    promos = next(c for c in form if c.get("name") == "promos")
+    taste = next(c for c in form if c.get("name") == "taste")
+
+    assert "init-value" not in promos
+    assert taste["init-value"] == "${data.taste_default}"
+
+
+def test_both_answers_travel_in_the_exchange_payload(screens):
+    footer = next(
+        c
+        for c in screens[v2.ADDRESS]["layout"]["children"][0]["children"]
+        if c["type"] == "Footer"
+    )
+    payload = footer["on-click-action"]["payload"]
+
+    assert payload["taste"] == "${form.taste}"
+    assert payload["promos"] == "${form.promos}"
+
+
+async def test_a_ticked_promo_box_records_marketing_consent(
+    db, restaurant, menu
+):
+    from types import SimpleNamespace
+
+    from app.cart.service import CartService
+    from app.chat.navigation import _session
+    from app.marketing import consent as marketing
+    from tests.cart.conftest import DINER
+
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 2)
+    account = await _account(db, restaurant, cart_flow_v2_id="v2-flow")
+    session = await _session(db, restaurant.id, DINER)
+
+    await v2.exchange(
+        db, account, session,
+        SimpleNamespace(
+            action="data_exchange", screen=v2.ADDRESS,
+            data={"new_address": "12 MG Road", "terms": True, "promos": True,
+                  "taste": True},
+            flow_token="tok",
+        ),
+    )
+    await v2.submitted(db, restaurant, DINER, {"step": "confirm"}, session)
+
+    row = await marketing.status(db, restaurant.id, DINER)
+    assert row is not None and row.may_be_marketed_to is True
+
+
+async def test_an_untouched_flow_message_consents_to_nothing(
+    db, restaurant, menu
+):
+    """⚠️ MISSING MEANS NO. A message minted by the PREVIOUS flow object sends
+    neither field, and failing open there would consent every diner still
+    holding one."""
+    from types import SimpleNamespace
+
+    from app.cart.service import CartService
+    from app.chat.navigation import _session
+    from app.marketing import consent as marketing
+    from tests.cart.conftest import DINER
+
+    await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 2)
+    account = await _account(db, restaurant, cart_flow_v2_id="v2-flow")
+    session = await _session(db, restaurant.id, DINER)
+
+    await v2.exchange(
+        db, account, session,
+        SimpleNamespace(
+            action="data_exchange", screen=v2.ADDRESS,
+            data={"new_address": "12 MG Road", "terms": True},
+            flow_token="tok",
+        ),
+    )
+    await v2.submitted(db, restaurant, DINER, {"step": "confirm"}, session)
+
+    row = await marketing.status(db, restaurant.id, DINER)
+    assert row is None or row.may_be_marketed_to is False

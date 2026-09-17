@@ -1103,6 +1103,67 @@ async def _session(db: AsyncSession, restaurant_id: int, diner_wa_id: str):
     return found
 
 
+async def record_checkout_consent(
+    db, restaurant: Restaurant, diner_wa_id: str, *, taste: bool, promos: bool
+) -> None:
+    """The two optional permissions a checkout screen collects. ONE PLACE.
+
+    ⚠️ **EXTRACTED BECAUSE THERE ARE TWO CHECKOUT FLOWS AND ONLY ONE OF THEM
+    EVER ASKED.** `app/chat/flow.py`'s static form collected taste and promos;
+    `order_flow_v2`/`v3` — the forms diners ACTUALLY reach — shipped with
+    neither, so `ConsentSource.checkout` became a source nothing could produce
+    and no diner on the live flow was asked about either. Two implementations of
+    one consent rule is how that happens a second time.
+
+    ⚠️ NEVER RAISES INTO THE ORDER PATH. A consent write that failed must not
+    cost somebody their dinner: the permission can be asked again on the next
+    order, and the order cannot. Logged loudly, because silently losing consent
+    writes looks exactly like nobody ever ticking the box.
+
+    ⚠️ AND BOTH ARE WITHDRAWABLE BY UNTICKING, which is why this runs on EVERY
+    checkout rather than only the first. A permission that could only ever be
+    granted would not be consent.
+    """
+    from app.marketing import consent as _marketing
+    from app.models.marketing_consent import ConsentSource
+    from app.taste import consent as _taste
+
+    try:
+        if taste:
+            await _taste.grant(db, diner_wa_id)
+        else:
+            await _taste.decline(db, diner_wa_id)
+        await db.commit()
+    except Exception:  # noqa: BLE001
+        log.exception("could not record taste consent for %s", diner_wa_id)
+
+    try:
+        if promos:
+            # ⚠️ `grant` REFUSES A DINER WHO HAS SAID STOP, globally and without
+            # being asked to — see `marketing/consent.py`. A tick cannot undo an
+            # opt-out, which is the one way this box could become a loophole.
+            await _marketing.grant(
+                db, restaurant.id, diner_wa_id, source=ConsentSource.checkout
+            )
+        else:
+            existing = await _marketing.status(db, restaurant.id, diner_wa_id)
+            if existing is not None and existing.may_be_marketed_to:
+                await _marketing.decline(db, restaurant.id, diner_wa_id)
+            elif existing is None:
+                # ⚠️ AN UNTICKED BOX STILL COUNTS AS HAVING ASKED, which is what
+                # stops the chat prompt nagging somebody who has already made up
+                # their mind. Deliberately `mark_asked` and not `decline`: they
+                # did not say no, they said nothing, and the difference matters
+                # if they tick it next time.
+                await _marketing.mark_asked(db, restaurant.id, diner_wa_id)
+        await db.commit()
+    except Exception:  # noqa: BLE001
+        log.exception(
+            "could not record marketing consent for %s at restaurant %s",
+            diner_wa_id, restaurant.id,
+        )
+
+
 class CartFlow:
     """Sends the cart as a Flow, and applies what comes back."""
 
@@ -1239,25 +1300,6 @@ class CartFlow:
             draft=False,
         )
 
-    async def _record_consent(self, diner_wa_id: str, *, granted: bool) -> None:
-        """Store the taste-sharing answer from the checkout screen.
-
-        ⚠️ NEVER RAISES INTO THE ORDER PATH. A consent write that failed must
-        not cost somebody their dinner — the order is the thing the diner came
-        for, and the permission can be asked again on the next one. Logged
-        loudly, because silently losing consent writes would look exactly like
-        nobody ever ticking the box.
-        """
-        from app.taste import consent
-
-        try:
-            if granted:
-                await consent.grant(self._db, diner_wa_id)
-            else:
-                await consent.decline(self._db, diner_wa_id)
-            await self._db.commit()
-        except Exception:  # noqa: BLE001
-            log.exception("could not record taste consent for %s", diner_wa_id)
 
     async def submitted(
         self, restaurant: Restaurant, diner_wa_id: str, response: dict
@@ -1323,7 +1365,10 @@ class CartFlow:
         # anyway — and, more importantly, one who accepted can withdraw by
         # unticking it. A permission that could only ever be granted would not
         # be consent.
-        await self._record_consent(diner_wa_id, granted=answer["taste"])
+        await record_checkout_consent(
+            self._db, restaurant, diner_wa_id,
+            taste=answer["taste"], promos=answer["promos"],
+        )
 
         # ⚠️ SAME RULE, SECOND PERMISSION, AND IT IS WITHDRAWABLE THE SAME WAY.
         # Unticking the box is how a diner takes marketing consent back at the
@@ -1333,29 +1378,6 @@ class CartFlow:
         # ⚠️ `grant` REFUSES A DINER WHO HAS SAID STOP, globally and without
         # being asked to — see `marketing/consent.py`. So a tick cannot undo an
         # opt-out, which is the one way this box could have become a loophole.
-        from app.marketing import consent as _marketing
-        from app.models.marketing_consent import ConsentSource
-
-        if answer["promos"]:
-            await _marketing.grant(
-                self._db, restaurant.id, diner_wa_id, source=ConsentSource.checkout
-            )
-        else:
-            existing = await _marketing.status(self._db, restaurant.id, diner_wa_id)
-            if existing is not None and existing.may_be_marketed_to:
-                await _marketing.decline(self._db, restaurant.id, diner_wa_id)
-            elif existing is None:
-                # ⚠️ AN UNTICKED BOX STILL COUNTS AS HAVING ASKED, and that is
-                # what stops the chat prompt nagging somebody who has already
-                # made up their mind. Leaving no row would mark them
-                # `may_be_asked`, and the one-time in-window question exists for
-                # diners who have never been SHOWN a box — not for diners who
-                # looked at one and left it alone.
-                #
-                # Deliberately not a `decline`: they did not say no, they said
-                # nothing. The difference matters if they tick it next time.
-                await _marketing.mark_asked(self._db, restaurant.id, diner_wa_id)
-
         if answer["typed"]:
             if not looks_like_an_address(answer["typed"]):
                 # Too short to be an address, and the form has already closed.
