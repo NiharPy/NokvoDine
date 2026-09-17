@@ -432,6 +432,11 @@ export default function OrdersPage() {
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  // ⚠️ `new` RATHER THAN "the first stage with something in it". A stage that
+  // moves under the operator between renders is worse than an empty one: the
+  // counts above say where the work is, and a board that reorders itself while
+  // somebody is tapping is how the wrong order gets advanced.
+  const [stage, setStage] = useState<OrderStatus>("new");
 
   useEffect(() => {
     let active = true;
@@ -529,16 +534,72 @@ export default function OrdersPage() {
         <p className="text-sm text-neutral-500">Loading orders…</p>
       ) : (
         <>
+          {/* ⚠️ **A FIVE-COLUMN BOARD DOES NOT DEGRADE TO ONE COLUMN, IT
+              DEGRADES TO FIVE SCREENS.** Stacked, the phone view put New,
+              Preparing, Ready, Out for delivery and Completed one after the
+              other — so during service an operator scrolled past finished
+              orders to reach the ones waiting on them. The board is a glance on
+              a laptop and a scroll on a phone, and the phone is where a kitchen
+              actually is.
+
+              So: one stage at a time below `lg`, chosen here, with the counts
+              visible so nothing is hidden — only deferred. */}
+          <div
+            role="tablist"
+            aria-label="Order stage"
+            className="mb-5 flex gap-1 overflow-x-auto [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden"
+          >
+            {ORDER_LIFECYCLE.map((status) => {
+              const count = orders.filter((o) => o.status === status).length;
+              const active = status === stage;
+              return (
+                <button
+                  key={status}
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setStage(status)}
+                  className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-sm transition ${
+                    active
+                      ? "bg-neutral-900 font-medium text-white dark:bg-white dark:text-neutral-900"
+                      : "text-neutral-500 hover:bg-black/[0.04] dark:text-neutral-400 dark:hover:bg-white/[0.06]"
+                  }`}
+                >
+                  {ORDER_STATUS_LABELS[status]}
+                  {/* ⚠️ THE COUNT IS THE WHOLE POINT OF NOT USING A DROPDOWN.
+                      "Where is the work" has to be answerable without opening
+                      anything, or the switcher just hides the board. */}
+                  <span
+                    className={`rounded-full px-1.5 text-xs tabular-nums ${
+                      active
+                        ? "bg-white/20 dark:bg-neutral-900/20"
+                        : "bg-black/5 dark:bg-white/10"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* ⚠️ ONE RENDER PATH, HIDDEN BY CSS — not two. Rendering a phone
+              board and a desktop board separately would put every order card in
+              the DOM twice, and the two would drift the first time one of them
+              was edited. */}
           <div className="grid gap-8 lg:grid-cols-2 xl:grid-cols-5">
             {ORDER_LIFECYCLE.map((status) => (
-              <Column
+              <div
                 key={status}
-                status={status}
-                orders={orders.filter((o) => o.status === status)}
-                onMove={move}
-                busyId={busyId}
-                emptyText={EMPTY_TEXT[status]}
-              />
+                className={status === stage ? undefined : "hidden lg:block"}
+              >
+                <Column
+                  status={status}
+                  orders={orders.filter((o) => o.status === status)}
+                  onMove={move}
+                  busyId={busyId}
+                  emptyText={EMPTY_TEXT[status]}
+                />
+              </div>
             ))}
           </div>
 

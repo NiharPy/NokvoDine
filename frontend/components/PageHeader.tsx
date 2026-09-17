@@ -10,9 +10,9 @@ export function PageHeader({
   action?: ReactNode;
 }) {
   return (
-    <div className="mb-8 flex flex-wrap items-start justify-between gap-4">
+    <div className="mb-6 flex flex-wrap items-start justify-between gap-4 sm:mb-8">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">{title}</h1>
         {subtitle && <p className="mt-1 text-sm text-neutral-500">{subtitle}</p>}
       </div>
       {action}
@@ -37,7 +37,7 @@ export function EmptyState({
   needs?: string[];
 }) {
   return (
-    <div className="rounded-xl border border-dashed border-black/15 px-6 py-12 text-center dark:border-white/15">
+    <div className="rounded-xl border border-dashed border-black/15 px-4 py-8 text-center sm:px-6 sm:py-12 dark:border-white/15">
       <h2 className="text-base font-medium">{title}</h2>
       <div className="mx-auto mt-2 max-w-md text-sm text-neutral-500">{children}</div>
       {needs && needs.length > 0 && (

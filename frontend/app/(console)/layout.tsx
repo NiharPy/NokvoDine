@@ -16,7 +16,13 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
   return (
     <AuthProvider>
       <NavBar />
-      <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-8">{children}</div>
+      {/* ⚠️ LESS VERTICAL PADDING ON A PHONE, NOT LESS HORIZONTAL. `py-8` is
+          about a third of the visible height above the fold on a handset,
+          spent before any content appears; the side gutters are what stop
+          text running into the bezel and stay put. */}
+      <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:py-8">
+        {children}
+      </div>
     </AuthProvider>
   );
 }
