@@ -130,9 +130,14 @@ async def test_repair_only_touches_what_is_missing(
     # which is exactly the production state this feature was written for.
     assert set(fixed) == {"tracking", "key", "checkout_v2", "checkout_v3"}
     assert account.cart_flow_id == "already-here", "must not be repointed"
-    assert meta.calls == [
-        "NOKVO Dine tracking", "NOKVO Dine order v2", "NOKVO Dine order v3.1",
-    ], (
+    # ⚠️ THE CONSTANTS, NOT THE STRINGS. A flow's NAME IS ITS VERSION — bumping
+    # it is how a published flow gets replaced, because Meta cannot update one —
+    # so a test that hardcodes the current value fails on every legitimate bump
+    # and teaches whoever hits it to edit the assertion rather than think.
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+
+    assert meta.calls == ["NOKVO Dine tracking", v2.NAME, v3.NAME], (
         "only the two that were missing"
     )
 
@@ -733,3 +738,84 @@ async def test_the_reconciler_revisits_an_account_with_nothing_missing(
     assert meta.repointed, "a fully-populated account is still revisited"
     _, uri = meta.repointed[0]
     assert "this-tenants-token" in uri
+
+
+# ------------------------------------------ replacing a flow that cannot change
+#
+# ⚠️ **A PUBLISHED FLOW CANNOT BE UPDATED, SO CHANGED JSON NEEDS A NEW OBJECT.**
+# The only signal that one is needed is the stored id pointing at a flow which
+# carries the PREVIOUS name — which is why `NAME` is the version and bumping it
+# is the mechanism, not a label.
+#
+# v3 had this guard and v2 had a bare `if id: return`. The asymmetry meant a
+# bump re-minted v3 and skipped v2 silently and forever: §143's consent ticks
+# could have been written, merged, deployed and still never reached a diner.
+
+
+async def test_a_renamed_checkout_flow_is_re_provisioned(
+    db, restaurant, make_account, monkeypatch
+):
+    """Both halves of the checkout, not just the one that happened to work."""
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.onboarding import service as service_mod
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.cart_flow_id = "already-here"
+    account.customize_flow_id = "also-here"
+    account.tracking_flow_id = "tracker"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_v2_id = "old-v2-object"
+    account.cart_flow_v3_id = "old-v3-object"
+    await db.commit()
+
+    # Meta says neither stored id carries the current name any more — which is
+    # what a version bump looks like from here.
+    async def _named(acct, name, flow_id):
+        return False
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+    # ⚠️ BOTH CHECKOUT FLOWS ARE ENDPOINT-BACKED, so provisioning is skipped
+    # without a public base url — and the id is cleared BEFORE that check, which
+    # would leave the tenant on the fallback rung with no replacement.
+    from app.core.config import settings as _settings
+
+    monkeypatch.setattr(_settings, "public_base_url", "https://dine.example")
+
+    meta = FakeMeta()
+    fixed = await _service(db, meta).repair_flows(account)
+
+    assert set(fixed) >= {"checkout_v2", "checkout_v3"}
+    assert meta.calls == [v2.NAME, v3.NAME]
+    assert account.cart_flow_v2_id != "old-v2-object"
+    assert account.cart_flow_v3_id != "old-v3-object"
+
+
+async def test_a_flow_that_still_carries_its_name_is_left_alone(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ THE EXPENSIVE MISTAKE IN THE OTHER DIRECTION. Re-minting a good flow
+    abandons a PUBLISHED object nobody can get back, and every tenant would need
+    repointing at the replacement."""
+    from app.onboarding import service as service_mod
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.cart_flow_id = "a"
+    account.customize_flow_id = "b"
+    account.tracking_flow_id = "c"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_v2_id = "good-v2"
+    account.cart_flow_v3_id = "good-v3"
+    await db.commit()
+
+    async def _named(acct, name, flow_id):
+        return True
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+
+    meta = FakeMeta()
+    await _service(db, meta).repair_flows(account)
+
+    assert meta.calls == []
+    assert account.cart_flow_v2_id == "good-v2"
+    assert account.cart_flow_v3_id == "good-v3"

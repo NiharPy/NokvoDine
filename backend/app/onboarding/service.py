@@ -578,12 +578,24 @@ class OnboardingService:
             )
             if not getattr(account, attr, None)
         ]
-        if not missing:
-            # ⚠️ NOT A RETURN ANY MORE. "Nothing is missing" is exactly the
-            # state a tenant with a stale tracker endpoint is in, and returning
-            # here made that unreachable — §68's early-return bug, third time.
-            await self._repair_endpoint_only(account)
-            return []
+
+        # ⚠️ **THERE IS NO "NOTHING IS MISSING" SHORTCUT ANY MORE, AND THAT
+        # COMMENT HAS NOW BEEN WRITTEN THREE TIMES.** It previously read "NOT A
+        # RETURN ANY MORE" directly above `return []` — the early return had
+        # been reintroduced under the note explaining why it must not be.
+        #
+        # The cost was exact: everything below this point that exists to catch a
+        # blind spot invisible to `missing` — the stale tracker endpoint, and
+        # the checkout flows whose NAME has moved on — was unreachable for every
+        # account that has all its ids, which is every account in production.
+        # §143's consent ticks could have been merged, deployed, and never
+        # reached a single diner.
+        #
+        # The empty loop below costs nothing when `missing` is empty;
+        # `_repair_tracking_endpoint` and the two checkout provisioners then run
+        # as their own comments promise. `_repair_endpoint_only` is gone with
+        # it: a lighter duplicate of a path that now always runs is a second
+        # definition waiting to drift.
 
         try:
             creds = crypto.decrypt_json(account.credentials_encrypted)
@@ -644,6 +656,14 @@ class OnboardingService:
         await self._repair_tracking_endpoint(account, meta, token)
         # Same reasoning, same blind spot: a checkout flow whose NAME has moved
         # on is set, therefore not missing, therefore never looked at.
+        #
+        # ⚠️ **v2 WAS MISSING FROM THIS PAIR AND v3 WAS NOT.** The comment above
+        # describes both and only one was written, so a version bump re-minted
+        # v3 and skipped v2 silently and forever — §143's consent ticks could
+        # have been merged, deployed, and never reached a single diner. The
+        # guard inside each provisioner is what decides; this is what lets it
+        # be asked at all.
+        await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
 
         after = (
@@ -660,7 +680,11 @@ class OnboardingService:
                 ("cart", "customize", "tracking", "key", "checkout_v2", "checkout_v3"),
                 before, after, strict=True
             )
-            if not was and now
+            # ⚠️ `now != was`, NOT `not was`. A flow whose id was REPLACED —
+            # the version-bump path — went from one object to another, and
+            # reporting "repaired nothing" about it is how an operator concludes
+            # the bump did not take.
+            if now and now != was
         ]
         if fixed:
             log.info(
@@ -953,8 +977,24 @@ class OnboardingService:
         """
         from app.chat import order_flow_v2 as v2
 
-        if account.cart_flow_v2_id:
+        # ⚠️ **THIS GUARD USED TO BE A BARE `if id: return`, AND v3's WAS NOT.**
+        # The asymmetry meant a version bump re-minted v3 and silently skipped
+        # v2 forever: a published flow cannot be updated, so the ONLY way to
+        # change its JSON is a new object under a new name, and the stored id
+        # pointing at the old name is the signal. Without this branch, v2 was
+        # frozen at whatever JSON it was first created with — which is how the
+        # consent ticks in §143 could have been merged, deployed and still never
+        # reached a diner.
+        if account.cart_flow_v2_id and await _flow_named(
+            account, v2.NAME, account.cart_flow_v2_id
+        ):
             return
+        if account.cart_flow_v2_id:
+            log.info(
+                "restaurant %s: checkout v2 %s is not '%s'; re-provisioning",
+                account.restaurant_id, account.cart_flow_v2_id, v2.NAME,
+            )
+            account.cart_flow_v2_id = None
         endpoint = _tracking_endpoint(account)
         if endpoint is None:
             # Same precondition as the tracker: a data-exchange flow without a

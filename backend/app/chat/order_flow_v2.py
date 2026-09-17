@@ -41,7 +41,15 @@ from app.core.money import rupees
 
 log = logging.getLogger("nokvo.chat.order_flow_v2")
 
-NAME = "NOKVO Dine order v2"
+#: ⚠️ **THE NAME IS THE VERSION, AND BUMPING IT IS HOW A PUBLISHED FLOW
+#: GETS REPLACED.** Meta cannot update a published flow, so changed JSON
+#: needs a NEW OBJECT — and `_provision_order_flow_v2/v3` decide they
+#: need one by noticing the stored id points at a flow carrying the
+#: PREVIOUS name. Editing the JSON without bumping this ships a change
+#: that can never reach a diner.
+#:
+#: Bumped for: consent ticks (§143).
+NAME = "NOKVO Dine order v2.1"
 SLOT = "order_v2"
 
 FLOW_VERSION = "7.0"

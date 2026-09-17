@@ -167,6 +167,16 @@ async def _status() -> int:
                 ("menu_flow_id", a.menu_flow_id),
                 ("customize_flow_id", a.customize_flow_id),
                 ("tracking_flow_id", a.tracking_flow_id),
+                # ⚠️ **THE STATUS FETCH ABOVE ALREADY ASKED ABOUT THESE TWO AND
+                # THE PRINTER NEVER SHOWED THEM.** The same bug the tuple at the
+                # top of this file carries a warning about — "v2 AND v3 WERE
+                # MISSING… the id was stored, so nothing looked wrong" — fixed
+                # in the half that fetches and left in the half a human reads.
+                # `Diagnose -> flows-status` therefore reported four flows for a
+                # tenant that has six, and the two it omitted are the CHECKOUT,
+                # which is the one a restaurant cannot trade without.
+                ("cart_flow_v2_id", a.cart_flow_v2_id),
+                ("cart_flow_v3_id", a.cart_flow_v3_id),
             ):
                 suffix = ""
                 if label in live:
