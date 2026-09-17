@@ -190,18 +190,14 @@ export default function RestaurantDetailPage() {
         onChange={setWallet}
       />
 
-      <SelfDeliveryCard
-        restaurant={restaurant}
-        wallet={wallet}
-        onChange={setRestaurant}
-      />
+      <SelfDeliveryCard restaurant={restaurant} onChange={setRestaurant} />
 
-      {/* Directly under the switch, and only while it is on: a rider list on a
-          restaurant routed to couriers is a form that can never do anything. */}
-      <DeliveryPartners
-        restaurantId={id}
-        enabled={restaurant.self_delivery}
-      />
+      {/* ⚠️ NO LONGER GATED (README §145). The rider list used to be hidden
+          unless self-delivery was on, because a roster on a courier-routed
+          restaurant is a form that can never do anything. Every restaurant is
+          on its own rider now, so the gate could only ever hide the control
+          that matters most. */}
+      <DeliveryPartners restaurantId={id} enabled />
 
       {/* Onboarding's fastest path to a working menu, and the reason this sits
           in the staff console at all: a rep filling a restaurant in has the

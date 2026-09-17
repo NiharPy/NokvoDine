@@ -12,6 +12,24 @@ from app.delivery.wallet import PidgeWalletMonitor, sync_account
 from app.models.delivery import CourierAccount, CourierProvider
 
 
+@pytest.fixture(autouse=True)
+def _pidge_in_rotation(monkeypatch):
+    """⚠️ PIDGE IS OUT OF ROTATION PLATFORM-WIDE (README §145), and this file is
+    not about that. `sync_account` reads the balance through
+    `registry.build_courier`, which returns None for a provider missing from
+    `delivery_providers_enabled` — so without this every test here fails at the
+    rotation check instead of exercising the wallet sync it was written for.
+
+    Whether a courier is in rotation is `tests/delivery/test_registry.py`'s
+    subject. Whether the adapter still works when one is belongs here, and has
+    to keep being answerable for the day couriers come back.
+    """
+    monkeypatch.setattr(
+        settings, "delivery_providers_enabled",
+        [*settings.delivery_providers_enabled, "pidge"],
+    )
+
+
 class RecordingMailer:
     def __init__(self, *, accept: bool = True) -> None:
         self.accept = accept

@@ -130,6 +130,7 @@ async def _make_restaurant(db, slug: str, name: str, items) -> Restaurant:
     restaurant = Restaurant(
         slug=slug, name=name, cuisine="North Indian",
         tax_rate=0.05, min_order_paise=20000, delivery_fee_paise=3900,
+        self_delivery_fee_paise=3900,
         prep_time_minutes=25,
     )
     db.add(restaurant)

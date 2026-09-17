@@ -549,7 +549,21 @@ class Settings(BaseSettings):
     #: Tests turn it on explicitly (`tests/conftest.py`), which is the right
     #: place for a fixture to live. `app/core/deployment.py:check_settings`
     #: refuses to boot production with it.
-    delivery_providers_enabled: list[str] = ["pidge", "shadowfax"]
+    #:
+    #: ⚠️ **EMPTY, AND THAT IS THE WHOLE OF README §145.** Every courier is out
+    #: of rotation: NOKVO Dine delivers in-house only. Pidge and Shadowfax are
+    #: listed nowhere, so `build_courier` returns None for any account row that
+    #: survives, the fan-out has nothing to fan out to, and `settled()` reports
+    #: every bill as exact rather than "(estimated)".
+    #:
+    #: ⚠️ **PUTTING A NAME BACK HERE IS NOT SUFFICIENT TO RE-ENABLE COURIERS,
+    #: AND IS DANGEROUS ON ITS OWN.** Migration `c81f4a27e6d3` set every
+    #: restaurant to `self_delivery = true`, and a restaurant on its own rider
+    #: ignores couriers entirely (`orders/service.py:611`) — so the only effect
+    #: of a lone edit here is to start quoting third parties for kitchens that
+    #: are not using them. Re-enabling means this line AND deciding, per
+    #: restaurant, who delivers. §145 records what else would have to come back.
+    delivery_providers_enabled: list[str] = []
 
     #: MEASURED 2026-09-10, and the guess it replaces was wrong.
     #:

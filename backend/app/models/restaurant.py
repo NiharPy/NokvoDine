@@ -16,6 +16,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Time,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -110,7 +111,20 @@ class Restaurant(Base):
     #: A kitchen either has a delivery person on shift or it does not, and a
     #: setting that changed per order would have to be answered by somebody
     #: mid-service.
-    self_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+    #:
+    #: ⚠️ **DEFAULTS TRUE SINCE README §145, AND USED TO DEFAULT FALSE.** There
+    #: are no couriers any more — `settings.delivery_providers_enabled` is empty
+    #: — so False is no longer "use a third party", it is "use nobody": such a
+    #: restaurant matches neither `OrderService._queue_delivery` nor
+    #: `self_delivery.runs.offer`, and its orders are cooked with no rider
+    #: assigned and no row written to show it. The API now refuses to set it
+    #: false for that reason; see `app/api/courier.py:set_mode`.
+    #:
+    #: `app/models/wallet.py` still describes the old default in its docstring
+    #: as the reason wallets are created lazily. That history is accurate.
+    self_delivery: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
 
     #: What the restaurant charges for its own rider. Integer paise, README §5.
     #:

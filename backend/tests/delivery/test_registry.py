@@ -38,9 +38,29 @@ def _account(provider: CourierProvider, **kwargs) -> CourierAccount:
     )
 
 
-def test_pidge_is_enabled_by_default():
+def test_pidge_is_off_by_default_like_every_other_courier():
+    """⚠️ THIS ASSERTED THE OPPOSITE UNTIL README §145, AND THE INVERSION IS
+    THE POINT. `delivery_providers_enabled` is now empty: NOKVO Dine delivers
+    in-house only, so a perfectly good Pidge account with readable credentials
+    builds nothing, exactly as Uber Direct's has since §73."""
     from app.core import crypto
 
+    account = _account(
+        CourierProvider.pidge,
+        credentials_encrypted=crypto.encrypt_json(
+            {"username": "u", "password": "p"}
+        ),
+    )
+    assert registry.build_courier(account) is None
+
+
+def test_pidge_returns_the_moment_it_is_put_back():
+    """The adapter survives being switched off — §73's whole argument for
+    configuration over deletion, now load-bearing for Pidge too. If couriers
+    ever come back this is the line that proves nothing else has to."""
+    from app.core import crypto
+
+    settings.delivery_providers_enabled = ["pidge"]
     account = _account(
         CourierProvider.pidge,
         credentials_encrypted=crypto.encrypt_json(

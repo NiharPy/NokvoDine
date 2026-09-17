@@ -108,7 +108,18 @@ async def test_a_restaurant_not_on_self_delivery_offers_nothing(
     db, restaurant, rider, make_order
 ):
     """The switch is the switch. A registered rider on a courier-routed
-    restaurant is a list nobody messages."""
+    restaurant is a list nobody messages.
+
+    ⚠️ THE STATE UNDER TEST IS NO LONGER REACHABLE IN PRODUCTION (README §145).
+    `Restaurant.self_delivery` defaults true and both `app/api/courier.py` and
+    `app/api/admin.py` refuse to set it false, so this has to be written
+    directly onto the row. The test stays because the GUARD stays: `runs.offer`
+    still reads the column, and if couriers ever come back it is this line that
+    keeps a Pidge-routed kitchen from messaging its own rider as well.
+    """
+    restaurant.self_delivery = False
+    await db.commit()
+
     order = await make_order()
 
     await _ready(db, restaurant, order)

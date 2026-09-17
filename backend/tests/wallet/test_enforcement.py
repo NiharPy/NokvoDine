@@ -66,6 +66,13 @@ async def accepted(db, restaurant, menu):
 async def courier_account(db, restaurant):
     from app.models.delivery import CourierAccount, CourierProvider
 
+    # ⚠️ THE MODE SWITCH IS PART OF THE FIXTURE SINCE README §145.
+    # `self_delivery` defaults true, and `_queue_delivery` reads it BEFORE it
+    # looks for an account — so an account alone no longer puts this restaurant
+    # on the dispatch path, and every wallet-enforcement assertion below would
+    # be answered by the mode instead of by the wallet.
+    restaurant.self_delivery = False
+
     account = CourierAccount(
         restaurant_id=restaurant.id,
         provider=CourierProvider.fake,

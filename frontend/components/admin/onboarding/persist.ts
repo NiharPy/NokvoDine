@@ -10,13 +10,17 @@ import {
 
 /** The modes that exist today. ⚠️ A SAVED DRAFT CAN NAME ONE THAT DOES NOT.
  *  The delivery question used to offer `courier_actual`, `courier_flat` and
- *  `own_rider`; a rep who was mid-onboarding when that shipped has one of those
- *  strings in sessionStorage, and the spread below would carry it straight past
- *  the type system into a radio group where NOTHING is selected — a step that
- *  cannot be completed and gives no reason why. Restores fall back to the
- *  default instead, which is the safe direction: `pidge` is what a restaurant
- *  gets if nobody chooses. */
-const MODES: readonly DeliveryMode[] = ["pidge", "in_house"];
+ *  `own_rider`, and then `pidge`; a rep who was mid-onboarding when any of
+ *  those shipped has one of those strings in sessionStorage, and the spread
+ *  below would carry it straight past the type system into a form that cannot
+ *  be completed and gives no reason why. Restores fall back to the default
+ *  instead, which is the safe direction.
+ *
+ *  ⚠️ IT IS DOWN TO ONE ENTRY (README §145) AND THE CHECK STILL EARNS ITS
+ *  KEEP — more than before, in fact. Every draft saved before §145 names
+ *  `pidge`, so this is now the line that repairs them, and the fallback it
+ *  repairs them to is the only mode there is. */
+const MODES: readonly DeliveryMode[] = ["in_house"];
 
 /**
  * The half-finished onboarding, kept across a reload.

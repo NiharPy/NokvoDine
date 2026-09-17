@@ -80,6 +80,13 @@ async def _home(db, restaurant, *, diner=DINER, raw=HOME):
 
 async def _courier(db, restaurant, monkeypatch, *, fee_paise):
     """An enabled account, and a fake that quotes exactly this."""
+    # ⚠️ THE MODE SWITCH IS PART OF "HAS A COURIER" SINCE README §145.
+    # `self_delivery` defaults true now, and both `_price_delivery` and
+    # `quotable()` check it BEFORE they look for an account — so an account
+    # alone no longer puts a restaurant on the quoting path. This state cannot
+    # be reached through the API any more; it is written directly because the
+    # quoting machinery it exercises is retained, not deleted (README §73).
+    restaurant.self_delivery = False
     db.add(
         CourierAccount(
             restaurant_id=restaurant.id,
@@ -168,6 +175,7 @@ async def test_a_courier_that_cannot_be_reached_does_not_stop_the_order(
             raise RuntimeError("everything is on fire")
 
     await _located(db, restaurant)
+    restaurant.self_delivery = False  # see `_courier` — §145
     db.add(
         CourierAccount(
             restaurant_id=restaurant.id,
@@ -454,6 +462,11 @@ async def test_the_override_replaces_the_flat_fee_and_nothing_else(
     db, restaurant, menu
 ):
     """One input changes; the rest of the bill is computed as it always was."""
+    # An override is a COURIER's quote, and `calculate_totals` ignores one on a
+    # self-delivering restaurant on purpose (§145 made that every restaurant by
+    # default). Routed to couriers here so the override is the thing under test.
+    restaurant.self_delivery = False
+    await db.commit()
     await _fill_cart(db, restaurant, menu)
     service = CartService(db)
     cart = await service.get_cart(restaurant.id, DINER)
@@ -490,6 +503,11 @@ async def test_a_negative_override_is_floored_at_zero(db, restaurant, menu):
     """A courier cannot pay a diner to accept dinner. Clamped rather than
     trusted, because this number crosses a network boundary before it gets
     here."""
+    # An override is a COURIER's quote, and `calculate_totals` ignores one on a
+    # self-delivering restaurant on purpose (§145 made that every restaurant by
+    # default). Routed to couriers here so the override is the thing under test.
+    restaurant.self_delivery = False
+    await db.commit()
     await _fill_cart(db, restaurant, menu)
     service = CartService(db)
     cart = await service.get_cart(restaurant.id, DINER)

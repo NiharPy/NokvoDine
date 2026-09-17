@@ -9,7 +9,6 @@ import {
   ORDER_LIFECYCLE,
   ORDER_STATUS_LABELS,
   getOrders,
-  getWallet,
   isCancellable,
   mintRiderLink,
   nextStatus,
@@ -20,7 +19,6 @@ import {
   type OrderStatus,
   type RiderLink,
   type RunStatus,
-  type Wallet,
 } from "@/lib/api";
 import { formatPaise, timeAgo } from "@/lib/money";
 
@@ -425,11 +423,6 @@ const EMPTY_TEXT: Record<OrderStatus, string> = {
 
 export default function OrdersPage() {
   const [orders, setOrders] = useState<Order[] | null>(null);
-  // ⚠️ THE CHANNEL THAT WORKS WITHOUT AN APPROVED TEMPLATE. A WhatsApp warning
-  // needs a template and a production sender; this needs neither, so a kitchen
-  // whose wallet is running out finds out the moment they open the board.
-  // `null` also means "not on prepaid delivery", which renders nothing at all.
-  const [wallet, setWallet] = useState<Wallet | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   // ⚠️ `new` RATHER THAN "the first stage with something in it". A stage that
@@ -457,13 +450,6 @@ export default function OrdersPage() {
         if (!active) return;
         setError(err instanceof ApiError ? err.message : "Could not load orders.");
       });
-
-    // Failure here is deliberately silent: a wallet that could not be read is
-    // not a reason to put an error over the orders board, and the board is
-    // what the kitchen actually came for.
-    getWallet()
-      .then((purse) => active && setWallet(purse))
-      .catch(() => undefined);
 
     return () => {
       active = false;
@@ -503,32 +489,17 @@ export default function OrdersPage() {
         </p>
       )}
 
-      {wallet?.low && (
-        <p
-          role="status"
-          className={`mb-6 rounded-lg border px-3 py-2 text-sm ${
-            wallet.balance_paise <= 0
-              ? "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
-              : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
-          }`}
-        >
-          {wallet.balance_paise <= 0 ? (
-            <>
-              <strong>Your delivery wallet is empty.</strong> New orders
-              won&rsquo;t be sent to a delivery partner until you top it up —
-              or switch to your own rider, which you can now do.
-            </>
-          ) : (
-            <>
-              <strong>
-                Delivery wallet: {formatPaise(wallet.balance_paise)}.
-              </strong>{" "}
-              That&rsquo;s about two more deliveries. Top it up before it runs
-              out.
-            </>
-          )}
-        </p>
-      )}
+      {/* ⚠️ THE DELIVERY-WALLET BANNER WAS REMOVED HERE — README §145.
+          It warned that an empty wallet meant "new orders won't be sent to a
+          delivery partner until you top it up". There are no delivery partners
+          any more, so every word of that is false, and it would have shown to
+          every restaurant that ever had a wallet — a red banner announcing that
+          orders are blocked when nothing is blocked at all.
+
+          The balance itself is money owed back. Migration `c81f4a27e6d3`
+          refuses to run while any wallet holds some, and staff settle it from
+          the admin panel's WalletCard; nothing a kitchen sees on this board
+          depends on it. */}
 
       {orders === null ? (
         <p className="text-sm text-neutral-500">Loading orders…</p>

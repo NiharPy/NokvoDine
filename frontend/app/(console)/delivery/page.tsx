@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
@@ -9,48 +8,43 @@ import {
   ApiError,
   SELF_DELIVERY_FEE_CAP_PAISE,
   addRider,
-  connectDeliveryPartner,
-  disconnectDeliveryPartner,
   getDeliverySettings,
   listRiders,
   removeRider,
   updateRider,
-  probeDeliveryPartner,
-  regenerateDeliveryCallback,
   setDeliveryMode,
-  setDeliveryPartnerEnabled,
-  type DeliveryPartnerAccount,
   type DeliverySettings,
   type Rider,
 } from "@/lib/api";
 
 /**
- * Who delivers, and — if it is Pidge — the account that books it.
+ * Who delivers, and what the kitchen charges to do it.
  *
- * ⚠️ NOT THE SAME WALLET AS `/orders`' BANNER. That one is `delivery_wallets`
- * (README §58) — NOKVO-custodied, Razorpay-funded, and unrelated to this
- * page. The wallet down in "Pidge wallet" below lives on the restaurant's OWN
- * Pidge account; NOKVO holds the credentials to book with and never the
- * money. Confusing the two is the one mistake this page exists to make
- * impossible.
+ * ⚠️ THIS PAGE USED TO BE MOSTLY PIDGE, AND IS NOW ENTIRELY IN-HOUSE (README
+ * §145). Gone with the couriers: the mode toggle, the "delivery partner"
+ * connect form, the callback-URL panel, and the Pidge wallet readout — about
+ * 440 lines, recoverable from git if couriers ever come back. What stays is
+ * the fee a restaurant charges for its own rider, and the roster of riders.
  *
- * ⚠️ THE PASSWORD IS NEVER READ BACK. `DeliverySettings.partner` carries its
- * last four characters and nothing else — see `lib/api.ts`'s comment on
- * `DeliveryPartnerAccount`. Pidge exchanges the username and password at
- * `/login` for a token the server caches; neither the password nor that token
- * is anything this page knows about.
+ * ⚠️ THE CONNECT FORM WAS REMOVED RATHER THAN DISABLED, WHICH IS NOT THIS
+ * CODEBASE'S USUAL ANSWER. README §73 keeps unused couriers configuration-
+ * gated precisely so nothing has to be deleted — and the ADAPTERS still follow
+ * that rule: `app/delivery/pidge.py`, its tests and every `courier_accounts`
+ * row survive untouched. A form is different. It asks an owner to go and fetch
+ * API credentials, type them in, and wait for a probe that can now never book
+ * anything; leaving it reachable would spend a restaurant's afternoon on a
+ * dead end.
  *
- * ⚠️ THIS ASKED FOR A SINGLE API KEY UNTIL 2026-09-15, on the belief that one
- * authenticates every call on its own. That was never measured against Pidge,
- * and the STAFF connect form never changed — so the two paths disagreed and
- * this one posted a body the API refused.
+ * ⚠️ THE WALLET WARNING ON `/orders` IS A DIFFERENT WALLET AND IS UNAFFECTED.
+ * That one is `delivery_wallets` (README §58) — NOKVO-custodied and
+ * Razorpay-funded. The wallet that used to appear on THIS page lived on the
+ * restaurant's own Pidge account. Confusing the two was the one mistake this
+ * page existed to make impossible; there is now only one of them left.
  *
  * Same conventions as the rest of this console: plain `useState`/`useEffect`,
  * no optimistic updates — every mutation replaces state with what the server
- * actually saved — and the accessible switch pattern already used for the
- * WhatsApp bot toggle and the staff console's self-delivery card.
+ * actually saved.
  */
-
 function rupees(paise: number | null): string {
   if (paise === null) return "";
   return paiseToRupeeInput(paise).replace(/\.00$/, "");
@@ -58,17 +52,6 @@ function rupees(paise: number | null): string {
 
 const errorMessage = (err: unknown, fallback: string) =>
   err instanceof ApiError ? err.message : fallback;
-
-/** The address a rider is sent to, or null when there is not one yet.
- *
- * Coordinates alone are NOT enough: a courier's create-order refuses to book
- * without the city and pincode, so a restaurant whose location predates those
- * columns reads as unset here and is sent back to the picker. */
-function pickupLabel(settings: DeliverySettings): string | null {
-  if (!settings.city || settings.latitude === null) return null;
-  const parts = [settings.pickup_address, settings.city, settings.postal_code];
-  return parts.filter(Boolean).join(", ");
-}
 
 export default function DeliveryPage() {
   const [settings, setSettings] = useState<DeliverySettings | null>(null);
@@ -96,7 +79,7 @@ export default function DeliveryPage() {
     <>
       <PageHeader
         title="Delivery"
-        subtitle="Who carries your orders, and the account that books them."
+        subtitle="Your riders, and what you charge diners for delivery."
       />
 
       {error && (
@@ -112,13 +95,13 @@ export default function DeliveryPage() {
 
       {settings && (
         <>
-          <ModeCard settings={settings} onChange={setSettings} />
-          {/* ⚠️ ABOVE the Pidge card, and only while in-house delivery is on.
-              A roster is meaningless to a restaurant Pidge delivers for, and
-              putting it under a card headed "Delivery partner" — a different
-              noun for a different thing — is how the wrong one gets edited. */}
-          {settings.self_delivery && <RidersCard />}
-          <PartnerCard settings={settings} onChange={setSettings} />
+          <DeliveryFeeCard settings={settings} onChange={setSettings} />
+          {/* ⚠️ NO LONGER CONDITIONAL, AND THE PIDGE CARD BELOW IT IS GONE
+              (README §145). The roster used to be hidden unless in-house
+              delivery was on, because it was meaningless to a restaurant Pidge
+              delivered for. Every restaurant is in-house now, so the condition
+              could only ever hide the page's most important control. */}
+          <RidersCard />
         </>
       )}
     </>
@@ -127,7 +110,22 @@ export default function DeliveryPage() {
 
 // ------------------------------------------------------------- who delivers
 
-function ModeCard({
+/**
+ * What the kitchen charges to deliver. NOT a mode switch any more.
+ *
+ * ⚠️ THE TOGGLE IS GONE (README §145), AND SO IS THE WALLET HOLD IT OBEYED.
+ * This card used to flip between "your own rider" and "Pidge", and to be
+ * blocked from moving in-house while the delivery wallet still held money. No
+ * courier is in rotation now, so there is one mode: a switch with nothing on
+ * the other side is a control that can only be used to break the restaurant,
+ * and `PATCH /api/delivery/mode` refuses `self_delivery: false` outright.
+ *
+ * `settings.wallet_hold` therefore goes unread here. The field is still served
+ * — `app/api/courier.py:_settings_out` computes it behind `if not
+ * self_delivery`, which is now never true — so it arrives null and there is
+ * nothing to show.
+ */
+function DeliveryFeeCard({
   settings,
   onChange,
 }: {
@@ -135,13 +133,12 @@ function ModeCard({
   onChange: (next: DeliverySettings) => void;
 }) {
   const configured = settings.self_delivery_fee_paise !== null;
-  const on = settings.self_delivery;
-  // Switching TO in-house is what the server refuses while the (unrelated,
-  // NOKVO-custodied) delivery wallet still holds money — see the page
-  // docstring. Switching back to Pidge is never blocked by it.
-  const blocked = !on && settings.wallet_hold !== null;
 
-  const [editing, setEditing] = useState(false);
+  // ⚠️ OPENS EDITING WHEN NO FEE HAS EVER BEEN SET. With the toggle gone,
+  // nothing else would ever prompt for one — and a restaurant with a NULL fee
+  // is charging its diners nothing while believing otherwise, because
+  // `app/cart/service.py` treats NULL as free rather than inventing a number.
+  const [editing, setEditing] = useState(!configured);
   const [fee, setFee] = useState(() => rupees(settings.self_delivery_fee_paise));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -163,39 +160,16 @@ function ModeCard({
     }
   }
 
-  function toggle() {
-    if (blocked) return;
-    if (on) {
-      // Switching OFF keeps the configured fee, so switching back on later
-      // does not have to be reconfigured.
-      void save({ self_delivery: false });
-      return;
-    }
-    if (!configured) {
-      setEditing(true);
-      return;
-    }
-    void save({ self_delivery: true });
-  }
-
   return (
-    <section
-      className={`rounded-xl border p-5 transition ${
-        on
-          ? "border-emerald-500/40 bg-emerald-500/5"
-          : "border-black/10 bg-white dark:border-white/10 dark:bg-neutral-900"
-      }`}
-    >
+    <section className="rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-5 transition">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">
             Who delivers
           </h2>
-          <p className="mt-2 text-base font-medium">
-            {on ? "Your own rider" : "Pidge"}
-          </p>
+          <p className="mt-2 text-base font-medium">Your own rider</p>
           <p className="mt-1 max-w-prose text-sm text-neutral-600 dark:text-neutral-400">
-            {on ? (
+            {configured ? (
               <>
                 Nobody is quoted or booked. Diners are charged{" "}
                 <span className="font-medium tabular-nums">
@@ -206,44 +180,15 @@ function ModeCard({
                 for delivery.
               </>
             ) : (
-              "Orders are booked with your Pidge account when the kitchen accepts them."
+              // The NULL case, stated rather than rendered as "₹0" — those are
+              // different things and only one of them was chosen.
+              "Nobody is quoted or booked. Set what you charge for delivery — until you do, diners are charged nothing for it."
             )}
           </p>
         </div>
-
-        <label className="flex shrink-0 cursor-pointer items-center gap-3">
-          <span className="text-sm text-neutral-600 dark:text-neutral-400">
-            {on ? "Own rider" : "Pidge"}
-          </span>
-          <span className="relative inline-flex">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={on}
-              disabled={busy || blocked}
-              onChange={toggle}
-              aria-label="Deliver with your own rider instead of Pidge"
-              className="peer sr-only"
-            />
-            <span
-              aria-hidden
-              className="block h-7 w-12 rounded-full bg-neutral-300 transition peer-checked:bg-emerald-500 peer-focus-visible:ring-2 peer-focus-visible:ring-emerald-500/50 peer-focus-visible:ring-offset-2 peer-disabled:opacity-50 dark:bg-neutral-700"
-            />
-            <span
-              aria-hidden
-              className="pointer-events-none absolute left-0.5 top-0.5 block h-6 w-6 rounded-full bg-white shadow transition peer-checked:translate-x-5"
-            />
-          </span>
-        </label>
       </div>
 
-      {blocked && settings.wallet_hold && (
-        <p className="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
-          {settings.wallet_hold.message}
-        </p>
-      )}
-
-      {on && !editing && (
+      {!editing && (
         <button
           onClick={() => {
             setFee(rupees(settings.self_delivery_fee_paise));
@@ -258,7 +203,7 @@ function ModeCard({
       {editing && (
         <div className="mt-4 rounded-lg border border-black/10 p-4 dark:border-white/10">
           <p className="text-sm font-medium">
-            {configured ? "Delivery fee" : "Set a delivery fee to switch this on"}
+            {configured ? "Delivery fee" : "Set a delivery fee"}
           </p>
           <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
             What a diner pays for your own rider. Enter <strong>0</strong> for
@@ -291,16 +236,17 @@ function ModeCard({
           <div className="mt-4 flex gap-2">
             <button
               onClick={() =>
-                // `self_delivery` is always sent, on or off: unlike the staff
-                // console's PATCH, this endpoint IS the switch, so there is no
-                // "leave it as is" case for the field the button exists to set.
+                // `self_delivery: true` is still sent explicitly. The endpoint
+                // requires it — it refuses false and has no "leave it as is"
+                // case — and saying it here keeps this request valid on its own
+                // rather than relying on the column's default.
                 paise !== null &&
                 save({ self_delivery: true, self_delivery_fee_paise: paise })
               }
               disabled={!feeValid || busy}
               className="rounded-lg bg-neutral-900 px-4 py-2 text-sm text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
             >
-              {busy ? "Saving…" : on ? "Save fee" : "Turn on"}
+              {busy ? "Saving…" : "Save fee"}
             </button>
             <button
               onClick={() => {
@@ -323,444 +269,6 @@ function ModeCard({
         </p>
       )}
     </section>
-  );
-}
-
-// -------------------------------------------------------- delivery partner
-
-function PartnerCard({
-  settings,
-  onChange,
-}: {
-  settings: DeliverySettings;
-  onChange: (next: DeliverySettings) => void;
-}) {
-  const partner = settings.partner;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function run(action: () => Promise<DeliverySettings>) {
-    setBusy(true);
-    setError(null);
-    try {
-      onChange(await action());
-    } catch (err) {
-      setError(errorMessage(err, "That didn't go through."));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="mt-6 rounded-xl border border-black/10 bg-white p-5 dark:border-white/10 dark:bg-neutral-900">
-      <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">
-        Delivery partner
-      </h2>
-
-      {!partner ? (
-        <ConnectForm
-          onConnected={onChange}
-          topupUrl={settings.topup_url}
-          pickup={pickupLabel(settings)}
-        />
-      ) : (
-        <>
-          <div className="mt-3 flex flex-wrap items-center gap-3">
-            <span className="text-base font-medium">Pidge</span>
-            <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-xs text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400">
-              {partner.credential_masked}
-            </span>
-            {partner.enabled ? (
-              <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300">
-                Enabled
-              </span>
-            ) : (
-              <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-xs text-neutral-500 dark:bg-neutral-800">
-                Connected, not enabled
-              </span>
-            )}
-          </div>
-
-          {partner.last_error && (
-            <p className="mt-3 text-sm text-red-700 dark:text-red-300">
-              {partner.last_error}
-            </p>
-          )}
-
-          {partner.circuit_open_until && (
-            <p className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
-              Pidge has refused a few bookings in a row and is being given a
-              short break. It will be tried again automatically.
-            </p>
-          )}
-
-          <CallbackUrl partner={partner} busy={busy} run={run} />
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <button
-              onClick={() => run(() => setDeliveryPartnerEnabled(!partner.enabled))}
-              disabled={busy}
-              className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
-            >
-              {partner.enabled ? "Disable" : "Enable"}
-            </button>
-            <button
-              onClick={() => run(disconnectDeliveryPartner)}
-              disabled={busy}
-              className="rounded-lg px-3 py-1.5 text-sm text-red-600 transition hover:bg-red-500/10 disabled:opacity-50"
-            >
-              Disconnect
-            </button>
-          </div>
-
-          {error && (
-            <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">
-              {error}
-            </p>
-          )}
-
-          {partner && (
-            <WalletSection
-              partner={partner}
-              topupUrl={settings.topup_url}
-              onChange={onChange}
-            />
-          )}
-        </>
-      )}
-    </section>
-  );
-}
-
-/** Where Pidge should POST this restaurant's status updates.
- *
- * ⚠️ ONE URL PER RESTAURANT, AND THAT IS THE WHOLE REASON THIS EXISTS. The
- * platform has a single courier-callback secret, which is the right shape for
- * Uber — our account, registered once by us — and the wrong shape for a
- * provider whose account belongs to the restaurant. Showing a restaurant the
- * platform token would hand every tenant a key that pushes a status onto any
- * other tenant's delivery, so this one names their account alone.
- *
- * ⚠️ THE URL IS A SECRET AND IS NOT RENDERED IN FULL. Copy puts it on the
- * clipboard without it ever being on screen to be photographed or shared — the
- * same reason the stored credential is shown as `••••4f2a` rather than in full.
- */
-function CallbackUrl({
-  partner,
-  busy,
-  run,
-}: {
-  partner: DeliveryPartnerAccount;
-  busy: boolean;
-  run: (action: () => Promise<DeliverySettings>) => void;
-}) {
-  const [copied, setCopied] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const url = partner.callback_url;
-
-  return (
-    <div className="mt-4 rounded-lg border border-black/10 bg-black/[0.02] px-3 py-3 dark:border-white/10 dark:bg-white/[0.03]">
-      <p className="text-sm font-medium">Status updates from Pidge</p>
-      <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
-        {url
-          ? "Give this address to Pidge and ask them to send order status updates to it. Until they do, we find out by asking them on a timer instead — your diners see the rider later than they could."
-          : "Generate an address to give Pidge, so order updates reach your diners as they happen rather than on our next check."}
-      </p>
-
-      {url ? (
-        <>
-          <p className="mt-2 font-mono text-xs text-neutral-500">
-            {`${url.slice(0, url.lastIndexOf("/") + 1)}••••${url.slice(-4)}`}
-          </p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <button
-              onClick={() => {
-                void navigator.clipboard?.writeText(url);
-                setCopied(true);
-              }}
-              className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
-            >
-              {copied ? "Copied" : "Copy address"}
-            </button>
-            {confirming ? (
-              <>
-                <button
-                  onClick={() => {
-                    setConfirming(false);
-                    setCopied(false);
-                    run(regenerateDeliveryCallback);
-                  }}
-                  disabled={busy}
-                  className="rounded-lg px-3 py-1.5 text-sm text-red-600 transition hover:bg-red-500/10 disabled:opacity-50"
-                >
-                  Replace it — updates stop until Pidge has the new one
-                </button>
-                <button
-                  onClick={() => setConfirming(false)}
-                  className="rounded-lg px-3 py-1.5 text-sm text-neutral-500 transition hover:bg-black/5 dark:hover:bg-white/5"
-                >
-                  Keep it
-                </button>
-              </>
-            ) : (
-              <button
-                onClick={() => setConfirming(true)}
-                disabled={busy}
-                className="rounded-lg px-3 py-1.5 text-sm text-neutral-500 transition hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
-              >
-                Replace
-              </button>
-            )}
-          </div>
-        </>
-      ) : (
-        <button
-          onClick={() => run(regenerateDeliveryCallback)}
-          disabled={busy}
-          className="mt-2 rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
-        >
-          Generate address
-        </button>
-      )}
-    </div>
-  );
-}
-
-function ConnectForm({
-  onConnected,
-  topupUrl,
-  pickup,
-}: {
-  onConnected: (next: DeliverySettings) => void;
-  topupUrl: string | null;
-  /** The restaurant's own address, or null when it has not set one. */
-  pickup: string | null;
-}) {
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // Both halves: a key to send, and somewhere for a rider to collect from.
-  // The server enforces the second too — this only avoids offering a button
-  // whose only possible outcome is a 400.
-  const valid =
-    username.trim() !== "" && password.trim() !== "" && pickup !== null;
-
-  async function connect() {
-    if (!valid || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await connectDeliveryPartner({
-        username: username.trim(),
-        password: password.trim(),
-      });
-      onConnected(next);
-      // Cleared on success only, and only the secret. A rejected password
-      // stays in the box — retyping it because the first attempt failed is a
-      // punishment for the wrong mistake — and the username stays either way,
-      // since it is almost never the half that was wrong.
-      setPassword("");
-    } catch (err) {
-      setError(
-        errorMessage(err, "Pidge would not accept that username and password."),
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="mt-3">
-      <p className="max-w-prose text-sm text-neutral-600 dark:text-neutral-400">
-        Connect your own Pidge business account with its API key. We send it to
-        Pidge once to prove it works before storing anything — NOKVO keeps it
-        encrypted and never shows it again.
-      </p>
-
-      <div className="mt-4 grid max-w-md gap-3 sm:grid-cols-2">
-        <label className="text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">
-            Pidge username
-          </span>
-          <input
-            type="text"
-            value={username}
-            onChange={(event) => setUsername(event.target.value)}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="The login you use on Pidge"
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
-          />
-        </label>
-        <label className="text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">
-            Pidge password
-          </span>
-          <input
-            // ⚠️ A REAL PASSWORD THIS TIME. Pidge exchanges the pair at
-            // `/login` for a token; nothing is stored that can be read back.
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="Your Pidge password"
-            className="mt-1 w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-neutral-900"
-          />
-          {topupUrl && (
-            <a
-              href={topupUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-1.5 inline-block text-xs text-neutral-500 underline underline-offset-2 hover:text-neutral-800 dark:hover:text-neutral-200"
-            >
-              Open your Pidge dashboard →
-            </a>
-          )}
-        </label>
-        {/* ⚠️ WHERE YOU DELIVER FROM IS NOT ASKED FOR HERE ANY MORE.
-            This was a place picker plus city, state, pincode and radius — all
-            of which the settings page already collects. Two records of one
-            fact, and the address a rider is actually sent to was whichever got
-            typed second. The server builds Pidge's coverage from the
-            restaurant row and refuses to connect without one. */}
-        <div className="text-sm sm:col-span-2">
-          <span className="text-neutral-600 dark:text-neutral-400">
-            Where riders collect from
-          </span>
-          {pickup ? (
-            <p className="mt-1 rounded-lg border border-black/10 bg-neutral-50 px-3 py-2 text-sm dark:border-white/10 dark:bg-neutral-800/50">
-              {pickup}
-            </p>
-          ) : (
-            <p className="mt-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
-              Not set yet. Pidge needs a pickup point before it can quote or
-              book —{" "}
-              <Link href="/settings" className="underline underline-offset-2">
-                set your location in Settings
-              </Link>{" "}
-              first.
-            </p>
-          )}
-        </div>
-      </div>
-
-      {error && (
-        <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">
-          {error}
-        </p>
-      )}
-
-      <button
-        onClick={connect}
-        disabled={!valid || busy}
-        className="mt-4 rounded-lg bg-neutral-900 px-4 py-2 text-sm text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-      >
-        {busy ? "Checking with Pidge…" : "Connect Pidge"}
-      </button>
-    </div>
-  );
-}
-
-// -------------------------------------------------------------- the wallet
-
-const PIDGE_LOW_BALANCE_PAISE = 10_000;
-
-function WalletSection({
-  partner,
-  topupUrl,
-  onChange,
-}: {
-  partner: DeliveryPartnerAccount;
-  topupUrl: string | null;
-  onChange: (next: DeliverySettings) => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const exhausted = partner.funds_exhausted_at !== null;
-  const low =
-    partner.balance_paise !== null &&
-    partner.balance_paise < PIDGE_LOW_BALANCE_PAISE;
-  const warned = partner.funds_warned_at !== null;
-
-  async function iToppedUp() {
-    setBusy(true);
-    setError(null);
-    try {
-      onChange(await probeDeliveryPartner());
-    } catch (err) {
-      setError(errorMessage(err, "Pidge still would not confirm the account."));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div
-      className={`mt-6 rounded-lg border p-4 ${
-        exhausted || low
-          ? "border-red-500/40 bg-red-500/5"
-          : "border-black/10 dark:border-white/10"
-      }`}
-    >
-      <h3 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">
-        Pidge wallet
-      </h3>
-
-      <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
-        {partner.balance_paise !== null ? (
-          <>
-            Balance:{" "}
-            <span className="font-medium tabular-nums">
-              ₹{(partner.balance_paise / 100).toLocaleString("en-IN")}
-            </span>
-          </>
-        ) : (
-          "Your balance lives on Pidge — this page can't read it directly."
-        )}
-      </p>
-
-      {(exhausted || low) && (
-        <p className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-300">
-          {exhausted
-            ? "Pidge refused a booking because this account's wallet is empty. Orders will hold until it's topped up."
-            : "This Pidge wallet is below ₹100. Top it up before the next delivery fails."}
-          {warned
-            ? " A refill email has been sent to the kitchen support email."
-            : ""}
-        </p>
-      )}
-
-      <div className="mt-4 flex flex-wrap gap-2">
-        {topupUrl && (
-          <a
-            href={topupUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
-          >
-            Top up on Pidge
-          </a>
-        )}
-        {exhausted && (
-          <button
-            onClick={iToppedUp}
-            disabled={busy}
-            className="rounded-lg bg-neutral-900 px-3 py-1.5 text-sm text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-          >
-            {busy ? "Checking…" : "I've topped up"}
-          </button>
-        )}
-      </div>
-
-      {error && (
-        <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">
-          {error}
-        </p>
-      )}
-    </div>
   );
 }
 

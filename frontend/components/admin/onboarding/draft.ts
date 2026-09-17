@@ -68,22 +68,27 @@ export type Draft = BankDetails & {
 };
 
 /**
- * Who carries the food. Two answers, because a kitchen has two options.
+ * Who carries the food. ONE ANSWER SINCE README §145: the restaurant's own
+ * rider. NOKVO Dine has no couriers in rotation, so there is nothing to choose
+ * between and the money step no longer asks — it states what happens and
+ * collects the one number that follows from it.
+ *
+ * ⚠️ IT REMAINS A UNION OF ONE RATHER THAN BEING DELETED. The wizard persists
+ * drafts to localStorage (`persist.ts`), and a rep who started an onboarding
+ * before this shipped has `"pidge"` sitting in their browser. Keeping the type
+ * named — and `persist.ts` validating against it — is what turns that stale
+ * draft into a value that gets replaced with the default, rather than a string
+ * that flows into the API and is refused there.
  *
  * ⚠️ THIS WAS BRIEFLY A THREE-WAY, AND THE MIDDLE OPTION IS GONE ON PURPOSE.
  * "A courier, with the restaurant absorbing the difference" is
  * `flat_delivery_fee` — a real column with real semantics (README §51), and a
  * subsidy nobody should be signed up to while a rep is standing over them at
- * onboarding. It stays reachable through `PATCH /api/admin/restaurants/{id}`,
- * where it is a deliberate later decision rather than a radio button on a
- * form somebody is trying to get through.
- *
- * ⚠️ AND THERE IS NO DELIVERY FEE FOR `pidge`. The courier prices each trip and
- * the diner pays what was quoted, so a fee typed at onboarding would either be
- * ignored or become that subsidy by accident. The fee input appears only for
- * `in_house`, where the restaurant genuinely sets the price.
+ * onboarding. With no courier to absorb a difference FROM, it is now inert on
+ * every path; the column and its PATCH survive untouched for the day couriers
+ * come back.
  */
-export type DeliveryMode = "pidge" | "in_house";
+export type DeliveryMode = "in_house";
 
 export const EMPTY_DRAFT: Draft = {
   ...EMPTY_BANK,
@@ -109,7 +114,7 @@ export const EMPTY_DRAFT: Draft = {
   hours: "",
   timezone: "Asia/Kolkata",
   prep_time_minutes: "",
-  delivery_mode: "pidge",
+  delivery_mode: "in_house",
   self_delivery_fee: "",
   acceptance_sla_minutes: "",
   max_concurrent_orders: "",
@@ -239,21 +244,25 @@ export function validateStep(step: StepId, draft: Draft): string | null {
   if (step === "money") {
     const bankProblem = validateBank(draft);
     if (bankProblem) return bankProblem;
-    if (draft.delivery_mode === "in_house") {
-      // ⚠️ REQUIRED HERE, BECAUSE NULL IS "NEVER CONFIGURED" AND 0 IS A REAL
-      // CHOICE. `Restaurant.self_delivery_fee_paise` is nullable precisely so
-      // that a restaurant which picked free delivery is not re-asked forever —
-      // which means the wizard has to make somebody actually answer once.
-      const problem = rupees(draft.self_delivery_fee, "The rider fee");
-      if (problem) return problem;
+    // ⚠️ NO LONGER CONDITIONAL ON THE MODE — README §145 left one mode, so the
+    // fee is always needed. It used to sit behind `delivery_mode === "in_house"`
+    // because a Pidge restaurant had no fee to set; now an unanswered fee would
+    // reach the API as a restaurant whose own rider delivers for an amount
+    // nobody agreed, and be refused there.
+    //
+    // ⚠️ REQUIRED, BECAUSE NULL IS "NEVER CONFIGURED" AND 0 IS A REAL CHOICE.
+    // `Restaurant.self_delivery_fee_paise` is nullable precisely so that a
+    // restaurant which picked free delivery is not re-asked forever — which
+    // means the wizard has to make somebody actually answer once.
+    const problem = rupees(draft.self_delivery_fee, "The rider fee");
+    if (problem) return problem;
 
-      if (!draft.self_delivery_fee.trim()) {
-        return "Set what this restaurant charges for its own rider — 0 for free delivery.";
-      }
-      const paise = parseRupeesToPaise(draft.self_delivery_fee);
-      if (paise !== null && paise > SELF_DELIVERY_FEE_CAP_RUPEES * 100) {
-        return `A restaurant's own rider fee is capped at ₹${SELF_DELIVERY_FEE_CAP_RUPEES}.`;
-      }
+    if (!draft.self_delivery_fee.trim()) {
+      return "Set what this restaurant charges for its own rider — 0 for free delivery.";
+    }
+    const paise = parseRupeesToPaise(draft.self_delivery_fee);
+    if (paise !== null && paise > SELF_DELIVERY_FEE_CAP_RUPEES * 100) {
+      return `A restaurant's own rider fee is capped at ₹${SELF_DELIVERY_FEE_CAP_RUPEES}.`;
     }
 
     return null;
@@ -339,15 +348,14 @@ export function draftToInput(
     input.prep_time_minutes = Number(draft.prep_time_minutes);
   }
 
-  // ⚠️ SENT EVEN WHEN FALSE. `self_delivery` is a boolean with a real default,
-  // so omitting it is indistinguishable from choosing the default — and the rep
-  // DID choose, on the money step. Sending it makes the row say what was agreed
-  // rather than what the column happened to default to.
-  input.self_delivery = draft.delivery_mode === "in_house";
-  if (draft.delivery_mode === "in_house") {
-    input.self_delivery_fee_paise =
-      parseRupeesToPaise(draft.self_delivery_fee) ?? 0;
-  }
+  // ⚠️ STILL SENT, THOUGH IT IS NOW THE ONLY VALUE AND THE COLUMN DEFAULTS TO
+  // IT. The row should say what was agreed rather than what the column
+  // happened to default to — and the API reads the RESULTING state, so a
+  // payload that omits the switch while carrying no fee is refused. Sending
+  // both together is what makes this one request valid on its own.
+  input.self_delivery = true;
+  input.self_delivery_fee_paise =
+    parseRupeesToPaise(draft.self_delivery_fee) ?? 0;
   // `flat_delivery_fee` is deliberately NOT sent: onboarding no longer offers
   // the subsidy, and the column already defaults to false. See `DeliveryMode`.
 

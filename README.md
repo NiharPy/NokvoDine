@@ -839,6 +839,7 @@ refusing preflight, not a flag day).
 | 2026-09-17 | **A restaurant can declare its menu prices GST-inclusive.** The flag changes where the tax comes from — added on top, or extracted from the price — and NEVER whether there is any. See [§144](#144-menus-priced-with-the-gst-already-in-them-2026-09-17). |
 | 2026-09-17 | **Setting `tax_paise` to zero for an inclusive menu would be a filing error**, not a simplification: the tax invoice is built from it, split CGST/SGST, and issued under the restaurant's own GSTIN. |
 | 2026-09-17 | **`invoices.taxable_paise` is no longer always the subtotal**, and `orders.tax_included` is a snapshot — reading today's flag would restate documents already issued. |
+| 2026-09-17 | **Third-party delivery is off completely (§145)** — `delivery_providers_enabled` is empty and every restaurant is on `self_delivery`. The config change alone would have stranded orders: a restaurant with couriers gone and the switch still false matches neither dispatch path, so its food is cooked with nobody assigned and no row written. Migration `c81f4a27e6d3` ships in the same deploy and refuses to run while any wallet holds money or any delivery is live. |
 
 ---
 
@@ -17588,3 +17589,122 @@ A console control. The flag is reachable only through
 `PATCH /api/admin/restaurants/{id}` — deliberate for one deploy, because getting
 it wrong on a live menu changes every price, and staff can set it while the
 behaviour is watched.
+
+---
+
+## 145. Third-party delivery is switched off completely (2026-09-17)
+
+**Only in-house delivery remains.** Every restaurant carries its own orders with
+its own rider. No courier is quoted, booked, or paid — Pidge, Shadowfax and Uber
+Direct are all out of rotation, platform-wide.
+
+The trigger was cost: Pidge is an aggregator brokering porter/wefast/shadowfax
+(`app/delivery/pidge.py`), and its margin sits on top of every trip. Rather than
+shop for a cheaper aggregator, the model changes — the kitchen delivers.
+
+### The one-line switch, and why it is not enough on its own
+
+`settings.delivery_providers_enabled = []` is the whole off-switch. It is read in
+exactly one place, `registry.build_courier`, and everything downstream follows
+from it: the fan-out has nothing to fan out to, `_has_courier` is false so no
+`deliveries` row is written, the dispatcher has nothing to pick up, and
+`order_flow_v2.settled()` reports every bill as exact instead of "(estimated)".
+
+**But that line alone would have stranded orders, silently.** Dispatch is a fork,
+and each arm has its own guard:
+
+    orders/service.py:611     returns early if restaurant.self_delivery
+    self_delivery/runs.py:93  returns early if NOT restaurant.self_delivery
+
+A restaurant sitting between them — couriers gone, switch still false — matches
+**neither**. Its food is cooked, nobody is assigned to carry it, and no
+`deliveries` row and no `delivery_runs` row is written, so the failure is
+invisible in the console too. Every restaurant on the platform would have gone
+through that window.
+
+So the config change and migration `c81f4a27e6d3` are halves of one change and
+ship in one deploy, migration first — the order `scripts/deploy.sh` already runs
+things in. `Restaurant.self_delivery` now defaults **true**, and both
+`app/api/courier.py:set_mode` and `app/api/admin.py` refuse to set it false.
+
+### What the migration refuses to do
+
+It raises rather than assuming, twice, because a data migration that quietly did
+the right thing on today's empty tables would do the wrong thing on the day
+somebody ran it against a database that was not empty:
+
+| Guard | Why it stops |
+|---|---|
+| any `delivery_wallets.balance_paise > 0` | Prepaid money can never be spent down once couriers are gone. It is owed back, and a refund is a payout a human makes — not something a migration decides inside a deploy. |
+| any live `deliveries` row | A booked delivery is a rider already driving. Turning the dispatcher off underneath one strands real food that nothing is watching any more. |
+
+Both are covered in `tests/delivery/test_in_house_migration.py`.
+
+### §58's wallet rule inverted, and had to
+
+The rule was: *you may not go in-house while the delivery wallet still holds
+money* — spend it down, then switch. That made an empty wallet an exit rather
+than a dead end.
+
+With no couriers it becomes a trap: "spend it down first" can never be satisfied,
+so the rule would refuse the only mode that exists, and a restaurant would be
+locked out of delivering at all by money it cannot use. It is removed from
+`app/api/courier.py` and `app/api/admin.py`, and replaced by the migration guard
+above — which puts the same decision in front of a human **before** the cutover
+instead of in front of a restaurant after it.
+
+⚠️ **NO MONEY IS MOVED BY ANY OF THIS.** Refunding a funded wallet is a
+deliberate, separate act. The migration simply refuses to proceed until it has
+happened.
+
+### The NULL-fee rule moved from refusing to seeding
+
+`self_delivery_fee_paise` is nullable because NULL means "never configured" and 0
+means "free delivery, deliberately" — a real choice that must not be re-asked
+forever. That was enforced by refusing to switch self-delivery ON without a fee.
+
+The switch is always on now, so that rule stopped describing a moment anybody
+chooses anything and started firing on unrelated requests — renaming a restaurant
+whose fee column happened to be NULL would be refused, for a field the request
+never mentioned. It is replaced by seeding from `delivery_fee_paise`, which is
+what the restaurant already advertises and what its diners were already being
+charged, so no bill moves. **One rule, three places, identical:** the migration,
+`create_restaurant`, and `update_restaurant`.
+
+Making somebody *choose* deliberately still happens — in the onboarding wizard
+(`components/admin/onboarding/draft.ts`), in front of the person choosing.
+
+### Adapters survive; the forms that lead nowhere do not
+
+README §73's rule holds: coming out of rotation is configuration, never deletion.
+`app/delivery/pidge.py`, `shadowfax.py`, `uber.py`, their tests, and every
+`courier_accounts` row are untouched — the migration sets `enabled = false`
+rather than deleting anything, and `tests/delivery/test_registry.py` proves each
+adapter still assembles the moment its name goes back in the list.
+
+The console UI is the exception, and deliberately so. About 440 lines went from
+`app/(console)/delivery/page.tsx` — the mode toggle, the partner connect form,
+the callback-URL panel, the Pidge wallet readout. A form is not an adapter: it
+asks an owner to go and fetch API credentials, type them in, and wait for a probe
+that can now never book anything. Leaving it reachable would spend a restaurant's
+afternoon on a dead end. It is recoverable from git.
+
+Onboarding's "who delivers" question is gone for the same reason — a radio group
+with one option is a worse version of a sentence. The money step now states that
+the kitchen delivers and asks only for the fee.
+
+### What this does not touch
+
+Diner-facing ordering is completely unchanged: the WhatsApp flows, the cart, GST
+(§144), payments and the order tracker all behave exactly as before. "Third-party"
+here means the courier that carries the food, never a channel that takes an order
+— `app/api/self_delivery.py:22` draws that line and it still holds.
+
+### Putting couriers back
+
+Not a single line. `delivery_providers_enabled` is necessary but not sufficient:
+every restaurant is now on `self_delivery`, and a self-delivering restaurant
+ignores couriers entirely, so a lone config edit would only start quoting third
+parties for kitchens that are not using them. It needs that line, a per-restaurant
+decision about who delivers, the API refusals lifted, and the console UI restored
+from git.

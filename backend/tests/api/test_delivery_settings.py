@@ -122,8 +122,12 @@ async def test_a_restaurant_with_nothing_connected_reads_as_such(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["self_delivery"] is False
+    # ⚠️ WAS `False` UNTIL README §145. Every restaurant is on its own rider now
+    # — the column defaults true — so "nothing connected" no longer means "a
+    # courier will carry it", it means there is no courier to connect.
+    assert body["self_delivery"] is True
     assert body["partner"] is None
+    # Computed behind `if not self_delivery`, which is never true any more.
     assert body["wallet_hold"] is None
 
 
@@ -251,8 +255,25 @@ async def test_disconnecting_removes_the_account(
     assert again.json()["partner"] is None
 
 
+@pytest.fixture
+def pidge_in_rotation(monkeypatch):
+    """⚠️ PIDGE IS OUT OF ROTATION PLATFORM-WIDE (README §145). The probe asks
+    `registry.build_courier` for a live courier and gets None without this, so
+    the endpoint answers 503 before it reaches the behaviour these tests are
+    about. Whether a courier is in rotation belongs to
+    `tests/delivery/test_registry.py`; whether the probe works when one is
+    belongs here, and has to stay answerable for the day couriers come back.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(
+        settings, "delivery_providers_enabled",
+        [*settings.delivery_providers_enabled, "pidge"],
+    )
+
+
 async def test_the_probe_is_the_i_topped_up_button(
-    client, db, restaurant, make_user, sign_in, pidge_http
+    client, db, restaurant, make_user, sign_in, pidge_http, pidge_in_rotation
 ):
     from sqlalchemy import select
 
@@ -279,7 +300,7 @@ async def test_the_probe_is_the_i_topped_up_button(
 
 
 async def test_a_failed_probe_leaves_the_hold_alone(
-    client, db, restaurant, make_user, sign_in, pidge_http
+    client, db, restaurant, make_user, sign_in, pidge_http, pidge_in_rotation
 ):
     from sqlalchemy import select
 
@@ -352,9 +373,23 @@ async def test_switching_to_self_delivery_with_a_fee_works(
     assert body["self_delivery_fee_paise"] == 2000
 
 
-async def test_switching_to_self_delivery_with_wallet_money_is_refused(
+async def test_a_funded_wallet_no_longer_blocks_anything(
     client, db, restaurant, make_user, sign_in
 ):
+    """⚠️ THREE TESTS USED TO LIVE HERE, AND THE RULE THEY GUARDED IS GONE
+    (README §145). It refused the switch to in-house while the delivery wallet
+    held money, on the reasoning that the balance was prepaid to couriers and
+    had to be spent down first; it surfaced the same reason on GET so an owner
+    saw it on the page rather than as a failed click; and it never blocked the
+    move back to a courier.
+
+    With no couriers left, "spend it down first" can never be satisfied, so the
+    rule would refuse the only mode there is. The balance is money owed back
+    instead — migration `c81f4a27e6d3` refuses to run while one exists, which
+    puts that decision in front of a human before the cutover rather than in
+    front of a restaurant after it. `tests/api/test_wallet_switch.py` carries
+    the rest of this inversion.
+    """
     await _owner(client, make_user, restaurant, sign_in)
     purse = await wallet_service.open_wallet(db, restaurant.id)
     await wallet_service.credit(db, purse, 12_000, payment_id="pay_1")
@@ -365,57 +400,30 @@ async def test_switching_to_self_delivery_with_wallet_money_is_refused(
         json={"self_delivery": True, "self_delivery_fee_paise": 0},
     )
 
-    assert response.status_code == 400
-    assert "120" in response.text  # rupees(12_000) == "₹120", named in the message
-
-    # `set_mode` mutates `restaurant` in place before the refusing check runs,
-    # and never commits — the mutation must not have survived. The route and
-    # this assertion share one session (`dependency_overrides[get_session] =
-    # lambda: db`), so a plain re-`select` would just hand back the same
-    # identity-mapped, still-dirty Python object; `rollback()` is what a real
-    # request boundary does for us in production (`get_session`'s `async with
-    # SessionLocal()` calls it on the way out), so it is done by hand here.
-    await db.rollback()
-    await db.refresh(restaurant)
-    assert restaurant.self_delivery is False, "a refused switch must not have been applied"
+    assert response.status_code == 200
+    assert response.json()["self_delivery"] is True
+    assert response.json()["wallet_hold"] is None
 
 
-async def test_the_wallet_hold_is_surfaced_on_get_before_any_patch_is_attempted(
+async def test_asking_for_a_courier_is_refused(
     client, db, restaurant, make_user, sign_in
 ):
-    """The point of this session's decision: an owner sees the reason on the
-    page, rather than discovering it as a failed click."""
+    """The one refusal `/mode` still has, and the reason it exists: a
+    restaurant with the switch off matches neither dispatch path, so its food
+    is cooked with nobody assigned and no row written to say so."""
     await _owner(client, make_user, restaurant, sign_in)
-    purse = await wallet_service.open_wallet(db, restaurant.id)
-    await wallet_service.credit(db, purse, 50_000, payment_id="pay_2")
-    await db.commit()
-
-    response = await client.get("/api/delivery")
-
-    hold = response.json()["wallet_hold"]
-    assert hold is not None
-    assert hold["balance_paise"] == 50_000
-
-
-async def test_switching_off_self_delivery_is_never_blocked_by_the_wallet(
-    client, db, restaurant, make_user, sign_in
-):
-    """The rule is about turning self-delivery ON while money is owed, not the
-    reverse — a restaurant must always be able to go back to a courier."""
-    restaurant.self_delivery = True
-    restaurant.self_delivery_fee_paise = 0
-    await db.commit()
-    await _owner(client, make_user, restaurant, sign_in)
-    purse = await wallet_service.open_wallet(db, restaurant.id)
-    await wallet_service.credit(db, purse, 50_000, payment_id="pay_3")
-    await db.commit()
 
     response = await client.patch(
         "/api/delivery/mode", json={"self_delivery": False}
     )
 
-    assert response.status_code == 200
-    assert response.json()["self_delivery"] is False
+    assert response.status_code == 400
+    assert "in-house only" in response.text
+
+    # `set_mode` refuses before it mutates anything; prove nothing survived.
+    await db.rollback()
+    await db.refresh(restaurant)
+    assert restaurant.self_delivery is True
 
 
 # ------------------------------------------------------------------ tenancy

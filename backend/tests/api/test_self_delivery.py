@@ -12,8 +12,14 @@ Three things have to hold together, and each is a different module:
     no courier quoted          `app/chat/navigation.py:_price_delivery`
     no courier dispatched      `app/orders/service.py:_queue_delivery`
 
-Plus the rule the console depends on: **the switch cannot be turned on without
-a fee being chosen**, where NULL is "never asked" and 0 is a real answer.
+Plus the rule the console depends on: **the fee column is never left NULL**,
+where NULL is "never asked" and 0 is a real answer. That used to be enforced by
+refusing to switch self-delivery on without one; since README §145 the switch is
+always on, so it is enforced by seeding instead — see the first test.
+
+⚠️ AND THE SWITCH NO LONGER HAS AN OFF POSITION. Every courier is out of
+rotation, so this is not "the router switched off" as an option a restaurant
+picks; it is the only way an order gets delivered at all.
 """
 
 from __future__ import annotations
@@ -36,22 +42,47 @@ def _patch(client, restaurant_id: int, **body):
 # ------------------------------------------------- configuring it the first time
 
 
-async def test_it_cannot_be_switched_on_without_choosing_a_fee(
+async def test_an_unconfigured_fee_is_seeded_from_the_advertised_one(
     client, db, restaurant, staff
 ):
-    """⚠️ "CONFIGURE IT THE FIRST TIME" IS A SERVER RULE, NOT A UI ONE.
+    """⚠️ THIS ASSERTED A 400 UNTIL README §145, AND THE REFUSAL HAD TO GO.
 
-    A console that asked nicely would be bypassed by anything that PATCHes the
-    field directly, and the restaurant would then be delivering for a fee
-    nobody ever decided.
+    "Do not switch self-delivery ON without choosing a fee" protected a real
+    moment while the switch could be off. It is always on now, so the rule
+    stopped describing a choice anybody makes and started firing on unrelated
+    PATCHes — a restaurant could not be renamed while its fee column was NULL.
+
+    What replaces it keeps the column non-NULL without inventing a number:
+    `delivery_fee_paise` is what this restaurant already advertises and what
+    its diners were always going to pay. Same seed as `create_restaurant` and
+    as migration `c81f4a27e6d3`, so a row cannot acquire a NULL fee by any
+    route.
     """
+    restaurant.delivery_fee_paise = 2_500
+    restaurant.self_delivery_fee_paise = None
+    await db.commit()
+
     response = await _patch(client, restaurant.id, self_delivery=True)
 
-    assert response.status_code == 400
-    assert "self_delivery_fee_paise" in response.json()["detail"]
+    assert response.status_code == 200
 
     await db.refresh(restaurant)
-    assert restaurant.self_delivery is False
+    assert restaurant.self_delivery is True
+    assert restaurant.self_delivery_fee_paise == 2_500
+
+
+async def test_the_seed_respects_the_cap(client, db, restaurant, staff):
+    """`delivery_fee_paise` is uncapped — it was a courier's advertised fee —
+    and `self_delivery_fee_paise` is not. Seeding must not smuggle a number
+    past a bound the API enforces everywhere else."""
+    restaurant.delivery_fee_paise = SELF_DELIVERY_FEE_CAP_PAISE + 5_000
+    restaurant.self_delivery_fee_paise = None
+    await db.commit()
+
+    assert (await _patch(client, restaurant.id, self_delivery=True)).status_code == 200
+
+    await db.refresh(restaurant)
+    assert restaurant.self_delivery_fee_paise == SELF_DELIVERY_FEE_CAP_PAISE
 
 
 async def test_switching_on_with_a_fee_in_one_request_works(
@@ -97,12 +128,15 @@ async def test_the_fee_can_be_edited_afterwards(client, db, restaurant, staff):
     assert response.json()["self_delivery"] is True
 
 
-async def test_switching_off_keeps_the_configured_fee(client, db, restaurant, staff):
-    """So switching back on does not have to be reconfigured.
+async def test_it_cannot_be_switched_off_at_all(client, db, restaurant, staff):
+    """⚠️ THIS USED TO TEST THAT SWITCHING OFF KEPT THE CONFIGURED FEE, so that
+    a kitchen whose driver was off sick for a day did not lose the number they
+    chose. There is no "off" any more (README §145): with no courier in
+    rotation it selects nobody, and the order is cooked with nothing assigned
+    to carry it and no row written to show it.
 
-    A kitchen whose driver is off sick for a day should not lose the number they
-    chose — which is also why `self_delivery_fee_paise` is its own column rather
-    than overwriting `delivery_fee_paise`.
+    The fee still lives in its own column for the reason it always did — it is
+    not `delivery_fee_paise` and must not overwrite it.
     """
     await _patch(
         client, restaurant.id, self_delivery=True, self_delivery_fee_paise=1500
@@ -110,9 +144,12 @@ async def test_switching_off_keeps_the_configured_fee(client, db, restaurant, st
 
     response = await _patch(client, restaurant.id, self_delivery=False)
 
-    assert response.status_code == 200
-    assert response.json()["self_delivery"] is False
-    assert response.json()["self_delivery_fee_paise"] == 1500
+    assert response.status_code == 400
+    assert "no delivery partners" in response.json()["detail"]
+
+    await db.refresh(restaurant)
+    assert restaurant.self_delivery is True
+    assert restaurant.self_delivery_fee_paise == 1500
 
 
 # ------------------------------------------------------------------- the cap

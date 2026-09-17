@@ -219,6 +219,13 @@ async def restaurant(db: AsyncSession) -> Restaurant:
         slug="rest_test_001",
         name="Test Kitchen",
         delivery_fee_paise=3900,
+        # ⚠️ SET ALONGSIDE `delivery_fee_paise` SINCE README §145, because that
+        # is now the shape of every real row: `self_delivery` defaults true and
+        # migration `c81f4a27e6d3` seeded this column from the other one on
+        # every restaurant that existed. A fixture without it is a restaurant
+        # delivering free of charge — `app/cart/service.py` reads NULL as 0 —
+        # which quietly zeroes the delivery line in every totals test here.
+        self_delivery_fee_paise=3900,
         min_order_paise=20000,
         tax_rate=0.05,
         prep_time_minutes=25,
@@ -346,6 +353,7 @@ async def restaurant_in(sqlite_file_db) -> int:
             slug="rest_replica_001",
             name="Replica Kitchen",
             delivery_fee_paise=3900,
+            self_delivery_fee_paise=3900,
             min_order_paise=20000,
             tax_rate=0.05,
         )

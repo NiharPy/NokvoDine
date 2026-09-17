@@ -201,19 +201,38 @@ async def test_the_default_is_still_the_metered_fee(staff, db):
     assert (await _only(db)).flat_delivery_fee is False
 
 
-async def test_self_delivery_at_onboarding_needs_a_fee(staff, db):
-    """⚠️ THE SAME RULE `update_restaurant` ENFORCES, ON THE ROUTE THAT CAN NOW
-    REACH IT.
+async def test_self_delivery_at_onboarding_seeds_the_fee_it_was_not_given(staff, db):
+    """⚠️ THIS ASSERTED A 422 UNTIL README §145, AND THE RULE MOVED RATHER THAN
+    RELAXED.
 
     NULL means "never configured" and is what makes the console stop asking, so
-    a row created with the switch on and the fee NULL is a kitchen delivering
-    for an amount nobody ever agreed — and nothing would re-ask.
+    a row created with the fee NULL is a kitchen delivering for an amount nobody
+    ever agreed. That still must not happen — but refusing is no longer the way
+    to stop it, because `self_delivery` now defaults ON and every caller that
+    omits a rider fee would be refused for a field it has no opinion about.
+
+    So the column is seeded from `delivery_fee_paise`, exactly as
+    `update_restaurant` and migration `c81f4a27e6d3` do it. The wizard still
+    makes a human answer (`onboarding/draft.ts`), which is where a deliberate
+    choice belongs.
     """
     client, _ = staff
-    response = await _onboard(client, db, self_delivery=True)
+    response = await _onboard(client, db, delivery_fee_paise=2_900)
+
+    assert response.status_code == 201, response.text
+    restaurant = await _only(db)
+    assert restaurant.self_delivery is True
+    assert restaurant.self_delivery_fee_paise == 2_900
+
+
+async def test_couriers_cannot_be_asked_for_at_onboarding(staff, db):
+    """The one refusal this route still has. A restaurant created with the
+    switch off matches neither dispatch path — README §145."""
+    client, _ = staff
+    response = await _onboard(client, db, self_delivery=False)
 
     assert response.status_code == 422
-    assert "Set a delivery fee" in response.text
+    assert "no delivery partners" in response.text
     assert (await db.execute(select(Restaurant))).scalars().all() == []
 
 
@@ -242,8 +261,13 @@ async def test_free_self_delivery_is_a_real_answer(staff, db):
 
 
 async def test_the_self_delivery_refusal_happens_before_meta_is_called(staff, graph, db):
+    """⚠️ THE TRIGGER CHANGED WITH §145, THE GUARANTEE DID NOT. This used to
+    send `self_delivery=True` with no fee, which is now seeded rather than
+    refused; `self_delivery=False` is the refusal this route still has, and the
+    ordering it proves is the valuable part — a payload that is going to be
+    rejected must not spend the owner's single-use Meta code first."""
     client, _ = staff
-    await _onboard(client, db, self_delivery=True)
+    await _onboard(client, db, self_delivery=False)
     assert graph.requests == [], (
         "Meta was called before the payload was checked; the owner's "
         "single-use code would have been spent on a refusal."

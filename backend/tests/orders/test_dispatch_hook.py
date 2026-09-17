@@ -52,7 +52,27 @@ async def _order(db, restaurant, menu, *, code="ND910001", **kwargs):
     return order
 
 
+async def _courier_routed(db, restaurant):
+    """Put this restaurant on couriers rather than its own rider.
+
+    ⚠️ NEEDED SINCE README §145, AND IT IS NOT COSMETIC. `self_delivery` now
+    defaults TRUE, and `_queue_delivery` checks it BEFORE it looks for a courier
+    account — so without this every test in this file would pass or fail for the
+    wrong reason: the ones expecting a row would get none, and the ones
+    expecting none would get their answer from the mode switch instead of from
+    the thing they are actually testing.
+
+    The state is unreachable in production now (`app/api/courier.py` refuses
+    it), which is why it is written straight onto the row. The hook it exercises
+    is not dead: it is the code that has to still be correct on the day a
+    courier is put back.
+    """
+    restaurant.self_delivery = False
+    await db.commit()
+
+
 async def _courier(db, restaurant, *, enabled=True):
+    await _courier_routed(db, restaurant)
     row = CourierAccount(
         restaurant_id=restaurant.id,
         provider=CourierProvider.fake,
@@ -198,7 +218,13 @@ async def test_a_restaurant_with_no_courier_collects_no_rows(db, restaurant, men
     Without this check each of them would accumulate one delivery row per
     order, for the dispatcher to fail and the console to display — a router
     nobody switched on, generating errors for everybody.
+
+    ⚠️ THE MODE IS SET EXPLICITLY SO THIS STILL TESTS THE COURIER LOOKUP. Since
+    §145 a default restaurant is on its own rider, and would return from
+    `_queue_delivery` one check EARLIER than the one this test is about — a
+    green assertion that had stopped proving anything.
     """
+    await _courier_routed(db, restaurant)
     order = await _order(db, restaurant, menu)
 
     await OrderService(db).set_status(
@@ -225,6 +251,10 @@ async def test_another_restaurants_courier_does_not_count(
     db, restaurant, other_restaurant, menu
 ):
     """Tenancy, on the cheap pre-check as much as on the fan-out."""
+    # This restaurant is courier-routed and has NO account; the other one has
+    # the account. Without the first half, the empty result below would come
+    # from the mode switch rather than from tenancy scoping.
+    await _courier_routed(db, restaurant)
     await _courier(db, other_restaurant)
     order = await _order(db, restaurant, menu)
 

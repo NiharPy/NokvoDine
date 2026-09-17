@@ -942,10 +942,27 @@ async def _courier() -> int:
     """
     from sqlalchemy import func, select
 
+    from app.core.config import settings
     from app.core.db import SessionLocal
     from app.delivery import registry
     from app.models.delivery import Delivery, DeliveryStatus, CourierAccount
     from app.models.restaurant import Restaurant
+
+    # ⚠️ ANSWERED BEFORE ANYTHING IS READ, OR THIS CHECK BECOMES A LIAR.
+    # README §145 emptied `delivery_providers_enabled` and disabled every
+    # account row. Every line below would then report exactly that as a fault —
+    # "CONNECTED BUT NOT IN USE", once per restaurant — and a diagnostic that
+    # reports the intended state as a problem is worse than no diagnostic: it
+    # trains somebody to ignore the one time it means something.
+    if not settings.delivery_providers_enabled:
+        print("no courier providers are in rotation — README §145.")
+        print("NOKVO Dine delivers in-house only: every order is carried by the")
+        print("restaurant's own rider, and no courier is quoted or booked.")
+        print()
+        print("Nothing here is broken. To check that deliveries are happening,")
+        print("look at delivery_runs and the riders on each restaurant's")
+        print("Delivery page, not at courier accounts.")
+        return 0
 
     problems: list[str] = []
     async with SessionLocal() as db:

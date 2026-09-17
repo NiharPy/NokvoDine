@@ -10,8 +10,6 @@ import {
   type CreatedRestaurant,
 } from "@/lib/api";
 
-import PidgeConnect from "./PidgeConnect";
-import type { Draft } from "./draft";
 
 /**
  * What to tell the owner before the laptop closes.
@@ -39,7 +37,6 @@ const REFUSALS: Record<string, string> = {
 export default function Finished({
   result,
   created,
-  draft,
   onAnother,
 }: {
   result: ConnectResult;
@@ -50,11 +47,11 @@ export default function Finished({
    *  `POST /restaurants`, three steps earlier. Re-minting it here would
    *  silently invalidate the link a rep may already have read out. */
   created: CreatedRestaurant | null;
-  /** ⚠️ THE DRAFT OUTLIVES THE CREATE, AND IT HAS TO. Pidge needs coverage —
-   *  city, state, pincode, a centre and a radius — and Google returned all of
-   *  it on the location step. Re-deriving it from `result.restaurant` would
-   *  lose city/state/pincode, which are not columns on `restaurants`. */
-  draft: Draft;
+  /* ⚠️ `draft` WAS A PROP HERE AND IS NOT ANY MORE (README §145). It outlived
+     the create step solely so the Pidge connect form could read coverage —
+     city, state and pincode, which Google returned on the location step and
+     which are not columns on `restaurants`. That form is gone, and with it the
+     only reason this component needed the draft at all. */
   /** ⚠️ A CALLBACK, NOT A LINK BACK TO THIS ROUTE. "Onboard another" used to be
    *  a `<Link>` to the page it is already on, so Next had nothing to navigate
    *  to and the success screen simply stayed put — a dead end at the exact
@@ -134,24 +131,13 @@ export default function Finished({
           </section>
         )}
 
-        {/* ⚠️ ONLY FOR A COURIER RESTAURANT. A kitchen with its own rider has no
-            Pidge account, no wallet and no courier to book — offering the form
-            would invite a rep to attach one that nothing will ever use. */}
-        {!restaurant.self_delivery && (
-          <div className="mt-6">
-            <PidgeConnect
-              restaurantId={restaurant.id}
-              coverage={{
-                latitude: restaurant.latitude,
-                longitude: restaurant.longitude,
-                radius_km: restaurant.delivery_radius_km,
-                city: draft.city,
-                state: draft.state,
-                pincode: draft.pincode,
-              }}
-            />
-          </div>
-        )}
+        {/* ⚠️ THE PIDGE CONNECT STEP WAS REMOVED HERE — README §145. It was
+            already gated on `!restaurant.self_delivery`, which is now never
+            true, so it had stopped rendering; it is deleted rather than left
+            as unreachable UI because it is a credential form leading nowhere.
+            A rep would be asking an owner to fetch API keys for a courier that
+            can never be booked. `components/admin/onboarding/PidgeConnect.tsx`
+            goes with it, and git has both. */}
 
         {/* THE MOMENT THE MENU IS IN THE ROOM. The rep is standing with the
             owner and the printed menu right now; asking them to come back for

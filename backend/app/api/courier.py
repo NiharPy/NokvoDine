@@ -223,6 +223,20 @@ async def set_mode(
     before_self_delivery = restaurant.self_delivery
     before_fee = restaurant.self_delivery_fee_paise
 
+    # ⚠️ THE ONLY REMAINING MODE, REFUSED AT THE EDGE. README §145 took every
+    # courier out of rotation, so "not self-delivery" no longer selects a third
+    # party — it selects nobody, and an order placed in that state is cooked
+    # with no rider assigned and nothing written down to show it. This is a 400
+    # rather than a silent coercion to true because the caller asked for
+    # something specific and should be told it is gone, not quietly overruled.
+    if not body.self_delivery:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "NOKVO Dine delivers in-house only — there is no delivery partner "
+            "to switch to. Your own rider carries every order; the fee you "
+            "charge for it is the one setting here.",
+        )
+
     restaurant.self_delivery = body.self_delivery
     if body.self_delivery_fee_paise is not None:
         restaurant.self_delivery_fee_paise = body.self_delivery_fee_paise
@@ -235,17 +249,17 @@ async def set_mode(
             f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
         )
 
-    # ⚠️ SAME RULE AS §58, SAME REASON: money already prepaid to a delivery
-    # partner is committed to couriers until it is spent down.
-    if body.self_delivery and not before_self_delivery:
-        purse = await wallet_for(db, restaurant.id)
-        if purse is not None and purse.balance_paise > 0:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                "Spend your delivery wallet down before switching to your own "
-                f"rider: {rupees(purse.balance_paise)} left. It is prepaid for "
-                "NOKVO's delivery partners and cannot be carried over.",
-            )
+    # ⚠️ §58's WALLET RULE IS DELIBERATELY GONE FROM THIS ENDPOINT. It used to
+    # refuse the switch while the delivery wallet held anything, on the
+    # reasoning that prepaid money is committed to couriers and a kitchen
+    # spends it down first and then goes in-house.
+    #
+    # With README §145 there is nothing left to spend it on, which inverts the
+    # rule: keeping it would refuse the ONLY mode that still exists, and the
+    # restaurant could not take a delivery order at all until money it can no
+    # longer use went to zero. A balance is now simply owed back — migration
+    # `c81f4a27e6d3` refuses to run while any wallet holds one, so by the time
+    # this code is live every balance has already been settled by a human.
 
     if (restaurant.self_delivery, restaurant.self_delivery_fee_paise) != (
         before_self_delivery, before_fee,

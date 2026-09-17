@@ -58,7 +58,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.billing import golive
 from app.core.admin import SuperAdmin, require_superadmin
 from app.core.audit import changed_fields, record
-from app.core.money import rupees
 from app.api.courier import connect_pidge
 from app.api.settlement import BANK_FIELDS, check_bank_change, register_vendor as _register_vendor
 from app.api.wallet import _view as wallet_view
@@ -238,49 +237,52 @@ async def update_restaurant(
         setattr(restaurant, field, value)
     _derive_state_code(restaurant)
 
-    # ⚠️ CHECKED ON THE RESULTING STATE, NOT ON THE REQUEST BODY. "Switch
-    # self-delivery on" and "set the fee" can arrive in either order, in one
-    # PATCH or two, and a rule written against `sent` would pass a request that
-    # enables the switch while the column is still NULL — which is precisely
-    # the "configure it the first time" case this exists to enforce.
+    # ⚠️ BOTH RULES BELOW ARE CHECKED ON THE RESULTING STATE, NOT ON THE
+    # REQUEST BODY. "Switch self-delivery on" and "set the fee" can arrive in
+    # either order, in one PATCH or two, and a rule written against `sent` would
+    # miss the combination that arrived across both.
     #
     # NULL is the unconfigured state; 0 is a real choice (free delivery) and is
     # accepted. See `Restaurant.self_delivery_fee_paise`.
-    if restaurant.self_delivery and restaurant.self_delivery_fee_paise is None:
+
+    # ⚠️ IT CANNOT BE TURNED OFF AT ALL — README §145. Staff get the same
+    # refusal as an owner
+    # (`app/api/courier.py:set_mode`) because the hazard is identical and does
+    # not care who typed it: with no courier in rotation, `self_delivery =
+    # false` dispatches nobody and writes no row saying so.
+    if not restaurant.self_delivery:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
-            "Set a delivery fee before switching on self-delivery. Send "
-            "self_delivery_fee_paise as well — 0 for free delivery, up to "
-            f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
+            "Self-delivery cannot be switched off: NOKVO Dine has no delivery "
+            "partners in rotation, so a restaurant with it off would take "
+            "orders that nobody is assigned to carry.",
         )
 
-    # ⚠️ SELF-DELIVERY IS REFUSED WHILE THE DELIVERY WALLET HOLDS ANYTHING.
-    # Money already put in is committed to couriers: a kitchen spends it down
-    # and is then free to go in-house. It also makes the empty wallet coherent
-    # rather than a dead end — the balance reaches zero, couriers stop, and
-    # switching to your own rider is precisely what you are now allowed to do.
+    # ⚠️ SEEDED RATHER THAN REFUSED, AND IT USED TO 400 HERE. The old rule was
+    # "do not switch self-delivery ON without choosing a fee", which was a real
+    # protection while the switch could be off. §145 leaves it always on, so
+    # that rule stopped describing a moment somebody chooses anything and
+    # started firing on every unrelated PATCH — renaming a restaurant whose fee
+    # column happened to be NULL would be refused, for a field the request never
+    # mentioned.
     #
-    # Checked on the RESULTING STATE for the same reason the fee rule above is:
-    # "turn self-delivery on" and "spend the wallet down" arrive in either
-    # order, in one PATCH or across two.
-    #
-    # ⚠️ NO WALLET MEANS NO RULE. A restaurant that was never put on the
-    # prepaid model switches as freely as it did before the wallet existed —
-    # `app/models/wallet.py` explains why absence is not a zero balance.
-    # `sent`, not `restaurant`: the rule is about a request that TURNS the
-    # switch on. A PATCH that only changes the fee on an already-self-
-    # delivering restaurant must not be refused by it, and neither must a
-    # re-send of `self_delivery: true` to a restaurant already there.
-    if sent.get("self_delivery") and not before.get("self_delivery"):
-        purse = await wallet_for(db, restaurant.id)
-        if purse is not None and purse.balance_paise > 0:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                "Spend your delivery wallet down before switching to your own "
-                f"rider: {rupees(purse.balance_paise)} left. It is prepaid for "
-                "NOKVO’s delivery partners and cannot be carried over.",
-            )
+    # Same seed as `create_restaurant` and as migration `c81f4a27e6d3`: one rule
+    # about NULL fees, applied identically wherever a row can acquire one.
+    if restaurant.self_delivery_fee_paise is None:
+        restaurant.self_delivery_fee_paise = min(
+            restaurant.delivery_fee_paise or 0, SELF_DELIVERY_FEE_CAP_PAISE
+        )
 
+    # ⚠️ §58's WALLET RULE IS GONE FROM HERE TOO, WITH `app/api/courier.py`'s.
+    # It refused self-delivery while the delivery wallet held anything, because
+    # the balance was prepaid to couriers and had to be spent down first. There
+    # is nothing left to spend it on (README §145), so the rule could only ever
+    # refuse the one mode that still exists — and it could not even do that,
+    # since it fired on the TRANSITION and every restaurant now starts on the
+    # far side of it.
+    #
+    # A positive balance is now money owed back. Migration `c81f4a27e6d3`
+    # refuses to run while one exists, which is the guard that replaced this.
 
     moved = changed_fields(before, sent)
     # Bank details must never be copied into the general staff audit log.
@@ -406,19 +408,39 @@ async def create_restaurant(
             + " before creating this restaurant.",
         )
 
-    # NULL is the unconfigured state; 0 is a real choice (free delivery). A row
-    # created with the switch on and the fee NULL is exactly the state this
-    # exists to prevent — nothing would ever re-ask, and the kitchen would
-    # deliver for an amount nobody agreed.
-    if (
-        body.restaurant.self_delivery
-        and body.restaurant.self_delivery_fee_paise is None
-    ):
+    # ⚠️ EXPLICIT FALSE ONLY — `None` MEANS "OMITTED", NOT "OFF". README §145
+    # left in-house as the only mode, and `Restaurant.self_delivery` therefore
+    # defaults true, so an onboarding payload that says nothing about delivery
+    # is asking for the default and is fine. One that asks for it OFF is asking
+    # for a restaurant whose orders nobody will be assigned to carry.
+    if body.restaurant.self_delivery is False:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "Set a delivery fee before switching on self-delivery. Send "
-            "self_delivery_fee_paise as well — 0 for free delivery, up to "
-            f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
+            "Self-delivery cannot be switched off: NOKVO Dine has no delivery "
+            "partners in rotation, so a restaurant with it off would take "
+            "orders that nobody is assigned to carry.",
+        )
+
+    # NULL is the unconfigured state; 0 is a real choice (free delivery). A row
+    # created with the switch on and the fee NULL is exactly the state to
+    # prevent — nothing would ever re-ask, and `app/cart/service.py` reads NULL
+    # as free, so the kitchen would deliver for an amount nobody agreed.
+    #
+    # ⚠️ SEEDED, NOT REFUSED, AND THE SEED IS THE SAME ONE MIGRATION
+    # `c81f4a27e6d3` USED ON EVERY EXISTING ROW. `delivery_fee_paise` is what
+    # this restaurant already advertises and what its diners were always going
+    # to be charged, so copying it invents nothing and makes a restaurant
+    # created today indistinguishable from one migrated yesterday.
+    #
+    # A 422 was the other option and is wrong here: before §145 an omitted
+    # `self_delivery` meant a courier carried the food and no rider fee was
+    # needed, so every caller that legitimately omits it would start failing at
+    # a rule about a field it has no opinion on. The wizard still MAKES somebody
+    # answer (`onboarding/draft.ts` validates the money step), which is where
+    # "choose deliberately" belongs — in front of the person choosing.
+    if body.restaurant.self_delivery_fee_paise is None:
+        body.restaurant.self_delivery_fee_paise = min(
+            body.restaurant.delivery_fee_paise or 0, SELF_DELIVERY_FEE_CAP_PAISE
         )
 
     fields = body.restaurant.model_dump(exclude_unset=True, exclude={"name", "slug"})

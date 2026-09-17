@@ -204,12 +204,7 @@ export default function NewRestaurantPage() {
 
   if (done) {
     return (
-      <Finished
-        result={done}
-        created={created}
-        draft={draft}
-        onAnother={startAnother}
-      />
+      <Finished result={done} created={created} onAnother={startAnother} />
     );
   }
 

@@ -1,16 +1,20 @@
-"""You may not go in-house while the delivery wallet still holds money.
+"""The delivery wallet no longer gates who delivers — README §145.
 
-⚠️ THE RULE THE WHOLE PREPAID MODEL TURNS ON. Money already put in is committed
-to NOKVO's delivery partners: a kitchen spends it down and is then free to
-switch to its own rider. It also makes an empty wallet an exit rather than a
-dead end — the balance reaches zero, couriers stop, and going in-house is
-precisely what the restaurant is now allowed to do.
+⚠️ THIS FILE ASSERTED THE EXACT OPPOSITE UNTIL §145, AND THE INVERSION IS
+DELIBERATE. The old rule was "you may not go in-house while the delivery wallet
+still holds money": the balance was prepaid to NOKVO's delivery partners, so a
+kitchen spent it down and was then free to switch to its own rider. That rule
+made an empty wallet an exit rather than a dead end.
 
-⚠️ A RESTAURANT WITH NO WALLET IS NOT BOUND BY IT. `self_delivery` defaults to
-false, so on release day every restaurant is nominally on courier delivery and
-none of them has a wallet. If absence read as a zero balance this rule would do
-nothing; if it read as "on the model" it would trap everybody. The presence of
-the row is the flag — `app/models/wallet.py`.
+With no couriers in rotation it inverts into a trap. There is nothing left to
+spend the balance on, so "spend it down first" can never be satisfied, and the
+rule would refuse the only mode that still exists — a restaurant locked out of
+delivering at all by money it cannot use.
+
+⚠️ SO THE BALANCE IS NOW MONEY OWED BACK, AND THE GUARD MOVED RATHER THAN
+VANISHING. Migration `c81f4a27e6d3` refuses to run while any wallet holds
+anything, which puts the decision in front of a human before couriers go away —
+instead of in front of a restaurant afterwards, when it is too late to act on.
 """
 
 from __future__ import annotations
@@ -44,92 +48,45 @@ async def funded(db, wallet):
     return wallet
 
 
-def _switch_on(client, restaurant_id: int, **extra):
-    return client.patch(
-        f"/api/admin/restaurants/{restaurant_id}",
-        json={"self_delivery": True, "self_delivery_fee_paise": 2_000, **extra},
-    )
+def _patch(client, restaurant_id: int, **fields):
+    return client.patch(f"/api/admin/restaurants/{restaurant_id}", json=fields)
 
 
-async def test_it_is_refused_while_the_wallet_holds_money(
+async def test_a_funded_wallet_does_not_block_the_only_remaining_mode(
     client, db, restaurant, staff, funded
 ):
-    response = await _switch_on(client, restaurant.id)
+    """⚠️ THE REFUSAL THIS ASSERTED IS GONE. A restaurant holding prepaid money
+    must still be able to set its rider fee and take orders; the money is a
+    refund waiting to happen, not a reason to stop the kitchen working."""
+    response = await _patch(client, restaurant.id, self_delivery_fee_paise=2_000)
+
+    assert response.status_code == 200
+    await db.refresh(restaurant)
+    assert restaurant.self_delivery is True
+    assert restaurant.self_delivery_fee_paise == 2_000
+
+
+async def test_switching_back_to_couriers_is_refused(
+    client, db, restaurant, staff, funded
+):
+    """⚠️ ALSO AN INVERSION. "Going back TO delivery partners is what the wallet
+    is for" was this file's last test; there is nowhere to go back to, and a
+    restaurant with the switch off matches neither dispatch path — its food is
+    cooked with nobody assigned. A funded wallet does not buy an exception."""
+    response = await _patch(client, restaurant.id, self_delivery=False)
 
     assert response.status_code == 400
-    detail = response.json()["detail"]
-    assert "500" in detail, "the refusal has to name what is left"
+    assert "no delivery partners" in response.json()["detail"]
     await db.refresh(restaurant)
-    assert restaurant.self_delivery is False
+    assert restaurant.self_delivery is True
 
 
-async def test_it_is_allowed_once_the_wallet_is_empty(
+async def test_the_money_is_still_there_to_be_refunded(
     client, db, restaurant, staff, funded
 ):
-    await service.debit(db, funded, MIN_TOPUP_PAISE)
-    await db.commit()
-
-    response = await _switch_on(client, restaurant.id)
-
-    assert response.status_code == 200
-    assert response.json()["self_delivery"] is True
-
-
-async def test_a_restaurant_with_no_wallet_switches_freely(
-    client, db, restaurant, staff
-):
-    """⚠️ THE ROLLOUT GUARD. Not on the prepaid model, so not bound by it."""
-    assert await service.wallet_for(db, restaurant.id) is None
-
-    assert (await _switch_on(client, restaurant.id)).status_code == 200
-
-
-async def test_an_overdrawn_wallet_does_not_trap_them(
-    client, db, restaurant, staff, funded
-):
-    """A negative balance is money they OWE, not money they are holding.
-    Keeping them on courier delivery over it is the opposite of the point."""
-    await service.debit(db, funded, MIN_TOPUP_PAISE + 3_000)
-    await db.commit()
-
-    assert (await _switch_on(client, restaurant.id)).status_code == 200
-
-
-async def test_a_fee_only_edit_is_not_refused(
-    client, db, restaurant, staff, wallet
-):
-    """⚠️ THE RULE IS ABOUT A REQUEST THAT TURNS THE SWITCH ON, not about the
-    resulting state on its own. Written against the state alone, a later credit
-    would lock a self-delivering restaurant out of editing its own fee."""
-    assert (await _switch_on(client, restaurant.id)).status_code == 200
-    await service.credit(db, wallet, MIN_TOPUP_PAISE, payment_id="pay_after")
-    await db.commit()
-
-    response = await client.patch(
-        f"/api/admin/restaurants/{restaurant.id}",
-        json={"self_delivery_fee_paise": 2_500},
-    )
-
-    assert response.status_code == 200
-
-
-async def test_re_sending_the_switch_it_already_has_is_not_refused(
-    client, db, restaurant, staff, wallet
-):
-    """A console that saves the same form twice must not be told off for it."""
-    assert (await _switch_on(client, restaurant.id)).status_code == 200
-    await service.credit(db, wallet, MIN_TOPUP_PAISE, payment_id="pay_x")
-    await db.commit()
-
-    assert (await _switch_on(client, restaurant.id)).status_code == 200
-
-
-async def test_switching_back_to_couriers_is_never_blocked(
-    client, restaurant, staff, funded
-):
-    """Going back TO delivery partners is what the wallet is for."""
-    response = await client.patch(
-        f"/api/admin/restaurants/{restaurant.id}",
-        json={"self_delivery": False},
-    )
-    assert response.status_code == 200
+    """The balance is untouched by any of this. Nothing in §145 spends, moves
+    or writes off a restaurant's money — that is a payout somebody makes
+    deliberately, and the migration stops the cutover until they have."""
+    purse = await service.wallet_for(db, restaurant.id)
+    assert purse is not None
+    assert purse.balance_paise == MIN_TOPUP_PAISE

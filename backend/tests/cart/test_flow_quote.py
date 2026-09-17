@@ -74,6 +74,13 @@ async def _home(db, restaurant):
 
 
 async def _courier(db, restaurant, monkeypatch, **kwargs):
+    # ⚠️ THE MODE SWITCH IS PART OF "HAS A COURIER" SINCE README §145.
+    # `self_delivery` defaults true now, and both `_price_delivery` and
+    # `quotable()` check it BEFORE they look for an account — so an account
+    # alone no longer puts a restaurant on the quoting path. This state cannot
+    # be reached through the API any more; it is written directly because the
+    # quoting machinery it exercises is retained, not deleted (README §73).
+    restaurant.self_delivery = False
     db.add(CourierAccount(
         restaurant_id=restaurant.id, provider=CourierProvider.fake, enabled=True,
     ))

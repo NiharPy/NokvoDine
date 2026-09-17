@@ -810,12 +810,25 @@ def test_shadowfax_really_subclasses_the_courier_abc():
     assert Shadowfax(CREDENTIALS).name == "shadowfax"
 
 
-def test_the_registry_builds_it_and_the_enum_stores_it():
-    """A provider the enum does not know about is one the database refuses."""
+def test_the_registry_builds_it_and_the_enum_stores_it(monkeypatch):
+    """A provider the enum does not know about is one the database refuses.
+
+    ⚠️ THE PROVIDER IS TURNED BACK ON FOR THIS TEST (README §145). Shadowfax is
+    out of rotation platform-wide, so `build_courier` returns None for it by
+    configuration — which is `tests/delivery/test_registry.py`'s subject, not
+    this file's. Here the question is whether the ADAPTER still assembles from
+    an account row, and that has to stay answerable for the day couriers return.
+    """
+    from app.core.config import settings
     from app.delivery.registry import build_courier
     from app.models.delivery import CourierAccount, CourierProvider
 
     assert CourierProvider("shadowfax") is CourierProvider.shadowfax
+
+    monkeypatch.setattr(
+        settings, "delivery_providers_enabled",
+        [*settings.delivery_providers_enabled, "shadowfax"],
+    )
 
     from app.core import crypto
 
