@@ -417,7 +417,19 @@ def test_the_marketing_tick_is_never_pre_ticked(screens):
     taste = next(c for c in form if c.get("name") == "taste")
 
     assert "init-value" not in promos
-    assert taste["init-value"] == "${data.taste_default}"
+    assert "init-value" not in taste, (
+        "⚠️ MEASURED: Meta refuses `init-value` on an OptIn — "
+        "INVALID_PROPERTY_KEY. Seeding belongs on the Form."
+    )
+
+    form = next(
+        c
+        for c in screens[v2.ADDRESS]["layout"]["children"]
+        if c["type"] == "Form"
+    )
+    assert form["init-values"] == {"taste": "${data.taste_default}"}, (
+        "seeded, and only the continuous permission"
+    )
 
 
 def test_both_answers_travel_in_the_exchange_payload(screens):

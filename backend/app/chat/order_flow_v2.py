@@ -96,6 +96,24 @@ def _address_screen() -> dict:
         "layout": {"type": "SingleColumnLayout", "children": [{
             "type": "Form",
             "name": "address_form",
+            # ⚠️ **SEEDING LIVES ON THE FORM, NOT ON THE COMPONENT.** An
+            # `init-value` on the OptIn itself is what the API refuses:
+            #
+            #   INVALID_PROPERTY_KEY — Property 'init-value' is not allowed in
+            #   'OptIn' component.
+            #
+            # Measured, from a real provisioning attempt — `app/chat/flow.py`
+            # had it right all along and this was written from memory instead of
+            # from the file next door. §53's lesson, again: Flow JSON can only be
+            # validated by handing it to Meta.
+            #
+            # ⚠️ `promos` IS ABSENT ON PURPOSE, and `terms` for the mirror
+            # reason. Seeding exists so a CONTINUOUS permission is not silently
+            # revoked by somebody who did not notice the box; marketing consent
+            # is an affirmative action each time, so a pre-ticked box would be
+            # the opposite of the thing it records. `terms` is `required`, so
+            # every order is a fresh acceptance.
+            "init-values": {"taste": "${data.taste_default}"},
             "children": [
                 {"type": "TextHeading", "text": "${data.heading}"},
                 {"type": "TextBody", "text": "${data.total_line}"},
@@ -139,7 +157,6 @@ def _address_screen() -> dict:
                 # either — and marketing complaints land on the WhatsApp
                 # integration this whole product runs on.
                 {"type": "OptIn", "name": "taste",
-                 "init-value": "${data.taste_default}",
                  "label": (
                      "Remember what I like, so other NOKVO restaurants can "
                      "suggest dishes for me"
