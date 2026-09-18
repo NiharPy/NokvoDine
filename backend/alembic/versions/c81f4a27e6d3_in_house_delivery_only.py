@@ -26,6 +26,14 @@ order `scripts/deploy.sh` already runs things in.
 did the right thing on today's empty tables would do the wrong thing on the day
 somebody ran it against a database that was not empty. Both guards below raise,
 and both name the human step that clears them.
+
+⚠️ **EDITED AFTER IT FAILED IN PRODUCTION, AND THAT IS ONLY ALLOWED BECAUSE IT
+HAS NEVER SUCCEEDED ANYWHERE.** A migration is a historical record and is
+normally immutable — but this one blocked its own deploy on 2026-09-17 and again
+on 2026-09-18, so no database has ever run it, and there is no history to
+preserve. What it refused on was one `pending` row: a dispatch that no courier
+had accepted, on a platform that has never had a single `courier_accounts` row.
+The guard was asking `LIVE`'s question rather than its own. See README §147.
 """
 
 from __future__ import annotations
@@ -43,9 +51,27 @@ depends_on = None
 #: today even after somebody raises the cap next year.
 FEE_CAP_PAISE = 3_000
 
-#: Delivery states that mean real food is in the hands of, or promised to, a
-#: third party right now. `app/models/delivery.py`.
-LIVE_DELIVERY = ("pending", "quoted", "booked", "assigned", "picked_up")
+#: Delivery states where a courier has ACCEPTED the job: a rider is on the way
+#: to the kitchen, or already carrying the food. `app/models/delivery.py`.
+ACCEPTED = ("booked", "assigned", "picked_up")
+
+#: A dispatch row that exists and that NOBODY HAS TAKEN. `pending` is written in
+#: the same transaction as the order's status change, before any courier is
+#: asked; `quoted` means a price came back and nothing was booked on it.
+#:
+#: ⚠️ THE GUARD BELOW USED TO REFUSE ON THESE TOO, AND IT WAS WRONG — it took
+#: `app/models/delivery.py:LIVE` wholesale. That tuple answers the dispatcher's
+#: question ("is this order still being delivered?"), where `pending` counts.
+#: This migration asks a different one, in its own words: "is a rider already
+#: carrying somebody's dinner?" — and for `pending` and `quoted` the answer is
+#: no. Nothing has been accepted, no rider exists, and the food is still in the
+#: kitchen.
+#:
+#: It cost a production deploy. One `pending` row — on a platform with no
+#: `courier_accounts` row at all, so a row that could never have been dispatched
+#: — blocked the cutover with a message about stranding food that nobody was
+#: holding. See README §147.
+UNCLAIMED = ("pending", "quoted")
 
 
 def upgrade() -> None:
@@ -74,22 +100,38 @@ def upgrade() -> None:
             "them (app/wallet/service.py: refund), then re-run this migration."
         )
 
-    # ⚠️ GUARD TWO: FOOD IN FLIGHT. A courier that has been booked is already
-    # driving. Turning the dispatcher off underneath a live booking strands a
-    # real order, and `DeliveryDispatcher` would no longer be watching it.
+    # ⚠️ GUARD TWO: FOOD IN FLIGHT — MEANING A COURIER HAS ACCEPTED IT. A booked
+    # delivery is a rider already driving. Turning the dispatcher off underneath
+    # one strands a real order, and `DeliveryDispatcher` would no longer be
+    # watching it.
+    #
     # `IN` with an expanding bindparam rather than `= ANY(:live)`: the latter is
     # Postgres-only, and `tests/delivery/test_in_house_migration.py` replays
     # this revision on SQLite the way every other migration test here does.
-    live = bind.execute(
-        sa.text("SELECT count(*) FROM deliveries WHERE status IN :live").bindparams(
-            sa.bindparam("live", value=list(LIVE_DELIVERY), expanding=True)
+    #
+    # ⚠️ AND IT NAMES THE ROWS RATHER THAN COUNTING THEM. The first version said
+    # "1 delivery/deliveries are still live" and stopped — which is a refusal
+    # nobody can act on from a deploy log: not which order, not which courier,
+    # not whether anyone was actually carrying anything. A guard that blocks a
+    # release owes the person reading it the row.
+    accepted = bind.execute(
+        sa.text(
+            "SELECT id, order_id, status, external_id FROM deliveries "
+            "WHERE status IN :live ORDER BY id"
+        ).bindparams(sa.bindparam("live", value=list(ACCEPTED), expanding=True))
+    ).all()
+    if accepted:
+        rows = "; ".join(
+            f"delivery #{row[0]} (order {row[1]}, {row[2]}"
+            + (f", courier ref {row[3]}" if row[3] else "")
+            + ")"
+            for row in accepted
         )
-    ).scalar_one()
-    if live:
         raise RuntimeError(
-            f"{live} delivery/deliveries are still live. Let them land (or "
-            "cancel them in the console) before turning couriers off — this "
-            "migration will not strand food that a rider is already carrying."
+            f"{len(accepted)} delivery/deliveries have been accepted by a "
+            f"courier and may be on the road: {rows}. Let them land, or cancel "
+            "them in the console, before turning couriers off — this migration "
+            "will not strand food that a rider is already carrying."
         )
 
     # A fee must exist before the switch can go on: `self_delivery_fee_paise`
@@ -111,6 +153,32 @@ def upgrade() -> None:
             "  ELSE coalesce(delivery_fee_paise, 0) END "
             "WHERE self_delivery_fee_paise IS NULL"
         ).bindparams(cap=FEE_CAP_PAISE)
+    )
+
+    # ⚠️ RESOLVED, NOT REFUSED, AND NOT LEFT ALONE EITHER. A `pending` or
+    # `quoted` row is a dispatch nobody took, and after this migration nobody
+    # ever will — there is no courier left to take it. Left as-is it would sit
+    # in `deliveries` forever reading as live: `uq_live_delivery_per_order`
+    # (partial, on exactly these states) would refuse a second attempt on that
+    # order, and every "is this order still being delivered?" query would answer
+    # yes about a row with no rider behind it.
+    #
+    # `failed` is the honest terminal state — "THIS COURIER refused or broke —
+    # the order is untouched", which is precisely what happened: the courier
+    # went away. The order itself is unharmed and the kitchen carries it, which
+    # is what §145 is for.
+    op.execute(
+        sa.text(
+            "UPDATE deliveries SET status = 'failed', last_error = :why, "
+            "updated_at = CURRENT_TIMESTAMP WHERE status IN :unclaimed"
+        ).bindparams(
+            sa.bindparam("unclaimed", value=list(UNCLAIMED), expanding=True),
+            why=(
+                "Couriers were taken out of rotation (README §145) before this "
+                "dispatch was accepted by one. Nothing was booked and nobody "
+                "was carrying the order; the restaurant's own rider delivers it."
+            ),
+        )
     )
 
     op.execute("UPDATE restaurants SET self_delivery = true WHERE self_delivery = false")

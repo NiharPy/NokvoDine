@@ -924,6 +924,72 @@ def _settings_report() -> int:
     return 1
 
 
+async def _delivery_rows() -> bool:
+    """Every dispatch this database has ever recorded. True when there are none.
+
+    ⚠️ SPLIT OUT OF `_courier` BY README §147, AND THE REASON IS A FAILED
+    DEPLOY. Migration `c81f4a27e6d3` refuses to cut over while a delivery is
+    still with a courier, and it refused twice over a single row — but the only
+    task that reads this table returned early both times it was asked, once
+    because no provider is in rotation (§145, permanent) and once because no
+    restaurant has a courier account (also permanent). The state that blocked a
+    release was unreadable by the tool built to read state.
+
+    ⚠️ IT NAMES THE LIVE ONES SEPARATELY. "5 pending" in a status tally is a
+    number; "delivery #12, order 340, pending since Tuesday" is something
+    somebody can act on — and the live ones are the only rows that can ever
+    block a migration or hold `uq_live_delivery_per_order` against a retry.
+    """
+    from sqlalchemy import func, select
+
+    from app.core.db import SessionLocal
+    from app.models.delivery import LIVE, Delivery
+
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(Delivery.status, func.count()).group_by(Delivery.status)
+            )
+        ).all()
+        print("deliveries ever created:")
+        if not rows:
+            print("  NONE — no order has reached dispatch at all")
+            return True
+        for status, count in rows:
+            print(f"  {getattr(status, 'value', status):<10} {count}")
+
+        live = (
+            await db.execute(
+                select(Delivery).where(Delivery.status.in_(LIVE)).order_by(Delivery.id)
+            )
+        ).scalars().all()
+        if live:
+            print("\nstill live — these are what a cutover migration refuses on:")
+            for d in live:
+                print(f"  #{d.id} order={d.order_id} restaurant={d.restaurant_id} "
+                      f"{getattr(d.status, 'value', d.status)} "
+                      f"provider={d.provider.value if d.provider else '-'} "
+                      f"external={d.external_id or '-'} "
+                      f"rider={d.courier_name or '-'} "
+                      f"created={as_utc(d.created_at)}")
+
+        recent = (
+            await db.execute(
+                select(Delivery).order_by(Delivery.id.desc()).limit(5)
+            )
+        ).scalars().all()
+        if recent:
+            print("\nlast 5:")
+            for d in recent:
+                print(f"  #{d.id} restaurant={d.restaurant_id} "
+                      f"{getattr(d.status, 'value', d.status)} "
+                      f"provider={d.provider.value if d.provider else '-'} "
+                      f"external={d.external_id or '-'} "
+                      f"rider={d.courier_name or '-'} "
+                      f"error={(d.last_error or '')[:60]}")
+    return False
+
+
 async def _courier() -> int:
     """Every courier account, and whether it could carry an order right now.
 
@@ -940,12 +1006,12 @@ async def _courier() -> int:
     looks healthy everywhere except in the one place it matters:
     `registry.couriers_for` skips it, so nothing is ever quoted.
     """
-    from sqlalchemy import func, select
+    from sqlalchemy import select
 
     from app.core.config import settings
     from app.core.db import SessionLocal
     from app.delivery import registry
-    from app.models.delivery import Delivery, DeliveryStatus, CourierAccount
+    from app.models.delivery import CourierAccount
     from app.models.restaurant import Restaurant
 
     # ⚠️ ANSWERED BEFORE ANYTHING IS READ, OR THIS CHECK BECOMES A LIAR.
@@ -962,6 +1028,16 @@ async def _courier() -> int:
         print("Nothing here is broken. To check that deliveries are happening,")
         print("look at delivery_runs and the riders on each restaurant's")
         print("Delivery page, not at courier accounts.")
+        print()
+        # ⚠️ IT FALLS THROUGH TO THE DELIVERY ROWS RATHER THAN RETURNING, AND
+        # THAT IS README §147's DOING. This `return 0` — and the one below for
+        # "no accounts" — closed the only read-only window onto `deliveries`
+        # exactly when it was needed: migration `c81f4a27e6d3` refused a deploy
+        # over one row in that table, twice, and nothing anybody could dispatch
+        # would say which row or what state it was in. A diagnostic that hides
+        # the table in the configuration the product actually ships in is a
+        # diagnostic for a deployment that no longer exists.
+        await _delivery_rows()
         return 0
 
     problems: list[str] = []
@@ -972,6 +1048,8 @@ async def _courier() -> int:
 
         if not accounts:
             print("no courier_accounts rows — no restaurant has connected one")
+            print()
+            await _delivery_rows()
             return 1
 
         for account in accounts:
@@ -1031,37 +1109,12 @@ async def _courier() -> int:
                 )
             print()
 
-    async with SessionLocal() as db:
-        rows = (
-            await db.execute(
-                select(Delivery.status, func.count())
-                .group_by(Delivery.status)
-            )
-        ).all()
-        print("deliveries ever created:")
-        if not rows:
-            print("  NONE — no order has reached dispatch at all")
-            problems.append(
-                "no deliveries exist: either no order was placed with a courier "
-                "restaurant, or `_queue_delivery` refused every one"
-            )
-        for status, count in rows:
-            print(f"  {getattr(status, 'value', status):<10} {count}")
-
-        recent = (
-            await db.execute(
-                select(Delivery).order_by(Delivery.id.desc()).limit(5)
-            )
-        ).scalars().all()
-        if recent:
-            print("\nlast 5:")
-            for d in recent:
-                print(f"  #{d.id} restaurant={d.restaurant_id} "
-                      f"{getattr(d.status, 'value', d.status)} "
-                      f"provider={d.provider.value if d.provider else '-'} "
-                      f"external={d.external_id or '-'} "
-                      f"rider={d.courier_name or '-'} "
-                      f"error={(d.last_error or '')[:60]}")
+    empty = await _delivery_rows()
+    if empty:
+        problems.append(
+            "no deliveries exist: either no order was placed with a courier "
+            "restaurant, or `_queue_delivery` refused every one"
+        )
 
     print("\n" + "=" * 60)
     if problems:

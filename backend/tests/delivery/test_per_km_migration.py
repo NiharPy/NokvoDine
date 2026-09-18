@@ -4,11 +4,17 @@ Same approach as `tests/delivery/test_in_house_migration.py` and for the same
 reason: the chain cannot be replayed from base on SQLite, so this revision runs
 against a database holding just the table it touches.
 
-⚠️ THE PROPERTY WORTH A TEST IS THAT NOTHING IS INVENTED AND NOTHING IS LOST.
-A rename is easy to get right; what is easy to get wrong is the values around
-it — a NULL quietly becoming 0 (which would read as a deliberate offer of free
-delivery), or a ₹25 flat fee surviving as ₹25 PER KILOMETRE, which at eight
-kilometres is a ₹200 delivery charge on a ₹300 order.
+⚠️ TWO PROPERTIES, AND THE FIRST ONE IS ABOUT THE DEPLOY RATHER THAN THE DATA.
+This revision ADDS a column and leaves `self_delivery_fee_paise` untouched,
+because migrations run while the PREVIOUS release is still serving traffic —
+see the revision's own docstring. A rename passes every test about values and
+still takes the site down for the length of a deploy window, so "the old column
+is still there and still holds what it held" is pinned here first.
+
+⚠️ THE SECOND IS THAT NOTHING IS INVENTED AND NOTHING IS LOST. What is easy to
+get wrong is the values — a NULL quietly becoming 0 (which would read as a
+deliberate offer of free delivery), or a ₹25 flat fee surviving as ₹25 PER
+KILOMETRE, which at eight kilometres is a ₹200 delivery charge on a ₹300 order.
 """
 
 from __future__ import annotations
@@ -73,23 +79,32 @@ def _rates(conn) -> list:
     ]
 
 
-def test_the_column_is_renamed_not_duplicated(conn):
-    """⚠️ A SECOND COLUMN WOULD LEAVE A FLAT FEE IN THE TABLE that every reader
-    has to remember not to charge, and the one that forgot would bill a diner
-    twice. The old name must be gone."""
+def test_the_old_column_survives_so_the_running_release_keeps_working(conn):
+    """⚠️ THE TEST THAT EXISTS BECAUSE THE FIRST VERSION RENAMED.
+
+    `alembic upgrade head` runs BEFORE the new containers start, so for the
+    length of a deploy the previous release queries this table with the old
+    column named explicitly in every SELECT. Renaming it is `UndefinedColumn` on
+    the ordering path — and permanent if the release then rolls its containers
+    back, which `deploy.yml` does without reverting the schema.
+
+    One release from now there will be a migration that drops it. Not this one.
+    """
     _restaurant(conn, 1, fee=800)
 
     _run(conn)
 
     assert _rates(conn) == [800]
-    with pytest.raises(Exception):
-        conn.execute(text("SELECT self_delivery_fee_paise FROM restaurants"))
+    old = conn.execute(
+        text("SELECT self_delivery_fee_paise FROM restaurants")
+    ).scalar()
+    assert old == 800, "the previous release still reads this column"
 
 
 def test_a_rate_under_the_cap_is_left_exactly_as_it_was(conn):
     """₹8 a delivery becomes ₹8 a kilometre. It is a real change to what a
     diner pays and there is no arithmetic that could make it not be one — so
-    the migration carries the number across untouched rather than inventing a
+    the migration copies the number across untouched rather than inventing a
     conversion factor nobody could explain."""
     _restaurant(conn, 1, fee=800)
 
@@ -133,11 +148,11 @@ def test_zero_stays_zero(conn):
     assert _rates(conn) == [0]
 
 
-def test_the_downgrade_restores_the_name_and_says_what_it_cannot(conn):
-    """⚠️ IT IS PARTIAL AND THE REVISION SAYS SO. A row capped from ₹25 to ₹10
-    comes back as ₹10, because the ₹25 is not written down anywhere this
-    migration can reach. Pinned here so nobody reads the downgrade as a round
-    trip."""
+def test_the_downgrade_loses_nothing(conn):
+    """⚠️ THE RENAME COULD NOT HAVE OFFERED THIS. A row capped from ₹25 to ₹10
+    would have come back as ₹10, because the ₹25 was nowhere left to read.
+    Adding a column instead leaves the original flat fee exactly where it was,
+    so the previous release is restored rather than approximated."""
     _restaurant(conn, 1, fee=2500)
 
     _run(conn)
@@ -149,4 +164,6 @@ def test_the_downgrade_restores_the_name_and_says_what_it_cannot(conn):
             text("SELECT self_delivery_fee_paise FROM restaurants ORDER BY id")
         )
     ]
-    assert restored == [1000]
+    assert restored == [2500]
+    with pytest.raises(Exception):
+        conn.execute(text("SELECT self_delivery_per_km_paise FROM restaurants"))

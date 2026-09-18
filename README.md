@@ -524,6 +524,13 @@ clears it; login shows "Incorrect name or password" on a bad password and
 `SPICE-ROUTE` signs into `spice-route`. `tsc --noEmit`, `eslint`, and
 `next build` all clean; no console or hydration errors.
 
+### Still to do, next release
+
+One migration, `DROP COLUMN restaurants.self_delivery_fee_paise`. It cannot ship
+with this release for the reason above — the running containers still read it —
+and it must not be forgotten, because a stale money column is exactly the reader
+trap the rename was meant to avoid. Nothing else is outstanding.
+
 ### Not built
 
 Password reset, email, rate limiting on login, account deletion, roles,
@@ -17807,20 +17814,32 @@ recomputation lands on the same figure by construction.
 
 ### What the migration does, and the bills that move
 
-`d4b1c72ae905` **renames** the column and caps every value down to 1000 paise.
+`d4b1c72ae905` **adds** `self_delivery_per_km_paise`, copies each restaurant's
+flat fee into it capped at 1000 paise, and leaves `self_delivery_fee_paise`
+exactly where it was.
 
-A rename, not a new column: a second column would leave a flat fee in the table
-that every reader has to remember not to charge, and the one that forgot would
-bill a diner twice. Renaming makes every reader fail loudly until it has been
-taught the new meaning, which is the review this change wants.
+⚠️ **IT RENAMED THE COLUMN FOR ABOUT AN HOUR, AND THAT WAS A BUG — §147.** The
+argument for renaming was real: a second column is a flat fee sitting in the
+table for some future reader to charge by mistake. It is outweighed by *when*
+migrations run — `build → migrate → up -d`, so the PREVIOUS release is still
+serving while the schema moves. Every query that release makes against
+`restaurants` names the old column explicitly, so a rename is `UndefinedColumn`
+on the ordering path for the length of the deploy, and permanently if the
+release then rolls its containers back without reverting the schema. `deploy.yml`
+states that rule in as many words; this now obeys it.
+
+The old column is therefore live-but-unread for exactly one release. Nothing
+reads it — `app/models/restaurant.py` does not map it and
+`SELF_DELIVERY_FEE_CAP_PAISE` is gone — and the drop is a one-line migration in
+the next release (see "Still to do").
 
 ⚠️ **EVERY EXISTING VALUE CHANGES MEANING AND SOME BILLS MOVE.** A kitchen on
 ₹25 flat now charges ₹10/km (capped down): ₹10 at one kilometre, ₹40 at four.
 Nothing can guess what each kitchen would have chosen, and deriving a rate from
-a flat fee is arithmetic with no meaning behind it — so the migration carries the
+a flat fee is arithmetic with no meaning behind it — so the migration copies the
 number across, caps it, and the console asks each kitchen to confirm a rate they
-can now actually reason about. NULL stays NULL and 0 stays 0; the downgrade
-restores the name and says plainly that it cannot restore a capped value.
+can now actually reason about. NULL stays NULL and 0 stays 0, and the downgrade
+now loses nothing at all: the original flat fee is still in its own column.
 
 ### §145's seed is deleted rather than translated
 
@@ -17871,7 +17890,8 @@ tests still assemble the moment a provider name goes back in the list.
 
 ### Verified
 
-    tests/delivery/test_per_km_migration.py    rename, cap, NULL/0, downgrade
+    tests/delivery/test_per_km_migration.py    the old column survives, cap,
+                                               NULL/0, a lossless downgrade
     tests/cart/test_delivery_quote.py          rate × distance, the one ask,
                                                no coordinates, no rate
     tests/cart/test_delivery_wording.py        every surface that has to say
@@ -17895,3 +17915,121 @@ papered over with a floor nobody agreed.
 
 Road distance stays out for the reason above — the bill would depend on a fudge
 factor. If it ever goes in, it belongs in `journey_km` and nowhere else.
+
+## 147. The cutover blocked itself on a delivery nobody was carrying (2026-09-18)
+
+**§145 and §146 never reached production.** Both deploys failed at the same
+line, a day apart:
+
+    RuntimeError: 1 delivery/deliveries are still live. Let them land (or
+    cancel them in the console) before turning couriers off — this migration
+    will not strand food that a rider is already carrying.
+
+Nobody was carrying anything. The row was `pending`.
+
+### The guard asked a different question from the one it was written for
+
+`c81f4a27e6d3` refuses to take couriers out of rotation while food is with one,
+and its comment says exactly what it means: *"A booked delivery is a rider
+already driving."* Then it borrowed the list from `app/models/delivery.py`:
+
+    LIVE = pending, quoted, booked, assigned, picked_up
+
+`LIVE` is correct — for the question it was written for. It backs
+`uq_live_delivery_per_order` and the dispatcher's candidate query, both of which
+ask *"is this order still being delivered?"*, and for those `pending` counts: a
+row exists, the dispatcher owns it, a second attempt must not be started.
+
+The migration asks *"is a rider already carrying somebody's dinner?"* For
+`pending` and `quoted` the answer is no, always. `pending` is written in the
+same transaction as the order's status change, **before any courier is asked**;
+`quoted` means a price came back and nothing was booked on it. In both, the food
+is still in the kitchen and no third party has accepted anything.
+
+⚠️ **AND ON THIS PLATFORM IT WAS UNREACHABLE BY CONSTRUCTION.** `courier_accounts`
+has never held a single row — the diagnostic confirms it — so that `pending` row
+could never have been dispatched to anybody. The cutover was refused on behalf
+of a rider who did not exist, and the fix the message asked for ("let them land")
+could never happen.
+
+So the guard now blocks on `booked`, `assigned` and `picked_up` only, and the
+rows nobody took are **resolved rather than left**: `failed`, with `last_error`
+naming §145. Leaving them would be worse than blocking — `uq_live_delivery_per_order`
+is partial on exactly those states, so the row would keep reading as live for an
+order no courier will ever take.
+
+### A refusal that names one number is not actionable
+
+"1 delivery/deliveries are still live" is all a deploy log said. Not which
+order, not which courier, not whether a rider existed — and the table is not
+reachable from a laptop (§diagnose's own reasoning: production Postgres admits a
+short list of IPs). Two separate people-hours went into a row that a single line
+of output would have settled.
+
+It now names them: `delivery #4 (order 77, picked_up, courier ref PDG-9)`.
+
+### The diagnostic had closed the only window onto that table
+
+`diagnose courier` is the read-only task that reads `deliveries`, and it returned
+early before reaching it — twice over:
+
+| early return | when | since |
+|---|---|---|
+| "no courier providers are in rotation" | `delivery_providers_enabled` is empty | §145 — permanent |
+| "no courier_accounts rows" | nobody has connected one | true on this platform since launch |
+
+Both are the *intended* state of the product, so the branch that reads the
+delivery rows had become dead code the day §145 shipped. A diagnostic that hides
+a table in the configuration the product actually ships in is a diagnostic for a
+deployment that no longer exists.
+
+`_delivery_rows()` is split out and both paths fall through to it, and it lists
+the live rows separately from the tally — those are the only ones that can block
+a migration or hold the unique index against a retry.
+
+### ⚠️ AND THE PER-KM MIGRATION WOULD HAVE BROKEN THE SITE ON ITS WAY IN
+
+Found while fixing the above, not in production — §146's migration **renamed**
+`self_delivery_fee_paise`. Migrations run between `build` and `up -d`, so the
+PREVIOUS release serves traffic against the new schema for the length of the
+window, and SQLAlchemy names every column explicitly: each read of `restaurants`
+would have been `UndefinedColumn` — ordering, console, admin API — and
+permanently so if the release then failed and rolled its containers back, which
+`deploy.yml` does **without reverting the schema**. It says so itself: *"a schema
+change must stay backward-compatible with the release before it."*
+
+It now adds the column and leaves the old one for one release. The drop is
+§146's "Still to do".
+
+### What this does not do
+
+It does not touch the wallet guard, which refused nothing here and is the one
+that protects somebody's money. It does not weaken the food guard: a courier
+that has accepted still stops the cutover, still changes nothing, and now says
+which order to chase.
+
+### Verified
+
+    tests/delivery/test_in_house_migration.py   booked/assigned/picked_up refuse
+                                                and change nothing; pending and
+                                                quoted resolve to failed; the
+                                                refusal names the row
+    tests/delivery/test_per_km_migration.py     the old column survives the
+                                                upgrade; the downgrade is lossless
+
+3,843 backend tests pass.
+
+### The rule this is the third instance of
+
+A tuple that encodes "still in play" for one subsystem is not a safety
+definition for another. `LIVE` was right about its own question and silently
+wrong about this one, and the borrowing looked like good practice — one
+definition, no drift — right up until it refused a release on behalf of nobody.
+
+§142 is the same argument made in time rather than after the fact: `Plan.analytics`
+is a third flag even though it covers exactly the plans `Plan.marketing` does,
+because "one flag meaning two things works right up until a plan sells one
+without the other". A shared constant is only shared while both readers are
+asking the same question. Where a guard protects something physical — a rider,
+somebody's money — it spells out its own states next to the sentence that says
+why, and pays the duplication.

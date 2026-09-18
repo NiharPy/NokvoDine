@@ -10,6 +10,13 @@ prepaid money matters, or that turns the dispatcher off underneath a rider who
 is already carrying somebody's dinner, is the reason this revision raises
 instead of assuming. Both guards are load-bearing exactly once — on the day
 somebody runs this against a database that is not empty.
+
+⚠️ AND THE SECOND GUARD HAS TO REFUSE ON THE RIGHT ROWS, WHICH IT DID NOT. It
+blocked on every state in `app/models/delivery.py:LIVE`, `pending` included —
+so one dispatch that no courier had ever accepted stopped this migration, and
+with it the deploy, twice. The tests below now pin both directions: accepted
+work refuses and changes nothing; unaccepted work is resolved and lets the
+cutover through. README §147.
 """
 
 from __future__ import annotations
@@ -50,9 +57,16 @@ def conn():
             "CREATE TABLE delivery_wallets ("
             "  id INTEGER PRIMARY KEY, restaurant_id INTEGER, balance_paise INTEGER)"
         ))
+        # ⚠️ THE COLUMNS THE MIGRATION ACTUALLY TOUCHES, not the two it used to.
+        # The guard now NAMES the rows it blocks on (order, courier reference)
+        # and resolves the ones nobody took, so a fixture table of `(id, status)`
+        # would fail on a column the real table has always had — and a fixture
+        # that cannot run the statement is not testing the statement.
         connection.execute(text(
             "CREATE TABLE deliveries ("
-            "  id INTEGER PRIMARY KEY, status VARCHAR(20))"
+            "  id INTEGER PRIMARY KEY, order_id INTEGER, status VARCHAR(20),"
+            "  external_id VARCHAR(128), last_error VARCHAR(500),"
+            "  updated_at TIMESTAMP)"
         ))
         connection.execute(text(
             "CREATE TABLE courier_accounts ("
@@ -110,14 +124,88 @@ def test_a_zero_balance_is_not_an_obstacle(conn):
     assert conn.execute(text("SELECT self_delivery FROM restaurants")).scalar() == 1
 
 
-def test_it_refuses_while_food_is_still_with_a_courier(conn):
-    """A booked delivery is a rider already driving. Turning the dispatcher off
-    underneath one strands a real order that nothing is watching any more."""
-    _restaurant(conn, 1, advertised=3900)
-    conn.execute(text("INSERT INTO deliveries (id, status) VALUES (1, 'booked')"))
+def _delivery(conn, did, status, *, order_id=None, external_id=None):
+    conn.execute(
+        text(
+            "INSERT INTO deliveries (id, order_id, status, external_id) "
+            "VALUES (:id, :order, :status, :ext)"
+        ),
+        {"id": did, "order": order_id, "status": status, "ext": external_id},
+    )
 
-    with pytest.raises(RuntimeError, match="still live"):
+
+@pytest.mark.parametrize("status", ["booked", "assigned", "picked_up"])
+def test_it_refuses_while_food_is_with_a_courier_that_accepted_it(conn, status):
+    """A courier that has accepted is a rider on the way or already carrying.
+    Turning the dispatcher off underneath one strands a real order that nothing
+    is watching any more."""
+    _restaurant(conn, 1, advertised=3900)
+    _delivery(conn, 1, status, order_id=77, external_id="PDG-9")
+
+    with pytest.raises(RuntimeError, match="accepted by a"):
         _upgrade(conn)
+
+
+def test_the_refusal_names_the_rows_rather_than_counting_them(conn):
+    """⚠️ THE FAILURE THAT COST A DEPLOY WAS UNREADABLE AS WELL AS WRONG.
+
+    "1 delivery/deliveries are still live" is not something anybody can act on
+    from a deploy log: not which order, not which courier, not whether a rider
+    existed. A guard that blocks a release owes the reader the row.
+    """
+    _restaurant(conn, 1, advertised=3900)
+    _delivery(conn, 4, "picked_up", order_id=77, external_id="PDG-9")
+
+    with pytest.raises(RuntimeError) as caught:
+        _upgrade(conn)
+
+    message = str(caught.value)
+    assert "delivery #4" in message
+    assert "order 77" in message
+    assert "picked_up" in message
+    assert "PDG-9" in message
+
+
+@pytest.mark.parametrize("status", ["pending", "quoted"])
+def test_a_dispatch_nobody_accepted_is_resolved_rather_than_blocking(conn, status):
+    """⚠️ THE BUG THIS REVISION SHIPPED WITH, AND THE DEPLOY IT COST.
+
+    `pending` is written in the same transaction as the order's status change,
+    before any courier is asked; `quoted` means a price came back and nothing
+    was booked on it. Neither is a rider carrying food — and on a platform with
+    no `courier_accounts` row at all, neither could ever have become one.
+
+    Blocking on them refused the cutover on behalf of nobody. Leaving them
+    untouched would be worse than blocking: `uq_live_delivery_per_order` is
+    partial on exactly these states, so the row would keep reading as live for
+    an order that no courier will ever take.
+    """
+    _restaurant(conn, 1, advertised=3900)
+    _delivery(conn, 1, status, order_id=77)
+
+    _upgrade(conn)
+
+    row = conn.execute(
+        text("SELECT status, last_error FROM deliveries WHERE id = 1")
+    ).one()
+    assert row[0] == "failed"
+    assert "README §145" in row[1]
+
+
+def test_an_accepted_delivery_is_never_quietly_resolved(conn):
+    """The other side of the same line: the migration refuses AND changes
+    nothing. A guard that half-applied would be worse than either."""
+    _restaurant(conn, 1, advertised=3900)
+    _delivery(conn, 1, "pending", order_id=77)
+    _delivery(conn, 2, "booked", order_id=78, external_id="PDG-9")
+
+    with pytest.raises(RuntimeError):
+        _upgrade(conn)
+
+    rows = conn.execute(
+        text("SELECT id, status FROM deliveries ORDER BY id")
+    ).all()
+    assert [tuple(r) for r in rows] == [(1, "pending"), (2, "booked")]
 
 
 @pytest.mark.parametrize("status", ["delivered", "cancelled", "failed"])
@@ -125,9 +213,7 @@ def test_finished_deliveries_are_not_in_flight(conn, status):
     """The three terminal states. History must not block the cutover — only
     food somebody is currently holding does."""
     _restaurant(conn, 1, advertised=3900)
-    conn.execute(
-        text("INSERT INTO deliveries (id, status) VALUES (1, :s)"), {"s": status}
-    )
+    _delivery(conn, 1, status, order_id=77)
 
     _upgrade(conn)
 
