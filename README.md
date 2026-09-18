@@ -17958,6 +17958,31 @@ naming §145. Leaving them would be worse than blocking — `uq_live_delivery_pe
 is partial on exactly those states, so the row would keep reading as live for an
 order no courier will ever take.
 
+### And then it blocked again, one state further along
+
+The next deploy stopped on `delivery #1 (order 11, booked, courier ref
+NDH6XDSWC)` — which is what the improved message was for, and it settled in one
+round trip what two days of counting had not.
+
+A dispatch row is only evidence of a rider **while its order is still live**. A
+delivery stays `booked` until a callback moves it, and no callback can ever
+arrive once the courier account it belonged to is gone (this platform has none
+at all) — so `booked` is where such a row stays forever, including long after
+its order was delivered or cancelled. Refusing on one of those protects nobody:
+no rider, and no food for weeks.
+
+The guard joins `orders` and blocks only when the order is in `IN_FLIGHT` —
+`new`, `preparing`, `ready`, `out_for_delivery`. Accepted rows on finished
+orders are **printed and left exactly as they are**: their orders are over, so
+nothing reads or retries them, and `booked` may well be the truth about a
+delivery that happened and was never called back. Rewriting a status to tidy the
+table would be inventing an outcome.
+
+⚠️ **THE MESSAGE NOW NAMES THE ORDER CODE, NOT THE ROW ID.** `order 11` is an
+integer nobody outside the database can look up; `NDH6XDSWC` is what the console
+and the diner both show, which is the difference between a refusal somebody can
+act on and one they can only read.
+
 ### A refusal that names one number is not actionable
 
 "1 delivery/deliveries are still live" is all a deploy log said. Not which
@@ -18010,14 +18035,16 @@ which order to chase.
 
 ### Verified
 
-    tests/delivery/test_in_house_migration.py   booked/assigned/picked_up refuse
-                                                and change nothing; pending and
-                                                quoted resolve to failed; the
-                                                refusal names the row
+    tests/delivery/test_in_house_migration.py   booked/assigned/picked_up on a
+                                                LIVE order refuse and change
+                                                nothing; the same on a finished
+                                                order does not block; pending
+                                                and quoted resolve to failed;
+                                                the refusal names the order code
     tests/delivery/test_per_km_migration.py     the old column survives the
                                                 upgrade; the downgrade is lossless
 
-3,843 backend tests pass.
+3,846 backend tests pass.
 
 ### The rule this is the third instance of
 

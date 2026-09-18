@@ -34,6 +34,12 @@ on 2026-09-18, so no database has ever run it, and there is no history to
 preserve. What it refused on was one `pending` row: a dispatch that no courier
 had accepted, on a platform that has never had a single `courier_accounts` row.
 The guard was asking `LIVE`'s question rather than its own. See README §147.
+
+⚠️ **AND THEN AGAIN, ONE STATE FURTHER ALONG.** With `pending` handled, the
+next deploy stopped on a `booked` row — for an order that had already finished.
+A dispatch row is only evidence of a rider while its ORDER is still live: no
+callback ever closes a delivery whose courier account has gone, so `booked` is
+where such rows stay forever. The guard reads the order too.
 """
 
 from __future__ import annotations
@@ -54,6 +60,18 @@ FEE_CAP_PAISE = 3_000
 #: Delivery states where a courier has ACCEPTED the job: a rider is on the way
 #: to the kitchen, or already carrying the food. `app/models/delivery.py`.
 ACCEPTED = ("booked", "assigned", "picked_up")
+
+#: Order states that mean the food still matters to somebody: placed, not
+#: finished, not cancelled. `app/models/order.py:IN_FLIGHT`, spelled out here
+#: rather than imported, for the reason `FEE_CAP_PAISE` above is.
+#:
+#: ⚠️ THE SECOND HALF OF "IS A RIDER CARRYING SOMEBODY'S DINNER?", AND THE
+#: DISPATCH ROW CANNOT ANSWER IT ALONE. A delivery is `booked` until a callback
+#: moves it, and no callback ever arrives once its courier account is gone — so
+#: a row can sit in `booked` long after the order it belongs to was delivered or
+#: cancelled. Refusing on one of those protects nobody: there is no rider, and
+#: there has been no food for weeks.
+ORDER_IN_FLIGHT = ("new", "preparing", "ready", "out_for_delivery")
 
 #: A dispatch row that exists and that NOBODY HAS TAKEN. `pending` is written in
 #: the same transaction as the order's status change, before any courier is
@@ -116,22 +134,48 @@ def upgrade() -> None:
     # release owes the person reading it the row.
     accepted = bind.execute(
         sa.text(
-            "SELECT id, order_id, status, external_id FROM deliveries "
-            "WHERE status IN :live ORDER BY id"
+            "SELECT d.id, d.order_id, d.status, d.external_id, o.status, o.code "
+            "FROM deliveries d LEFT JOIN orders o ON o.id = d.order_id "
+            "WHERE d.status IN :live ORDER BY d.id"
         ).bindparams(sa.bindparam("live", value=list(ACCEPTED), expanding=True))
     ).all()
-    if accepted:
-        rows = "; ".join(
-            f"delivery #{row[0]} (order {row[1]}, {row[2]}"
+
+    def _describe(row) -> str:
+        return (
+            f"delivery #{row[0]} (order {row[5] or row[1]}, dispatch {row[2]}, "
+            f"order {row[4] or 'missing'}"
             + (f", courier ref {row[3]}" if row[3] else "")
             + ")"
-            for row in accepted
         )
+
+    # ⚠️ THE ORDER DECIDES, NOT THE DISPATCH ROW. A `booked` delivery whose order
+    # was completed or cancelled is a row that never got its closing callback —
+    # which is guaranteed once the courier account it belonged to is gone. There
+    # is no rider and no food; refusing on it blocks the cutover on behalf of
+    # nobody, which is precisely the failure README §147 is about, one state
+    # further along.
+    blocking = [row for row in accepted if row[4] in ORDER_IN_FLIGHT]
+    stale = [row for row in accepted if row not in blocking]
+
+    if blocking:
+        rows = "; ".join(_describe(row) for row in blocking)
         raise RuntimeError(
-            f"{len(accepted)} delivery/deliveries have been accepted by a "
-            f"courier and may be on the road: {rows}. Let them land, or cancel "
-            "them in the console, before turning couriers off — this migration "
-            "will not strand food that a rider is already carrying."
+            f"{len(blocking)} delivery/deliveries have been accepted by a "
+            f"courier for an order that is still live: {rows}. Let them land, "
+            "or cancel them in the console, before turning couriers off — this "
+            "migration will not strand food that a rider is already carrying."
+        )
+
+    if stale:
+        # ⚠️ PRINTED AND LEFT EXACTLY AS THEY ARE. Their orders are over, so
+        # nothing reads them and nothing retries them — and "booked" may well be
+        # the truth about a delivery that happened and was never called back.
+        # Rewriting history to tidy a status would be inventing an outcome;
+        # saying so in the deploy log costs nothing and hides nothing.
+        print(
+            f"{len(stale)} accepted delivery/deliveries belong to orders that "
+            "are already finished, so nothing is in flight. Left untouched: "
+            + "; ".join(_describe(row) for row in stale)
         )
 
     # A fee must exist before the switch can go on: `self_delivery_fee_paise`

@@ -72,6 +72,12 @@ def conn():
             "CREATE TABLE courier_accounts ("
             "  id INTEGER PRIMARY KEY, enabled BOOLEAN)"
         ))
+        # ⚠️ THE GUARD JOINS `orders` NOW, because a dispatch row is only
+        # evidence of a rider while its order is still live — see the revision.
+        connection.execute(text(
+            "CREATE TABLE orders ("
+            "  id INTEGER PRIMARY KEY, code VARCHAR(16), status VARCHAR(20))"
+        ))
         yield connection
 
 
@@ -134,15 +140,62 @@ def _delivery(conn, did, status, *, order_id=None, external_id=None):
     )
 
 
+def _order(conn, oid, status, *, code=None):
+    conn.execute(
+        text("INSERT INTO orders (id, code, status) VALUES (:id, :code, :status)"),
+        {"id": oid, "code": code or f"ND{oid:07d}", "status": status},
+    )
+
+
 @pytest.mark.parametrize("status", ["booked", "assigned", "picked_up"])
 def test_it_refuses_while_food_is_with_a_courier_that_accepted_it(conn, status):
     """A courier that has accepted is a rider on the way or already carrying.
     Turning the dispatcher off underneath one strands a real order that nothing
     is watching any more."""
     _restaurant(conn, 1, advertised=3900)
+    _order(conn, 77, "preparing", code="NDLIVE01")
     _delivery(conn, 1, status, order_id=77, external_id="PDG-9")
 
     with pytest.raises(RuntimeError, match="accepted by a"):
+        _upgrade(conn)
+
+
+@pytest.mark.parametrize("order_status", ["completed", "cancelled"])
+def test_an_accepted_delivery_on_a_finished_order_is_not_in_flight(
+    conn, order_status
+):
+    """⚠️ THE SECOND DEPLOY THIS GUARD COST, ONE STATE ALONG FROM THE FIRST.
+
+    A delivery stays `booked` until a callback moves it, and no callback ever
+    arrives once the courier account it belonged to is gone — so a dispatch row
+    can sit in `booked` months after its order was delivered or cancelled.
+    There is no rider and no food, and refusing on it blocks the cutover on
+    behalf of nobody.
+    """
+    _restaurant(conn, 1, advertised=3900)
+    _order(conn, 11, order_status, code="NDH6XDSWC")
+    _delivery(conn, 1, "booked", order_id=11, external_id="NDH6XDSWC")
+
+    _upgrade(conn)
+
+    assert conn.execute(text("SELECT self_delivery FROM restaurants")).scalar() == 1
+    # Left exactly as it was: "booked" may be the truth about a delivery that
+    # happened and was never called back, and inventing an outcome to tidy the
+    # table would be worse than a stale row nothing reads.
+    assert conn.execute(
+        text("SELECT status FROM deliveries WHERE id = 1")
+    ).scalar() == "booked"
+
+
+def test_a_live_order_still_refuses_even_beside_a_finished_one(conn):
+    """The partition, not a majority vote: one live order is enough."""
+    _restaurant(conn, 1, advertised=3900)
+    _order(conn, 11, "completed")
+    _order(conn, 12, "out_for_delivery", code="NDLIVE02")
+    _delivery(conn, 1, "booked", order_id=11)
+    _delivery(conn, 2, "booked", order_id=12)
+
+    with pytest.raises(RuntimeError, match="NDLIVE02"):
         _upgrade(conn)
 
 
@@ -154,6 +207,7 @@ def test_the_refusal_names_the_rows_rather_than_counting_them(conn):
     existed. A guard that blocks a release owes the reader the row.
     """
     _restaurant(conn, 1, advertised=3900)
+    _order(conn, 77, "preparing", code="NDLIVE03")
     _delivery(conn, 4, "picked_up", order_id=77, external_id="PDG-9")
 
     with pytest.raises(RuntimeError) as caught:
@@ -161,8 +215,11 @@ def test_the_refusal_names_the_rows_rather_than_counting_them(conn):
 
     message = str(caught.value)
     assert "delivery #4" in message
-    assert "order 77" in message
+    # The order's CODE, which is what the console and the diner both show —
+    # `order_id` is an integer nobody outside the database can look up.
+    assert "NDLIVE03" in message
     assert "picked_up" in message
+    assert "preparing" in message
     assert "PDG-9" in message
 
 
@@ -181,6 +238,7 @@ def test_a_dispatch_nobody_accepted_is_resolved_rather_than_blocking(conn, statu
     an order that no courier will ever take.
     """
     _restaurant(conn, 1, advertised=3900)
+    _order(conn, 77, "preparing")
     _delivery(conn, 1, status, order_id=77)
 
     _upgrade(conn)
@@ -196,6 +254,8 @@ def test_an_accepted_delivery_is_never_quietly_resolved(conn):
     """The other side of the same line: the migration refuses AND changes
     nothing. A guard that half-applied would be worse than either."""
     _restaurant(conn, 1, advertised=3900)
+    _order(conn, 77, "preparing")
+    _order(conn, 78, "preparing")
     _delivery(conn, 1, "pending", order_id=77)
     _delivery(conn, 2, "booked", order_id=78, external_id="PDG-9")
 
@@ -213,6 +273,7 @@ def test_finished_deliveries_are_not_in_flight(conn, status):
     """The three terminal states. History must not block the cutover — only
     food somebody is currently holding does."""
     _restaurant(conn, 1, advertised=3900)
+    _order(conn, 77, "completed")
     _delivery(conn, 1, status, order_id=77)
 
     _upgrade(conn)
