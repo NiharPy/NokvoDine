@@ -46,7 +46,7 @@ def _stable_secret(monkeypatch):
 async def self_delivering(db: AsyncSession, restaurant: Restaurant) -> Restaurant:
     """A restaurant carrying its own orders, with a fee already chosen."""
     restaurant.self_delivery = True
-    restaurant.self_delivery_fee_paise = 2_000
+    restaurant.self_delivery_per_km_paise = 1_000
     await db.commit()
     await db.refresh(restaurant)
     return restaurant

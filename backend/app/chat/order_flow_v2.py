@@ -284,9 +284,21 @@ def address_data(
     ]
     return {
         "heading": "Where should we send it?",
+        # ⚠️ "INCLUDING … DELIVERY" IS A LIE ON A PER-KM KITCHEN (README §146),
+        # AND THIS IS THE WORST SCREEN TO TELL IT ON: the diner is one tap from
+        # an address, and the number they were told was final is about to grow
+        # by the delivery this sentence claimed was in it. So the same total is
+        # described two ways, from `unpriced_delivery`.
         "total_line": (
-            f"Total {rupees(totals.total_paise)}, including tax, delivery and "
-            f"the {rupees(totals.service_paise)} service fee."
+            f"Items, tax and the {rupees(totals.service_paise)} service fee "
+            f"come to {rupees(totals.total_paise)}. Delivery is "
+            f"{rupees(totals.delivery_per_km_paise)}/km and is added once you "
+            "choose an address."
+            if totals.unpriced_delivery
+            else (
+                f"Total {rupees(totals.total_paise)}, including tax, delivery "
+                f"and the {rupees(totals.service_paise)} service fee."
+            )
         ),
         # ⚠️ NEVER AN EMPTY ARRAY WITH `has_saved` TRUE. §44 records that an
         # empty string is invalid since Flow JSON 6.0; an empty data-source
@@ -343,6 +355,13 @@ def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
     money lines say so, and the payment link that follows names the settled
     total — which is a number they read before paying rather than after.
     """
+    # ⚠️ AN UNPRICED DELIVERY IS NEVER EXACT, WHATEVER THE CALLER SAID. A
+    # per-kilometre fee with no address behind it (README §146) is a number
+    # nobody has worked out yet, so the belt-and-braces `and` here is what
+    # stops a "Pay ₹466.50" button promising a total that is missing its
+    # delivery line. `settled()` decides the same thing one layer up; this is
+    # the guard that does not depend on every caller having asked it.
+    exact = exact and not totals.unpriced_delivery
     estimated = "" if exact else " (estimated)"
     return {
         # ⚠️ ADDING THE TAX HERE IS RIGHT ONLY WHEN IT WAS ADDED TO THE
@@ -354,9 +373,19 @@ def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
             if totals.tax_included
             else f"Items {rupees(totals.subtotal_paise + totals.tax_paise)}"
         ),
+        # ⚠️ THREE CASES, AND THE MIDDLE ONE IS NEW. "Delivery included" is a
+        # promise of free delivery; a kitchen that charges by the kilometre has
+        # made no such promise, it simply has no address yet — so it states the
+        # rate. Reading `delivery_paise` alone would turn every pre-address
+        # screen into an offer of free delivery followed by a charge.
         "delivery_line": (
             f"Delivery {rupees(totals.delivery_paise)}{estimated}"
-            if totals.delivery_paise else "Delivery included"
+            if totals.delivery_paise
+            else (
+                f"Delivery {rupees(totals.delivery_per_km_paise)}/km"
+                if totals.unpriced_delivery
+                else "Delivery included"
+            )
         ),
         "fee_line": f"NOKVO fee {rupees(totals.service_paise)}",
         "total_line": f"Total {rupees(totals.total_paise)}{estimated}",
@@ -383,21 +412,46 @@ def quotable(restaurant) -> bool:
     return not restaurant.self_delivery and not restaurant.flat_delivery_fee
 
 
+def prices_by_distance(restaurant) -> bool:
+    """Does this kitchen's delivery fee need an address before it is a number?
+
+    README §146: a self-delivering restaurant charges a RATE PER KILOMETRE, so
+    `rate × distance` is knowable only once there is a door to measure to. A
+    rate of NULL or 0 is not this — those are "never configured" and "free",
+    both of which are final without an address.
+
+    The mirror of `quotable` for the path that has no courier in it, and the
+    reason both exist: a screen must know whether the number it is about to
+    print can still move.
+    """
+    return bool(
+        getattr(restaurant, "self_delivery", False)
+        and getattr(restaurant, "self_delivery_per_km_paise", None)
+    )
+
+
 async def settled(db, restaurant) -> bool:
-    """Is `delivery_fee_paise` ALREADY the final number, with no address?
+    """Is the delivery fee ALREADY the final number, with no address?
 
-    Three ways to be certain: the restaurant's own rider, a flat fee it absorbs
-    the difference on, or no usable courier account at all — where
-    `quote_at_checkout` returns `None` after one indexed query and `place`
-    therefore bills the flat fee too.
+    Two ways to be certain: a flat fee the restaurant absorbs the difference on,
+    or no usable courier account at all — where `quote_at_checkout` returns
+    `None` after one indexed query and `place` therefore bills the flat fee too.
 
-    ⚠️ **THE THIRD IS NOT AN OPTIMISATION, IT IS THE COMMON CASE.** No
-    restaurant has a working courier today. Without this, every screen on this
-    deployment would mark an exact price "(estimated)" and refuse to name it on
-    the button — a promise withdrawn because of a dependency nobody has
-    connected, which is the failure `app/chat/places.py` refuses to cause from
-    the other direction: *"a missing dependency becoming a restaurant that
-    cannot take orders"*.
+    ⚠️ **"THE RESTAURANT'S OWN RIDER" USED TO BE THE FIRST OF THREE AND IS NOW
+    THE ONE CERTAIN "NO".** README §146 made that fee a rate per kilometre, so
+    a kitchen carrying its own food is precisely the kitchen whose price cannot
+    be known until an address is — and since README §145 that is every kitchen
+    on the platform. The common case therefore flipped: most screens here now
+    say "(estimated)" until the address screen is answered, and the one below
+    it names the settled total.
+
+    ⚠️ **THE SECOND IS NOT AN OPTIMISATION, IT IS WHY A FLAT-FEE KITCHEN STILL
+    GETS AN EXACT SCREEN.** No restaurant has a working courier today. Without
+    it, a restaurant on a flat fee would mark an exact price "(estimated)" and
+    refuse to name it on the button — a promise withdrawn because of a
+    dependency nobody has connected, which is the failure `app/chat/places.py`
+    refuses to cause from the other direction: *"a missing dependency becoming
+    a restaurant that cannot take orders"*.
 
     ⚠️ AND IT ASKS `couriers_for`, NOT THE ACCOUNT TABLE. A disabled account, an
     open circuit and an undecryptable credential all mean the same thing here —
@@ -405,6 +459,14 @@ async def settled(db, restaurant) -> bool:
     already made. Asking it twice, differently, is how the screen and `place`
     would come to disagree.
     """
+    # ⚠️ ASKED BEFORE `quotable`, BECAUSE THE OWN-RIDER ANSWER FLIPPED. "Their
+    # own rider" used to be the strongest reason a fee was final — one flat
+    # number, no third party. Since README §146 it is the one case that is
+    # NEVER final without an address, and leaving this below the `quotable`
+    # check would have every per-km kitchen answer "settled" on the courier
+    # branch's reasoning.
+    if prices_by_distance(restaurant):
+        return False
     if not quotable(restaurant):
         return True
     from app.delivery import registry
@@ -428,6 +490,16 @@ async def _priced_for(db, restaurant, diner: str, address, totals):
     """
     from app.cart.service import CartService
     from app.delivery.pricing import quote_at_checkout
+
+    if prices_by_distance(restaurant):
+        # ⚠️ THE KITCHEN'S OWN RATE, MEASURED TO THIS ADDRESS (README §146).
+        # No call goes out and nothing can time out — it is `rate × distance` —
+        # so the fee comes back non-None and the screen names a real total on
+        # its button instead of the "(estimated)" a courier path has to use.
+        carts = CartService(db)
+        cart = await carts.get_cart(restaurant.id, diner)
+        priced = await carts.calculate_totals(cart, restaurant.id, address=address)
+        return priced, priced.delivery_paise
 
     if not quotable(restaurant):
         return totals, None

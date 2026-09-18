@@ -105,11 +105,10 @@ export default function JoinForm() {
         >
           ✓
         </span>
-        <h3 className="kitchen-display text-2xl">Received.</h3>
+        <h3 className="kitchen-display text-2xl">Thanks for your interest.</h3>
         <p className="font-light text-kitchen-ink-2">
-          A rep will message the number you gave us, usually within two working
-          days. Keep an eye on WhatsApp — that&rsquo;s where this whole thing
-          lives.
+          Our team will contact you on the WhatsApp number you shared to discuss
+          your restaurant, answer your questions and help you get started.
         </p>
       </div>
     );
@@ -194,7 +193,7 @@ export default function JoinForm() {
           disabled={sending}
           className="kitchen-focus group inline-flex items-center gap-2.5 rounded-[3px] border border-kitchen-ink bg-kitchen-ink px-6 py-3 text-[0.86rem] font-medium tracking-wide text-kitchen-paper transition-opacity duration-300 hover:opacity-80 disabled:opacity-60"
         >
-          {sending ? "Sending…" : "Send it"}
+          {sending ? "Sending…" : "Contact me about Dine"}
           <span
             className="transition-transform duration-500 ease-out group-hover:translate-x-1"
             aria-hidden="true"

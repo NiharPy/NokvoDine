@@ -22,7 +22,7 @@ import { ImageResponse } from "next/og";
  */
 
 export const alt =
-  "NOKVO Dine for Kitchens — WhatsApp ordering for restaurants in Hyderabad";
+  "NOKVO Dine: restaurant discovery and WhatsApp ordering in Hyderabad";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
@@ -47,21 +47,21 @@ export default function OpengraphImage() {
           <div
             style={{
               fontSize: 21,
-              letterSpacing: 5,
+              letterSpacing: 0,
               textTransform: "uppercase",
               color: "#6b6d72",
             }}
           >
-            Hyderabad · now taking kitchens
+            Restaurant discovery + WhatsApp ordering
           </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column" }}>
-          <div style={{ fontSize: 82, lineHeight: 1.05, letterSpacing: -1.5 }}>
-            Your kitchen,
+          <div style={{ fontSize: 82, lineHeight: 1.05, letterSpacing: 0 }}>
+            NOKVO Dine
           </div>
-          <div style={{ fontSize: 82, lineHeight: 1.05, letterSpacing: -1.5 }}>
-            answering on WhatsApp.
+          <div style={{ fontSize: 48, lineHeight: 1.2, letterSpacing: 0, marginTop: 18 }}>
+            Get discovered. Take orders on WhatsApp.
           </div>
           <div
             style={{
@@ -72,8 +72,8 @@ export default function OpengraphImage() {
               maxWidth: 880,
             }}
           >
-            An AI that knows your menu, your hours and your voice — taking
-            orders on your own number.
+            Reach nearby diners and build your direct business.
+            No Dine commission on food orders.
           </div>
         </div>
 

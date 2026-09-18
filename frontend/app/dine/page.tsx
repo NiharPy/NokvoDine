@@ -35,7 +35,7 @@ const FAQ: readonly Faq[] = [
   },
   {
     q: "Who delivers my order?",
-    a: "Pidge, Uber Direct, or the restaurant's own rider — whichever is cheapest and can actually reach you. The delivery fee is quoted at checkout, before you pay, so it is never a surprise.",
+    a: "The restaurant's own rider. No courier company is involved, so the kitchen that cooked your food is the one that brings it. Delivery is charged by distance — the kitchen sets a rate per kilometre — and the exact amount is shown once you share your address, before you pay.",
   },
   {
     q: "Can I track my order?",

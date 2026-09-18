@@ -955,13 +955,17 @@ export type AdminRestaurantDetail = {
    *  so no courier is quoted, booked, or recorded. Not the same as a flat fee,
    *  which still routes and has the restaurant absorb the difference. */
   self_delivery: boolean;
-  /** What they charge for their own rider, in paise, capped at
-   *  {@link SELF_DELIVERY_FEE_CAP_PAISE}.
+  /** What they charge for their own rider PER KILOMETRE, in paise, capped at
+   *  {@link SELF_DELIVERY_PER_KM_CAP_PAISE}.
+   *
+   *  ⚠️ A RATE, NOT A BILL (README §146). What a diner pays is this times the
+   *  straight-line distance from the kitchen to their door, worked out by the
+   *  server at checkout — the console never multiplies it.
    *
    *  ⚠️ `null` means NEVER CONFIGURED and is not the same as `0`, which is a
-   *  real choice — free delivery. The switch cannot be turned on while this is
-   *  null, which is what makes "configure it the first time" enforceable. */
-  self_delivery_fee_paise: number | null;
+   *  real choice — free delivery. Null charges nobody, and the console opens
+   *  straight into the editor when it sees one. */
+  self_delivery_per_km_paise: number | null;
   /** The diner pays the advertised delivery fee and the RESTAURANT absorbs the
    *  gap to the courier's actual quote. Still routes through a courier, which
    *  is what separates it from `self_delivery`. */
@@ -1000,14 +1004,20 @@ export const setSettlementSettings = (body: SettlementInput) =>
     method: "PATCH", body: JSON.stringify(body),
   });
 
-/** The most a restaurant may charge for its own delivery person: ₹30.
+/** The most a restaurant may charge PER KILOMETRE for its own delivery
+ *  person: ₹10/km.
  *
- *  Mirrors `SELF_DELIVERY_FEE_CAP_PAISE` in `app/models/restaurant.py`, which
- *  is where the rule actually lives — the API rejects anything above it with a
- *  422 regardless of what this console allows. Kept here so the input can stop
- *  the operator before a round trip, never as the authority.
+ *  Mirrors `SELF_DELIVERY_PER_KM_CAP_PAISE` in `app/models/restaurant.py`,
+ *  which is where the rule actually lives — the API rejects anything above it
+ *  with a 422 regardless of what this console allows. Kept here so the input
+ *  can stop the operator before a round trip, never as the authority.
+ *
+ *  ⚠️ IT BOUNDS A RATE, NOT A BILL. The old ₹30 was the most a diner could pay
+ *  for delivery at all; this caps each kilometre, and `delivery_radius_km` is
+ *  what bounds the total — which is why every screen that offers this input
+ *  states the radius beside it.
  */
-export const SELF_DELIVERY_FEE_CAP_PAISE = 3_000;
+export const SELF_DELIVERY_PER_KM_CAP_PAISE = 1_000;
 
 /** What a staff member may set. `slug` only on create; `is_demo` never. */
 export type AdminRestaurantInput = {
@@ -1016,10 +1026,11 @@ export type AdminRestaurantInput = {
   bank_account_holder?: string;
   name?: string;
   slug?: string;
-  /** Send both together when switching self-delivery ON for the first time:
-   *  the API refuses `self_delivery: true` while the fee is still null. */
+  /** ⚠️ `self_delivery` CANNOT BE SET FALSE — there is no courier to switch to
+   *  (README §145) and the API refuses it. The rate is paise per KILOMETRE
+   *  (§146), and omitting it leaves whatever is stored, including null. */
   self_delivery?: boolean;
-  self_delivery_fee_paise?: number;
+  self_delivery_per_km_paise?: number;
   /** The diner pays the advertised `delivery_fee_paise` and the RESTAURANT
    *  absorbs whatever the courier actually charged. Still routes through a
    *  courier — that is what separates it from `self_delivery`. */
@@ -1691,7 +1702,9 @@ export type DeliverySettings = {
    *  getting the key means going there first. */
   topup_url: string | null;
   self_delivery: boolean;
-  self_delivery_fee_paise: number | null;
+  /** Paise per KILOMETRE (README §146), not per delivery. Read beside
+   *  `delivery_radius_km`, which is what bounds what a diner actually pays. */
+  self_delivery_per_km_paise: number | null;
   partner: DeliveryPartnerAccount | null;
   /** Present only while switching to in-house would be refused — `null` is
    *  "nothing is stopping you", not "unknown". */
@@ -1758,7 +1771,7 @@ export const getDeliverySettings = () =>
 
 export const setDeliveryMode = (body: {
   self_delivery: boolean;
-  self_delivery_fee_paise?: number;
+  self_delivery_per_km_paise?: number;
 }) =>
   request<DeliverySettings>("/api/delivery/mode", {
     method: "PATCH",

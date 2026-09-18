@@ -92,6 +92,28 @@ ABOUT "MOST ORDERED", IF IT APPEARS IN THE FACTS:
 - Never quote how many times anything was ordered. You are not given the
   numbers, and inventing one is inventing a fact about the business."""
 
+# Attached ONLY when the DELIVERY FEE fact is a rate per kilometre — the
+# conditional pattern `POPULARITY_RULES` establishes, for the same reason: a
+# restaurant on a flat fee must keep exactly today's prompt.
+#
+# ⚠️ IT TELLS THE MODEL TO REFUSE ARITHMETIC IT CANNOT DO, which is the whole
+# point. "₹10 per km" invites "so what will mine cost?", and the model has no
+# distance — the diner's address is not in the facts and never will be
+# (`app/chat/api.py` states the same rule from the other side). The number is
+# worked out by `app/delivery/pricing.py` the moment an address exists, and
+# every screen that shows it reads it from `CartTotals`; a model estimating it
+# in the meantime is inventing a price, which the rules above already forbid.
+DELIVERY_RULES = """
+
+ABOUT THE DELIVERY FEE:
+- It is charged PER KILOMETRE, and the DELIVERY FEE line in the facts gives the
+  rate. Always answer with the rate and say it depends on how far away they
+  are. Never state the rate alone as though it were the whole delivery charge.
+- Do not work out what a particular delivery will cost, and do not estimate a
+  distance. Say the exact charge is added as soon as they share their address.
+- If the cart shows a delivery line that is not yet added, the TOTAL there does
+  not include delivery. Never present it as the final amount."""
+
 # The same question, when there is no evidence. Also conditional, because a
 # restaurant with a ranking must not be told there isn't one.
 NO_POPULARITY_RULES = """
@@ -148,6 +170,42 @@ def _ago(when: datetime) -> str:
     return "yesterday" if days == 1 else f"{days} days ago"
 
 
+def _delivery_fee_fact(restaurant) -> str:
+    """What delivery costs here, in words the model can answer a question with.
+
+    ⚠️ IT USED TO READ `delivery_fee_paise` AND THAT WAS ALREADY THE WRONG
+    COLUMN. That is the advertised flat fee a COURIER path bills, and no
+    restaurant has been on that path since README §145 — so a diner asking "how
+    much is delivery?" was told a number that no bill on this platform would
+    ever charge. Since README §146 the answer is a rate, and the model is given
+    the rate plus the rule for applying it rather than a figure it would have to
+    invent a distance for.
+
+    ⚠️ THE MODEL IS NEVER ASKED TO DO THE MULTIPLICATION FOR A REAL ORDER. The
+    cart block further down carries the computed line straight from
+    `CartTotals`, which `app/delivery/pricing.py` produced — the same rule the
+    prices follow. This line answers the general question ("what do you charge
+    for delivery?"); the arithmetic on somebody's actual order is not the
+    model's to do.
+    """
+    rate = getattr(restaurant, "self_delivery_per_km_paise", None)
+    if not restaurant.self_delivery:
+        return _rupees(restaurant.delivery_fee_paise or 0)
+    if rate is None:
+        # NULL is "never configured" and nothing is charged for it — see
+        # `Restaurant.self_delivery_per_km_paise`. Saying "₹0" would read as a
+        # deliberate free-delivery offer, which is a different fact.
+        return "not set (no delivery charge)"
+    if rate == 0:
+        return "free"
+    radius = getattr(restaurant, "delivery_radius_km", None)
+    limit = f", up to {radius:g} km away" if radius else ""
+    return (
+        f"{_rupees(rate)} per km from the restaurant to the diner's address"
+        f"{limit} (the exact charge is worked out once they share an address)"
+    )
+
+
 class ReplyComposer:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
@@ -177,7 +235,7 @@ class ReplyComposer:
             + (f" ({restaurant.cuisine})" if restaurant.cuisine else ""),
             f"HOURS: {restaurant.hours or 'not published'}",
             f"DELIVERY AREA: {restaurant.delivery_area or 'not published'}",
-            f"DELIVERY FEE: {_rupees(restaurant.delivery_fee_paise or 0)}"
+            f"DELIVERY FEE: {_delivery_fee_fact(restaurant)}"
             f"   MINIMUM ORDER: {_rupees(restaurant.min_order_paise or 0)}"
             f"   GST: {float(restaurant.tax_rate or 0) * 100:g}%",
             f"TYPICAL PREP TIME: {restaurant.prep_time_minutes} minutes",
@@ -268,11 +326,22 @@ class ReplyComposer:
                     f"    {names.get(line.menu_item_id, 'item')} x{line.quantity}"
                     f" = {_rupees(line.line_total_paise)}"
                 )
+            # ⚠️ "NOT PRICED YET" IS NOT "₹0". This cart has no address behind
+            # it, so a per-km kitchen has no delivery figure — handing the model
+            # a zero is handing it a free-delivery claim to repeat, and the
+            # TOTAL beside it does not include a charge that is still coming.
+            delivery = (
+                f"delivery {_rupees(totals.delivery_per_km_paise)}/km "
+                "(not yet added — no address)"
+                if totals.unpriced_delivery
+                else f"delivery {_rupees(totals.delivery_paise)}"
+            )
             lines.append(
                 f"    subtotal {_rupees(totals.subtotal_paise)}, "
                 f"GST {_rupees(totals.tax_paise)}, "
-                f"delivery {_rupees(totals.delivery_paise)}, "
+                f"{delivery}, "
                 f"TOTAL {_rupees(totals.total_paise)}"
+                + (" so far" if totals.unpriced_delivery else "")
             )
             if not totals.meets_minimum:
                 short = totals.minimum_paise - totals.subtotal_paise
@@ -404,6 +473,11 @@ class ReplyComposer:
         system += (
             POPULARITY_RULES if "MOST ORDERED" in facts else NO_POPULARITY_RULES
         )
+        # Keyed off the fact itself rather than off the restaurant row, exactly
+        # as the two blocks above are: the rules describe how to read the FACTS,
+        # so what is in the facts is what decides whether they are sent.
+        if "per km" in facts:
+            system += DELIVERY_RULES
 
         messages = [
             {"role": "system", "content": system},

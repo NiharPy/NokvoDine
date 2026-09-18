@@ -58,12 +58,12 @@ async def test_a_funded_wallet_does_not_block_the_only_remaining_mode(
     """⚠️ THE REFUSAL THIS ASSERTED IS GONE. A restaurant holding prepaid money
     must still be able to set its rider fee and take orders; the money is a
     refund waiting to happen, not a reason to stop the kitchen working."""
-    response = await _patch(client, restaurant.id, self_delivery_fee_paise=2_000)
+    response = await _patch(client, restaurant.id, self_delivery_per_km_paise=1_000)
 
     assert response.status_code == 200
     await db.refresh(restaurant)
     assert restaurant.self_delivery is True
-    assert restaurant.self_delivery_fee_paise == 2_000
+    assert restaurant.self_delivery_per_km_paise == 1_000
 
 
 async def test_switching_back_to_couriers_is_refused(

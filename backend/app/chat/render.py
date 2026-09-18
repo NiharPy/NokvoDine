@@ -295,6 +295,17 @@ def cart_summary(lines: list, totals) -> dict:
         )
     if totals.delivery_paise:
         body += f"Delivery {rupees(totals.delivery_paise)}\n"
+    elif totals.unpriced_delivery:
+        # ⚠️ NOT "DELIVERY INCLUDED", AND NOT A SILENT ZERO. The kitchen charges
+        # by the kilometre (README §146) and nobody has said where this is
+        # going, so there is no number to print — printing the 0 would promise
+        # free delivery and then bill for it at the address screen. The rate is
+        # what can honestly be stated here, and stating it is also what makes
+        # the charge at checkout something the diner already knew about.
+        body += (
+            f"Delivery {rupees(totals.delivery_per_km_paise)}/km "
+            "— added once you share your address\n"
+        )
     # ⚠️ NAMED AND SHOWN BEFORE THEY CONFIRM. A charge a diner meets for the
     # first time on the bill is one the RESTAURANT has to answer a complaint
     # about, and it is not even theirs.
@@ -733,6 +744,47 @@ def confirm_higher_delivery(
         "",
         f"Delivery to that address is {rupees(quoted_paise)}, not the "
         f"{rupees(shown_paise)} shown — {rupees(difference)} more.{payable}{eta}\n\n"
+        "Nothing has been ordered yet.",
+        [
+            {"id": f"{ADDR}:{ADDR_FEE_OK}", "title": "Place order"},
+            {"id": f"{ADDR}:{ADDR_FEE_NO}", "title": "Try another address"},
+        ],
+    )
+
+
+def confirm_distance_fee(
+    fee_paise: int, distance_km: float, per_km_paise: int,
+    *, total_paise: int | None = None,
+) -> dict:
+    """What the kitchen's own rider costs to THIS address. Asked once, then placed.
+
+    ⚠️ IT IS NOT `confirm_higher_delivery` WITH DIFFERENT WORDS, AND THE
+    DIFFERENCE IS WHAT IT COMPARES AGAINST. That one exists because a courier
+    came back dearer than the number a diner had already read, so it names the
+    gap: "₹39 as shown, ₹94 to your address". There is no such gap here — the
+    cart never showed a delivery figure at all, because a per-kilometre fee has
+    nothing to show until an address exists (README §146). Saying "₹34, not the
+    ₹0 shown — ₹34 more" would invent a broken promise to apologise for.
+
+    So it states the arithmetic instead: the distance, the rate, the fee, and
+    the total they are about to pay. Every one of those is checkable — the rate
+    is on the restaurant's own settings and the distance is a straight line on a
+    map — which is the property a quote never had.
+
+    ⚠️ AND IT NAMES THE NEW TOTAL, for the same reason `confirm_higher_delivery`
+    does: the button under this says "Place order", so this is the last thing
+    read before money moves, and a final confirmation that does not state the
+    amount being confirmed is not one.
+    """
+    payable = (
+        f"\n\nThat makes it {rupees(total_paise)} in total."
+        if total_paise is not None
+        else ""
+    )
+    return payloads.buttons(
+        "",
+        f"Delivery to that address is {rupees(fee_paise)} — "
+        f"{distance_km:g} km at {rupees(per_km_paise)}/km.{payable}\n\n"
         "Nothing has been ordered yet.",
         [
             {"id": f"{ADDR}:{ADDR_FEE_OK}", "title": "Place order"},

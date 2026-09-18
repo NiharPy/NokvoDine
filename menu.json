@@ -5,6 +5,7 @@
   "hours": "11:00 - 23:00",
   "delivery_area": "Within 6 km of Banjara Hills, Hyderabad",
   "delivery_fee_paise": 3900,
+  "self_delivery_per_km_paise": 1000,
   "tax_rate": 0.05,
   "min_order_paise": 20000,
   "prep_time_minutes": 25,

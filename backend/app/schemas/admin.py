@@ -32,7 +32,7 @@ from app.models.restaurant import (
     BUSINESS_TYPE_COMPANY,
     BUSINESS_TYPE_SOLE_PROPRIETOR,
     BUSINESS_TYPES,
-    SELF_DELIVERY_FEE_CAP_PAISE,
+    SELF_DELIVERY_PER_KM_CAP_PAISE,
 )
 from app.schemas.whatsapp import ConnectionOut
 from app.schemas.settlement import BankDetailsIn
@@ -181,16 +181,19 @@ class _RestaurantFields(BankDetailsIn):
     #: NOT `self_delivery`: a flat fee still routes through a courier, there is
     #: simply somebody absorbing the difference.
     flat_delivery_fee: bool | None = None
+    #: What the kitchen charges PER KILOMETRE, in paise (README §146). A rate,
+    #: not a bill: what a diner pays is this times the distance to their door.
+    #:
     #: ⚠️ CAPPED, AND THE CAP LIVES ON THE MODEL. `le=` reads the constant
-    #: rather than repeating 3000, so the bound cannot drift between the
+    #: rather than repeating 1000, so the bound cannot drift between the
     #: validator, the console and the tests — and the one that drifted upward
     #: would be a real charge on a real diner.
     #:
     #: `None` here means "not being changed by this request", which is the
     #: whole-schema convention; it is `app/api/admin.py` that refuses to leave
     #: the column NULL while `self_delivery` is true.
-    self_delivery_fee_paise: int | None = Field(
-        default=None, ge=0, le=SELF_DELIVERY_FEE_CAP_PAISE
+    self_delivery_per_km_paise: int | None = Field(
+        default=None, ge=0, le=SELF_DELIVERY_PER_KM_CAP_PAISE
     )
     whatsapp_phone: str | None = Field(default=None, max_length=20)
     owner_phone: str | None = Field(default=None, max_length=20)
@@ -532,7 +535,7 @@ class RestaurantDetail(BaseModel):
     cover_image_url: str | None
     gallery_image_urls: list[str]
     self_delivery: bool
-    self_delivery_fee_paise: int | None
+    self_delivery_per_km_paise: int | None
     flat_delivery_fee: bool
     whatsapp_phone: str | None
     owner_phone: str | None

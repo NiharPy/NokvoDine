@@ -141,10 +141,15 @@ async def test_add_through_http_changes_the_database(api, db, restaurant, menu):
     assert body["cart"]["items"][0]["name"] == "Chicken Biryani"
     # Price is the menu's, and arrived without the caller supplying one.
     assert body["cart"]["items"][0]["unit_price_paise"] == 32000
+    # ⚠️ NO DELIVERY IN THIS TOTAL, AND THE RATE IS ON THE WIRE INSTEAD. A cart
+    # has no address, so a per-kilometre fee has nothing to multiply (README
+    # §146) — `agent.py` renders the rate rather than a ₹0 delivery line.
     assert (
         body["cart"]["totals"]["total_paise"]
-        == 64000 + 3200 + 3900 + SERVICE_CHARGE_PAISE
+        == 64000 + 3200 + SERVICE_CHARGE_PAISE
     )
+    assert body["cart"]["totals"]["delivery_paise"] == 0
+    assert body["cart"]["totals"]["delivery_per_km_paise"] == 1000
 
     cart = await CartService(db).get_cart(restaurant.id, DINER)
     assert cart.items[0].quantity == 2

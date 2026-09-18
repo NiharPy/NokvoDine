@@ -1,6 +1,6 @@
 "use client";
 
-import { SELF_DELIVERY_FEE_CAP_RUPEES, type Draft } from "./draft";
+import { SELF_DELIVERY_PER_KM_CAP_RUPEES, type Draft } from "./draft";
 import { Fields, Text } from "./fields";
 import BankFields from "../BankFields";
 
@@ -21,9 +21,16 @@ import BankFields from "../BankFields";
  * is not there and invites a rep to hunt for the other one. So this states what
  * happens and asks only for the number that follows from it.
  *
- * ⚠️ THE PIDGE FUNDING WARNING IS GONE WITH IT. It told a rep the kitchen could
- * not deliver until its Pidge wallet had money in it; that is no longer true of
- * any restaurant, and a warning that is no longer true is worse than no warning.
+ * ⚠️ THE COURIER FUNDING WARNING IS GONE WITH IT. It told a rep the kitchen
+ * could not deliver until its courier wallet had money in it; that is no longer
+ * true of any restaurant, and a warning that is no longer true is worse than no
+ * warning.
+ *
+ * ⚠️ THE ONE NUMBER IT STILL ASKS FOR IS A RATE PER KILOMETRE (README §146),
+ * and this step is now the ONLY place anybody is made to choose it — the server
+ * stopped seeding the column, so a wizard that let the field through blank
+ * would create a restaurant delivering free of charge with nobody having said
+ * so. `draft.ts:validate` is what refuses.
  */
 
 export default function MoneyStep({
@@ -52,17 +59,22 @@ export default function MoneyStep({
       </div>
 
       {/* ⚠️ ASKED, NOT DEFAULTED, AND THE STEP REFUSES TO CONTINUE WITHOUT IT.
-          `self_delivery_fee_paise` is nullable because NULL means "never
+          `self_delivery_per_km_paise` is nullable because NULL means "never
           configured" and 0 means "free delivery, deliberately" — a real choice
           that must not be re-asked forever. That distinction only holds if
-          somebody answers once, here. */}
+          somebody answers once, here.
+
+          ⚠️ AND THE HINT WORKS THE SUM. A rate is hard to price in the
+          abstract; what the owner is really agreeing to is what a diner at the
+          far edge of their radius pays, so the label and hint say per km and
+          the radius from step 2 is what turns it into a bill. */}
       <Text
         numeric
-        label="What they charge for their own rider"
-        value={draft.self_delivery_fee}
-        onChange={(value) => set("self_delivery_fee", value)}
-        placeholder="₹20"
-        hint={`0 for free delivery. Capped at ₹${SELF_DELIVERY_FEE_CAP_RUPEES} — they aren't paying an aggregator, so this is bounded on purpose.`}
+        label="What they charge per km for their own rider"
+        value={draft.self_delivery_rate}
+        onChange={(value) => set("self_delivery_rate", value)}
+        placeholder="₹8"
+        hint={`Per kilometre from the kitchen to the diner — ₹8/km over 4 km is ₹32. 0 for free delivery. Capped at ₹${SELF_DELIVERY_PER_KM_CAP_RUPEES}/km — they aren't paying an aggregator, so this is bounded on purpose.`}
       />
     </Fields>
   );

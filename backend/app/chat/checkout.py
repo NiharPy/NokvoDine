@@ -80,7 +80,21 @@ async def review(
             fee = quote.fee_paise
     carts = CartService(db)
     cart = await carts.get_cart(restaurant.id, diner)
-    priced = await carts.calculate_totals(cart, restaurant.id, delivery_paise_override=fee)
+    # ⚠️ THE ADDRESS GOES IN, AND FOR A SELF-DELIVERING KITCHEN IT IS WHAT
+    # PRICES THIS SCREEN. Their fee is `rate × distance` (README §146), so the
+    # totals `_view` produced above carry no delivery line at all — there was no
+    # address when they were computed. Repricing with one is what puts a real
+    # number under the "Confirm order" button, which is the whole job of this
+    # screen; the override still wins on the courier path, where it carries a
+    # quote this diner has already been shown.
+    priced = await carts.calculate_totals(
+        cart, restaurant.id, delivery_paise_override=fee, address=address
+    )
+    # ⚠️ READ BACK OUT OF THE TOTALS, NOT KEPT FROM ABOVE. What goes into the
+    # slot and the fingerprint has to be the fee this screen actually showed —
+    # on the per-km path that is the one `calculate_totals` just derived, and
+    # pinning the stale `fee` would hand `place` a number the diner never saw.
+    fee = priced.delivery_paise
     token = secrets.token_urlsafe(18)
     session = await _session(db, restaurant.id, diner)
     _put_slot(session, SLOT, {

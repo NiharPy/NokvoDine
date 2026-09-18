@@ -79,7 +79,6 @@ from app.models import (
 from app.models import plan as plan_catalog
 from app.kyc import staging
 from app.api import terms as terms_api
-from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
 from app.models.order import Order, OrderStatus
 from app.models.user import UserRole
 from app.models.whatsapp import ConnectionStatus, WhatsAppAccount
@@ -243,7 +242,7 @@ async def update_restaurant(
     # miss the combination that arrived across both.
     #
     # NULL is the unconfigured state; 0 is a real choice (free delivery) and is
-    # accepted. See `Restaurant.self_delivery_fee_paise`.
+    # accepted. See `Restaurant.self_delivery_per_km_paise`.
 
     # ⚠️ IT CANNOT BE TURNED OFF AT ALL — README §145. Staff get the same
     # refusal as an owner
@@ -258,20 +257,20 @@ async def update_restaurant(
             "orders that nobody is assigned to carry.",
         )
 
-    # ⚠️ SEEDED RATHER THAN REFUSED, AND IT USED TO 400 HERE. The old rule was
-    # "do not switch self-delivery ON without choosing a fee", which was a real
-    # protection while the switch could be off. §145 leaves it always on, so
-    # that rule stopped describing a moment somebody chooses anything and
-    # started firing on every unrelated PATCH — renaming a restaurant whose fee
-    # column happened to be NULL would be refused, for a field the request never
-    # mentioned.
+    # ⚠️ NOTHING SEEDS THE RATE ANY MORE, AND §145's SEED IS DELETED RATHER
+    # THAN TRANSLATED (README §146). It copied `delivery_fee_paise` into the
+    # rider fee, capped — sound while both were "rupees per delivery", and
+    # meaningless now that the destination is rupees per KILOMETRE. Carried
+    # across as-is it would have set the maximum legal rate on every restaurant
+    # advertising ₹10 or more, which is the platform choosing the most
+    # expensive option on a kitchen's behalf and billing its diners for it.
     #
-    # Same seed as `create_restaurant` and as migration `c81f4a27e6d3`: one rule
-    # about NULL fees, applied identically wherever a row can acquire one.
-    if restaurant.self_delivery_fee_paise is None:
-        restaurant.self_delivery_fee_paise = min(
-            restaurant.delivery_fee_paise or 0, SELF_DELIVERY_FEE_CAP_PAISE
-        )
+    # NULL therefore survives a PATCH untouched, and NULL charges nothing —
+    # `app/delivery/pricing.py:self_delivery_fee_paise`. The refusal §145
+    # removed stays removed: this endpoint must not 400 on a rename because of
+    # a column the request never mentioned. Where somebody DOES choose is the
+    # console's delivery page (which opens straight into the editor when the
+    # rate is NULL) and the onboarding wizard's money step.
 
     # ⚠️ §58's WALLET RULE IS GONE FROM HERE TOO, WITH `app/api/courier.py`'s.
     # It refused self-delivery while the delivery wallet held anything, because
@@ -422,27 +421,22 @@ async def create_restaurant(
         )
 
     # NULL is the unconfigured state; 0 is a real choice (free delivery). A row
-    # created with the switch on and the fee NULL is exactly the state to
-    # prevent — nothing would ever re-ask, and `app/cart/service.py` reads NULL
-    # as free, so the kitchen would deliver for an amount nobody agreed.
+    # created with the rate NULL charges nothing for delivery until somebody
+    # sets one — `app/delivery/pricing.py:self_delivery_fee_paise`.
     #
-    # ⚠️ SEEDED, NOT REFUSED, AND THE SEED IS THE SAME ONE MIGRATION
-    # `c81f4a27e6d3` USED ON EVERY EXISTING ROW. `delivery_fee_paise` is what
-    # this restaurant already advertises and what its diners were always going
-    # to be charged, so copying it invents nothing and makes a restaurant
-    # created today indistinguishable from one migrated yesterday.
+    # ⚠️ §145's SEED IS GONE RATHER THAN CARRIED OVER (README §146), HERE AND IN
+    # `update_restaurant`. It copied `delivery_fee_paise` in, which was one flat
+    # fee standing in for another; the column now holds rupees per KILOMETRE,
+    # and the same copy would hand the maximum legal rate to every restaurant
+    # advertising ₹10 or more. Charging nothing until a person chooses is the
+    # error this codebase prefers — "charging a diner an invented number is
+    # worse than charging nothing" (`app/cart/service.py`).
     #
-    # A 422 was the other option and is wrong here: before §145 an omitted
-    # `self_delivery` meant a courier carried the food and no rider fee was
-    # needed, so every caller that legitimately omits it would start failing at
-    # a rule about a field it has no opinion on. The wizard still MAKES somebody
-    # answer (`onboarding/draft.ts` validates the money step), which is where
-    # "choose deliberately" belongs — in front of the person choosing.
-    if body.restaurant.self_delivery_fee_paise is None:
-        body.restaurant.self_delivery_fee_paise = min(
-            body.restaurant.delivery_fee_paise or 0, SELF_DELIVERY_FEE_CAP_PAISE
-        )
-
+    # A 422 is still wrong for the same reason it was under §145: a caller that
+    # legitimately omits the field would start failing on a rule about money it
+    # has no opinion on. The wizard MAKES somebody answer
+    # (`onboarding/draft.ts` validates the money step), which is where "choose
+    # deliberately" belongs — in front of the person choosing.
     fields = body.restaurant.model_dump(exclude_unset=True, exclude={"name", "slug"})
     restaurant = Restaurant(
         name=body.restaurant.name,

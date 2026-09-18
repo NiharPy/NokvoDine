@@ -314,6 +314,14 @@ class OrderService:
         function that produces every bill. Nothing on this path adds it up
         itself. Null on every other caller, which is every path that never
         collected an address and therefore could not be quoted.
+
+        ⚠️ AND IT IS IGNORED FOR A SELF-DELIVERING KITCHEN, WHICH IS EVERY
+        KITCHEN (README §145/§146). Their fee is `rate × distance`, computed
+        from `address` below, so an override cannot move it — see
+        `CartService.calculate_totals`. An addressless order therefore has no
+        delivery line at all: `POST /api/diner/order` and the stdlib demo have
+        placed those since before this column existed, and charging them a
+        distance nobody measured would be inventing one.
         """
         # ⚠️ LOCKED, BECAUSE CLOSING THE CART IS NOT ENOUGH ON ITS OWN. The
         # order and the `ordered` transition share a transaction, so nothing can
@@ -329,8 +337,17 @@ class OrderService:
         if cart is None or not cart.items:
             raise EmptyCart("There is nothing in the cart to order.")
 
+        # ⚠️ `address` GOES TO THE TOTALS, NOT JUST INTO THE ORDER'S COLUMNS.
+        # Since README §146 a self-delivering kitchen charges per kilometre, so
+        # the bill depends on where this is going — and this is the last moment
+        # anything can be priced. Handing the address to `calculate_totals` is
+        # what makes the delivery line on the order the same number the diner
+        # confirmed, rather than the ₹0 an addressless cart shows.
         totals = await self._carts.calculate_totals(
-            cart, restaurant_id, delivery_paise_override=delivery_paise_override
+            cart,
+            restaurant_id,
+            delivery_paise_override=delivery_paise_override,
+            address=address,
         )
         if not totals.meets_minimum and not allow_below_minimum:
             raise BelowMinimum(totals.minimum_paise - totals.subtotal_paise)

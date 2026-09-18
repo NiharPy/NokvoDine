@@ -43,6 +43,7 @@ from app.cart.errors import (
     MenuItemUnavailable,
 )
 from app.cart.options import price_options
+from app.delivery.pricing import journey_km, self_delivery_fee_paise
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.menu import MenuItem
 from app.models.restaurant import Restaurant
@@ -82,6 +83,29 @@ class CartTotals:
     item_count: int
     meets_minimum: bool
     minimum_paise: int
+    #: The kitchen's own rate, in paise per kilometre, when delivery is priced
+    #: by distance (README §146). None when it is not — an unconfigured rate, or
+    #: a cart that is empty and therefore not charged for delivery at all.
+    delivery_per_km_paise: int | None = None
+    #: The distance `delivery_paise` was computed over, or None when no address
+    #: is known yet.
+    #:
+    #: ⚠️ A RENDERER MUST READ THIS BEFORE PRINTING A ₹0 DELIVERY LINE — see
+    #: `unpriced_delivery` below. "Delivery included" and "we cannot price this
+    #: until you tell us where" are different sentences, and the second one is
+    #: the common case on every screen shown before an address.
+    delivery_km: float | None = None
+
+    @property
+    def unpriced_delivery(self) -> bool:
+        """Delivery is charged by distance and the distance is not known yet.
+
+        The whole reason both fields above exist. A screen that shows a total
+        while this is true is showing an ESTIMATE — `order_flow_v2.money_lines`
+        words it, and `settled()` refuses to let a Flow button promise "Pay ₹X"
+        against it.
+        """
+        return self.delivery_per_km_paise is not None and self.delivery_km is None
 
 
 def variant_key_for(customizations: dict[str, str]) -> str:
@@ -180,6 +204,7 @@ class CartService:
         restaurant_id: int,
         *,
         delivery_paise_override: int | None = None,
+        address=None,
     ) -> CartTotals:
         """Authoritative totals. The only place these numbers are produced.
 
@@ -198,6 +223,18 @@ class CartService:
         diner API each return a different total depending on when the quote last
         ran — and a diner who changed address keeps a stale fee. Passed in, it
         exists only for the one call that has a reason to know it.
+
+        `address` IS WHERE THE FOOD IS GOING, and it is a parameter for the same
+        reason — but it is NOT a second override. Since README §146 the kitchen's
+        own delivery fee is a RATE PER KILOMETRE, so the charge depends on the
+        journey, and this is the one place it is worked out: the caller hands
+        over the address it already has, `app/delivery/pricing.py` measures it
+        and multiplies, and no caller ever passes a rupee figure of its own.
+
+        ⚠️ OMITTING IT IS NOT AN ERROR AND IS THE COMMON CASE. Every cart view
+        happens before an address exists. The delivery line is then 0 and
+        `CartTotals.unpriced_delivery` is true, which is what the renderers word
+        as "₹10/km, once you tell me where" rather than as free delivery.
         """
         restaurant = await self._db.get(Restaurant, restaurant_id)
         if restaurant is None:
@@ -239,6 +276,13 @@ class CartService:
                     Decimal("1"), rounding=ROUND_HALF_UP
                 )
             )
+        # ⚠️ NULL UNLESS THE PER-KM PATH SETS THEM, INCLUDING ON AN EMPTY CART.
+        # `unpriced_delivery` means "a charge is coming once we know where" —
+        # on an empty cart nothing is coming, so a rate here would put "₹10/km"
+        # under a cart with nothing in it.
+        delivery_per_km: int | None = None
+        delivery_km: float | None = None
+
         # An empty cart is never charged for delivery, quote or no quote —
         # there is nothing to carry, and the override must not resurrect a fee
         # the flat path would not have charged either.
@@ -253,11 +297,23 @@ class CartService:
             # ordering states the precedence rather than relying on no caller
             # ever passing one.
             #
-            # NULL is treated as free rather than refused: the API will not let
-            # `self_delivery` be switched on without a fee being chosen, so a
-            # null here means somebody wrote the column directly, and charging
-            # a diner an invented number is worse than charging nothing.
-            delivery = max(0, int(restaurant.self_delivery_fee_paise or 0))
+            # ⚠️ AND IGNORING IT COSTS NOTHING NOW THAT THIS IS ARITHMETIC. A
+            # courier's quote had to be honoured because asking again produced a
+            # different number; `rate × distance` does not. The confirmation a
+            # diner tapped and the bill this computes are the same journey and
+            # therefore the same figure, so `place` re-deriving it cannot
+            # disagree with what they agreed to. What the override still does on
+            # this path is upstream: it tells `navigation._price_delivery` the
+            # fee has already been shown, so nobody is asked twice.
+            #
+            # NULL rate and no address both mean 0 — see
+            # `pricing.self_delivery_fee_paise`. Charging a diner an invented
+            # number is worse than charging nothing; the fields below are how a
+            # screen tells the two apart.
+            per_km = restaurant.self_delivery_per_km_paise
+            delivery_km = journey_km(restaurant, address)
+            delivery = self_delivery_fee_paise(restaurant, delivery_km)
+            delivery_per_km = int(per_km) if per_km else None
         elif delivery_paise_override is not None:
             delivery = max(0, int(delivery_paise_override))
         else:
@@ -286,6 +342,8 @@ class CartService:
             item_count=sum(i.quantity for i in items),
             meets_minimum=subtotal >= minimum,
             minimum_paise=minimum,
+            delivery_per_km_paise=delivery_per_km,
+            delivery_km=delivery_km,
         )
 
     # ------------------------------------------------------------ write paths

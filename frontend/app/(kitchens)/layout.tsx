@@ -72,9 +72,9 @@ const bodyGothic = Zen_Kaku_Gothic_New({
   variable: "--font-zen-gothic",
 });
 
-const TITLE = "WhatsApp ordering for restaurants — NOKVO Dine for Kitchens";
+const TITLE = "NOKVO Dine | Restaurant Discovery & WhatsApp Ordering";
 const DESCRIPTION =
-  "Your kitchen, answering on WhatsApp. An AI that knows your menu, your hours and your voice — taking orders on your own number. Live in Hyderabad.";
+  "Get discovered by nearby diners and take orders on your own WhatsApp number. NOKVO Dine brings restaurant discovery and direct ordering together in Hyderabad.";
 
 /**
  * ⚠️ `alternates.canonical` IS THE ONE LINE THAT STOPS THIS PAGE COMPETING
@@ -104,6 +104,7 @@ export const metadata: Metadata = {
     "restaurant ordering system Hyderabad",
     "WhatsApp Business API for restaurants",
     "commission free food ordering",
+    "restaurant discovery Hyderabad",
   ],
   openGraph: {
     type: "website",

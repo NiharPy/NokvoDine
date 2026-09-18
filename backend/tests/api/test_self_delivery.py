@@ -12,10 +12,13 @@ Three things have to hold together, and each is a different module:
     no courier quoted          `app/chat/navigation.py:_price_delivery`
     no courier dispatched      `app/orders/service.py:_queue_delivery`
 
-Plus the rule the console depends on: **the fee column is never left NULL**,
-where NULL is "never asked" and 0 is a real answer. That used to be enforced by
-refusing to switch self-delivery on without one; since README §145 the switch is
-always on, so it is enforced by seeding instead — see the first test.
+⚠️ **THE FEE IS A RATE PER KILOMETRE SINCE README §146**, capped at ₹10/km, so
+"the fee shown" is `rate × distance` and there is nothing to show until an
+address exists. NULL still means "never asked" and 0 still means "asked, and
+they said free" — but nothing seeds the column any more: §145's seed copied a
+flat courier fee in, and copying a per-delivery number into a per-kilometre one
+would have set the maximum legal rate on every restaurant advertising ₹10 or
+more. NULL simply charges nobody until a person chooses.
 
 ⚠️ AND THE SWITCH NO LONGER HAS AN OFF POSITION. Every courier is out of
 rotation, so this is not "the router switched off" as an option a restaurant
@@ -27,7 +30,7 @@ from __future__ import annotations
 import pytest
 
 from app.models import Restaurant, UserRole
-from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
+from app.models.restaurant import SELF_DELIVERY_PER_KM_CAP_PAISE
 
 
 @pytest.fixture
@@ -42,24 +45,23 @@ def _patch(client, restaurant_id: int, **body):
 # ------------------------------------------------- configuring it the first time
 
 
-async def test_an_unconfigured_fee_is_seeded_from_the_advertised_one(
+async def test_an_unconfigured_rate_is_left_exactly_as_it_was(
     client, db, restaurant, staff
 ):
-    """⚠️ THIS ASSERTED A 400 UNTIL README §145, AND THE REFUSAL HAD TO GO.
+    """⚠️ THIS ASSERTED A 400, THEN A SEED, AND IS NOW NEITHER.
 
     "Do not switch self-delivery ON without choosing a fee" protected a real
-    moment while the switch could be off. It is always on now, so the rule
-    stopped describing a choice anybody makes and started firing on unrelated
-    PATCHes — a restaurant could not be renamed while its fee column was NULL.
+    moment while the switch could be off (pre-§145). §145 replaced it with a
+    seed from `delivery_fee_paise`, because the switch was always on and the
+    refusal had started firing on unrelated PATCHes.
 
-    What replaces it keeps the column non-NULL without inventing a number:
-    `delivery_fee_paise` is what this restaurant already advertises and what
-    its diners were always going to pay. Same seed as `create_restaurant` and
-    as migration `c81f4a27e6d3`, so a row cannot acquire a NULL fee by any
-    route.
+    §146 deletes the seed rather than translating it: the column now holds
+    rupees per KILOMETRE, and `delivery_fee_paise` is rupees per delivery, so
+    the copy would have handed the cap to everyone advertising ₹10 or more.
+    NULL survives, charges nothing, and the console asks.
     """
     restaurant.delivery_fee_paise = 2_500
-    restaurant.self_delivery_fee_paise = None
+    restaurant.self_delivery_per_km_paise = None
     await db.commit()
 
     response = await _patch(client, restaurant.id, self_delivery=True)
@@ -68,34 +70,39 @@ async def test_an_unconfigured_fee_is_seeded_from_the_advertised_one(
 
     await db.refresh(restaurant)
     assert restaurant.self_delivery is True
-    assert restaurant.self_delivery_fee_paise == 2_500
+    assert restaurant.self_delivery_per_km_paise is None
 
 
-async def test_the_seed_respects_the_cap(client, db, restaurant, staff):
-    """`delivery_fee_paise` is uncapped — it was a courier's advertised fee —
-    and `self_delivery_fee_paise` is not. Seeding must not smuggle a number
-    past a bound the API enforces everywhere else."""
-    restaurant.delivery_fee_paise = SELF_DELIVERY_FEE_CAP_PAISE + 5_000
-    restaurant.self_delivery_fee_paise = None
+async def test_an_unrelated_patch_is_not_refused_over_a_null_rate(
+    client, db, restaurant, staff
+):
+    """The reason §145 stopped refusing, kept as a test after the seed went.
+
+    Renaming a restaurant must not fail because of a money column the request
+    never mentioned — whichever way the NULL is handled.
+    """
+    restaurant.self_delivery_per_km_paise = None
     await db.commit()
 
-    assert (await _patch(client, restaurant.id, self_delivery=True)).status_code == 200
+    response = await _patch(client, restaurant.id, name="Renamed Kitchen")
 
+    assert response.status_code == 200
     await db.refresh(restaurant)
-    assert restaurant.self_delivery_fee_paise == SELF_DELIVERY_FEE_CAP_PAISE
+    assert restaurant.name == "Renamed Kitchen"
+    assert restaurant.self_delivery_per_km_paise is None
 
 
 async def test_switching_on_with_a_fee_in_one_request_works(
     client, db, restaurant, staff
 ):
     response = await _patch(
-        client, restaurant.id, self_delivery=True, self_delivery_fee_paise=2000
+        client, restaurant.id, self_delivery=True, self_delivery_per_km_paise=800
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["self_delivery"] is True
-    assert body["self_delivery_fee_paise"] == 2000
+    assert body["self_delivery_per_km_paise"] == 800
 
 
 async def test_zero_is_a_real_choice_not_an_unconfigured_one(
@@ -107,24 +114,24 @@ async def test_zero_is_a_real_choice_not_an_unconfigured_one(
     the two would re-prompt a restaurant that already decided, every time.
     """
     response = await _patch(
-        client, restaurant.id, self_delivery=True, self_delivery_fee_paise=0
+        client, restaurant.id, self_delivery=True, self_delivery_per_km_paise=0
     )
 
     assert response.status_code == 200
-    assert response.json()["self_delivery_fee_paise"] == 0
+    assert response.json()["self_delivery_per_km_paise"] == 0
     assert response.json()["self_delivery"] is True
 
 
 async def test_the_fee_can_be_edited_afterwards(client, db, restaurant, staff):
     """"They should also be able to edit it" — without re-sending the switch."""
     await _patch(
-        client, restaurant.id, self_delivery=True, self_delivery_fee_paise=1000
+        client, restaurant.id, self_delivery=True, self_delivery_per_km_paise=500
     )
 
-    response = await _patch(client, restaurant.id, self_delivery_fee_paise=2500)
+    response = await _patch(client, restaurant.id, self_delivery_per_km_paise=900)
 
     assert response.status_code == 200
-    assert response.json()["self_delivery_fee_paise"] == 2500
+    assert response.json()["self_delivery_per_km_paise"] == 900
     assert response.json()["self_delivery"] is True
 
 
@@ -139,7 +146,7 @@ async def test_it_cannot_be_switched_off_at_all(client, db, restaurant, staff):
     not `delivery_fee_paise` and must not overwrite it.
     """
     await _patch(
-        client, restaurant.id, self_delivery=True, self_delivery_fee_paise=1500
+        client, restaurant.id, self_delivery=True, self_delivery_per_km_paise=750
     )
 
     response = await _patch(client, restaurant.id, self_delivery=False)
@@ -149,37 +156,37 @@ async def test_it_cannot_be_switched_off_at_all(client, db, restaurant, staff):
 
     await db.refresh(restaurant)
     assert restaurant.self_delivery is True
-    assert restaurant.self_delivery_fee_paise == 1500
+    assert restaurant.self_delivery_per_km_paise == 750
 
 
 # ------------------------------------------------------------------- the cap
 
 
-async def test_the_fee_is_capped_at_thirty_rupees(client, restaurant, staff):
+async def test_the_rate_is_capped_at_ten_rupees_a_kilometre(client, restaurant, staff):
     response = await _patch(
         client,
         restaurant.id,
         self_delivery=True,
-        self_delivery_fee_paise=SELF_DELIVERY_FEE_CAP_PAISE + 1,
+        self_delivery_per_km_paise=SELF_DELIVERY_PER_KM_CAP_PAISE + 1,
     )
     assert response.status_code == 422
 
 
-async def test_exactly_thirty_rupees_is_allowed(client, restaurant, staff):
-    """The cap is inclusive — ₹30 is the limit, not the first refused value."""
+async def test_exactly_ten_rupees_a_kilometre_is_allowed(client, restaurant, staff):
+    """The cap is inclusive — ₹10/km is the limit, not the first refused value."""
     response = await _patch(
         client,
         restaurant.id,
         self_delivery=True,
-        self_delivery_fee_paise=SELF_DELIVERY_FEE_CAP_PAISE,
+        self_delivery_per_km_paise=SELF_DELIVERY_PER_KM_CAP_PAISE,
     )
     assert response.status_code == 200
-    assert response.json()["self_delivery_fee_paise"] == 3000
+    assert response.json()["self_delivery_per_km_paise"] == 1000
 
 
 async def test_a_negative_fee_is_refused(client, restaurant, staff):
     response = await _patch(
-        client, restaurant.id, self_delivery=True, self_delivery_fee_paise=-1
+        client, restaurant.id, self_delivery=True, self_delivery_per_km_paise=-1
     )
     assert response.status_code == 422
 
@@ -192,10 +199,10 @@ def test_the_cap_has_exactly_one_definition():
     """
     from app.schemas.admin import _RestaurantFields
 
-    field = _RestaurantFields.model_fields["self_delivery_fee_paise"]
+    field = _RestaurantFields.model_fields["self_delivery_per_km_paise"]
     ceilings = [m.le for m in field.metadata if hasattr(m, "le")]
-    assert ceilings == [SELF_DELIVERY_FEE_CAP_PAISE]
-    assert SELF_DELIVERY_FEE_CAP_PAISE == 3_000  # ₹30
+    assert ceilings == [SELF_DELIVERY_PER_KM_CAP_PAISE]
+    assert SELF_DELIVERY_PER_KM_CAP_PAISE == 1_000  # ₹10 per kilometre
 
 
 # ------------------------------------------------------------- what it changes
@@ -223,21 +230,73 @@ async def _one_item_cart(db, restaurant, *, wa_id="919000000000"):
     return service, await service.get_cart(restaurant.id, wa_id)
 
 
-async def test_the_diner_is_charged_the_restaurants_own_fee(db, restaurant):
+#: A kitchen and a door 3.9 km apart, by `app/core/geo.py`. Real coordinates,
+#: so the distance below is measured rather than asserted into existence.
+KITCHEN = (17.4126, 78.4392)
+DOOR = (17.4239, 78.4738)
+
+
+def _door():
+    """The shape `calculate_totals` reads an address through: two coordinates.
+
+    A `SimpleNamespace` rather than a `DinerAddress`, because what is being
+    pinned here is the arithmetic, and the arithmetic reads nothing else.
+    """
+    from types import SimpleNamespace
+
+    return SimpleNamespace(latitude=DOOR[0], longitude=DOOR[1])
+
+
+async def test_the_diner_is_charged_the_rate_times_the_distance(db, restaurant):
     """`calculate_totals` is the only place these numbers are produced.
 
-    `delivery_fee_paise` is set to something different on purpose: it is the
-    COURIER-mode fee, and a self-delivering restaurant must not be billing from
-    it.
+    ₹8/km over 3.9 km is ₹31.20. `delivery_fee_paise` is set to something
+    different on purpose: it is the COURIER-mode fee, and a self-delivering
+    restaurant must not be billing from it.
     """
     restaurant.self_delivery = True
-    restaurant.self_delivery_fee_paise = 2000
+    restaurant.self_delivery_per_km_paise = 800
     restaurant.delivery_fee_paise = 9999
+    restaurant.latitude, restaurant.longitude = KITCHEN
+    service, cart = await _one_item_cart(db, restaurant)
+
+    totals = await service.calculate_totals(cart, restaurant.id, address=_door())
+
+    assert totals.delivery_paise == 3120
+    assert totals.delivery_km == 3.9
+    assert not totals.unpriced_delivery
+
+
+async def test_with_no_address_there_is_a_rate_and_no_charge(db, restaurant):
+    """⚠️ THE DIFFERENCE BETWEEN "FREE" AND "NOT PRICED YET", WHICH EVERY
+    RENDERER READS. A cart is looked at long before an address exists, and a ₹0
+    delivery line on one of those screens is an offer of free delivery that the
+    address screen then charges for."""
+    restaurant.self_delivery = True
+    restaurant.self_delivery_per_km_paise = 800
+    restaurant.latitude, restaurant.longitude = KITCHEN
     service, cart = await _one_item_cart(db, restaurant)
 
     totals = await service.calculate_totals(cart, restaurant.id)
 
-    assert totals.delivery_paise == 2000
+    assert totals.delivery_paise == 0
+    assert totals.delivery_per_km_paise == 800
+    assert totals.unpriced_delivery
+
+
+async def test_a_kitchen_with_no_coordinates_cannot_charge_a_distance(db, restaurant):
+    """No coordinates on the KITCHEN is the same "not knowable" as none on the
+    address — and it must never come out as nought kilometres, which would put
+    every diner next door and deliver to them free."""
+    restaurant.self_delivery = True
+    restaurant.self_delivery_per_km_paise = 800
+    restaurant.latitude = restaurant.longitude = None
+    service, cart = await _one_item_cart(db, restaurant)
+
+    totals = await service.calculate_totals(cart, restaurant.id, address=_door())
+
+    assert totals.delivery_paise == 0
+    assert totals.unpriced_delivery
 
 
 async def test_an_empty_cart_is_never_charged_for_delivery(db, restaurant):
@@ -245,13 +304,19 @@ async def test_an_empty_cart_is_never_charged_for_delivery(db, restaurant):
     from app.cart.service import CartService
 
     restaurant.self_delivery = True
-    restaurant.self_delivery_fee_paise = 2000
+    restaurant.self_delivery_per_km_paise = 2000
+    restaurant.latitude, restaurant.longitude = KITCHEN
     await db.commit()
 
     service = CartService(db)
-    totals = await service.calculate_totals(None, restaurant.id)
+    totals = await service.calculate_totals(None, restaurant.id, address=_door())
 
     assert totals.delivery_paise == 0
+    # ⚠️ AND NO RATE EITHER. `unpriced_delivery` means "a charge is coming once
+    # we know where"; nothing is coming for an empty cart, and a renderer that
+    # said "₹20/km" under one would be quoting for an order that does not exist.
+    assert totals.delivery_per_km_paise is None
+    assert not totals.unpriced_delivery
 
 
 async def test_a_courier_quote_never_overrides_the_restaurants_own_fee(db, restaurant):
@@ -262,14 +327,18 @@ async def test_a_courier_quote_never_overrides_the_restaurants_own_fee(db, resta
     `calculate_totals`, and this is what pins it.
     """
     restaurant.self_delivery = True
-    restaurant.self_delivery_fee_paise = 2000
+    restaurant.self_delivery_per_km_paise = 800
+    restaurant.latitude, restaurant.longitude = KITCHEN
     service, cart = await _one_item_cart(db, restaurant)
 
     totals = await service.calculate_totals(
-        cart, restaurant.id, delivery_paise_override=17_254  # an Uber quote
+        cart,
+        restaurant.id,
+        delivery_paise_override=17_254,  # an Uber quote
+        address=_door(),
     )
 
-    assert totals.delivery_paise == 2000
+    assert totals.delivery_paise == 3120
 
 
 async def test_no_delivery_row_is_written_for_a_self_delivering_restaurant(
@@ -291,7 +360,7 @@ async def test_no_delivery_row_is_written_for_a_self_delivering_restaurant(
         restaurant_id=restaurant.id, provider=CourierProvider.fake, enabled=True,
     ))
     restaurant.self_delivery = True
-    restaurant.self_delivery_fee_paise = 2000
+    restaurant.self_delivery_per_km_paise = 2000
     order = Order(
         restaurant_id=restaurant.id, code="NDSELF1", status=OrderStatus.new,
         diner_wa_id="919000000000", subtotal_paise=30_000, tax_paise=0,

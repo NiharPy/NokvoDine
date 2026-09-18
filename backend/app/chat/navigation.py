@@ -683,12 +683,22 @@ class CartNavigation:
         flat fee the cart showed was never real — but that is a pricing
         decision surfacing, not a routing one, and hiding it by charging the
         higher of the two would be the actually dishonest option.
+
+        ⚠️ EVERY RESTAURANT TAKES THE FIRST BRANCH TODAY, AND IT IS NO LONGER A
+        NO-OP. Since README §146 a self-delivering kitchen has a fee to work out
+        as well — `rate × distance` rather than a quote — so it delegates to
+        `_price_own_rider`, which reaches the same three outcomes through
+        arithmetic. Everything below it is the courier path, kept whole and
+        currently unreachable (§145).
         """
         if restaurant.self_delivery:
             # THE ROUTER IS OFF FOR THIS RESTAURANT. Their own rider carries it,
-            # so there is no courier to ask and nothing a quote could change —
-            # `calculate_totals` already returns the restaurant's own fee.
-            return _Priced()
+            # so there is no courier to ask — but since README §146 that does
+            # not mean there is nothing to price. The kitchen charges by the
+            # kilometre, and this address is the first moment the kilometres
+            # exist, so the fee is worked out here and shown before it is
+            # charged.
+            return await self._price_own_rider(restaurant, diner_wa_id, address)
 
         if restaurant.flat_delivery_fee:
             # ⚠️ THE DINER PAYS THE MENU'S FEE AND THE RESTAURANT ABSORBS THE
@@ -759,6 +769,80 @@ class CartNavigation:
                 render.confirm_higher_delivery(
                     totals.delivery_paise, quote.fee_paise, quote.minutes,
                     total_paise=repriced.total_paise,
+                )
+            ]
+        )
+
+    async def _price_own_rider(
+        self, restaurant: Restaurant, diner_wa_id: str, address
+    ) -> "_Priced":
+        """The kitchen's own per-kilometre fee for this address (README §146).
+
+        ⚠️ IT ASKS, AND THE ASK IS THE POINT. A diner reaching here has seen
+        "₹10/km" on their cart and no rupee figure at all — there was none to
+        see — so placing the order straight away would bill them a number they
+        first meet in the confirmation message. The rule this codebase states
+        for couriers ("a diner is never billed more than the number they last
+        saw without saying yes to it") applies at its strongest when the number
+        they last saw was nothing.
+
+        ⚠️ ONCE, NOT EVERY TIME. `place` passes `delivery_paise_override` when
+        the fee has ALREADY been put in front of this diner — the checkout Flow
+        prices its own CONFIRM screen, and so does fast checkout — and that
+        suppresses this call entirely. The extra tap exists only on the paths
+        that have no screen of their own: a saved-address tap, a typed address,
+        a Google-resolved pick.
+
+        ⚠️ NOTHING IS HELD OR PINNED, unlike a courier quote. `rate × distance`
+        is the same answer in an hour, so `place` re-deriving it after the tap
+        cannot disagree with what was agreed to. The 15-minute expiry on the
+        stored confirmation stays anyway: it is the session's own hygiene, and
+        an expired one simply asks again with the identical number.
+        """
+        cart = await self._carts.get_cart(restaurant.id, diner_wa_id)
+        totals = await self._carts.calculate_totals(cart, restaurant.id)
+        if totals.item_count == 0 or not totals.meets_minimum:
+            # `place_order` is about to refuse this anyway; asking somebody to
+            # confirm a delivery charge for an order that will not exist is a
+            # question with no answer that helps them.
+            return _Priced()
+
+        priced = await self._carts.calculate_totals(
+            cart, restaurant.id, address=address
+        )
+        fee = priced.delivery_paise
+        # ⚠️ `<=`, SO A FREE OR UNPRICEABLE DELIVERY NEVER INTERRUPTS. A kitchen
+        # with no rate set, an address with no coordinates, or a door inside the
+        # rounding of zero kilometres all land here — nothing is being charged
+        # that was not already shown, so there is nothing to confirm.
+        if fee <= totals.delivery_paise:
+            return _Priced(fee_paise=fee)
+
+        session = await _session(self._db, restaurant.id, diner_wa_id)
+        session.pending_quote = {
+            "fee_paise": fee,
+            "shown_paise": totals.delivery_paise,
+            "provider": "own_rider",
+            "minutes": 0,
+            "expires_at": (datetime.now(UTC) + _QUOTE_HOLD).isoformat(),
+            # Same shape `_price_delivery` writes, for the same reason: the id
+            # when there is one, the fields when there is not, so a diner who
+            # unticked "save this address" does not lose it between the question
+            # and the answer.
+            "address_id": address.id,
+            "address": None if address.id else address_json(address),
+        }
+        # Left in place: "somewhere else" should work typed as well as tapped.
+        session.stage = ADDRESS_STAGE
+        await self._db.commit()
+
+        return _Priced(
+            ask=[
+                render.confirm_distance_fee(
+                    fee,
+                    priced.delivery_km or 0,
+                    priced.delivery_per_km_paise or 0,
+                    total_paise=priced.total_paise,
                 )
             ]
         )

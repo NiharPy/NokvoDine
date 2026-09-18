@@ -60,13 +60,13 @@ export default function TopBar() {
             href="/dine"
             className="kitchen-focus hidden text-[0.82rem] font-medium text-kitchen-ink-3 transition-colors duration-300 hover:text-kitchen-ink sm:inline"
           >
-            The marketplace
+            Explore Dine
           </Link>
           <a
             href="#apply"
             className="kitchen-focus border-b border-kitchen-hairline-2 pb-1 text-[0.82rem] font-medium text-kitchen-ink-2 transition-colors duration-300 hover:border-kitchen-ink hover:text-kitchen-ink"
           >
-            Join the network
+            Get started
           </a>
         </nav>
       </div>

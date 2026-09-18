@@ -327,10 +327,17 @@ def options_data(pairs: list) -> tuple[dict, dict]:
 
 def cart_data(lines: list, totals) -> tuple[dict, dict]:
     """Screen data for the quantity dropdowns, and the slot→line map."""
+    # ⚠️ THE TOTAL ON THIS SCREEN IS BEFORE DELIVERY WHEN THE KITCHEN CHARGES
+    # BY THE KILOMETRE (README §146) — there is no address yet, so there is no
+    # distance. Naming the rate beside it is the difference between a number
+    # that grows for no stated reason and one the diner was warned about.
+    total = f"Total {rupees(totals.total_paise)}"
+    if totals.unpriced_delivery:
+        total += f" + delivery, {rupees(totals.delivery_per_km_paise)}/km"
     data: dict = {
         "heading": "Your order",
         "subheading": "Set quantities, then choose where to deliver.",
-        "total_line": f"Total {rupees(totals.total_paise)}",
+        "total_line": total,
     }
     slots: dict[str, int] = {}
     for index in range(1, MAX_LINES + 1):

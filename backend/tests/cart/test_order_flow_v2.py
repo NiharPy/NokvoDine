@@ -145,9 +145,15 @@ def test_a_data_source_is_never_empty_behind_a_visible_component():
     `[]`, so the builders substitute one placeholder row and set the boolean
     that hides it.
     """
-    from types import SimpleNamespace
+    from app.cart.service import CartTotals
 
-    totals = SimpleNamespace(total_paise=42000, service_paise=750)
+    # The real dataclass, not a namespace shaped like one: `address_data` reads
+    # `unpriced_delivery` since README §146, and a stub cannot grow a property.
+    totals = CartTotals(
+        subtotal_paise=42000, tax_paise=0, delivery_paise=0, service_paise=750,
+        total_paise=42000, tax_included=False, item_count=1, meets_minimum=True,
+        minimum_paise=0,
+    )
     data = v2.address_data(totals, [], "https://example/legal")
 
     assert data["saved"], "never an empty array"

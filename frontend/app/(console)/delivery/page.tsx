@@ -6,7 +6,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { paiseToRupeeInput, parseRupeesToPaise } from "@/lib/money";
 import {
   ApiError,
-  SELF_DELIVERY_FEE_CAP_PAISE,
+  SELF_DELIVERY_PER_KM_CAP_PAISE,
   addRider,
   getDeliverySettings,
   listRiders,
@@ -18,28 +18,35 @@ import {
 } from "@/lib/api";
 
 /**
- * Who delivers, and what the kitchen charges to do it.
+ * Who delivers, and what the kitchen charges per kilometre to do it.
  *
- * ⚠️ THIS PAGE USED TO BE MOSTLY PIDGE, AND IS NOW ENTIRELY IN-HOUSE (README
- * §145). Gone with the couriers: the mode toggle, the "delivery partner"
- * connect form, the callback-URL panel, and the Pidge wallet readout — about
- * 440 lines, recoverable from git if couriers ever come back. What stays is
- * the fee a restaurant charges for its own rider, and the roster of riders.
+ * ⚠️ THIS PAGE USED TO BE MOSTLY A COURIER ACCOUNT, AND IS NOW ENTIRELY
+ * IN-HOUSE (README §145). Gone with the couriers: the mode toggle, the
+ * "delivery partner" connect form, the callback-URL panel, and the courier
+ * wallet readout — about 440 lines, recoverable from git if couriers ever come
+ * back. Nothing on this page names a third party any more, deliberately: an
+ * owner reading a courier's name here would reasonably conclude that somebody
+ * else might carry their food, and nobody else will.
  *
  * ⚠️ THE CONNECT FORM WAS REMOVED RATHER THAN DISABLED, WHICH IS NOT THIS
  * CODEBASE'S USUAL ANSWER. README §73 keeps unused couriers configuration-
  * gated precisely so nothing has to be deleted — and the ADAPTERS still follow
- * that rule: `app/delivery/pidge.py`, its tests and every `courier_accounts`
- * row survive untouched. A form is different. It asks an owner to go and fetch
- * API credentials, type them in, and wait for a probe that can now never book
+ * that rule: `app/delivery/*.py`, their tests and every `courier_accounts` row
+ * survive untouched. A form is different. It asks an owner to go and fetch API
+ * credentials, type them in, and wait for a probe that can now never book
  * anything; leaving it reachable would spend a restaurant's afternoon on a
  * dead end.
  *
  * ⚠️ THE WALLET WARNING ON `/orders` IS A DIFFERENT WALLET AND IS UNAFFECTED.
  * That one is `delivery_wallets` (README §58) — NOKVO-custodied and
  * Razorpay-funded. The wallet that used to appear on THIS page lived on the
- * restaurant's own Pidge account. Confusing the two was the one mistake this
+ * restaurant's own courier account. Confusing the two was the one mistake this
  * page existed to make impossible; there is now only one of them left.
+ *
+ * ⚠️ THE FEE IS A RATE PER KILOMETRE (README §146). What the owner types here
+ * is never what a diner pays: the server multiplies it by the distance to the
+ * door at checkout. That is why this card states the radius — a rate alone
+ * does not tell anybody what their diners will be charged.
  *
  * Same conventions as the rest of this console: plain `useState`/`useEffect`,
  * no optimistic updates — every mutation replaces state with what the server
@@ -96,11 +103,12 @@ export default function DeliveryPage() {
       {settings && (
         <>
           <DeliveryFeeCard settings={settings} onChange={setSettings} />
-          {/* ⚠️ NO LONGER CONDITIONAL, AND THE PIDGE CARD BELOW IT IS GONE
+          {/* ⚠️ NO LONGER CONDITIONAL, AND THE COURIER CARD BELOW IT IS GONE
               (README §145). The roster used to be hidden unless in-house
-              delivery was on, because it was meaningless to a restaurant Pidge
-              delivered for. Every restaurant is in-house now, so the condition
-              could only ever hide the page's most important control. */}
+              delivery was on, because it was meaningless to a restaurant a
+              courier delivered for. Every restaurant is in-house now, so the
+              condition could only ever hide the page's most important
+              control. */}
           <RidersCard />
         </>
       )}
@@ -111,10 +119,10 @@ export default function DeliveryPage() {
 // ------------------------------------------------------------- who delivers
 
 /**
- * What the kitchen charges to deliver. NOT a mode switch any more.
+ * What the kitchen charges to deliver, per kilometre. NOT a mode switch.
  *
  * ⚠️ THE TOGGLE IS GONE (README §145), AND SO IS THE WALLET HOLD IT OBEYED.
- * This card used to flip between "your own rider" and "Pidge", and to be
+ * This card used to flip between "your own rider" and a courier, and to be
  * blocked from moving in-house while the delivery wallet still held money. No
  * courier is in rotation now, so there is one mode: a switch with nothing on
  * the other side is a control that can only be used to break the restaurant,
@@ -124,6 +132,13 @@ export default function DeliveryPage() {
  * — `app/api/courier.py:_settings_out` computes it behind `if not
  * self_delivery`, which is now never true — so it arrives null and there is
  * nothing to show.
+ *
+ * ⚠️ IT SHOWS AN EXAMPLE, NOT JUST A RATE (README §146). "₹10/km" is a rule,
+ * and the question an owner is actually answering is "what will my diners
+ * pay?" — so the card works one sum for them, over their own delivery radius,
+ * which is the longest journey they have agreed to make. The example is
+ * arithmetic for display only; every real bill is computed server-side by
+ * `app/delivery/pricing.py`.
  */
 function DeliveryFeeCard({
   settings,
@@ -132,20 +147,24 @@ function DeliveryFeeCard({
   settings: DeliverySettings;
   onChange: (next: DeliverySettings) => void;
 }) {
-  const configured = settings.self_delivery_fee_paise !== null;
+  const configured = settings.self_delivery_per_km_paise !== null;
 
-  // ⚠️ OPENS EDITING WHEN NO FEE HAS EVER BEEN SET. With the toggle gone,
-  // nothing else would ever prompt for one — and a restaurant with a NULL fee
-  // is charging its diners nothing while believing otherwise, because
-  // `app/cart/service.py` treats NULL as free rather than inventing a number.
+  // ⚠️ OPENS EDITING WHEN NO RATE HAS EVER BEEN SET. With the toggle gone,
+  // nothing else would ever prompt for one — and since README §146 nothing on
+  // the server seeds one either, so a restaurant with a NULL rate is charging
+  // its diners nothing for delivery while believing otherwise.
   const [editing, setEditing] = useState(!configured);
-  const [fee, setFee] = useState(() => rupees(settings.self_delivery_fee_paise));
+  const [fee, setFee] = useState(() => rupees(settings.self_delivery_per_km_paise));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const capRupees = SELF_DELIVERY_FEE_CAP_PAISE / 100;
+  const capRupees = SELF_DELIVERY_PER_KM_CAP_PAISE / 100;
   const paise = parseRupeesToPaise(fee);
-  const feeValid = paise !== null && paise <= SELF_DELIVERY_FEE_CAP_PAISE;
+  const feeValid = paise !== null && paise <= SELF_DELIVERY_PER_KM_CAP_PAISE;
+  // The longest trip this kitchen has agreed to make, so the worked example
+  // below is the WORST case rather than a flattering one. Null radius means
+  // nothing has been set, and then there is no journey to multiply by.
+  const radiusKm = settings.delivery_radius_km;
 
   async function save(body: Parameters<typeof setDeliveryMode>[0]) {
     setBusy(true);
@@ -173,41 +192,64 @@ function DeliveryFeeCard({
               <>
                 Nobody is quoted or booked. Diners are charged{" "}
                 <span className="font-medium tabular-nums">
-                  {settings.self_delivery_fee_paise === 0
+                  {settings.self_delivery_per_km_paise === 0
                     ? "nothing for delivery"
-                    : `₹${rupees(settings.self_delivery_fee_paise)}`}
+                    : `₹${rupees(settings.self_delivery_per_km_paise)} per km`}
                 </span>{" "}
-                for delivery.
+                {settings.self_delivery_per_km_paise === 0
+                  ? "for delivery."
+                  : "from your kitchen to their door."}
               </>
             ) : (
-              // The NULL case, stated rather than rendered as "₹0" — those are
-              // different things and only one of them was chosen.
-              "Nobody is quoted or booked. Set what you charge for delivery — until you do, diners are charged nothing for it."
+              // The NULL case, stated rather than rendered as "₹0/km" — those
+              // are different things and only one of them was chosen.
+              "Nobody is quoted or booked. Set what you charge per kilometre — until you do, diners are charged nothing for delivery."
             )}
           </p>
+
+          {/* ⚠️ THE SUM, NOT JUST THE RATE. An owner can price a rate they can
+              picture; "₹10/km" only becomes a decision once it is "₹80 to the
+              far edge of where I deliver". Shown only when both numbers exist —
+              a radius nobody has set has no journey to multiply. */}
+          {configured &&
+            !!settings.self_delivery_per_km_paise &&
+            !!radiusKm && (
+              <p className="mt-2 max-w-prose text-sm text-neutral-500">
+                A diner {radiusKm} km away — the edge of where you deliver —
+                pays{" "}
+                <span className="font-medium tabular-nums">
+                  ₹
+                  {rupees(
+                    Math.round(settings.self_delivery_per_km_paise * radiusKm),
+                  )}
+                </span>
+                . Distance is measured in a straight line from your kitchen.
+              </p>
+            )}
         </div>
       </div>
 
       {!editing && (
         <button
           onClick={() => {
-            setFee(rupees(settings.self_delivery_fee_paise));
+            setFee(rupees(settings.self_delivery_per_km_paise));
             setEditing(true);
           }}
           className="mt-4 rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
         >
-          Change delivery fee
+          Change delivery rate
         </button>
       )}
 
       {editing && (
         <div className="mt-4 rounded-lg border border-black/10 p-4 dark:border-white/10">
           <p className="text-sm font-medium">
-            {configured ? "Delivery fee" : "Set a delivery fee"}
+            {configured ? "Delivery rate" : "Set a delivery rate"}
           </p>
           <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
-            What a diner pays for your own rider. Enter <strong>0</strong> for
-            free delivery. Maximum ₹{capRupees}.
+            What a diner pays <strong>per kilometre</strong> for your own rider.
+            Enter <strong>0</strong> for free delivery. Maximum ₹{capRupees} per
+            km.
           </p>
 
           <div className="mt-3 flex items-center gap-2">
@@ -217,15 +259,25 @@ function DeliveryFeeCard({
               onChange={(event) => setFee(event.target.value)}
               inputMode="decimal"
               autoFocus
-              aria-label="Delivery fee in rupees"
+              aria-label="Delivery rate in rupees per kilometre"
               className="w-28 rounded-lg border border-black/15 bg-white px-3 py-2 text-sm tabular-nums dark:border-white/15 dark:bg-neutral-900"
             />
+            <span className="text-sm text-neutral-500">per km</span>
             {fee.trim() !== "" && !feeValid && (
               <span className="text-sm text-red-700 dark:text-red-300">
-                Between ₹0 and ₹{capRupees}.
+                Between ₹0 and ₹{capRupees} per km.
               </span>
             )}
           </div>
+
+          {/* The same sum as above, live, so the rate being typed is read as
+              the bill it produces rather than as a number in a box. */}
+          {feeValid && !!paise && !!radiusKm && (
+            <p className="mt-2 text-sm text-neutral-500">
+              ₹{rupees(Math.round(paise * radiusKm))} to a diner {radiusKm} km
+              away; ₹{rupees(Math.round(paise * 2))} to one 2 km away.
+            </p>
+          )}
 
           {error && (
             <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">
@@ -241,18 +293,18 @@ function DeliveryFeeCard({
                 // case — and saying it here keeps this request valid on its own
                 // rather than relying on the column's default.
                 paise !== null &&
-                save({ self_delivery: true, self_delivery_fee_paise: paise })
+                save({ self_delivery: true, self_delivery_per_km_paise: paise })
               }
               disabled={!feeValid || busy}
               className="rounded-lg bg-neutral-900 px-4 py-2 text-sm text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
             >
-              {busy ? "Saving…" : "Save fee"}
+              {busy ? "Saving…" : "Save rate"}
             </button>
             <button
               onClick={() => {
                 setEditing(false);
                 setError(null);
-                setFee(rupees(settings.self_delivery_fee_paise));
+                setFee(rupees(settings.self_delivery_per_km_paise));
               }}
               disabled={busy}
               className="rounded-lg border border-black/15 px-4 py-2 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
@@ -278,10 +330,10 @@ function DeliveryFeeCard({
 /**
  * The restaurant's own riders — added here, by them, and nowhere else.
  *
- * ⚠️ THIS IS NOT THE "DELIVERY PARTNER" CARD BELOW IT. That one is a Pidge
- * LOGIN with a wallet attached; these are people. The API says `riders` for
- * the same reason this component does, even though the table is still
- * `delivery_partners` — see `app/schemas/rider.py`.
+ * ⚠️ "RIDERS", NOT "DELIVERY PARTNERS". The card that used to sit below this
+ * one was a courier LOGIN with a wallet attached; these are people. The API
+ * says `riders` for the same reason this component does, even though the table
+ * is still `delivery_partners` — see `app/schemas/rider.py`.
  *
  * ⚠️ REMOVING DEACTIVATES. A run names the rider who took it, so erasing the
  * row would erase who carried forty orders. Deactivated riders stay listed,

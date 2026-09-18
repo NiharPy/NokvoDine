@@ -44,13 +44,21 @@ BUSINESS_TYPES = (BUSINESS_TYPE_COMPANY, BUSINESS_TYPE_SOLE_PROPRIETOR)
 #: new restaurant on 0% tax — silently, and visibly only on a diner's bill.
 GST_RATE = 0.05
 
-#: The most a restaurant may charge for its own delivery person: ₹30.
+#: The most a restaurant may charge PER KILOMETRE for its own delivery
+#: person: ₹10/km.
 #:
 #: ONE DEFINITION, because this number appears in three places that must agree —
 #: the Pydantic field that validates a PATCH, the console's input, and the tests.
 #: Three literals would drift, and the one that drifted upward would be a real
 #: charge on a real diner.
-SELF_DELIVERY_FEE_CAP_PAISE = 3_000
+#:
+#: ⚠️ IT REPLACED A ₹30 CAP ON A FLAT FEE (README §146), AND THE TWO BOUND
+#: DIFFERENT THINGS. ₹30 was the most a diner could ever pay for delivery;
+#: ₹10/km is the most each kilometre may cost, and what a diner pays is that
+#: rate times the distance. `Restaurant.delivery_radius_km` is what bounds the
+#: bill now — a kitchen that delivers 8 km at the cap charges ₹80 — which is
+#: why the console states the radius next to the rate.
+SELF_DELIVERY_PER_KM_CAP_PAISE = 1_000
 
 
 class Restaurant(Base):
@@ -126,18 +134,31 @@ class Restaurant(Base):
         Boolean, default=True, server_default=text("true")
     )
 
-    #: What the restaurant charges for its own rider. Integer paise, README §5.
+    #: What the restaurant charges PER KILOMETRE for its own rider. Integer
+    #: paise, README §5.
+    #:
+    #: ⚠️ A RATE, NOT A BILL (README §146). What a diner pays is this times the
+    #: straight-line distance from the kitchen to their door, computed in the
+    #: one place every total is computed — `app/delivery/pricing.py:
+    #: self_delivery_fee_paise`, called from `CartService.calculate_totals`.
+    #: Nothing multiplies it anywhere else.
+    #:
+    #: ⚠️ WHICH MEANS THE FEE IS UNKNOWABLE UNTIL AN ADDRESS IS. A cart with no
+    #: address has no distance and therefore no delivery line — it shows the
+    #: RATE instead, and every screen that names a total before the address is
+    #: known marks it an estimate. That is the one behavioural difference
+    #: between this and the flat fee it replaced.
     #:
     #: ⚠️ NULL MEANS "NEVER CONFIGURED", AND IS NOT THE SAME AS ZERO. Zero is a
     #: real, deliberate choice — free delivery — and a restaurant that picked it
     #: must not be re-asked every time somebody opens the page. Nullable is what
-    #: lets `self_delivery` be refused until an actual decision has been
-    #: recorded, rather than defaulting a money value on the restaurant's behalf.
+    #: lets the console prompt for a decision rather than defaulting a money
+    #: value on the restaurant's behalf.
     #:
-    #: ⚠️ CAPPED AT `SELF_DELIVERY_FEE_CAP_PAISE`. Not a courier's price — the
-    #: restaurant is not paying an aggregator — so it is bounded on purpose, and
-    #: the bound is enforced at the API rather than trusted to the console.
-    self_delivery_fee_paise: Mapped[int | None] = mapped_column(BigInteger)
+    #: ⚠️ CAPPED AT `SELF_DELIVERY_PER_KM_CAP_PAISE`. Not a courier's price —
+    #: the restaurant is not paying an aggregator — so it is bounded on purpose,
+    #: and the bound is enforced at the API rather than trusted to the console.
+    self_delivery_per_km_paise: Mapped[int | None] = mapped_column(BigInteger)
 
     # Exact, not float: this multiplies money.
     #

@@ -185,6 +185,10 @@ def _sync(sess, payload):
         "subtotal": totals.get("subtotal_paise", 0),
         "tax": totals.get("tax_paise", 0),
         "delivery": totals.get("delivery_paise", 0),
+        # The kitchen's rate per kilometre, when the server is charging by
+        # distance and this cart has no address to measure to (README §146).
+        # Carried, not computed: this process does no arithmetic on money.
+        "delivery_per_km": totals.get("delivery_per_km_paise"),
         "total": totals.get("total_paise", 0),
         "meets_minimum": totals.get("meets_minimum", False),
     }
@@ -194,7 +198,8 @@ def _sync(sess, payload):
 def cart_totals(sess):
     """The server's totals, verbatim. No arithmetic happens in this process."""
     return sess.get("totals") or {
-        "subtotal": 0, "tax": 0, "delivery": 0, "total": 0, "meets_minimum": False
+        "subtotal": 0, "tax": 0, "delivery": 0, "delivery_per_km": None,
+        "total": 0, "meets_minimum": False,
     }
 
 
@@ -242,7 +247,15 @@ def cart_text(sess):
     lines.append("")
     lines.append(f"Subtotal: {rupees(t['subtotal'])}")
     lines.append(f"GST (5%): {rupees(t['tax'])}")
-    lines.append(f"Delivery: {rupees(t['delivery'])}")
+    # ⚠️ A ZERO DELIVERY LINE IS NOT FREE DELIVERY WHEN A RATE IS PRESENT — the
+    # charge is per kilometre and this cart has no address yet, so the honest
+    # line is the rate. Same distinction `app/chat/render.py` draws.
+    if not t["delivery"] and t.get("delivery_per_km"):
+        lines.append(
+            f"Delivery: {rupees(t['delivery_per_km'])}/km, added with your address"
+        )
+    else:
+        lines.append(f"Delivery: {rupees(t['delivery'])}")
     lines.append(f"*Total: {rupees(t['total'])}*")
     return "\n".join(lines)
 

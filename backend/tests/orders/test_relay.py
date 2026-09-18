@@ -120,7 +120,7 @@ async def test_a_dead_broker_loses_nothing(sessions, db, restaurant, menu):
     assert row.attempts == 1
     assert "unreachable" in row.last_error
     # And the order itself is untouched and real.
-    assert order.code and order.total_paise == 50100 + SERVICE_CHARGE_PAISE
+    assert order.code and order.total_paise == 46200 + SERVICE_CHARGE_PAISE
 
 
 async def test_it_publishes_once_the_broker_returns(sessions, db, restaurant, menu):

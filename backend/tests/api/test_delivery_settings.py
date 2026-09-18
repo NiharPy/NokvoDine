@@ -344,7 +344,7 @@ async def test_a_failed_probe_leaves_the_hold_alone(
 # ------------------------------------------------------------------- mode
 
 
-async def test_switching_to_self_delivery_without_a_fee_is_refused(
+async def test_saving_the_mode_without_a_rate_is_refused(
     client, db, restaurant, make_user, sign_in
 ):
     await _owner(client, make_user, restaurant, sign_in)
@@ -354,23 +354,26 @@ async def test_switching_to_self_delivery_without_a_fee_is_refused(
     )
 
     assert response.status_code == 400
-    assert "delivery fee" in response.text.lower()
+    assert "delivery rate" in response.text.lower()
+    # The bound is named in the refusal, per kilometre — an owner who has to
+    # choose a number should be told what the ceiling is in the same breath.
+    assert "per km" in response.text.lower()
 
 
-async def test_switching_to_self_delivery_with_a_fee_works(
+async def test_saving_a_rate_works(
     client, db, restaurant, make_user, sign_in
 ):
     await _owner(client, make_user, restaurant, sign_in)
 
     response = await client.patch(
         "/api/delivery/mode",
-        json={"self_delivery": True, "self_delivery_fee_paise": 2000},
+        json={"self_delivery": True, "self_delivery_per_km_paise": 800},
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["self_delivery"] is True
-    assert body["self_delivery_fee_paise"] == 2000
+    assert body["self_delivery_per_km_paise"] == 800
 
 
 async def test_a_funded_wallet_no_longer_blocks_anything(
@@ -397,7 +400,7 @@ async def test_a_funded_wallet_no_longer_blocks_anything(
 
     response = await client.patch(
         "/api/delivery/mode",
-        json={"self_delivery": True, "self_delivery_fee_paise": 0},
+        json={"self_delivery": True, "self_delivery_per_km_paise": 0},
     )
 
     assert response.status_code == 200

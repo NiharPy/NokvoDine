@@ -126,23 +126,92 @@ async def _session(db, restaurant):
     ).scalar_one()
 
 
-# ------------------------------------------------------------ the flat fee
+# ------------------------------------------------- the kitchen's own rate
+#
+# ⚠️ TODAY'S PATH, FOR EVERY RESTAURANT ON THE PLATFORM (README §145/§146). No
+# courier account exists and none would be asked anyway: the kitchen carries
+# the food and bills `self_delivery_per_km_paise` × the kilometres to the door.
+# The tests here are the arithmetic and the one confirmation it triggers.
 
 
-async def test_with_no_courier_the_flat_fee_stands(db, restaurant, menu):
-    """⚠️ TODAY'S PATH, FOR EVERY RESTAURANT ON THE PLATFORM.
+async def test_the_kitchen_bills_its_rate_times_the_distance(db, restaurant, menu):
+    """₹10/km over 3.9 km is ₹39, and the ONLY place that sum happens is
+    `calculate_totals` — the order row is checked rather than the call."""
+    await _located(db, restaurant)
+    address = await _home(db, restaurant)
+    await _checkout(db, restaurant, menu)
 
-    No courier account exists, so quoting is one indexed query and no network
-    at all, and the order is billed exactly as it was before any of this.
-    """
+    replies = await _use(db, restaurant, address)
+
+    # ⚠️ ASKED FIRST, BECAUSE THE CART SHOWED A RATE AND NOT A NUMBER. This is
+    # the one confirmation per-kilometre pricing adds, and it names the
+    # arithmetic instead of a gap against a figure nobody was ever shown.
+    assert (await db.execute(select(Order))).scalars().all() == []
+    body = _body(replies[0])
+    assert "₹39" in body and "3.9 km" in body and "₹10/km" in body
+    assert f"{render.ADDR}:{render.ADDR_FEE_OK}" in _ids(replies[0])
+
+    await navigation.AddressNavigation(db).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_FEE_OK}"
+    )
+
+    order = await _order(db)
+    assert order.delivery_paise == 3900
+    assert order.total_paise == order.subtotal_paise + order.tax_paise + 3900 + order.service_paise
+
+
+async def test_a_different_rate_bills_a_different_amount(db, restaurant, menu):
+    """⚠️ THE SAME JOURNEY AT HALF THE RATE, so a test cannot pass because ₹39
+    happens to be what the old flat fee was too. The distance is fixed by the
+    fixture's coordinates; only the kitchen's own number moves."""
+    await _located(db, restaurant)
+    restaurant.self_delivery_per_km_paise = 500
+    await db.commit()
     address = await _home(db, restaurant)
     await _checkout(db, restaurant, menu)
 
     await _use(db, restaurant, address)
+    await navigation.AddressNavigation(db).handle(
+        restaurant, DINER, f"{render.ADDR}:{render.ADDR_FEE_OK}"
+    )
+
+    assert (await _order(db)).delivery_paise == 1950
+
+
+async def test_an_address_with_no_coordinates_is_not_charged_a_distance(
+    db, restaurant, menu
+):
+    """⚠️ NOT PRICEABLE IS NOT ZERO KILOMETRES, AND IT IS NOT A REFUSAL EITHER.
+
+    With no Places key nothing is geocoded, which is the deployment state
+    `app/chat/places.py` insists must still take orders. There is no distance,
+    so there is no charge and nothing to confirm — the order goes through with
+    no delivery line rather than at an invented one.
+    """
+    await _located(db, restaurant)
+    address = await AddressBook(db).remember(restaurant.id, DINER, HOME)
+    await _checkout(db, restaurant, menu)
+
+    replies = await _use(db, restaurant, address)
 
     order = await _order(db)
-    assert order.delivery_paise == restaurant.delivery_fee_paise == 3900
-    assert order.total_paise == order.subtotal_paise + order.tax_paise + 3900 + order.service_paise
+    assert order.delivery_paise == 0
+    assert order.code in _body(replies[0])
+
+
+async def test_a_kitchen_that_never_set_a_rate_charges_nothing(db, restaurant, menu):
+    """NULL means "never configured" and bills nobody. The console is what asks
+    — see `app/api/admin.py`, which stopped seeding a rate on anyone's behalf."""
+    await _located(db, restaurant)
+    restaurant.self_delivery_per_km_paise = None
+    await db.commit()
+    address = await _home(db, restaurant)
+    await _checkout(db, restaurant, menu)
+
+    replies = await _use(db, restaurant, address)
+
+    assert (await _order(db)).delivery_paise == 0
+    assert (await _order(db)).code in _body(replies[0])
 
 
 async def test_an_ungeocoded_address_takes_the_flat_fee(

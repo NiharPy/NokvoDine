@@ -140,6 +140,28 @@ class TotalsOut(BaseModel):
     item_count: int
     meets_minimum: bool
     minimum_paise: int
+    #: ⚠️ WHEN THIS IS SET AND `delivery_km` IS NOT, `delivery_paise` IS NOT A
+    #: PRICE — IT IS A ZERO STANDING IN FOR ONE. The kitchen charges per
+    #: kilometre (README §146) and a cart has no address, so the charge cannot
+    #: exist yet: a renderer shows this rate and says the fee is added at the
+    #: address, rather than printing "Delivery ₹0". `agent.py` and the web cart
+    #: both read it.
+    delivery_per_km_paise: int | None = None
+    #: The distance `delivery_paise` was worked out over, when there was one.
+    delivery_km: float | None = None
+
+    @property
+    def unpriced_delivery(self) -> bool:
+        """Mirrors `CartTotals.unpriced_delivery`, and MUST keep mirroring it.
+
+        ⚠️ `app/chat/render.py:cart_summary` IS HANDED EITHER OF THESE TWO
+        OBJECTS depending on who asked — `CartNavigation._view` renders through
+        this schema, while the checkout Flow renders the dataclass — so a field
+        the renderer reads has to exist on both. That duck-typing predates this
+        property; what it cost was an `AttributeError` reaching every cart view
+        the first time the renderer read something only the dataclass had.
+        """
+        return self.delivery_per_km_paise is not None and self.delivery_km is None
 
 
 class CartOut(BaseModel):

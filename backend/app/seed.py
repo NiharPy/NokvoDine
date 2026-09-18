@@ -154,6 +154,14 @@ async def seed(reset: bool = False) -> None:
             restaurant.hours = data.get("hours")
             restaurant.delivery_area = data.get("delivery_area")
             restaurant.delivery_fee_paise = data["delivery_fee_paise"]
+            # ⚠️ THE ONE THE DEMO ACTUALLY BILLS (README §145/§146). Every
+            # restaurant carries its own food, so `delivery_fee_paise` above is
+            # the courier-mode number nothing reads any more — a demo seeded
+            # without this charges nothing for delivery and shows a diner a
+            # cart with no delivery line at all. Paise per kilometre.
+            restaurant.self_delivery_per_km_paise = data.get(
+                "self_delivery_per_km_paise"
+            )
             restaurant.min_order_paise = data["min_order_paise"]
             restaurant.tax_rate = data["tax_rate"]
             restaurant.prep_time_minutes = data["prep_time_minutes"]

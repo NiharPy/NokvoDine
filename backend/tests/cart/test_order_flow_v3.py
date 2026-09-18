@@ -217,12 +217,22 @@ def _line(**kwargs):
 
 
 def _totals(**kwargs):
+    """⚠️ THE REAL `CartTotals`, NOT A NAMESPACE THAT LOOKS LIKE ONE.
+
+    It was a `SimpleNamespace` until README §146 added `unpriced_delivery` — a
+    property every screen builder now reads — and a stub does not grow fields
+    when the thing it imitates does. These tests exist to catch a screen being
+    sent data its layout never declared; a fixture that cannot break when the
+    data shape moves would have caught nothing.
+    """
+    from app.cart.service import CartTotals
+
     base = dict(
         subtotal_paise=42000, tax_paise=2100, delivery_paise=2000,
-        service_paise=750, total_paise=46850, meets_minimum=True,
-        minimum_paise=0,
+        service_paise=750, total_paise=46850, tax_included=False,
+        item_count=1, meets_minimum=True, minimum_paise=0,
     )
-    return SimpleNamespace(**{**base, **kwargs})
+    return CartTotals(**{**base, **kwargs})
 
 
 @pytest.mark.parametrize("screen", ["CART", "OPTIONS", "ADDRESS", "CONFIRM"])

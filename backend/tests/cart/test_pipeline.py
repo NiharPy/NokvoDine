@@ -99,7 +99,10 @@ async def test_totals_are_returned_with_every_mutation(pipeline, restaurant, men
     assert out.totals is not None
     assert out.totals.subtotal_paise == 32000
     assert out.totals.tax_paise == 1600
-    assert out.totals.total_paise == 32000 + 1600 + 3900 + SERVICE_CHARGE_PAISE
+    # No delivery in the total: the kitchen charges by the kilometre and a cart
+    # has no address to measure to (README §146).
+    assert out.totals.total_paise == 32000 + 1600 + SERVICE_CHARGE_PAISE
+    assert out.totals.delivery_per_km_paise == 1000
 
 
 # --------------------------------------------------- ambiguity must not mutate

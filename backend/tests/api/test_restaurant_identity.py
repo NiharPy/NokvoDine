@@ -201,20 +201,17 @@ async def test_the_default_is_still_the_metered_fee(staff, db):
     assert (await _only(db)).flat_delivery_fee is False
 
 
-async def test_self_delivery_at_onboarding_seeds_the_fee_it_was_not_given(staff, db):
-    """⚠️ THIS ASSERTED A 422 UNTIL README §145, AND THE RULE MOVED RATHER THAN
-    RELAXED.
+async def test_onboarding_without_a_rate_leaves_it_unset(staff, db):
+    """⚠️ A 422 UNTIL §145, A SEED UNTIL §146, AND NEITHER NOW.
 
-    NULL means "never configured" and is what makes the console stop asking, so
-    a row created with the fee NULL is a kitchen delivering for an amount nobody
-    ever agreed. That still must not happen — but refusing is no longer the way
-    to stop it, because `self_delivery` now defaults ON and every caller that
-    omits a rider fee would be refused for a field it has no opinion about.
+    §145 seeded the column from `delivery_fee_paise` so that a caller omitting
+    a rider fee was not refused over a field it has no opinion about. §146 made
+    the column a rate per KILOMETRE, and the same copy would have written ₹10/km
+    — the maximum — onto every restaurant advertising ₹10 or more.
 
-    So the column is seeded from `delivery_fee_paise`, exactly as
-    `update_restaurant` and migration `c81f4a27e6d3` do it. The wizard still
-    makes a human answer (`onboarding/draft.ts`), which is where a deliberate
-    choice belongs.
+    NULL is therefore left alone. It charges nobody
+    (`app/delivery/pricing.py`), and the wizard makes a human answer
+    (`onboarding/draft.ts`), which is where a deliberate choice belongs.
     """
     client, _ = staff
     response = await _onboard(client, db, delivery_fee_paise=2_900)
@@ -222,7 +219,7 @@ async def test_self_delivery_at_onboarding_seeds_the_fee_it_was_not_given(staff,
     assert response.status_code == 201, response.text
     restaurant = await _only(db)
     assert restaurant.self_delivery is True
-    assert restaurant.self_delivery_fee_paise == 2_900
+    assert restaurant.self_delivery_per_km_paise is None
 
 
 async def test_couriers_cannot_be_asked_for_at_onboarding(staff, db):
@@ -239,13 +236,13 @@ async def test_couriers_cannot_be_asked_for_at_onboarding(staff, db):
 async def test_self_delivery_with_a_fee_in_the_same_call_works(staff, db):
     client, _ = staff
     response = await _onboard(
-        client, db, self_delivery=True, self_delivery_fee_paise=2000
+        client, db, self_delivery=True, self_delivery_per_km_paise=900
     )
 
     assert response.status_code == 201
     restaurant = await _only(db)
     assert restaurant.self_delivery is True
-    assert restaurant.self_delivery_fee_paise == 2000
+    assert restaurant.self_delivery_per_km_paise == 900
 
 
 async def test_free_self_delivery_is_a_real_answer(staff, db):
@@ -253,17 +250,17 @@ async def test_free_self_delivery_is_a_real_answer(staff, db):
     exists to hold."""
     client, _ = staff
     response = await _onboard(
-        client, db, self_delivery=True, self_delivery_fee_paise=0
+        client, db, self_delivery=True, self_delivery_per_km_paise=0
     )
 
     assert response.status_code == 201
-    assert (await _only(db)).self_delivery_fee_paise == 0
+    assert (await _only(db)).self_delivery_per_km_paise == 0
 
 
 async def test_the_self_delivery_refusal_happens_before_meta_is_called(staff, graph, db):
     """⚠️ THE TRIGGER CHANGED WITH §145, THE GUARANTEE DID NOT. This used to
-    send `self_delivery=True` with no fee, which is now seeded rather than
-    refused; `self_delivery=False` is the refusal this route still has, and the
+    send `self_delivery=True` with no fee, which is no longer refused at all —
+    the column is simply left NULL (§146); `self_delivery=False` is the refusal this route still has, and the
     ordering it proves is the valuable part — a payload that is going to be
     rejected must not spend the owner's single-use Meta code first."""
     client, _ = staff

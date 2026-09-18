@@ -201,7 +201,15 @@ async def test_clear_on_empty_cart_is_a_no_op(svc, restaurant):
 
 # --------------------------------------------------------------------- totals
 async def test_totals_match_the_agents_arithmetic(svc, restaurant, menu):
-    # 1 x 32000 + 2 x 6000 = 44000; tax 5% = 2200; delivery 3900
+    """⚠️ NO DELIVERY LINE, BECAUSE A CART HAS NO ADDRESS (README §146).
+
+    The fee is ₹10 per kilometre and nothing here says where this is going, so
+    there is no distance to multiply and nothing to charge — the rate is
+    carried instead, for the renderer to state. The delivery charge appears
+    when an order is placed to somewhere; `test_a_delivery_is_priced_by_the_
+    distance_to_the_door` below is where that arithmetic is pinned.
+    """
+    # 1 x 32000 + 2 x 6000 = 44000; tax 5% = 2200; delivery not yet priced
     await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 1)
     await svc.add_item(restaurant.id, DINER, menu["butter_naan"].id, 2)
 
@@ -209,8 +217,10 @@ async def test_totals_match_the_agents_arithmetic(svc, restaurant, menu):
     totals = await svc.calculate_totals(cart, restaurant.id)
     assert totals.subtotal_paise == 44000
     assert totals.tax_paise == 2200
-    assert totals.delivery_paise == 3900
-    assert totals.total_paise == 50100 + SERVICE_CHARGE_PAISE
+    assert totals.delivery_paise == 0
+    assert totals.unpriced_delivery
+    assert totals.delivery_per_km_paise == 1000
+    assert totals.total_paise == 46200 + SERVICE_CHARGE_PAISE
     assert totals.item_count == 3
 
 

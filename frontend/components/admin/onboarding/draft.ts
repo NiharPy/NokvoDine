@@ -55,7 +55,9 @@ export type Draft = BankDetails & {
 
   // ------------------------------------------------- 3. money and delivery
   delivery_mode: DeliveryMode;
-  self_delivery_fee: string;
+  /** Rupees PER KILOMETRE, as typed (README §146). Converted once, at the end,
+   *  by `toRestaurantInput` — the wizard never multiplies it by anything. */
+  self_delivery_rate: string;
   acceptance_sla_minutes: string;
   max_concurrent_orders: string;
 
@@ -115,7 +117,7 @@ export const EMPTY_DRAFT: Draft = {
   timezone: "Asia/Kolkata",
   prep_time_minutes: "",
   delivery_mode: "in_house",
-  self_delivery_fee: "",
+  self_delivery_rate: "",
   acceptance_sla_minutes: "",
   max_concurrent_orders: "",
   owner_phone: "",
@@ -125,9 +127,14 @@ export const EMPTY_DRAFT: Draft = {
   cover_image_url: "",
 };
 
-/** ₹30, the cap the API enforces on a restaurant's own rider fee. Mirrored
- *  here only to say so before the request is sent; the server decides. */
-export const SELF_DELIVERY_FEE_CAP_RUPEES = 30;
+/** ₹10 per kilometre, the cap the API enforces on a restaurant's own rider
+ *  rate (README §146). Mirrored here only to say so before the request is
+ *  sent; the server decides.
+ *
+ *  ⚠️ IT REPLACED A ₹30 CAP ON A FLAT FEE, AND BOUNDS SOMETHING ELSE. ₹30 was
+ *  the most a diner could pay for a delivery; this caps each kilometre, and
+ *  `delivery_radius_km` — asked two steps earlier — is what bounds the bill. */
+export const SELF_DELIVERY_PER_KM_CAP_RUPEES = 10;
 
 /** Mirrors the backend's `derive_slug`, for the live preview only. The server
  *  derives the real one — this never becomes the value that is sent. */
@@ -245,24 +252,28 @@ export function validateStep(step: StepId, draft: Draft): string | null {
     const bankProblem = validateBank(draft);
     if (bankProblem) return bankProblem;
     // ⚠️ NO LONGER CONDITIONAL ON THE MODE — README §145 left one mode, so the
-    // fee is always needed. It used to sit behind `delivery_mode === "in_house"`
-    // because a Pidge restaurant had no fee to set; now an unanswered fee would
-    // reach the API as a restaurant whose own rider delivers for an amount
-    // nobody agreed, and be refused there.
+    // rate is always needed. It used to sit behind `delivery_mode === "in_house"`
+    // because a courier-delivered restaurant had no fee to set.
+    //
+    // ⚠️ AND IT IS NOW THE ONLY PLACE ANYBODY IS MADE TO ANSWER. README §146
+    // deleted the server-side seed: an omitted rate reaches the API as NULL,
+    // is accepted, and the restaurant then delivers free of charge without
+    // anybody having decided that. The API cannot tell "they chose 0" from
+    // "nobody asked"; this step can, because there is a person in front of it.
     //
     // ⚠️ REQUIRED, BECAUSE NULL IS "NEVER CONFIGURED" AND 0 IS A REAL CHOICE.
-    // `Restaurant.self_delivery_fee_paise` is nullable precisely so that a
+    // `Restaurant.self_delivery_per_km_paise` is nullable precisely so that a
     // restaurant which picked free delivery is not re-asked forever — which
     // means the wizard has to make somebody actually answer once.
-    const problem = rupees(draft.self_delivery_fee, "The rider fee");
+    const problem = rupees(draft.self_delivery_rate, "The rider rate");
     if (problem) return problem;
 
-    if (!draft.self_delivery_fee.trim()) {
-      return "Set what this restaurant charges for its own rider — 0 for free delivery.";
+    if (!draft.self_delivery_rate.trim()) {
+      return "Set what this restaurant charges per kilometre for its own rider — 0 for free delivery.";
     }
-    const paise = parseRupeesToPaise(draft.self_delivery_fee);
-    if (paise !== null && paise > SELF_DELIVERY_FEE_CAP_RUPEES * 100) {
-      return `A restaurant's own rider fee is capped at ₹${SELF_DELIVERY_FEE_CAP_RUPEES}.`;
+    const paise = parseRupeesToPaise(draft.self_delivery_rate);
+    if (paise !== null && paise > SELF_DELIVERY_PER_KM_CAP_RUPEES * 100) {
+      return `A restaurant's own rider rate is capped at ₹${SELF_DELIVERY_PER_KM_CAP_RUPEES} per km.`;
     }
 
     return null;
@@ -350,12 +361,14 @@ export function draftToInput(
 
   // ⚠️ STILL SENT, THOUGH IT IS NOW THE ONLY VALUE AND THE COLUMN DEFAULTS TO
   // IT. The row should say what was agreed rather than what the column
-  // happened to default to — and the API reads the RESULTING state, so a
-  // payload that omits the switch while carrying no fee is refused. Sending
-  // both together is what makes this one request valid on its own.
+  // happened to default to.
   input.self_delivery = true;
-  input.self_delivery_fee_paise =
-    parseRupeesToPaise(draft.self_delivery_fee) ?? 0;
+  // Paise per kilometre (README §146). The `?? 0` cannot fire: `validate`
+  // refuses this step while the field is blank or unparseable, and it is left
+  // in because a fallback that reads as "free delivery" is the safe direction
+  // for a value this one cannot be trusted to have.
+  input.self_delivery_per_km_paise =
+    parseRupeesToPaise(draft.self_delivery_rate) ?? 0;
   // `flat_delivery_fee` is deliberately NOT sent: onboarding no longer offers
   // the subsidy, and the column already defaults to false. See `DeliveryMode`.
 

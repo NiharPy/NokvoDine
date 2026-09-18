@@ -319,13 +319,16 @@ async def test_the_pinned_fee_cannot_come_from_the_diners_own_submission(
 # --------------------------------------- the deployment that has no couriers
 
 
-async def test_a_restaurant_with_no_courier_still_names_its_amount(
+async def test_a_saved_address_is_priced_by_distance_and_named_exactly(
     db, restaurant, menu, monkeypatch
 ):
-    """⚠️ THE STATE OF EVERY RESTAURANT ON THIS DEPLOYMENT TODAY. Nothing can
-    quote, so `place` bills the flat fee too — the number is exact, and marking
-    it "(estimated)" would withdraw a promise because of a dependency nobody
-    has connected yet."""
+    """⚠️ THE STATE OF EVERY RESTAURANT ON THIS DEPLOYMENT TODAY (README §146).
+
+    Nothing can quote, and nothing needs to: the kitchen's own rate times 3.9
+    km is ₹39, worked out here rather than after the form closes. No courier
+    means no timeout and no second number, so the button names the total — the
+    one thing a quote could never let it do.
+    """
     _paying(monkeypatch, restaurant)
     await _kitchen(db, restaurant)
     address = await _home(db, restaurant)
@@ -333,13 +336,35 @@ async def test_a_restaurant_with_no_courier_still_names_its_amount(
     account = await _account(db, restaurant)
     session = await navigation._session(db, restaurant.id, DINER)
 
-    saved = await _address_screen(db, account, session, choice=str(address.id))
-    typed = await _address_screen(db, account, session, new_address="12 MG Road")
+    answer = await _address_screen(db, account, session, choice=str(address.id))
 
-    for answer in (saved, typed):
-        assert answer["data"]["delivery_line"] == f"Delivery {rupees(3900)}"
-        assert "estimated" not in answer["data"]["total_line"]
-        assert answer["data"]["pay_label"].startswith("Pay ")
+    assert answer["data"]["delivery_line"] == f"Delivery {rupees(3900)}"
+    assert "estimated" not in answer["data"]["total_line"]
+    assert answer["data"]["pay_label"].startswith("Pay ")
+
+
+async def test_a_typed_address_shows_the_rate_and_promises_nothing(
+    db, restaurant, menu, monkeypatch
+):
+    """⚠️ THE HALF OF §146 THAT COSTS SOMETHING, STATED HONESTLY.
+
+    A typed address is not resolved yet, so there is no distance and therefore
+    no delivery figure — the screen shows the RATE, marks the total an estimate
+    and refuses to name an amount on its button. Showing "Delivery included"
+    (what a ₹0 delivery line would have rendered as) would be an offer of free
+    delivery that the address screen then charges for.
+    """
+    _paying(monkeypatch, restaurant)
+    await _kitchen(db, restaurant)
+    await _cart(db, restaurant, menu)
+    account = await _account(db, restaurant)
+    session = await navigation._session(db, restaurant.id, DINER)
+
+    answer = await _address_screen(db, account, session, new_address="12 MG Road")
+
+    assert answer["data"]["delivery_line"] == f"Delivery {rupees(1000)}/km"
+    assert "estimated" in answer["data"]["total_line"]
+    assert answer["data"]["pay_label"] == "Place order"
 
 
 async def test_a_courier_whose_circuit_is_open_is_not_a_reason_to_hedge(

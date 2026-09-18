@@ -41,7 +41,7 @@ from app.delivery.wallet import sync_account
 from app.core.audit import changed_fields
 from app.models.delivery import CourierAccount, CourierProvider
 from app.models.self_delivery import DeliveryPartner
-from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE, Restaurant
+from app.models.restaurant import SELF_DELIVERY_PER_KM_CAP_PAISE, Restaurant
 from app.schemas.courier import (
     DeliveryWalletHold,
     DeliverySettingsOut,
@@ -181,7 +181,7 @@ async def _settings_out(
     return DeliverySettingsOut(
         topup_url=settings.pidge_topup_url or None,
         self_delivery=restaurant.self_delivery,
-        self_delivery_fee_paise=restaurant.self_delivery_fee_paise,
+        self_delivery_per_km_paise=restaurant.self_delivery_per_km_paise,
         partner=partner_out(
             account,
             credential=credential,
@@ -221,7 +221,7 @@ async def set_mode(
     enables the switch while the column is still NULL."""
     restaurant = await _restaurant(db, restaurant_id)
     before_self_delivery = restaurant.self_delivery
-    before_fee = restaurant.self_delivery_fee_paise
+    before_rate = restaurant.self_delivery_per_km_paise
 
     # ⚠️ THE ONLY REMAINING MODE, REFUSED AT THE EDGE. README §145 took every
     # courier out of rotation, so "not self-delivery" no longer selects a third
@@ -238,15 +238,16 @@ async def set_mode(
         )
 
     restaurant.self_delivery = body.self_delivery
-    if body.self_delivery_fee_paise is not None:
-        restaurant.self_delivery_fee_paise = body.self_delivery_fee_paise
+    if body.self_delivery_per_km_paise is not None:
+        restaurant.self_delivery_per_km_paise = body.self_delivery_per_km_paise
 
-    if restaurant.self_delivery and restaurant.self_delivery_fee_paise is None:
+    if restaurant.self_delivery and restaurant.self_delivery_per_km_paise is None:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
-            "Set a delivery fee before switching to your own rider. Send "
-            "self_delivery_fee_paise as well — 0 for free delivery, up to "
-            f"{SELF_DELIVERY_FEE_CAP_PAISE} paise.",
+            "Set a delivery rate before saving. Send "
+            "self_delivery_per_km_paise as well — paise per kilometre, 0 for "
+            f"free delivery, up to {SELF_DELIVERY_PER_KM_CAP_PAISE} paise "
+            "(₹10) per km.",
         )
 
     # ⚠️ §58's WALLET RULE IS DELIBERATELY GONE FROM THIS ENDPOINT. It used to
@@ -261,8 +262,8 @@ async def set_mode(
     # `c81f4a27e6d3` refuses to run while any wallet holds one, so by the time
     # this code is live every balance has already been settled by a human.
 
-    if (restaurant.self_delivery, restaurant.self_delivery_fee_paise) != (
-        before_self_delivery, before_fee,
+    if (restaurant.self_delivery, restaurant.self_delivery_per_km_paise) != (
+        before_self_delivery, before_rate,
     ):
         record(
             db,
@@ -291,7 +292,7 @@ async def set_location(
     why the two columns move together.
 
     Every field is `None` by default and left untouched when omitted, the
-    same "omit to leave unchanged" convention `ModeIn.self_delivery_fee_paise`
+    same "omit to leave unchanged" convention `ModeIn.self_delivery_per_km_paise`
     uses — this endpoint is a general settings PATCH, unlike `/mode`, which is
     the switch itself and always sent in full.
     """

@@ -17708,3 +17708,190 @@ ignores couriers entirely, so a lone config edit would only start quoting third
 parties for kitchens that are not using them. It needs that line, a per-restaurant
 decision about who delivers, the API refusals lifted, and the console UI restored
 from git.
+
+## 146. Delivery is priced by the kilometre (2026-09-18)
+
+**The kitchen's own delivery fee stopped being one number and became a rate.**
+`restaurants.self_delivery_fee_paise` — a flat charge a diner paid whether their
+door was 400 metres away or eight kilometres — is now
+`self_delivery_per_km_paise`, and what a diner pays is that rate times the
+distance from the kitchen to their address. The cap moves with it: **₹30 a
+delivery becomes ₹10 a kilometre.**
+
+The flat fee was never a price, it was an average. A kitchen charging ₹39
+overcharged the neighbour and subsidised the diner on the far edge of its
+radius, and the only lever it had was to raise the number on everybody.
+
+### The whole change is one multiplication, in one place
+
+    app/delivery/pricing.py:self_delivery_fee_paise(restaurant, distance_km)
+
+`CartService.calculate_totals` calls it and nothing else does. Every screen,
+receipt, invoice and Flow field reads the result out of `CartTotals` — the same
+rule the tax already follows, and the reason a delivery charge cannot come to
+mean two things on two surfaces.
+
+Distance is **straight-line**, `app/core/geo.py`, the same haversine discovery
+uses. A rider travels further than that — `app/couriers.py` puts the road factor
+at about 1.4 in Hyderabad — so the error is always in the diner's favour, and
+the number is one both sides can check on a map. A road factor would have made
+every bill depend on a constant nobody outside one file has ever seen.
+
+### ⚠️ THE FEE CANNOT EXIST UNTIL AN ADDRESS DOES, AND THAT IS THE WHOLE COST
+
+A cart is looked at far more often than it is ordered, and it has no address.
+So a per-kilometre kitchen has, for most of the conversation, a delivery charge
+that is **certainly not free and not yet a number** — a state the flat fee never
+had and no renderer knew how to say.
+
+The obvious implementation is the bug: `delivery_paise` is 0 in that state, and
+every surface would print "Delivery ₹0" or, in the checkout Flow, the words
+"Delivery included" — an offer of free delivery, made on the cart screen, which
+the address screen then charges for. `CartTotals` therefore carries two more
+fields, and `unpriced_delivery` is the question every renderer asks:
+
+| Surface | Before an address | After |
+|---|---|---|
+| WhatsApp cart (`render.cart_summary`) | "Delivery ₹10/km — added once you share your address" | "Delivery ₹39" |
+| Checkout Flow (`order_flow_v2.money_lines`) | "Delivery ₹10/km", total marked "(estimated)", button says "Place order" | exact total, button says "Pay ₹466.50" |
+| Address screen (`order_flow_v2.address_data`) | "Items, tax and the ₹7.50 service fee come to ₹448.50. Delivery is ₹10/km and is added once you choose an address." | "Total ₹487.50, including tax, delivery and the ₹7.50 service fee." |
+| v3 cart screen (`order_flow_v3.cart_data`) | "Total ₹448.50 + delivery, ₹10/km" | — (this screen is always before an address) |
+| The model's facts (`composer._facts`) | "₹10 per km … up to 8 km", cart total marked "so far" | the computed line |
+| The demo agent (`agent.py`) | "Delivery: ₹10/km, added with your address" | the amount |
+
+`money_lines` forces `exact = exact and not totals.unpriced_delivery` rather
+than trusting its caller: a button that names an amount is a promise, and the
+one thing that must never happen is naming one that is missing its delivery
+line.
+
+⚠️ **THE ADDRESS SCREEN IS THE ONE THAT WOULD HAVE HURT.** Its sentence read
+"Total ₹448.50, **including tax, delivery** and the ₹7.50 service fee" — written
+when delivery was flat and genuinely in that number. On a per-kilometre kitchen
+it named a final amount on the exact screen where the diner is one tap from
+supplying the address that creates the charge. A total that is about to grow
+must not be introduced with the word "including".
+
+### `settled()` inverted, and that is not a detail
+
+`order_flow_v2.settled` answers "is the fee already final with no address?" and
+listed three ways to be certain, the first of which was **the restaurant's own
+rider**. That is now the one certain *no* — and since §145 it is every kitchen
+on the platform. Most Flow screens say "(estimated)" today where they used to
+name a total, and the screen that follows the address names the settled one.
+
+### One extra tap, on the paths with no screen of their own
+
+`navigation._price_own_rider` prices the address and, when the cart showed a
+rate rather than an amount, asks once before placing:
+
+> Delivery to that address is ₹39 — 3.9 km at ₹10/km. That makes it ₹466.50 in
+> total. Nothing has been ordered yet.
+
+⚠️ **IT IS NOT `confirm_higher_delivery` WITH DIFFERENT WORDS.** That one names
+a gap ("₹39 as shown, ₹94 to your address — ₹55 more") because a courier came
+back dearer than a number the diner had read. There is no such gap here: the
+cart never showed a delivery figure, so the confirmation shows its working
+instead, every part of which is checkable — the rate is the restaurant's own
+setting, the distance is a straight line on a map.
+
+It only appears where nothing else could show the number: a saved-address tap, a
+typed address, a Google-resolved pick. The checkout Flow and fast checkout price
+their own CONFIRM screens and pass `delivery_paise_override`, which suppresses
+it.
+
+⚠️ **AND NOTHING IS PINNED, UNLIKE A QUOTE.** `rate × distance` is the same
+answer in an hour, so `place` re-deriving it after the tap cannot disagree with
+what was agreed to. `calculate_totals` still ignores the override on this path —
+it only ever carried a courier's price — and that now costs nothing, because the
+recomputation lands on the same figure by construction.
+
+### What the migration does, and the bills that move
+
+`d4b1c72ae905` **renames** the column and caps every value down to 1000 paise.
+
+A rename, not a new column: a second column would leave a flat fee in the table
+that every reader has to remember not to charge, and the one that forgot would
+bill a diner twice. Renaming makes every reader fail loudly until it has been
+taught the new meaning, which is the review this change wants.
+
+⚠️ **EVERY EXISTING VALUE CHANGES MEANING AND SOME BILLS MOVE.** A kitchen on
+₹25 flat now charges ₹10/km (capped down): ₹10 at one kilometre, ₹40 at four.
+Nothing can guess what each kitchen would have chosen, and deriving a rate from
+a flat fee is arithmetic with no meaning behind it — so the migration carries the
+number across, caps it, and the console asks each kitchen to confirm a rate they
+can now actually reason about. NULL stays NULL and 0 stays 0; the downgrade
+restores the name and says plainly that it cannot restore a capped value.
+
+### §145's seed is deleted rather than translated
+
+§145 replaced a refusal with a seed: a NULL rider fee was filled from
+`delivery_fee_paise` in `create_restaurant`, `update_restaurant` and the
+migration, so an unrelated PATCH could not be refused over a column it never
+mentioned.
+
+That copy is now meaningless — one is rupees per delivery, the other rupees per
+kilometre — and worse than meaningless, because at the ₹10 cap it would hand the
+**maximum legal rate** to every restaurant advertising ₹10 or more, and bill
+their diners for it. So the seed is gone, the refusal stays gone, and NULL
+simply charges nobody. "Charging a diner an invented number is worse than
+charging nothing" (`app/cart/service.py`) decides it.
+
+Where somebody is still made to choose is in front of a person: the onboarding
+wizard's money step refuses to continue with the field blank, and the console's
+delivery page opens straight into its editor when the rate is NULL.
+
+### The console states the bill, not just the rate
+
+An owner cannot price "₹10/km" in the abstract; the question they are answering
+is "what will my diners pay?". Both cards — the owner's `/delivery` page and
+staff's `SelfDeliveryCard` — work one sum over `delivery_radius_km`, the longest
+trip that kitchen has agreed to make: *"A diner 8 km away — the edge of where you
+deliver — pays ₹80."* The rate is capped; the radius is what bounds the bill.
+
+### The assistant answers with the rate, and refuses to estimate
+
+`composer._facts` used to hand the model `delivery_fee_paise` — the courier's
+advertised fee, which no bill on this platform has charged since §145 — so "how
+much is delivery?" was answered with a number nobody would ever be billed. It
+now states the rate, the radius, and that the exact charge follows the address;
+`DELIVERY_RULES` rides along (the conditional pattern `POPULARITY_RULES`
+established) and tells the model not to work out a particular delivery and never
+to present a cart total with a pending delivery line as final. The model is not
+doing the arithmetic — it is being stopped from inventing it.
+
+### Pidge is gone from the delivery tab, and from what a diner reads
+
+§145 removed the courier UI; this removes the last places the word was still on
+a screen. `/dine`'s "Who delivers my order?" answered "Pidge, Uber Direct, or
+the restaurant's own rider — whichever is cheapest", which stopped being true in
+§145, and the console's delivery page no longer names a third party anywhere,
+including in the comments an owner never sees but a reader of this codebase
+does. The adapters are untouched, per §73: `app/delivery/pidge.py` and its
+tests still assemble the moment a provider name goes back in the list.
+
+### Verified
+
+    tests/delivery/test_per_km_migration.py    rename, cap, NULL/0, downgrade
+    tests/cart/test_delivery_quote.py          rate × distance, the one ask,
+                                               no coordinates, no rate
+    tests/cart/test_delivery_wording.py        every surface that has to say
+                                               "not priced yet" — cart, address
+                                               screen, v3 cart, confirmation —
+                                               and the model's facts and rules
+    tests/cart/test_flow_quote.py              saved address exact, typed
+                                               address estimated
+    tests/api/test_self_delivery.py            the ₹10/km cap, NULL left alone,
+                                               unrelated PATCH not refused
+
+3,837 backend tests pass; `tsc --noEmit` and `eslint` clean.
+
+### Not built
+
+No minimum delivery charge and no free-delivery threshold: both are pricing
+policy, and the argument for each is a conversation with restaurants rather than
+a default this change gets to pick. A ₹2 delivery for a 200-metre order is a
+real consequence of pure per-kilometre pricing and is left visible rather than
+papered over with a floor nobody agreed.
+
+Road distance stays out for the reason above — the bill would depend on a fudge
+factor. If it ever goes in, it belongs in `journey_km` and nowhere else.

@@ -63,58 +63,54 @@ function Section({
   );
 }
 
-/** Each beat of a night, labelled by WHO acts.
- *
- *  ⚠️ NOT NUMBERED 01/02/03. The order matters, but what actually changes from
- *  one step to the next is the hand doing the work — and naming the actor says
- *  something true that a numeral only decorates. */
+/** The order journey, from discovery to restaurant-run delivery. */
 const NIGHT = [
   {
-    who: "The guest",
-    title: "Finds you without looking for you",
-    body: "Someone asks the Dine bot what's good near Banjara Hills tonight. Your kitchen comes back with the two dishes people actually reorder from it — ranked on real order history, not on what you paid.",
+    who: "Discovery",
+    title: "Reach diners who have not tried you yet",
+    body: "Diners explore nearby restaurants on Dine or ask its food assistant for a dish, cuisine or meal that fits their budget. Your menu gives them a reason to choose you, even if they have never heard your name.",
   },
   {
-    who: "Your agent",
-    title: "Takes the order in your voice",
-    body: "It reads “not too spicy” and answers from your menu — variants, add-ons, the questions a dish needs to ask. It quotes prices from your card and never invents one. When a guest wants a human, it hands the thread to you and stays quiet until you're done.",
+    who: "Ordering",
+    title: "Turn a conversation into an order",
+    body: "On your restaurant's WhatsApp number, the assistant answers menu questions, handles portions and add-ons, and builds the order with your prices. Customers can order in English, Hindi or Telugu, and you can step into the conversation when needed.",
   },
   {
     who: "The kitchen",
-    title: "Sees it with a clock on it",
-    body: "The order lands in your console the second it's placed. You accept inside the window you set — twenty minutes by default — or it cancels itself and tells the guest. Nobody waits on a kitchen that has gone quiet, and you set a ceiling on how many orders run at once.",
+    title: "Keep service under your control",
+    body: "Orders arrive in your restaurant console, ready to accept or reject. Set your opening hours, preparation time and order capacity, then mark food ready as it leaves the kitchen. Unaccepted orders time out so customers are not left waiting indefinitely.",
   },
   {
-    who: "The courier",
-    title: "Is whoever is cheapest and actually there",
-    body: "Pidge, Uber Direct, or your own rider on your own fee — quoted at checkout, before the guest pays, so a delivery charge is never a surprise on either side. The guest gets a tracking link that knows which of four states the rider is in.",
+    who: "Delivery",
+    title: "Send it with your own riders",
+    body: "Your restaurant handles delivery. Set your delivery area and rate, assign your rider, and keep the diner informed as the order moves from kitchen to doorstep. Delivery charges are shown at checkout before payment.",
   },
 ];
 
 const INCLUDED = [
   {
-    title: "Your own WhatsApp number",
-    body: "Connected through Meta directly — we are an approved Tech Provider, so the number and the conversations stay yours. Leaving takes them with you.",
+    title: "A place to be discovered",
+    body: "Your restaurant and menu appear on Dine, where nearby diners can browse kitchens and ask for food recommendations. Discovery brings your food into the conversation before a customer knows your number.",
   },
   {
-    title: "A menu in your own words",
-    body: "Type it, or paste what you already have and let it parse. Half plates, spice levels, the two questions a biryani always needs asked — all of it holds.",
+    title: "Ordering on your own number",
+    body: "Connect WhatsApp Business through Meta and let the assistant take menu questions and orders. Keep using your WhatsApp Business app and reply personally when a customer needs you.",
   },
   {
-    title: "Live orders, with a timer",
-    body: "One screen. Accept, reject, mark ready. Set your hours as real clock times so nothing arrives at 3 am, and a ceiling so a rush cannot bury the pass.",
+    title: "A menu you can keep current",
+    body: "Add dishes, prices, portions and extras, or import an existing menu. Update availability as your kitchen changes, so the assistant works from the menu you actually serve.",
   },
   {
-    title: "Delivery, already routed",
-    body: "Three courier networks and your own riders behind one switch, priced per order and quoted before checkout. Turn any of them off on a bad night.",
+    title: "One place to manage service",
+    body: "Accept orders, manage preparation and track restaurant-run delivery from your console. Your hours and capacity settings help you keep the rush manageable.",
   },
   {
-    title: "A tax invoice per order",
-    body: "Your GSTIN is checked against your PAN when you onboard, then an invoice is generated and sent on every order. No spreadsheet at the end of the month.",
+    title: "A direct customer connection",
+    body: "Give regulars your restaurant's WhatsApp number and Dine listing. Their next order can begin with a message to you, and your team can pick up the conversation whenever it needs a personal touch.",
   },
   {
-    title: "What people asked you for",
-    body: "Every dish a guest wanted and you did not have, ranked. It is the only honest menu research there is, and it comes out of conversations you already had.",
+    title: "More ways to bring diners back",
+    body: "Eligible plans add WhatsApp marketing and customer activity analytics, with reminders and additional visibility on longer terms. Campaigns reach opted-in customers; available features and campaign charges depend on your plan.",
   },
 ];
 
@@ -127,42 +123,53 @@ const INCLUDED = [
  * manual action for it, so the two must not be separate copies that drift —
  * hence one array, mapped twice.
  *
- * ⚠️ EVERY NUMBER HERE IS CHECKED AGAINST THE CODE, NOT THE PITCH.
- * ₹7,500/month and "monthly on the 1st, nothing upfront" are
- * `backend/app/models/plan.py`; the twenty-minute window and the courier list
- * are the beats in `NIGHT` above; the languages are the system prompt in
- * `backend/app/chat/api.py`. An answer engine will quote these verbatim to
- * somebody deciding whether to call us, so a number that flatters is a number
- * that gets us caught.
+ * Prices and plan eligibility follow `models/plan.py`; payment timing follows
+ * the current onboarding checkout. Delivery is restaurant-run.
  */
 const FAQ: readonly Faq[] = [
   {
+    q: "How does Dine help new customers find me?",
+    a: "Dine has a restaurant discovery marketplace and a food assistant. Diners can explore nearby kitchens or ask for food by dish, cuisine and budget. They can find your listing without already having your WhatsApp number. Eligible longer-term plans also include additional visibility and priority recommendations for relevant searches.",
+  },
+  {
+    q: "Do I have to stop using delivery apps?",
+    a: "No. You can keep your existing sales channels and use Dine for discovery and direct orders. Share your Dine listing and restaurant WhatsApp number with regulars while new diners find you through the marketplace.",
+  },
+  {
     q: "Do I need a new phone number?",
-    a: "No. NOKVO Dine runs on the number your regulars already have. You keep it, and the WhatsApp Business app you already use keeps working on your phone.",
+    a: "You can connect an existing WhatsApp Business number and continue using the app on your phone. Our team helps the owner connect the number through Meta during setup.",
   },
   {
     q: "Can I still reply to customers myself?",
-    a: "Yes. Type into the same thread from your own phone and the assistant goes quiet for ten minutes so it never talks over you. It picks back up on its own once you are done.",
+    a: "Yes. Reply from your WhatsApp Business app and the assistant pauses, giving you room to help the customer personally. It resumes after the handover window.",
   },
   {
     q: "What does NOKVO Dine cost?",
-    a: "A flat ₹7,500 a month, billed monthly on the 1st, with nothing paid upfront. There is no commission on orders — the monthly fee is the whole of what we charge, whatever the kitchen sells.",
+    a: "Every plan costs ₹7,500 per month, with no Dine commission on food orders. The first month is charged when payment is set up, followed by monthly billing. Plan length changes the commitment and included features, not the monthly price. Delivery, applicable taxes, payment processing and paid campaigns are separate from the subscription.",
   },
   {
     q: "How do orders reach my kitchen?",
-    a: "They land in your console the moment they are placed, with a timer on them. Accept inside the window you set — twenty minutes by default — or the order cancels itself and tells the guest. You also set how many orders may run at once.",
+    a: "Orders appear in your restaurant console for acceptance. You can accept or reject, manage preparation and mark orders ready. Your opening hours, acceptance window and capacity settings control what the kitchen takes on.",
   },
   {
     q: "Who delivers the food?",
-    a: "Pidge, Uber Direct, or your own rider on your own fee. The cheapest courier that can actually reach you is quoted at checkout, before the guest pays, so a delivery charge is never a surprise on either side.",
+    a: "Your restaurant delivers with its own riders. You set the delivery area and rate during setup, and the diner sees the delivery charge before paying. Dine helps you assign riders and track delivery progress.",
   },
   {
     q: "Does it understand Telugu and Hindi?",
     a: "Yes. The assistant answers in the language and script the diner wrote in — Telugu script, Devanagari, or romanised Hinglish — rather than pushing everyone into English.",
   },
   {
-    q: "How long does setup take?",
-    a: "About a week. A rep comes to you, sets the number up in person, puts your menu in your own words, and stays on the first night of service.",
+    q: "What do I need to get started?",
+    a: "Have your menu, restaurant and owner details, business documents, bank details and WhatsApp Business number ready. We help you choose a plan, set up payment, connect WhatsApp and prepare the menu. The owner accepts the restaurant terms before the kitchen goes live. Timing depends on document readiness and account setup.",
+  },
+  {
+    q: "Can I try Dine before paying for a plan?",
+    a: "Ask our team about the seven-day free trial during onboarding. It is available once per restaurant. When the trial ends, new orders pause until a paid plan is activated.",
+  },
+  {
+    q: "Can I send offers and reminders?",
+    a: "Marketing and customer activity analytics are available on plans of three months or longer. Plans of six months or longer also include order reminders. Messages go to eligible customers who have opted in, and paid campaigns show their cost before you send.",
   },
   {
     q: "Where is NOKVO Dine available?",
@@ -181,14 +188,14 @@ export default function KitchensPage() {
           website(),
           webPage({
             path: "/",
-            name: "WhatsApp ordering for restaurants — NOKVO Dine for Kitchens",
+            name: "NOKVO Dine | Restaurant Discovery & WhatsApp Ordering",
             description:
-              "Your kitchen, answering on WhatsApp. An AI that knows your menu, your hours and your voice — taking orders on your own number. Live in Hyderabad.",
+              "Get discovered by nearby diners and take orders on your own WhatsApp number. NOKVO Dine brings restaurant discovery and direct ordering together in Hyderabad.",
           }),
           service({
-            name: "WhatsApp ordering for restaurants",
+            name: "Restaurant discovery and WhatsApp ordering",
             description:
-              "An AI assistant that takes orders on a restaurant's own WhatsApp number, routes delivery, and hands the thread back the moment the owner replies themselves.",
+              "Restaurant discovery, AI-assisted WhatsApp ordering, kitchen order management and restaurant-run delivery for kitchens in Hyderabad.",
             audience: "Restaurant owners",
           }),
           faqPage(FAQ),
@@ -206,31 +213,32 @@ export default function KitchensPage() {
                 data-reveal
                 className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
               >
-                Hyderabad · now taking kitchens
+                Restaurant discovery + WhatsApp ordering
               </p>
               <h1
                 data-reveal
-                className="kitchen-display mt-6 text-[clamp(2.6rem,6.4vw,5.35rem)] leading-[1.1] text-kitchen-ink-soft"
+                className="kitchen-display mt-6 text-5xl leading-[1.1] text-kitchen-ink sm:text-6xl lg:text-7xl"
               >
-                Your kitchen,
-                <br />
-                answering on{" "}
-                <span className="text-kitchen-ink">WhatsApp</span>.
+                NOKVO Dine
               </h1>
+              <p data-reveal className="mt-6 max-w-[24ch] text-2xl leading-snug text-kitchen-ink sm:text-3xl">
+                Get discovered. Take orders on WhatsApp.
+              </p>
               <p
                 data-reveal
                 className="mt-8 max-w-[34ch] text-[clamp(1.03rem,1.35vw,1.22rem)] leading-relaxed font-light text-kitchen-ink-2"
               >
-                An AI that knows your menu, your hours and your voice — taking
-                orders on your own number, all evening, without anyone in the
-                shop touching a phone.
+                Help new diners find your food on Dine. Let regulars order on
+                your own WhatsApp number, with an AI assistant that knows your
+                menu. Build your restaurant&apos;s direct business with no Dine
+                commission on food orders.
               </p>
               <div data-reveal className="mt-10 flex flex-wrap items-center gap-6">
                 <a
                   href="#apply"
                   className="kitchen-focus group inline-flex items-center gap-2.5 rounded-[3px] border border-kitchen-ink bg-kitchen-ink px-6 py-3 text-[0.86rem] font-medium tracking-wide text-kitchen-paper transition-opacity duration-300 hover:opacity-80"
                 >
-                  Join the network
+                  Get started
                   <span
                     className="transition-transform duration-500 ease-out group-hover:translate-x-1"
                     aria-hidden="true"
@@ -242,9 +250,12 @@ export default function KitchensPage() {
                   href="#night"
                   className="kitchen-focus inline-flex items-center rounded-[3px] border border-kitchen-hairline-2 px-6 py-3 text-[0.86rem] font-medium tracking-wide text-kitchen-ink-2 transition-colors duration-300 hover:border-kitchen-ink hover:text-kitchen-ink"
                 >
-                  See how a night runs
+                  How Dine works
                 </a>
               </div>
+              <p data-reveal className="mt-5 text-sm text-kitchen-ink-3">
+                ₹7,500/month · Restaurant onboarding in Hyderabad
+              </p>
             </div>
 
             <div data-reveal>
@@ -256,7 +267,7 @@ export default function KitchensPage() {
         {/* --------------------------------------------------- a night, end to end */}
         <Section
           id="night"
-          label="A night, end to end"
+          label="How Dine works"
           className="py-[clamp(6rem,14.5vh,10.5rem)]"
         >
           <div className="max-w-[40ch]">
@@ -264,20 +275,20 @@ export default function KitchensPage() {
               data-reveal
               className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
             >
-              What actually happens
+              From first discovery to the next order
             </p>
             <h2
               data-reveal
               className="kitchen-display mt-4 text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
             >
-              Four hands touch an order.
+              A new diner today.
               <br />
-              None of them are yours.
+              Your regular tomorrow.
             </h2>
             <p data-reveal className="mt-5 font-light text-kitchen-ink-2">
-              Every step below runs whether or not anyone is free to look at a
-              screen. The kitchen&rsquo;s only job is the one it came for:
-              accept, and cook.
+              Give customers two ways to reach you: discover your restaurant
+              on Dine, or message your business directly on WhatsApp. Your team
+              stays in control of the food, the service and the delivery.
             </p>
           </div>
 
@@ -319,13 +330,13 @@ export default function KitchensPage() {
               data-reveal
               className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
             >
-              Included from day one
+              Built for your restaurant
             </p>
             <h2
               data-reveal
               className="kitchen-display mt-4 text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
             >
-              Six things, and no monthly software to learn.
+              Get found. Take orders. Keep in touch.
             </h2>
           </div>
 
@@ -377,17 +388,17 @@ export default function KitchensPage() {
             <div className="mx-auto grid max-w-[1200px] grid-cols-1 items-end gap-x-12 gap-y-8 px-[var(--kitchen-gut)] py-[clamp(3.5rem,9vh,6rem)] md:grid-cols-[minmax(0,1fr)_auto]">
               <div data-reveal>
                 <p className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-invert-ink-2 uppercase">
-                  For diners
+                  Discovery is part of Dine
                 </p>
                 <h2 className="kitchen-display mt-4 text-[clamp(1.9rem,3.6vw,3rem)] leading-tight">
-                  See the kitchens
+                  Your next customer
                   <br />
-                  already on it.
+                  could find you here.
                 </h2>
                 <p className="mt-6 max-w-[46ch] font-light text-kitchen-invert-ink-2">
-                  The marketplace is where a guest who has never heard of you
-                  finds you — and it is exactly what your listing will look like
-                  from their side of the screen.
+                  A WhatsApp number helps people who already know you order.
+                  Dine also gives people who do not know you a place to find
+                  your food. Explore the marketplace from a diner&apos;s side.
                 </p>
               </div>
 
@@ -395,7 +406,7 @@ export default function KitchensPage() {
                 data-reveal
                 className="flex items-center gap-4 text-[0.86rem] font-medium tracking-wide md:justify-self-end"
               >
-                Open the marketplace
+                Explore Dine
                 <span className="grid size-11 place-items-center rounded-full border border-kitchen-invert-hair text-base transition-transform duration-500 ease-out group-hover:translate-x-1">
                   →
                 </span>
@@ -404,10 +415,28 @@ export default function KitchensPage() {
           </Link>
         </section>
 
+        <Section label="Pricing" className="py-[clamp(4rem,9vh,6rem)]">
+          <div data-reveal className="max-w-[52ch]">
+            <h2 className="kitchen-display text-3xl leading-tight sm:text-4xl">
+              ₹7,500 a month. No Dine order commission.
+            </h2>
+            <p className="mt-5 font-light text-kitchen-ink-2">
+              Choose a term from one to twelve months. Every plan has the same
+              monthly price; longer commitments add marketing, reminders or
+              visibility benefits. The first month is collected at payment
+              setup, with monthly billing after that.
+            </p>
+            <p className="mt-4 text-sm text-kitchen-ink-3">
+              Delivery, applicable taxes, payment processing and paid campaigns
+              are separate. Ask about a seven-day free trial during onboarding.
+            </p>
+          </div>
+        </Section>
+
         {/* ---------------------------------------------------------------- apply */}
         <Section
           id="apply"
-          label="Join the network"
+          label="Get started"
           className="pt-[clamp(5.5rem,13vh,9rem)] pb-[clamp(4rem,9vh,6rem)]"
         >
           <div className="max-w-[40ch]">
@@ -415,18 +444,19 @@ export default function KitchensPage() {
               data-reveal
               className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
             >
-              Onboarding takes about a week
+              For restaurants in Hyderabad
             </p>
             <h2
               data-reveal
               className="kitchen-display mt-4 text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
             >
-              Tell us about the kitchen.
+              Put your restaurant on Dine.
             </h2>
             <p data-reveal className="mt-5 font-light text-kitchen-ink-2">
-              A rep reads every one of these. If it is a fit, they come to you,
-              set the number up in person, and stay on the first night of
-              service.
+              Share a few details and our team will contact you on WhatsApp.
+              We will walk you through your plan, business documents, menu and
+              WhatsApp connection, so you know what is needed to start taking
+              orders.
             </p>
           </div>
 

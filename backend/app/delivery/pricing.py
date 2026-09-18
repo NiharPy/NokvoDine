@@ -8,15 +8,19 @@ this application stores a location in — a `Restaurant`, an `Order`, and a
 
 ⚠️ QUOTING FAILS SOFT, ALWAYS. No courier, no coverage, every quote timing out,
 the whole delivery subsystem misconfigured: the answer is `None` and the caller
-charges `restaurant.delivery_fee_paise`. This is the rule `app/chat/places.py`
+falls back to the restaurant's own fee. This is the rule `app/chat/places.py`
 already follows for Google, and it matters more here — a courier API having a
 bad afternoon must not stop a restaurant taking orders. Nothing in this module
 raises.
 
 ⚠️ AND IT IS ASKED ONCE, AT CHECKOUT — not on every cart view. A quote is a
 billable third-party call keyed on (address, time), and the cart is looked at
-far more often than it is ordered. The cart shows the flat fee; the bill shows
-what a courier said.
+far more often than it is ordered.
+
+⚠️ NO COURIER IS IN ROTATION TODAY (README §145), SO THE HALF OF THIS FILE THAT
+RUNS IS THE OTHER ONE. `self_delivery_fee_paise` below is what actually prices
+every delivery on the platform: the kitchen's own rider, billed per kilometre
+(README §146). The courier seam above it is kept whole and quotes nobody.
 """
 
 from __future__ import annotations
@@ -24,9 +28,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import geo
 from app.delivery.base import Address
 from app.models.restaurant import Restaurant
 
@@ -123,6 +129,68 @@ def dropoff_from_address(address, diner_wa_id: str, name: str | None = None) -> 
         state=getattr(address, "state", None),
         postal=getattr(address, "pincode", None),
     )
+
+
+# ------------------------------------------------------- the kitchen's own fee
+#
+# README §146. No courier is involved in any of this: it is what a restaurant
+# charges to send its own rider, and it is arithmetic, not a quote. It lives
+# here anyway, next to `quote_at_checkout`, because "what does delivery cost"
+# must have ONE place to be asked — a second answer written next to the cart
+# would be the flat fee's whole failure mode all over again.
+
+
+def journey_km(restaurant, address) -> float | None:
+    """Kitchen to door, in kilometres, or None when that is not knowable.
+
+    ⚠️ STRAIGHT-LINE, AND DELIBERATELY SO. A rider travels further than this —
+    `app/couriers.py` puts the road factor at about 1.4 in Hyderabad — so the
+    error is always in the diner's favour, and it is a number both sides can
+    check on a map. Applying a road factor would make the bill depend on a
+    constant nobody outside this file has ever seen.
+
+    None means NOT PRICEABLE, never zero: a restaurant with no coordinates or
+    an address Google has not seen has no distance, and calling that nought
+    kilometres would put every unlocatable diner next door to the kitchen for
+    free. Same rule `app/core/geo.py` states for the function underneath.
+    """
+    if address is None:
+        return None
+    return geo.distance_km(
+        getattr(restaurant, "latitude", None),
+        getattr(restaurant, "longitude", None),
+        getattr(address, "latitude", None),
+        getattr(address, "longitude", None),
+    )
+
+
+def self_delivery_fee_paise(restaurant, distance_km: float | None) -> int:
+    """What this restaurant charges to carry an order that far. Integer paise.
+
+    ⚠️ THE ONLY PLACE THE RATE IS EVER MULTIPLIED. `CartService.calculate_totals`
+    calls it and nothing else does — every screen, receipt and invoice reads the
+    result from `CartTotals`, so there is one definition of a delivery charge in
+    the application, the way there is one definition of the tax.
+
+    ⚠️ NO DISTANCE MEANS NO CHARGE, AND THE CALLER MUST SAY SO. NULL rate
+    ("never configured") and an unknown distance both come back 0, which is the
+    same answer the flat fee gave for NULL and for the same reason: billing a
+    diner a number nobody chose is worse than billing them nothing. What must
+    not happen is a screen printing that 0 as "delivery included" — `CartTotals`
+    carries `delivery_per_km_paise` precisely so a renderer can tell "free" from
+    "not priced yet".
+
+    Decimal, not float: this multiplies money (README §5). `distance_km` is
+    already rounded to 100 m by `app/core/geo.py`, so the product is exact to a
+    tenth of a paisa and the rounding below only ever settles that.
+    """
+    rate = getattr(restaurant, "self_delivery_per_km_paise", None)
+    if not rate or distance_km is None or distance_km <= 0:
+        return 0
+    fee = (Decimal(str(rate)) * Decimal(str(distance_km))).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    )
+    return max(0, int(fee))
 
 
 # ---------------------------------------------------------------- quoting

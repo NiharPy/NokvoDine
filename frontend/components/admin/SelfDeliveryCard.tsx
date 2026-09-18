@@ -4,7 +4,7 @@ import { useState } from "react";
 
 import {
   ApiError,
-  SELF_DELIVERY_FEE_CAP_PAISE,
+  SELF_DELIVERY_PER_KM_CAP_PAISE,
   updateRestaurant,
   type AdminRestaurantDetail,
 } from "@/lib/api";
@@ -18,13 +18,17 @@ import {
  * false. A toggle whose only reachable action is a 400 is worse than no
  * toggle: it invites staff to break a restaurant and then tells them off.
  *
+ * ⚠️ IT IS A RATE PER KILOMETRE SINCE README §146. What a diner pays is this
+ * times the distance from the kitchen to their door, computed server-side at
+ * checkout — so the number typed here is never a bill, and this card says so
+ * rather than leaving staff to read "₹8" as what somebody will be charged.
+ *
  * ⚠️ NULL IS NOT ZERO. Null means nobody has been asked; zero means they were
  * asked and chose free delivery. Conflating them would re-prompt a restaurant
- * that already decided, every single time the page loaded. The server no longer
- * REFUSES a null — it seeds one from `delivery_fee_paise`, the same way
- * migration `c81f4a27e6d3` did for every row that already existed — so this
- * card's job is to let somebody state a number deliberately rather than inherit
- * one.
+ * that already decided, every single time the page loaded. Nothing seeds the
+ * column any more — §145's seed copied a per-DELIVERY fee in, which §146 made
+ * meaningless — so this card is the only place staff can state a rate, and a
+ * null one charges diners nothing until they do.
  *
  * ⚠️ THE DELIVERY-WALLET RULE IS GONE WITH THE SWITCH. It refused self-delivery
  * while the wallet held money, because the balance was prepaid to couriers and
@@ -43,20 +47,33 @@ export default function SelfDeliveryCard({
   restaurant: AdminRestaurantDetail;
   onChange: (next: AdminRestaurantDetail) => void;
 }) {
-  const configured = restaurant.self_delivery_fee_paise !== null;
+  const configured = restaurant.self_delivery_per_km_paise !== null;
 
   const [editing, setEditing] = useState(false);
   // Held as the typed string, not a number: a controlled number input that
   // coerces on every keystroke fights the operator when they clear it to retype.
-  const [fee, setFee] = useState(() => rupees(restaurant.self_delivery_fee_paise));
+  const [fee, setFee] = useState(() => rupees(restaurant.self_delivery_per_km_paise));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const capRupees = SELF_DELIVERY_FEE_CAP_PAISE / 100;
+  const capRupees = SELF_DELIVERY_PER_KM_CAP_PAISE / 100;
   const parsed = fee.trim() === "" ? NaN : Number(fee);
   const paise = Number.isFinite(parsed) ? Math.round(parsed * 100) : NaN;
   const feeValid =
-    Number.isFinite(paise) && paise >= 0 && paise <= SELF_DELIVERY_FEE_CAP_PAISE;
+    Number.isFinite(paise) && paise >= 0 && paise <= SELF_DELIVERY_PER_KM_CAP_PAISE;
+
+  // ⚠️ THE SENTENCE AFTER THE RATE, BUILT HERE RATHER THAN NESTED IN THE JSX.
+  // A rate is not a bill, so the card finishes the sum where it can: the
+  // radius is the longest trip this kitchen has agreed to make, and that
+  // product is the most any diner of theirs can be charged. With no radius set
+  // there is no journey to multiply, and saying where the distance is measured
+  // from is the most that can honestly be added.
+  const rate = restaurant.self_delivery_per_km_paise;
+  const radiusKm = restaurant.delivery_radius_km;
+  const ceiling =
+    rate && radiusKm
+      ? ` — up to ₹${rupees(Math.round(rate * radiusKm))} at the ${radiusKm} km edge of their radius.`
+      : ", measured in a straight line from the kitchen.";
 
   async function save(body: Parameters<typeof updateRestaurant>[1]) {
     setBusy(true);
@@ -87,15 +104,13 @@ export default function SelfDeliveryCard({
                 This restaurant delivers its own orders. No courier is quoted or
                 booked, and the diner is charged{" "}
                 <span className="font-medium tabular-nums">
-                  {restaurant.self_delivery_fee_paise === 0
-                    ? "nothing for delivery"
-                    : `₹${rupees(restaurant.self_delivery_fee_paise)}`}
+                  {rate === 0 ? "nothing for delivery" : `₹${rupees(rate)} per km`}
                 </span>
-                .
+                {rate === 0 ? "." : ceiling}
               </>
             ) : (
-              // NULL, stated rather than rendered as "₹0" — different things.
-              "This restaurant delivers its own orders. No delivery fee has been chosen, so diners are charged nothing for it."
+              // NULL, stated rather than rendered as "₹0/km" — different things.
+              "This restaurant delivers its own orders. No delivery rate has been chosen, so diners are charged nothing for it."
             )}
           </p>
         </div>
@@ -104,23 +119,24 @@ export default function SelfDeliveryCard({
       {!editing ? (
         <button
           onClick={() => {
-            setFee(rupees(restaurant.self_delivery_fee_paise));
+            setFee(rupees(restaurant.self_delivery_per_km_paise));
             setEditing(true);
           }}
           className="mt-4 rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
         >
-          Change delivery fee
+          Change delivery rate
         </button>
       ) : null}
 
       {editing ? (
         <div className="mt-4 rounded-lg border border-black/10 p-4 dark:border-white/10">
           <p className="text-sm font-medium">
-            {configured ? "Delivery fee" : "Set a delivery fee"}
+            {configured ? "Delivery rate" : "Set a delivery rate"}
           </p>
           <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
-            What the diner pays for your own rider. Enter <strong>0</strong> for
-            free delivery. Maximum ₹{capRupees}.
+            What the diner pays <strong>per kilometre</strong> for the
+            restaurant&apos;s own rider. Enter <strong>0</strong> for free
+            delivery. Maximum ₹{capRupees} per km.
           </p>
 
           <div className="mt-3 flex items-center gap-2">
@@ -130,12 +146,13 @@ export default function SelfDeliveryCard({
               onChange={(event) => setFee(event.target.value)}
               inputMode="decimal"
               autoFocus
-              aria-label="Delivery fee in rupees"
+              aria-label="Delivery rate in rupees per kilometre"
               className="w-28 rounded-lg border border-black/15 bg-white px-3 py-2 text-sm tabular-nums dark:border-white/15 dark:bg-neutral-900"
             />
+            <span className="text-sm text-neutral-500">per km</span>
             {fee.trim() !== "" && !feeValid ? (
               <span className="text-sm text-red-700 dark:text-red-300">
-                Between ₹0 and ₹{capRupees}.
+                Between ₹0 and ₹{capRupees} per km.
               </span>
             ) : null}
           </div>
@@ -148,17 +165,17 @@ export default function SelfDeliveryCard({
 
           <div className="mt-4 flex gap-2">
             <button
-              onClick={() => save({ self_delivery_fee_paise: paise })}
+              onClick={() => save({ self_delivery_per_km_paise: paise })}
               disabled={!feeValid || busy}
               className="rounded-lg bg-neutral-900 px-4 py-2 text-sm text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
             >
-              {busy ? "Saving…" : "Save fee"}
+              {busy ? "Saving…" : "Save rate"}
             </button>
             <button
               onClick={() => {
                 setEditing(false);
                 setError(null);
-                setFee(rupees(restaurant.self_delivery_fee_paise));
+                setFee(rupees(restaurant.self_delivery_per_km_paise));
               }}
               disabled={busy}
               className="rounded-lg border border-black/15 px-4 py-2 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"

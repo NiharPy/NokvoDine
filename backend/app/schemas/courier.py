@@ -20,7 +20,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.delivery import CourierAccount, CourierProvider
-from app.models.restaurant import SELF_DELIVERY_FEE_CAP_PAISE
+from app.models.restaurant import SELF_DELIVERY_PER_KM_CAP_PAISE
 
 
 class LocationIn(BaseModel):
@@ -57,13 +57,14 @@ class ModeIn(BaseModel):
     `self_delivery` the way `app/schemas/admin.py`'s PATCH has."""
 
     self_delivery: bool
+    #: What the kitchen charges PER KILOMETRE, in paise (README §146).
+    #:
     #: Required the moment `self_delivery` is true and the restaurant has never
     #: set one — `app/api/courier.py` enforces this on the RESULTING state,
     #: exactly as `app/api/admin.py:update_restaurant` already does. `None`
-    #: here means "leave whatever is already stored", which lets a request that
-    #: only flips the switch back to Pidge omit it.
-    self_delivery_fee_paise: int | None = Field(
-        default=None, ge=0, le=SELF_DELIVERY_FEE_CAP_PAISE
+    #: here means "leave whatever is already stored".
+    self_delivery_per_km_paise: int | None = Field(
+        default=None, ge=0, le=SELF_DELIVERY_PER_KM_CAP_PAISE
     )
 
 
@@ -155,7 +156,10 @@ class DeliverySettingsOut(BaseModel):
     #: single URL on screen.
     topup_url: str | None = None
     self_delivery: bool
-    self_delivery_fee_paise: int | None = None
+    #: Paise per kilometre, not per delivery (README §146). The console reads
+    #: `delivery_radius_km` beside it, because the rate alone does not tell an
+    #: owner what their diners will actually pay.
+    self_delivery_per_km_paise: int | None = None
     partner: PartnerOut | None = None
     #: Present only while switching to in-house would be refused. `None` is
     #: "nothing is stopping you", not "unknown".
