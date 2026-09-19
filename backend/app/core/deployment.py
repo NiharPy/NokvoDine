@@ -169,6 +169,12 @@ def _unsafe(settings) -> list[str]:
             "which looks exactly like success to the restaurant."
         )
 
+    if settings.payu_mode != "live" and settings.payu_key:
+        problems.append(
+            "PAYU_MODE is 'test' with PAYU_KEY set. New subscription mandates "
+            "would be registered on PayU's test gateway."
+        )
+
     if settings.cashfree_payout_mode != "production" and (
         settings.cashfree_payout_client_id
     ):
@@ -222,6 +228,12 @@ def check_settings() -> None:
             "\n  or run"
             "\n  this process with ENVIRONMENT=production if that is what it is."
             "\n"
+        )
+
+    if not settings.is_production and settings.payu_mode == "live":
+        raise UnsafeSettings(
+            "\n  REFUSING TO START\n  PAYU_MODE is 'live' on a development process. "
+            "This process could register a real mandate.\n"
         )
 
     # ⚠️ THE SAME ARGUMENT AS CASHFREE_MODE ABOVE, ONE STEP WORSE. That one is

@@ -1998,25 +1998,11 @@ export const connectWhatsApp = (restaurantId: number, body: ConnectInput) =>
 
 // ------------------------------------------------------------- subscriptions
 
-/** What the browser needs to open Cashfree's checkout.
- *
- *  ⚠️ NO SIGNED FIELDS ANY MORE. PayU's hosted checkout was a form whose hash
- *  covered every value, so a page had to post them verbatim and a helpful extra
- *  attribute invalidated the signature. Cashfree mints a session server-side,
- *  so what crosses is an opaque id — nothing here to get subtly wrong. */
-export type CashfreeCheckout = {
-  /** Ours — the `nk…` id, so the console can say what is being paid for. */
-  subscription_id: string;
-  /** Cashfree's, short-lived, and the only thing their SDK needs. */
-  session_id: string;
-  /** `sandbox` or `production`. ⚠️ SENT RATHER THAN COMPILED IN: a build that
-   *  hardcoded it would hand a sandbox session to the live gateway and fail
-   *  with nothing useful said. */
-  mode: string;
-};
+/** Signed PayU checkout fields; submit every returned field unchanged. */
+export type PayUCheckout = { action: string; fields: Record<string, string> };
 
 export const startCheckout = (restaurantId: number) =>
-  request<CashfreeCheckout>(
+  request<PayUCheckout>(
     `/api/admin/restaurants/${restaurantId}/subscription/checkout`,
     { method: "POST" },
   );

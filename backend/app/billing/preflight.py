@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import sys
 
-from app.billing import cashfree
+from app.billing import cashfree, payu
 from app.core.config import settings
 
 #: Cashfree's words for the two answers that mean something here. A rejected
@@ -56,6 +56,34 @@ def _mask(secret: str) -> str:
 
 async def run() -> tuple[bool, list[str]]:
     """Returns (ok, lines)."""
+    if (
+        payu.configured()
+        and settings.payu_callback_token
+        and not cashfree.configured()
+        and (settings.is_production or settings.payu_mode == "live")
+    ):
+        out = [
+            f"  environment       {settings.environment}",
+            f"  PAYU_MODE         {settings.payu_mode}",
+            f"  PAYU_KEY          {settings.payu_key or '(unset)'}",
+            f"  salt              {_mask(settings.payu_salt)}",
+            f"  callback token    {'set' if settings.payu_callback_token else '(unset)'}",
+            f"  PUBLIC_BASE_URL   {settings.public_base_url or '(unset)'}",
+            f"  checkout          {payu.checkout_url()}",
+        ]
+        problems = []
+        if not settings.payu_callback_token:
+            problems.append("PAYU_CALLBACK_TOKEN is unset; PayU callbacks cannot be recorded.")
+        if not settings.public_base_url:
+            problems.append("PUBLIC_BASE_URL is unset; there is no address for PayU to return to.")
+        if settings.is_production and settings.payu_mode != "live":
+            problems.append("production with PAYU_MODE=test would register test mandates.")
+        if not settings.is_production and settings.payu_mode == "live":
+            problems.append("development with PAYU_MODE=live could charge a real card.")
+        if problems:
+            return False, out + [f"  ✗ {problem}" for problem in problems]
+        out.append("  ✓ PayU credentials are configured; webhook and live payment still need an end-to-end check.")
+        return True, out
     out: list[str] = []
     mode = settings.cashfree_mode
     out.append(f"  environment       {settings.environment}")

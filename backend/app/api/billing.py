@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import json as _json
 
 from app.billing import trial
-from app.billing import cashfree, golive, service
+from app.billing import cashfree, golive, payu, service
 from app.core.admin import SuperAdmin
 from app.core.config import settings
 from app.core.db import as_utc, get_session
@@ -79,25 +79,13 @@ class SubscriptionOut(BaseModel):
 
 
 class CheckoutOut(BaseModel):
-    """Everything the browser needs to open checkout, and nothing else.
+    """Signed PayU form fields; the browser must POST them verbatim."""
 
-    ⚠️ NO SIGNED FIELDS ANY MORE. PayU's hosted checkout was a form whose hash
-    covered every value, so the page had to post them verbatim — a helpful
-    extra field invalidated the signature and the refusal named none of them.
-    Cashfree mints a session server-side instead, so what crosses to the browser
-    is an opaque id it hands to their SDK. There is nothing here to get subtly
-    wrong, which is the one unambiguous improvement in §131.
-    """
-
-    #: Ours — the `nk…` id, so the console can correlate what it is paying for.
-    subscription_id: str
-    #: Cashfree's, and short-lived. The only thing the SDK needs.
-    session_id: str
-    #: `sandbox` or `production`, so the SDK is initialised against the same
-    #: environment that minted the session. ⚠️ SENT RATHER THAN COMPILED IN:
-    #: a frontend build that hardcoded `production` would silently send a
-    #: sandbox session to the live gateway and fail with nothing useful said.
-    mode: str
+    action: str | None = None
+    fields: dict[str, str] | None = None
+    subscription_id: str | None = None
+    session_id: str | None = None
+    mode: str | None = None
 
 
 async def _subscription(db: AsyncSession, restaurant_id: int) -> Subscription:
@@ -154,7 +142,7 @@ async def show(
 async def checkout(
     restaurant_id: int, db: SessionDep, actor: SuperAdmin
 ) -> CheckoutOut:
-    """The Cashfree session that registers the mandate and collects month one.
+    """The PayU form that registers the mandate and collects month one.
 
     ⚠️ IDEMPOTENT, AND THAT IS THE POINT OF IT BEING A ROUTE RATHER THAN A
     CALCULATION. The pay step can be rendered many times — a refresh, a back
@@ -173,25 +161,37 @@ async def checkout(
     if restaurant is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such restaurant.")
 
-    return_url = _return_url()
+    return_url = _cashfree_return_url() if row.gateway == "cashfree" else _return_url()
     try:
         session = await service.consent_form(
             db, row, restaurant, surl=return_url, furl=return_url
         )
-    except cashfree.NotConfigured as exc:
+    except (payu.NotConfigured, cashfree.NotConfigured) as exc:
         # Addressed to whoever has to fix it, which is an operator, not a rep.
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             f"Subscription billing is not configured on this deployment: {exc}",
         ) from None
-    except cashfree.CashfreeError as exc:
+    except (payu.PayUError, cashfree.CashfreeError) as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
 
-    return CheckoutOut(**session)
+    if row.gateway == "cashfree":
+        return CheckoutOut(**session)
+    return CheckoutOut(action=payu.checkout_url(), fields=session)
+
+
+def _cashfree_return_url() -> str:
+    base = (settings.public_base_url or "").strip().rstrip("/")
+    if not base or not settings.billing_callback_token:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "PUBLIC_BASE_URL or BILLING_CALLBACK_TOKEN is not configured",
+        )
+    return f"{base}/api/webhooks/billing/return/{settings.billing_callback_token}"
 
 
 def _return_url() -> str:
-    """Where Cashfree sends the browser back. Absolute, because they require it.
+    """Where PayU sends the browser back. Absolute, because they require it.
 
     ⚠️ A WRONG `public_base_url` DOES NOT FAIL HERE — it fails at Cashfree,
     after the owner has entered their card. That is the §2 trap's exact shape,
@@ -207,16 +207,16 @@ def _return_url() -> str:
     if not base:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "PUBLIC_BASE_URL is unset, so there is no address for Cashfree "
+            "PUBLIC_BASE_URL is unset, so there is no address for PayU "
             "to return the owner to. Set it before taking a payment.",
         )
-    if not settings.billing_callback_token:
+    if not settings.payu_callback_token:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "BILLING_CALLBACK_TOKEN is unset, so the return endpoint would "
+            "PAYU_CALLBACK_TOKEN is unset, so the return endpoint would "
             "refuse the response to a payment already taken.",
         )
-    return f"{base}/api/webhooks/billing/return/{settings.billing_callback_token}"
+    return f"{base}/api/webhooks/billing/payu/return/{settings.payu_callback_token}"
 
 
 # ----------------------------------------------------------------- the hooks
@@ -360,6 +360,48 @@ async def billing_webhook(
     _guard(path_token)
     await _handle(request, db)
     return PlainTextResponse("ok")
+
+
+def _payu_guard(path_token: str) -> None:
+    if not settings.payu_callback_token:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "webhook is not configured")
+    if not _secrets.compare_digest(path_token, settings.payu_callback_token):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "bad token")
+
+
+async def _handle_payu(request: Request, db: AsyncSession) -> Subscription | None:
+    form = await request.form()
+    fields = {key: str(value) for key, value in form.items()}
+    if not payu.verify_response(fields):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "bad signature")
+    return await service.apply_response(db, fields)
+
+
+@hooks.post("/payu/{path_token}")
+async def payu_webhook(
+    path_token: str, request: Request, db: AsyncSession = Depends(get_session)
+) -> PlainTextResponse:
+    """PayU server-to-server callback for subscription and legacy campaign events."""
+    _payu_guard(path_token)
+    await _handle_payu(request, db)
+    return PlainTextResponse("ok")
+
+
+@hooks.post("/payu/return/{path_token}")
+async def payu_return(
+    path_token: str, request: Request, db: AsyncSession = Depends(get_session)
+) -> RedirectResponse:
+    """Verify PayU's browser POST before redirecting to the console."""
+    _payu_guard(path_token)
+    row = await _handle_payu(request, db)
+    base = (settings.public_base_url or "").rstrip("/")
+    if row is None:
+        return RedirectResponse(f"{base}/admin/restaurants", status_code=303)
+    return RedirectResponse(
+        f"{base}/admin/restaurants/{row.restaurant_id}/connect?"
+        f"{'paid=1' if row.charges_collected else 'pending=1'}",
+        status_code=303,
+    )
 
 
 async def _returning_subscription(

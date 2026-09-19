@@ -60,6 +60,9 @@ QUIET_WINDOWS: tuple[tuple[time, time], ...] = (
 #: argument the 48-hour PayU floor made against submitting at exactly 48. So
 #: the runner aims at three days and asserts against 25 hours.
 NOTICE_MIN = timedelta(hours=25)
+# PayU requires the pre-debit notification to precede cards/UPI debits by at
+# least 48 hours; Cashfree legacy rows continue using NOTICE_MIN above.
+PAYU_NOTICE_MIN = timedelta(hours=48)
 SUBMIT_LEAD = timedelta(days=3)
 
 #: How far ahead a charge may be handed over. ⚠️ A HARD SKIP, NOT A CLAMP — a
@@ -222,6 +225,10 @@ def backoff_for(attempts: int) -> timedelta:
 
 def settle_after(instrument: str | None) -> timedelta:
     return SETTLE_AFTER.get(instrument or "", SETTLE_DEFAULT)
+
+
+def request_id_for(txnid: str) -> str:
+    return f"pre-{txnid}"[:64]
 
 
 # ------------------------------------------------------------- identifiers

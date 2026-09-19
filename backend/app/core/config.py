@@ -461,6 +461,14 @@ class Settings(BaseSettings):
 
     billing_callback_token: str = ""
 
+    # PayU subscription billing credentials. Campaign and diner one-off
+    # payments may continue using Cashfree during this migration; subscription
+    # mandates and recurring debits use PayU exclusively.
+    payu_key: str = ""
+    payu_salt: str = ""
+    payu_callback_token: str = ""
+    payu_mode: Literal["test", "live"] = "test"
+
     # ------------------------------------------------------------- Cashfree
     #
     # README §131. Replaces the PayU block above wholesale — one merchant

@@ -40,7 +40,7 @@ from datetime import UTC, date, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing import cashfree, golive, schedule
+from app.billing import cashfree, golive, payu, schedule
 from app.core.config import settings
 from app.models import (
     ChargeStatus,
@@ -540,23 +540,55 @@ async def consent_form(
     ONE mandate until that one fails; `mandate_txnid` is unique, so the database
     agrees.
     """
+    # Legacy Cashfree rows remain usable while their mandates are migrated.
+    if row.gateway == "cashfree":
+        if not cashfree.configured():
+            raise cashfree.NotConfigured("CASHFREE_APP_ID / CASHFREE_SECRET_KEY are unset")
+        plan = BY_CODE.get(row.plan_code)
+        if plan is None:
+            raise cashfree.CashfreeError(f"{row.plan_code!r} is not a known plan")
+        if row.status is not SubscriptionStatus.pending_mandate:
+            raise cashfree.CashfreeError(f"this subscription is {row.status.value}, not awaiting a mandate")
+        today = datetime.now(UTC).date()
+        if not row.mandate_txnid:
+            row.mandate_txnid = schedule.txnid_for(row.id, today)
+            await db.commit()
+        body = await cashfree.create_subscription(
+            subscription_id=row.mandate_txnid,
+            plan_name=f"NOKVO Dine {plan.label} — {plan.unlock}",
+            amount_paise=plan.monthly_paise,
+            cycles=row.term_months,
+            customer_id=f"restaurant-{row.restaurant_id}",
+            customer_phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
+            customer_email=restaurant.support_email or "billing@nokvo.in",
+            customer_name=restaurant.name,
+            first_charge_time=_iso(schedule.payment_start_date(today)),
+            expiry_time=_iso(schedule.term_end(today, row.term_months)),
+            return_url=surl,
+        )
+        session = str(body.get("subscription_session_id") or "")
+        if not session:
+            raise cashfree.CashfreeError("Cashfree returned no subscription session")
+        if body.get("cf_subscription_id"):
+            row.mandate_id = str(body["cf_subscription_id"])
+            await db.commit()
+        return {"subscription_id": row.mandate_txnid, "session_id": session, "mode": settings.cashfree_mode}
+
     # ⚠️ CHECKED BEFORE ANYTHING IS MINTED OR SENT. PayU got this for free —
     # `checkout_params` signed locally and raised `NotConfigured` with no
     # network call — and it would be easy to lose here, because an unconfigured
     # deployment would otherwise fail somewhere inside an HTTP client instead of
     # saying the one thing an operator needs to read.
-    if not cashfree.configured():
-        raise cashfree.NotConfigured(
-            "CASHFREE_APP_ID / CASHFREE_SECRET_KEY are unset"
-        )
+    if not payu.configured():
+        raise payu.NotConfigured("PAYU_KEY / PAYU_SALT are unset")
 
     plan = BY_CODE.get(row.plan_code)
     if plan is None:
-        raise cashfree.CashfreeError(f"{row.plan_code!r} is not a known plan")
+        raise payu.PayUError(f"{row.plan_code!r} is not a known plan")
     if row.status is not SubscriptionStatus.pending_mandate:
         # Re-registering would take a second ₹7,500 and leave two mandates,
         # where cancelling one would cancel nothing.
-        raise cashfree.CashfreeError(
+        raise payu.PayUError(
             f"this subscription is {row.status.value}, not awaiting a mandate"
         )
 
@@ -565,40 +597,22 @@ async def consent_form(
         row.mandate_txnid = schedule.txnid_for(row.id, today)
         await db.commit()
 
-    body = await cashfree.create_subscription(
-        subscription_id=row.mandate_txnid,
-        plan_name=f"NOKVO Dine {plan.label} — {plan.unlock}",
-        # ⚠️ THE AMOUNT COMES FROM THE PLAN TABLE IN CODE, NEVER FROM A REQUEST.
-        # The same rule `app/wallet/razorpay.py:create_order` states: what the
-        # restaurant is charged is what we set, not what a page proposed.
+    details = payu.si_details(
         amount_paise=plan.monthly_paise,
-        cycles=row.term_months,
-        customer_id=f"restaurant-{row.restaurant_id}",
-        customer_phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
-        customer_email=restaurant.support_email or "billing@nokvo.in",
-        # The restaurant's own name is the truthful answer to "who is paying".
-        customer_name=restaurant.name,
-        first_charge_time=_iso(schedule.payment_start_date(today)),
-        expiry_time=_iso(schedule.term_end(today, row.term_months)),
-        return_url=surl,
+        start=schedule.payment_start_date(today),
+        end=schedule.term_end(today, row.term_months),
     )
-
-    session = str(body.get("subscription_session_id") or "")
-    if not session:
-        raise cashfree.CashfreeError(
-            "Cashfree returned no subscription session; nothing to send the "
-            "browser to"
-        )
-    # Cashfree's own id for the mandate, read back rather than assumed —
-    # README §2's rule, and the 2026-08-27 currency incident's lesson.
-    if body.get("cf_subscription_id"):
-        row.mandate_id = str(body["cf_subscription_id"])
-        await db.commit()
-    return {
-        "subscription_id": row.mandate_txnid,
-        "session_id": session,
-        "mode": settings.cashfree_mode,
-    }
+    return payu.checkout_params(
+        txnid=row.mandate_txnid,
+        amount_paise=plan.monthly_paise,
+        productinfo=f"NOKVO Dine {plan.label} — {plan.unlock}",
+        firstname=restaurant.name,
+        email=restaurant.support_email or "billing@nokvo.in",
+        phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
+        surl=surl,
+        furl=furl,
+        details=details,
+    )
 
 
 def _iso(on) -> str:

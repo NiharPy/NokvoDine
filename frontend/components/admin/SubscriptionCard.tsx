@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 
-import { openCheckout } from "@/lib/cashfree";
+import { openPayUCheckout } from "@/lib/payu";
 import { formatPaise } from "@/lib/money";
 import {
   ApiError,
@@ -95,7 +95,7 @@ export default function SubscriptionCard({
       // ⚠️ NO HIDDEN FORM AND NO NEXT-TICK SUBMIT ANY MORE. PayU needed the
       // inputs rendered before they could be posted; Cashfree takes a session
       // id, so the click opens checkout directly.
-      await openCheckout(checkout.session_id, checkout.mode);
+      openPayUCheckout(checkout);
     } catch (err) {
       setProblem(
         err instanceof ApiError ? err.message : "Could not start the payment.",

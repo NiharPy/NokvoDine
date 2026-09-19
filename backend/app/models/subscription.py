@@ -493,6 +493,12 @@ class SubscriptionCharge(Base):
     #: pair above.
     gateway_payment_id: Mapped[str | None] = mapped_column(String(64))
 
+    # PayU recurring-debit bookkeeping. Cashfree legacy rows leave these NULL.
+    predebit_status: Mapped[str | None] = mapped_column(String(64))
+    predebit_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    invoice_display_number: Mapped[str | None] = mapped_column(String(32))
+
     #: How many times we have asked the gateway about this row. Not the same as
     #: `attempt_no`: one attempt may be re-queried several times while `pending`.
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")

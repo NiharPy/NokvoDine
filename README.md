@@ -18524,6 +18524,39 @@ one-shot renderer, allowing it to read the private environment file and assign
 the generated 0600 config to Alertmanager's uid 65534. The API service retains
 its non-root image default.
 
+## Subscription gateway migration: Cashfree to PayU (2026-09-19)
+
+New restaurant subscriptions now use PayU Hosted Subscriptions. PayU's official
+integration requires a signed `_payment` consent transaction, SHA-512 request
+and reverse-response hashes, a pre-debit notification at least 24–36 hours
+before card/UPI debits, and `si_transaction` for the recurring debit. The code
+uses the conservative 48-hour notice window and verifies both the browser return
+and server callback before changing subscription state.
+
+The migration is staged because a mandate cannot be transferred between
+gateways. Existing rows retain `gateway='cashfree'` and continue through the
+legacy Cashfree reconciler; new rows are created with `gateway='payu'`. The
+`f6a9d2c4b7e1` migration changes the database default and adds PayU's pre-debit
+ledger fields without rewriting existing mandates. A later re-authorization
+campaign can move an individual legacy row after the owner approves a new PayU
+mandate.
+
+Operational cutover:
+
+1. Set `PAYU_KEY`, `PAYU_SALT`, `PAYU_CALLBACK_TOKEN`, and `PAYU_MODE=live` in
+   the production secret store.
+2. Configure PayU payment webhooks to
+   `/api/webhooks/billing/payu/<PAYU_CALLBACK_TOKEN>` and allow PayU's callback
+   POSTs through the production firewall.
+3. Run `python -m app.billing.preflight --check` on the production container.
+4. Complete one low-value test mandate, confirm the signed callback and first
+   recurring debit in `subscription_charges`, then enable onboarding traffic.
+
+The implementation follows PayU's [recurring payments guide](https://docs.payu.in/docs/using-api-integration-recurring-payments),
+[authentication and hash reference](https://docs.payu.in/reference/authentication-with-payu-apis),
+[hosted subscriptions guide](https://docs.payu.in/docs/payu-hosted-integration-subscriptions),
+and [webhook callback reference](https://docs.payu.in/reference/transaction-callback-api).
+
 ## 152. The switch was off again, and nothing said so — again (2026-09-19)
 
 Reported as: *"I turned on the bot and got a text from a number, but the bot

@@ -45,7 +45,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.billing import cashfree, trial, schedule, service
+from app.billing import cashfree, payu, trial, schedule, service
 from app.core.db import as_utc
 from app.core.observability import beat, capture_loop_error, register_loop
 from app.models import (
@@ -203,7 +203,7 @@ class BillingReconciler:
             if await self._owns(db):
                 counts["trials_expired"] = await trial.expire_due(db)
 
-        if not cashfree.configured():
+        if not cashfree.configured() and not payu.configured():
             # ⚠️ NOT AN ERROR, AND NOT A REASON NOT TO RUN. A deployment with no
             # Cashfree credentials has no subscriptions to collect; saying so
             # once per tick at DEBUG is the right volume for a supported state.
@@ -250,6 +250,29 @@ class BillingReconciler:
 
         chased = 0
         for row in rows:
+            if row.gateway == "payu":
+                try:
+                    body = await payu.verify_payment(row.mandate_txnid)
+                except payu.PayUError as exc:
+                    row.last_checked_at = datetime.now(UTC)
+                    await db.commit()
+                    log.warning("billing: could not verify PayU mandate for restaurant %s: %s", row.restaurant_id, exc)
+                    continue
+                found = payu.read_transaction(body, row.mandate_txnid)
+                if found is None:
+                    row.last_checked_at = datetime.now(UTC)
+                    await db.commit()
+                    continue
+                await service.apply_response(db, {
+                    "txnid": row.mandate_txnid,
+                    "status": str(found.get("status") or ""),
+                    "payment_id": str(found.get("mihpayid") or ""),
+                    "amount": str(found.get("amount") or ""),
+                    "instrument": str(found.get("mode") or ""),
+                    "reason": str(found.get("error_Message") or ""),
+                })
+                chased += 1
+                continue
             try:
                 body = await cashfree.get_subscription(row.mandate_txnid)
             except cashfree.CashfreeError as exc:
@@ -378,7 +401,7 @@ class BillingReconciler:
             await db.scalars(
                 select(SubscriptionCharge)
                 .where(
-                    SubscriptionCharge.status == ChargeStatus.scheduled,
+                    SubscriptionCharge.status.in_((ChargeStatus.scheduled, ChargeStatus.notified)),
                     SubscriptionCharge.debit_on
                     <= (now + schedule.SUBMIT_LEAD).date(),
                 )
@@ -395,6 +418,70 @@ class BillingReconciler:
             instrument = (
                 row.mandate_instrument.value if row.mandate_instrument else None
             )
+
+            if row.gateway == "payu":
+                # PayU requires a pre-debit notice at least 48 hours before a
+                # card/UPI debit. The notice is persisted so a retry cannot
+                # notify twice; the actual debit is sent on the scheduled date.
+                if charge.predebit_sent_at is None:
+                    ahead = schedule._due_at(charge.debit_on) - now
+                    if ahead < schedule.PAYU_NOTICE_MIN:
+                        charge.debit_on = schedule.earliest_debit_after(now)
+                        await db.commit()
+                        continue
+                    try:
+                        body = await payu.pre_debit(
+                            authpayuid=row.mandate_id or "",
+                            request_id=charge.request_id or schedule.request_id_for(charge.txnid),
+                            debit_on=charge.debit_on,
+                            amount_paise=charge.amount_paise,
+                            invoice_display_number=charge.invoice_display_number if instrument == "card" else None,
+                            mandate_seq_no=getattr(row, "mandate_seq_no", 1) + 1 if instrument == "upi" else None,
+                        )
+                    except payu.PayUError as exc:
+                        charge.last_error = str(exc)[:500]
+                        charge.attempts += 1
+                        await db.commit()
+                        continue
+                    if str(body.get("status")) != "1":
+                        charge.last_error = str(body.get("msg") or body)[:500]
+                        charge.attempts += 1
+                        await db.commit()
+                        continue
+                    charge.request_id = charge.request_id or schedule.request_id_for(charge.txnid)
+                    charge.predebit_sent_at = datetime.now(UTC)
+                    charge.predebit_status = str(body.get("approvedStatus") or "sent")[:64]
+                    charge.status = ChargeStatus.notified
+                    await db.commit()
+                    submitted += 1
+                    continue
+
+                if charge.debit_on > now.date():
+                    continue
+                try:
+                    body = await payu.si_transaction(
+                        authpayuid=row.mandate_id or "",
+                        txnid=charge.txnid,
+                        amount_paise=charge.amount_paise,
+                        invoice_display_number=charge.invoice_display_number if instrument == "card" else None,
+                        mandate_seq_no=getattr(row, "mandate_seq_no", 1) + 1 if instrument == "upi" else None,
+                    )
+                except payu.PayUError as exc:
+                    charge.status = ChargeStatus.pending
+                    charge.last_error = str(exc)[:500]
+                    charge.attempts += 1
+                    await db.commit()
+                    continue
+                await service.apply_response(db, {
+                    "txnid": charge.txnid,
+                    "status": str(body.get("status") or ""),
+                    "payment_id": str(body.get("payuid") or body.get("mihpayid") or ""),
+                    "amount": payu.amount_field(charge.amount_paise),
+                    "instrument": instrument or "",
+                    "reason": str(body.get("msg") or ""),
+                })
+                submitted += 1
+                continue
 
             if schedule.too_late_to_submit(charge.debit_on, now=now):
                 # ⚠️ THE NOTICE CAN NO LONGER MAKE THIS DATE LEGAL, so the DATE
@@ -501,6 +588,27 @@ class BillingReconciler:
             instrument = (
                 row.mandate_instrument.value if row.mandate_instrument else None
             )
+            if row.gateway == "payu":
+                try:
+                    body = await payu.verify_payment(charge.txnid)
+                except payu.PayUError as exc:
+                    charge.attempts += 1
+                    charge.last_error = str(exc)[:500]
+                    await db.commit()
+                    continue
+                found = payu.read_transaction(body, charge.txnid)
+                if found is None:
+                    continue
+                await service.apply_response(db, {
+                    "txnid": charge.txnid,
+                    "status": str(found.get("status") or ""),
+                    "payment_id": str(found.get("mihpayid") or found.get("payuid") or ""),
+                    "amount": str(found.get("amount") or ""),
+                    "instrument": str(found.get("mode") or instrument or ""),
+                    "reason": str(found.get("error_Message") or found.get("error") or ""),
+                })
+                settled += 1
+                continue
             # ⚠️ `as_utc` BECAUSE THESE COLUMNS COME OUT OF THE DATABASE.
             # `DateTime(timezone=True)` describes the COLUMN, not what the
             # driver returns: asyncpg hands back aware datetimes and SQLite

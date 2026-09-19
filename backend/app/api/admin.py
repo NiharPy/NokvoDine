@@ -460,6 +460,20 @@ async def create_restaurant(
                 plan_code=plan.code,
                 term_months=plan.months,
                 status=SubscriptionStatus.pending_mandate,
+                # PayU is the production subscription gateway. Keep the
+                # Cashfree fallback for legacy/test deployments until their
+                # secret store has been populated with PayU credentials.
+                gateway=(
+                    "payu"
+                    if settings.payu_mode == "live"
+                    or (
+                        settings.payu_key
+                        and settings.payu_salt
+                        and not settings.cashfree_app_id
+                        and not settings.cashfree_webhook_secret
+                    )
+                    else "cashfree"
+                ),
             )
         )
 
