@@ -432,12 +432,16 @@ class ReplyComposer:
         if not settings.taste_graph_enabled:
             return ""
         try:
-            profile = await asyncio.wait_for(
-                profile_for(
-                    self._db, diner_wa_id=diner_wa_id, restaurant_id=restaurant_id
-                ),
-                timeout=settings.taste_profile_timeout_ms / 1000.0,
-            )
+            # Cancelling a database query can invalidate its connection. Keep
+            # this optional lookup out of the caller's transaction so a timeout
+            # cannot break the cart read that follows, or roll back its work.
+            async with AsyncSession(bind=self._db.bind, expire_on_commit=False) as lookup:
+                profile = await asyncio.wait_for(
+                    profile_for(
+                        lookup, diner_wa_id=diner_wa_id, restaurant_id=restaurant_id
+                    ),
+                    timeout=settings.taste_profile_timeout_ms / 1000.0,
+                )
         except TimeoutError:
             log.warning("taste profile lookup timed out; answering without it")
             return ""

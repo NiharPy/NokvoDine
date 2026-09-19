@@ -164,3 +164,44 @@ async def test_a_failing_lookup_degrades_to_no_profile(db, restaurant_a, monkeyp
 
     monkeypatch.setattr("app.chat.composer.profile_for", _broken)
     assert await ReplyComposer(db)._profile_block(restaurant_a.id, DINER) == ""
+
+
+async def test_profile_timeout_cannot_invalidate_the_callers_transaction(tmp_path, monkeypatch):
+    """Driver cancellation must not lose pending work or break the next read."""
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from app.core.config import settings
+
+    # A file gives the caller and optional lookup separate real connections,
+    # like the production pool; in-memory SQLite shares a single connection.
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'profile-timeout.db'}")
+    monkeypatch.setattr(settings, "taste_graph_enabled", True)
+    monkeypatch.setattr(settings, "taste_profile_timeout_ms", 50)
+    cancelled = []
+
+    async def slow(lookup, **kwargs):
+        try:
+            await lookup.execute(text("SELECT 1"))
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Model the SQL driver's connection invalidation on cancellation.
+            await lookup.invalidate()
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr("app.chat.composer.profile_for", slow)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("CREATE TABLE pending_work (value INTEGER)"))
+        async with AsyncSession(engine) as caller:
+            await caller.execute(text("INSERT INTO pending_work VALUES (7)"))
+            assert await ReplyComposer(caller)._profile_block(1, DINER) == ""
+            assert cancelled
+            assert await caller.scalar(text("SELECT value FROM pending_work")) == 7
+            await caller.commit()
+        async with AsyncSession(engine) as verification:
+            assert await verification.scalar(text("SELECT value FROM pending_work")) == 7
+    finally:
+        await engine.dispose()
