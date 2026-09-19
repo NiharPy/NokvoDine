@@ -23,6 +23,7 @@ fi
 
 docker build -f backend/Dockerfile -t nokvo-secrets-sync .
 docker run --rm \
+    --user 0:0 \
     --volume /opt/nokvo:/opt/nokvo \
     --workdir /opt/nokvo/app --entrypoint python \
     nokvo-secrets-sync scripts/render-alertmanager.py \

@@ -18514,6 +18514,16 @@ dropped 54 messages emits no metric, so there is still nothing to alert on.
 `bot_enabled` being off is a deliberate silence and a console banner is
 probably the right answer rather than a page — but neither is built.
 
+## Deployment renderer permissions (2026-09-19)
+
+Deploy run `35442982494` failed before building and migrating the release:
+`render-alertmanager.py` could not read `/opt/nokvo/.env.prod`. The backend
+image declares `USER nokvo`; omitting `--user` does not run a container as root.
+`scripts/render-alertmanager.sh` now explicitly uses `--user 0:0` for its
+one-shot renderer, allowing it to read the private environment file and assign
+the generated 0600 config to Alertmanager's uid 65534. The API service retains
+its non-root image default.
+
 ## 152. The switch was off again, and nothing said so — again (2026-09-19)
 
 Reported as: *"I turned on the bot and got a text from a number, but the bot
