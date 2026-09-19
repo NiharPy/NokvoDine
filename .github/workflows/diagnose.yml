@@ -28,6 +28,7 @@ on:
         type: choice
         options:
           - bot            # why is the bot not answering
+          - riders         # can an order actually reach a door: rosters, runs, and whether the rider was tracked
           - flows-status   # per-tenant flow ids and their live status
           - flows-keys     # per-tenant Flow encryption key, as Meta sees it
           - settings       # would the production safety check let this boot
@@ -67,6 +68,13 @@ jobs:
           set -euo pipefail
           case "${{ inputs.task }}" in
             bot)          CMD="python -m app.diagnose bot" ;;
+            # ⚠️ THE ONLY TASK THAT COVERS HOW EVERY ORDER ACTUALLY REACHES A
+            # DOOR. Every other one here was written while a courier carried
+            # the food; in-house has been the only mode since README §145, and
+            # until this existed the mode that carries everything was the one
+            # with no way to ask whether it works. Read-only: rosters, runs,
+            # and whether a single position was ever recorded.
+            riders)       CMD="python -m app.diagnose riders" ;;
             flows-status) CMD="python -m app.onboarding.flows status" ;;
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
             settings)     CMD="python -m app.diagnose settings" ;;

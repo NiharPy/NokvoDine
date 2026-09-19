@@ -1,6 +1,7 @@
 """Why is the bot not answering? A read-only report, runnable where the data is.
 
     python -m app.diagnose bot
+    python -m app.diagnose riders      can an order actually reach a door
 
 ⚠️ THIS EXISTS BECAUSE THE ANSWER LIVES SOMEWHERE THE PERSON ASKING CANNOT
 REACH. Production Postgres admits a short list of IPs and SSH admits one; a
@@ -1126,11 +1127,213 @@ async def _courier() -> int:
     return 0
 
 
+async def _riders() -> int:
+    """Can this platform deliver in-house at all, and is it tracking anybody?
+
+    ⚠️ **IT EXISTS BECAUSE NOTHING COULD ANSWER THAT.** In-house delivery has
+    been the ONLY way an order reaches a door since README §145, and every one
+    of the twelve tasks beside this one was written when a courier carried the
+    food. `_courier` even ends by telling the reader to "look at delivery_runs
+    and the riders on each restaurant's Delivery page" — neither of which any
+    diagnostic could reach. The mode that carries every order was the one mode
+    with no way to ask whether it works.
+
+    FIVE GATES, IN THE ORDER AN ORDER PASSES THROUGH THEM:
+
+        1. the restaurant is on self-delivery        else nobody is offered it
+        2. it has an active rider                    else `offer` returns None
+        3. the rider is told                         template, then the console
+        4. the rider starts                          `offered` -> `started`
+        5. the handset reports a position            pings, or a blank map
+
+    ⚠️ GATE 5 IS THE ONE THAT FAILS SILENTLY AND THE REASON THIS PRINTS PINGS
+    PER RUN. Location is a permission on somebody else's phone: a rider who
+    taps "Block" delivers the food perfectly and the diner watches a page that
+    never moves. Nothing raises, nothing is logged, and the only evidence is an
+    absence — a started run with no `delivery_pings` rows behind it.
+    """
+    from sqlalchemy import func, select
+
+    from app.core.config import settings
+    from app.core.db import SessionLocal
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+    from app.models.self_delivery import (
+        LIVE_RUN,
+        DeliveryPartner,
+        DeliveryPing,
+        DeliveryRun,
+        RunStatus,
+    )
+
+    problems: list[str] = []
+
+    # ---- gate 3's configuration, which is platform-wide rather than per-tenant.
+    #
+    # ⚠️ PRESENCE, NEVER THE VALUE, like every other credential in this file.
+    print("telling the rider:")
+    template = settings.self_delivery_template
+    print(f"  SELF_DELIVERY_TEMPLATE   {template or 'UNSET'}")
+    print(f"  platform sender          "
+          f"{'set' if settings.platform_phone_number_id else 'UNSET'}")
+    if not template:
+        problems.append(
+            "SELF_DELIVERY_TEMPLATE is unset, so no rider is ever messaged "
+            "automatically — every order needs the console's 'Send to rider' "
+            "button. Not broken, but it is a person's attention per order."
+        )
+    elif not settings.platform_phone_number_id:
+        problems.append(
+            "a rider template is configured but there is no platform sender to "
+            "send it from"
+        )
+    print()
+
+    async with SessionLocal() as db:
+        # ---- gates 1 and 2, per restaurant. A kitchen with no rider is the
+        # quiet failure: `runs.offer` logs and returns None, the order is cooked,
+        # and nothing anywhere says it is not going anywhere.
+        restaurants = (
+            await db.execute(select(Restaurant).order_by(Restaurant.id))
+        ).scalars().all()
+        rosters = dict(
+            (
+                await db.execute(
+                    select(DeliveryPartner.restaurant_id, func.count())
+                    .where(DeliveryPartner.active.is_(True))
+                    .group_by(DeliveryPartner.restaurant_id)
+                )
+            ).all()
+        )
+
+        print("who can carry an order:")
+        if not restaurants:
+            print("  no restaurants at all")
+        for restaurant in restaurants:
+            riders = rosters.get(restaurant.id, 0)
+            mode = "in-house" if restaurant.self_delivery else "COURIER MODE"
+            print(f"  restaurant {restaurant.id:<4} {restaurant.name[:28]:<30}"
+                  f" {mode:<13} {riders} active rider(s)")
+            if restaurant.self_delivery and not riders:
+                problems.append(
+                    f"restaurant {restaurant.id} ({restaurant.name}) delivers "
+                    "in-house and has no active rider: its orders are cooked "
+                    "and then offered to nobody"
+                )
+            if not restaurant.self_delivery:
+                problems.append(
+                    f"restaurant {restaurant.id} ({restaurant.name}) is not on "
+                    "self-delivery, and no courier is in rotation — its orders "
+                    "would be carried by nobody (README §145)"
+                )
+        print()
+
+        # ---- gate 4: what has actually happened.
+        rows = (
+            await db.execute(
+                select(DeliveryRun.status, func.count()).group_by(DeliveryRun.status)
+            )
+        ).all()
+        print("runs ever offered:")
+        if not rows:
+            print("  NONE — no order has reached a rider")
+            problems.append(
+                "no delivery_runs exist: either no order has been marked ready, "
+                "or every restaurant that did it had no rider to offer it to"
+            )
+        for status, count in rows:
+            print(f"  {getattr(status, 'value', status):<10} {count}")
+
+        live = (
+            await db.execute(
+                select(DeliveryRun)
+                .where(DeliveryRun.status.in_(LIVE_RUN))
+                .order_by(DeliveryRun.id)
+            )
+        ).scalars().all()
+        if live:
+            print(f"\n{len(live)} live right now:")
+            for run in live:
+                order = await db.get(Order, run.order_id)
+                print(f"  run #{run.id} order={order.code if order else run.order_id} "
+                      f"{run.status.value} partner={run.partner_id or '-'} "
+                      f"offered={as_utc(run.offered_at)} "
+                      f"notified={as_utc(run.notified_at) if run.notified_at else 'NOT SENT'}"
+                      f"{'  ' + (run.last_error or '') if run.last_error else ''}")
+
+        # ---- gate 5: is anybody being tracked? Asked of the last ten trips
+        # that actually started, because a run that never started cannot have a
+        # position and would dilute the answer with rows that are not evidence.
+        started = (
+            await db.execute(
+                select(DeliveryRun)
+                .where(DeliveryRun.started_at.is_not(None))
+                .order_by(DeliveryRun.id.desc())
+                .limit(10)
+            )
+        ).scalars().all()
+
+        print("\nthe last 10 trips that started, and whether they were tracked:")
+        if not started:
+            print("  NONE — no rider has tapped Start delivery")
+            problems.append(
+                "no run has ever started: the link is reaching nobody, or "
+                "nobody is opening it"
+            )
+        tracked = 0
+        for run in started:
+            pings = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(DeliveryPing)
+                    .where(DeliveryPing.run_id == run.id)
+                )
+            ).scalar_one()
+            tracked += 1 if pings else 0
+            order = await db.get(Order, run.order_id)
+            legs = []
+            if run.offered_at and run.started_at:
+                legs.append(f"wait {_minutes(run.offered_at, run.started_at)}")
+            if run.started_at and run.delivered_at:
+                legs.append(f"road {_minutes(run.started_at, run.delivered_at)}")
+            print(f"  run #{run.id} order={order.code if order else run.order_id} "
+                  f"{run.status.value:<10} "
+                  f"{'pings ' + str(pings) if pings else 'NO POSITION EVER'}"
+                  f"{'  ' + ', '.join(legs) if legs else ''}")
+
+        if started and not tracked:
+            problems.append(
+                "not one started trip has a single position behind it: the "
+                "diner's map has never moved. Either riders are declining the "
+                "location permission, or the page is not being left open — see "
+                "`frontend/app/r/[token]/page.tsx`"
+            )
+        elif started and tracked < len(started):
+            print(f"\n  {len(started) - tracked} of {len(started)} were never "
+                  "tracked — location is a permission on somebody else's phone")
+
+    print("\n" + "=" * 60)
+    if problems:
+        print("WHY AN IN-HOUSE DELIVERY WOULD NOT WORK, first cause first:")
+        for problem in problems:
+            print(f"  • {problem}")
+        return 1
+    print("Every gate is open. A ready order reaches a rider and is tracked.")
+    return 0
+
+
+def _minutes(start, end) -> str:
+    """A leg, in whole minutes, for a human reading a log."""
+    return f"{int((end - start).total_seconds() // 60)}m"
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
     if len(argv) >= 2 and argv[1] == "courier":
         return asyncio.run(_courier())
+    if len(argv) >= 2 and argv[1] == "riders":
+        return asyncio.run(_riders())
     if len(argv) >= 2 and argv[1] == "checkout":
         return asyncio.run(_checkout())
     if len(argv) >= 2 and argv[1] == "flow-exchange":
