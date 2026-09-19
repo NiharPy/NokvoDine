@@ -1,159 +1,211 @@
-# NOKVO Dine — App Review demo & screencast runbook
+# Onboarding a restaurant — the engineer's copy
 
-Working WhatsApp restaurant ordering agent, built to be recorded for Meta App
-Review on **NOKVO Dine (`1380264684311808`)**.
+⚠️ **THIS FILE REPLACED THE APP REVIEW DEMO SCRIPT.** What used to be here
+described `webhook.py`, `menu.json`, ngrok and "Spice Route Kitchen" — the
+stdlib demo README §65 retired. It was still the only file called RUNBOOK
+months after the thing it documented stopped being how any of this works, which
+made it worse than no runbook: a stale procedure is followed.
 
-The agent genuinely works — it is not a mockup. Everything the reviewer sees is
-real software handling real WhatsApp messages.
+There are two copies of this procedure, deliberately, for two audiences:
 
----
-
-## What's here
-
-| File | Role |
+| | |
 |---|---|
-| `webhook.py` | Receives Meta webhooks, routes to the agent, dispatches replies |
-| `agent.py` | Conversation, cart, deterministic pricing, opt-out |
-| `whatsapp_api.py` | Cloud API client — text, interactive lists, reply buttons |
-| `model_router.py` | ModelRouter → QwenProvider seam; optional |
-| `menu.json` | Demo restaurant: Spice Route Kitchen |
-| `simulate.py` | Offline conversation runner — no credentials needed |
-| `send.sh` | Bare cURL send, kept as the minimal fallback demo |
+| **Rep-facing checklist** | https://claude.ai/code/artifact/3ceae979-668e-4650-80e5-ae36c8d569d8 |
+| **This file** | the same procedure with file paths, commands and the reasoning |
 
-Python standard library only. Nothing to install.
+The checklist is what somebody works through with an owner sitting beside them;
+it carries no jargon and remembers where they got to. This file is what you
+read when something in it did not happen.
 
----
-
-## Rehearse offline first
-
-```bash
-cd ~/Desktop/NokvoDine
-python3 simulate.py        # scripted demo conversation
-python3 simulate.py -i     # interactive, type your own
-```
-
-No Meta credentials required. Use this to learn the flow before you spend a
-24-hour token.
+⚠️ **WHEN THIS FILE AND THE CODE DISAGREE, THE CODE IS RIGHT.** Every claim
+below is derived from a named module. Check the module.
 
 ---
 
-## Go live
+## 0. Before any restaurant — once per deployment
 
-**1. Credentials** — App Dashboard → WhatsApp → API Setup
-
-- Copy the **Phone number ID**.
-- Under **To**, add your WhatsApp number as a test recipient and confirm the
-  code. Skip this and every send fails with error `131030`.
-- Generate the **temporary access token** (24-hour life).
-
-```bash
-cp .env.example .env
-$EDITOR .env
-```
-
-**2. Start the agent**
-
-```bash
-set -a; . ./.env; set +a
-python3 webhook.py
-```
-
-**3. Tunnel** — second terminal:
-
-```bash
-ngrok http 8080
-```
-
-**4. Register the webhook** — App Dashboard → WhatsApp → Configuration → Edit
-
-- Callback URL: `https://<ngrok-url>/webhook`
-- Verify token: exactly your `WHATSAPP_VERIFY_TOKEN`
-- **Verify and save** → the terminal prints `WEBHOOK VERIFIED BY META`
-- Then **Manage** → tick the **`messages`** field
-
-That last click is separate from saving the URL, and missing it is the single
-most common reason nothing inbound arrives.
-
-**5. Dry run the whole conversation off camera.** Then restart `webhook.py` to
-clear session state and scrollback.
-
----
-
-## Recording
-
-Screen and phone in one frame, one continuous take, terminal font ~16pt.
-
-| # | You do | Reviewer sees |
+| Check | Where | Why it bites |
 |---|---|---|
-| 1 | Show API Setup, phone number ID visible | The sending number |
-| 2 | Show Configuration with `messages` subscribed | The app is wired to receive |
-| 3 | From your phone, send `hi` to the test number | Diner-initiated contact — this is the opt-in evidence |
-| 4 | Terminal | `INBOUND MESSAGE FROM DINER`, then the agent's replies |
-| 5 | Phone | Welcome message and the interactive category list |
-| 6 | Send *"what's good for two people, something vegetarian?"* | Three vegetarian recommendations |
-| 7 | Tap **Paneer Butter Masala** | Spice buttons — Mild / Medium / Hot |
-| 8 | Tap **Medium** | Added, running total ₹396 |
-| 9 | Send *"add garlic naan"* | Added, total ₹480 |
-| 10 | Send *"how long does delivery take?"* | FAQ answer |
-| 11 | Tap **Checkout** | Itemised bill: ₹420 + ₹21 GST + ₹39 delivery = ₹480 |
-| 12 | Tap **Place order** | Order number, confirmation, NOKVO Dine discovery nudge |
-| 13 | Send `STOP` | Opt-out acknowledged |
-| 14 | Send anything else | Terminal shows the message received and **no reply sent** |
-
-Steps 3, 12, and 14 are what the reviewer is actually assessing: contact is
-diner-initiated, the app does what you described, and opt-out is genuinely
-honoured. Step 14 is worth the extra fifteen seconds — very few submissions
-demonstrate opt-out working, and it directly evidences the policy compliance
-you attest to on the form.
-
-Caption each step on screen. Reviewers often watch muted.
+| Console domain in **Allowed Domains** + **Valid OAuth Redirect URIs**, HTTPS | Meta App Dashboard | `frontend/components/admin/EmbeddedSignup.tsx` — the popup returns a code only to a listed domain. `localhost` cannot be made to work. |
+| `WHATSAPP_APP_ID` is the **production** app | `/opt/nokvo/.env.prod` | `app/onboarding/meta.py:_subscribed_app_ids` compares against it. Wrong app id ⇒ the read-back passes while inbound goes to Meta's own 1P app. Cost hours on 2026-08-16. |
+| Advanced access on both WhatsApp permissions | App Review | Approved 2026-08-26. |
+| `ALERT_EMAIL_TO` set **and one watchdog email received** | `/opt/nokvo/.env.prod` | `scripts/render-alertmanager.py` writes a blackhole receiver when it is unset. Until a watchdog mail lands the alert chain is unproven — README §151. |
+| `Diagnose → settings` passes | GitHub Actions | `app/core/deployment.py:check_settings` — refuses to boot on a sandbox gateway in production, and on a `development` process against a `production` database. |
 
 ---
 
-## Design notes worth stating in the submission
+## 1. Collect before the visit
 
-**The model never touches money.** Prices, cart totals, GST, delivery fees, and
-minimum-order checks are integer paise arithmetic in `agent.py`. `model_router.py`
-only classifies intent. If Qwen is unreachable the agent falls back to keyword
-matching and keeps taking orders.
+Everything the wizard asks, in `frontend/components/admin/onboarding/draft.ts`.
+The wizard blocks on **the name and nothing else** — `validateStep` refuses only
+values that were entered and are wrong. That convenience is how a restaurant
+goes live missing the field nobody checked, so work from a filled sheet.
 
-**Duplicate webhooks are suppressed.** Meta retries any delivery it doesn't get
-a fast 200 for. `webhook.py` acks first, then processes, and drops message IDs
-it has already handled — without this a retry means duplicate replies and
-duplicate cart lines.
+- **Identity** — trading name, legal name, GSTIN, business PAN, registered
+  address (the GST one, frequently a different building from the kitchen),
+  cuisine, tags.
+- **Operations** — location **picked on the map**, delivery radius, area name,
+  hours, timezone, prep time. ⚠️ The picker is what supplies `city`, `state`
+  and `pincode` as separate values; courier booking refuses an order without
+  all three (README §54).
+- **Money** — delivery rate **per kilometre** (README §146, cap ₹10/km),
+  acceptance SLA, max concurrent orders, and bank account number + IFSC +
+  holder name, **all three or none** (README §132).
+- **The number** — and whether it is already live on the WhatsApp Business app,
+  which decides whether §3 takes the coexistence path.
 
-**Signature verification is built in.** Set `WHATSAPP_APP_SECRET` and every
-payload is checked against `X-Hub-Signature-256`.
+⚠️ **BANK DETAILS ARE WRITE-ONLY AND ARE NOT IN THE SAVED DRAFT.** Reloading the
+wizard loses them. Once registered with Cashfree they cannot be changed by a
+generic restaurant PATCH — replacing them is a support action, so the local
+record can never silently name a different destination from the gateway.
 
 ---
 
-## If something breaks
+## 2. The wizard
 
-| Symptom | Cause |
+`STEPS` in `draft.ts`, and the order is load-bearing:
+
+```
+business → place → money → plan → documents → pay → connect
+```
+
+⚠️ **PAY SITS BEFORE CONNECT, WHICH IS §124's DECISION.** Meta's signup code is
+single-use and must not be spent on a restaurant that cannot then be opened.
+Entering the pay step is also where the restaurant **stops being a draft** and is
+created server-side, because a payment needs something to be paid for.
+
+The trial (README §141) is 7 days, once ever, and unlocks the 6-month plan's
+features. `golive.entitled()` is `paid() OR trialling()`. ⚠️ **Do not widen
+`paid()` to include a trial** — `why_not`, the reports and anything added later
+would start answering yes for a restaurant that has paid nothing.
+
+---
+
+## 3. Connect WhatsApp
+
+`app/onboarding/meta.py`, then `app/onboarding/service.py:activate`.
+
+1. **Embedded Signup** — `FB.login` must be called synchronously inside the
+   click handler. Any `await` first and the browser blocks the popup, in front
+   of a customer. A blocked popup is not recoverable by clicking again: reload
+   and click once.
+2. **`exchange_code()`** — the short-lived code becomes a business token.
+3. **`ensure_subscription()` — BEFORE registering.** A registered number can
+   receive immediately and Meta does not replay messages delivered while nobody
+   was subscribed.
+4. **`poll_status()`** for `platform_type`, then `register_phone()` **only if
+   the number is not already on the Business app.** Registering a coexistence
+   number would take it away from the person running their business on it.
+5. **Promotion.** `live` requires a WABA and a phone number **and**
+   `subscription_verified_at`. Identity alone is not enough.
+6. Provisioning, in this order — the key first, because the tracker is
+   registered against an endpoint that cannot answer without a public key:
+   `_provision_flow_key` → order → customize → tracking → order v2 → order v3 →
+   marketing templates.
+
+⚠️ **THE WABA AND PHONE NUMBER FROM THE POPUP ARE HINTS.** They arrive in a
+browser on a NOKVO laptop. The server derives both from the token; the hints
+only ever narrow a choice.
+
+**If it did not go live:** read `last_error`, then use **Retry** — the token is
+stored, so no second popup is needed. A number carrying an unknown two-step PIN
+cannot be registered by us; that is recorded, not fatal, and `poll_status` may
+show it already registered. A connection in `reconnecting` is a phone change or
+app reinstall: Meta re-onboards automatically, usually in minutes. **Wait.**
+
+---
+
+## 4. Verify before leaving
+
+Everything here is read-only and takes minutes. Skipping it is how a restaurant
+finds a broken connection from a customer.
+
+```
+Diagnose → bot            status live · bot_enabled True · can_send True
+                          accepts_orders True · 0 conversations paused
+                          "Every gate is open."
+Diagnose → flows-status   access_token present; every flow PUBLISHED
+```
+
+⚠️ **PUBLISHING A FLOW IS IRREVERSIBLE** — Meta cannot delete or update a
+published flow, and it accepts layouts that render as an empty screen. Read
+`flows-status` **before** `publish`, never after. A missing id is not an
+emergency: `OnboardingService.repair_flows` is idempotent, the reconciler runs
+it hourly, and `Repair → flows` brings that forward.
+
+**Then send a real message from a phone that is not the owner's.** Every other
+check reads our own database; this is the only one that proves a message crossed
+Meta's network both ways. Reach checkout and confirm the **flow** opens rather
+than the button fallback. ⚠️ Testing from the owner's handset while they type in
+their Business app arms the 10-minute conversation pause and makes a working
+system look broken.
+
+**Meta-side, same visit:** display name **approved** (⚠️ `131037` refuses every
+send, silently — months of sign-in codes were lost to it), quality rating and
+messaging limit known, marketing templates submitted (hours to days at a human
+reviewer; §128).
+
+---
+
+## 5. Menu and go-live
+
+⚠️ **ASK THE TAX QUESTION OUT LOUD: "does the price on your menu already
+include GST?"** `restaurants.prices_include_gst` (README §144) does not change
+*whether* there is tax, only whether it is added or extracted — and
+`app/invoicing/service.py` builds a real tax invoice under the **restaurant's
+own GSTIN**, split into CGST and SGST. Set wrong, the product issues documents
+in their name that misstate tax collected, on every order, until somebody
+notices.
+
+A dish with **no photo cannot be a catalog product at all** —
+`app/catalog/product.py:80`, an image is required on Meta's side. Chat ordering
+still works; browsing will not show it. `CatalogNotice` on the menu page names
+every excluded dish and why.
+
+**Opening the kitchen** — `app/billing/golive.py`:
+
+```
+ready_to_open = terms_accepted AND (paid OR trialling)
+```
+
+Both facts arrive by unrelated routes, minutes or days apart; whichever lands
+second calls `open_if_ready`. ⚠️ **Terms are required on a trial too.** If it is
+still shut, `why_not()` says which half is missing in words a rep can act on.
+
+---
+
+## 6. Handover
+
+Two of the three worst incidents this product has had were an owner using a
+control correctly while nobody understood what it did. Budget ten minutes.
+
+- **The ordering bot switch.** While it is off, `handle_inbound` marks every
+  message `ignored` and nobody answers anyone. ⚠️ **Order notifications keep
+  going out** — `Notifier` is deliberately not gated on it (§66) — so it looks
+  like the bot works for everyone except the person complaining. README §150
+  lost 54 messages this way; §152 lost 92 four days later. If an owner ever says
+  *"it replies to everyone but this one person"*, **check this switch first.**
+- **The 10-minute conversation pause.** Set by `handle_echoes` when the owner is
+  seen answering by hand, sliding, self-expiring. It is the only mechanism that
+  silences **one diner** while everyone else is served. An owner who knows it
+  exists recognises it; one who does not reports it as a bug.
+- Staff sign-in, where orders appear, how to reach support, and a date in the
+  diary to read the first week's numbers.
+
+---
+
+## 7. What to watch afterwards
+
+Since README §151/§152 these have alert rules in `deploy/prometheus/alerts.yml`:
+
+| Metric | Says |
 |---|---|
-| Verification fails | Token mismatch, or ngrok not running |
-| `HTTP 401` | Temporary token expired — regenerate |
-| Error `131030` | Recipient not added and confirmed as a test number |
-| Error `131047` | Outside the 24-hour window — have the diner message you first |
-| Sends succeed, phone silent | Wrong `WHATSAPP_RECIPIENT` — country code, digits only, no `+` |
-| Nothing inbound | `messages` field not subscribed under Configuration → Manage |
-| ngrok URL changed | Free ngrok rotates on restart — re-save the callback URL |
-| Interactive message rejected | Meta's length limits; `whatsapp_api.py` truncates, but check custom menu text |
+| `nokvo_messages_gated_total{reason="bot_disabled"}` | diners writing in, bot switched off |
+| `nokvo_messages_gated_total{reason="conversation_paused"}` | one conversation held too long |
+| `nokvo_inbound_pending` | messages arriving and not draining |
+| `nokvo_notifications_pending` | diners not being told anything |
+| `nokvo_whatsapp_sends_total{outcome="error"}` | Meta refusing sends, by error code |
+| `nokvo_flows_missing` | a tenant whose flows never provisioned |
+| `nokvo_loop_heartbeat_seconds` | a background loop that has died |
 
----
-
-## Before submitting
-
-The app still needs, from the earlier review of `1380264684311808`:
-
-- [ ] Privacy policy URL — **blocks submission**, currently null
-- [ ] App icon (1024×1024)
-- [ ] Verified contact email
-- [ ] Category changed from `ALL`
-- [ ] Data deletion URL
-- [ ] Data Use Checkup completed
-- [ ] `catalog_management` removed from the submission unless you're committed
-      to WhatsApp Catalog product messages
-
-The API calls made during recording also satisfy the **required API test calls**
-check on the submission form.
+⚠️ **NONE OF THEM REACH ANYBODY UNTIL `ALERT_EMAIL_TO` IS SET.** See §0.

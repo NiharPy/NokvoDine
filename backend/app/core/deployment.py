@@ -169,6 +169,22 @@ def _unsafe(settings) -> list[str]:
             "which looks exactly like success to the restaurant."
         )
 
+    if settings.cashfree_payout_mode != "production" and (
+        settings.cashfree_payout_client_id
+    ):
+        # ⚠️ THE MIRROR OF THE CHECK ABOVE, FOR THE OTHER DIRECTION OF MONEY.
+        # Sandbox Payouts credentials in production do not fail — they succeed
+        # against `payout-gamma.cashfree.com` and pay NOBODY, while the batch is
+        # marked released and `split_at` is stamped on every order in it. The
+        # debt then vanishes from `settlements._owed`, which is the only report
+        # that shows what a restaurant is still due. A restaurant is left unpaid
+        # with nothing anywhere saying so.
+        problems.append(
+            "CASHFREE_PAYOUT_MODE is not 'production' with "
+            "CASHFREE_PAYOUT_CLIENT_ID set. Transfers would go to the sandbox "
+            "host, be marked released, and pay no restaurant anything."
+        )
+
     if not settings.secret_key:
         # Generated per process when unset — so every replica signs with a
         # different key and every restart invalidates every session.
@@ -205,6 +221,27 @@ def check_settings() -> None:
             "\n  Nothing has been read or written. Set CASHFREE_MODE=sandbox,"
             "\n  or run"
             "\n  this process with ENVIRONMENT=production if that is what it is."
+            "\n"
+        )
+
+    # ⚠️ THE SAME ARGUMENT AS CASHFREE_MODE ABOVE, ONE STEP WORSE. That one is
+    # a development process that can CHARGE a card. This is a development
+    # process that can SEND money out to a third party's bank account — the
+    # only irreversible direction, and the one `app/payouts/service.py:release`
+    # calls "THE ONLY FUNCTION IN THIS SYSTEM THAT MOVES MONEY TO A THIRD
+    # PARTY". A stray test against a real credential is a transfer nobody
+    # authorised and nobody can recall.
+    if not settings.is_production and settings.cashfree_payout_mode == "production":
+        raise UnsafeSettings(
+            "\n"
+            "\n  REFUSING TO START"
+            "\n  CASHFREE_PAYOUT_MODE is 'production' on a process configured"
+            "\n  as 'development'. This process could send real money to a"
+            "\n  real bank account, and a completed transfer cannot be undone."
+            "\n"
+            "\n  Nothing has been read or written. Set"
+            "\n  CASHFREE_PAYOUT_MODE=sandbox, or run this process with"
+            "\n  ENVIRONMENT=production if that is what it is."
             "\n"
         )
 

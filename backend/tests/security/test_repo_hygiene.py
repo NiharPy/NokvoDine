@@ -78,6 +78,22 @@ CONFIG_NOT_CREDENTIAL = {
     # template value cannot become a running misconfiguration the way a
     # credential can.
     "CASHFREE_MODE",
+    # README §140. The payout side of the same argument, and it qualifies for
+    # the same reason and ONLY because that reason is now true: both wrong
+    # combinations are refused at boot — a laptop holding production payout
+    # credentials, and a production deployment pointed at the sandbox host —
+    # see `app/core/deployment.py` and `tests/deployment/test_payout_safety.py`.
+    #
+    # ⚠️ UNTIL THOSE GUARDS EXISTED THIS WOULD NOT HAVE BELONGED HERE, which is
+    # the whole test the allowlist is applying: a mode is safe to ship in a
+    # template exactly when it cannot become a running misconfiguration.
+    "CASHFREE_PAYOUT_MODE",
+    # ⚠️ AND THESE TWO MUST SHIP FILLED IN, for the reason stated below about
+    # booleans: pydantic parses `PAYOUTS_ENABLED=` as the empty string and
+    # raises, so a blank is not a cautious default — it is a deployment that
+    # does not boot. `false` and `0` are also the safe values, which is the
+    # combination that makes them right to ship.
+    "PAYOUTS_ENABLED", "PAYOUT_MINIMUM_PAISE",
     # README §125. Four names that are configuration in the same sense as
     # DEBUG above: two switches, a Deepgram LANGUAGE (`multi` or `te`), and a
     # list of restaurant ids. None is a credential — `DEEPGRAM_API_KEY` is, and
