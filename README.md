@@ -18240,3 +18240,86 @@ real business is a restaurant that cannot fill the order."*
 Nothing on this number has been exercised against a real pin yet — the tests
 cover the logic and the fixtures, not Meta's `location_request_message` on a
 real handset. The first real test is a pin sent to +1 555-197-4355.
+---
+
+## 150. The diner who sent a photo and was never spoken to again (2026-09-19)
+
+A diner went quiet mid-order on 2026-09-16 and stayed quiet for three days,
+while every other diner on the same number was served normally. Reported as
+"whenever that number texts, it's not even replying back".
+
+### Two faults, and only one of them was the one being reported
+
+**`bot_enabled` was False.** The console kill switch had been flipped by hand
+five times in three days — off at 00:24 IST on the 16th, on for three hours on
+the 17th, off again since. While off, `handle_inbound` stops at the gate and
+`continue`s without composing anything: 54 inbound messages were ignored in the
+24 hours before this was found. `app/diagnose.py bot` names this in one line,
+and its audit-log section is what dated the toggles.
+
+That is restaurant-wide and was NOT the reported symptom, which persisted while
+the bot was demonstrably on and serving others. It masked the real one.
+
+**`app/api/webhooks.py` dropped anything it could not read.**
+
+```python
+text = typed
+if not text:
+    log.info("ignoring unsupported message type %r ...")
+    continue        # no reply, no claim, no trace
+```
+
+`message_text` reads three shapes — `text`, `button`, `interactive`. Every
+other type returns None: **image, location, video, document, sticker,
+contacts**. Those messages got no answer at all.
+
+⚠️ AND THE DINER'S RETRIES TOOK THE IDENTICAL PATH, FOREVER. Nothing about
+their state changed, so there was no version of "try again" that could have
+worked. This is the part that turns a missing reply into a permanent one.
+
+### Why a pin, specifically
+
+The bot asks "where should we deliver this?" and a diner answers with their
+WhatsApp location — a better answer than the one requested, since it carries
+real coordinates instead of a sentence that has to be geocoded. `location`
+returned None, and they were never spoken to again.
+
+### What changed
+
+Any type not in `_NO_REPLY_TYPES` now gets a sentence. ⚠️ THE DEFAULT IS TO
+SPEAK, so a type Meta adds later fails towards answering rather than back into
+this. `reaction` and `system` stay silent on purpose — a reaction is an emoji
+on a message already answered, and a bot that argues back when thumbs-upped is
+worse than one that says nothing.
+
+⚠️ ONE SENTENCE PER DINER PER ENVELOPE. An album arrives as several `image`
+messages in ONE envelope and the idempotency guard cannot collapse them — they
+are genuinely different messages with different ids — so four apologies would
+go out for one action.
+
+A pin sent while `await_address` is set gets its own sentence, because the
+generic "I can only read typed messages" reads as not having noticed what the
+diner did.
+
+| | |
+| --- | --- |
+| The fix | `app/api/webhooks.py` — `UNREADABLE_REPLY`, `_NO_REPLY_TYPES` |
+| Tests | `tests/cart/test_unreadable_messages.py` (11) |
+
+3,892 backend tests pass.
+
+### Still open
+
+**A pin is still not an address.** It is now acknowledged rather than ignored,
+but the diner is asked to type it out. Accepting it properly collides with the
+invariant `AddressNavigation.from_text` documents — *"A GOOGLE-VERIFIED PICK IS
+NOW REQUIRED"*, every order carries a geocoded address — because a raw pin has
+coordinates and no verified text. Reverse-geocoding it would satisfy the
+invariant exactly, and needs the Geocoding API re-added to the Maps key that
+§148 narrowed the same day.
+
+**Nothing told anyone.** 54 ignored messages, three days, and the only way to
+find out was for a person to ask. The switch's purpose is silence, so silence
+is correct — but silence with no operator signal means a mis-tap costs days. A
+console banner while `bot_enabled` is off, and an alert on ignored-message
+volume, would have caught this on the first night.

@@ -88,6 +88,43 @@ PIPELINE_DOWN_REPLY = (
     "Nothing has changed in your cart. Please send that again in a moment."
 )
 
+# What a diner is told when they sent something this bot cannot read.
+#
+# ⚠️ THIS EXISTS BECAUSE THE ALTERNATIVE WAS SILENCE, AND SILENCE IS THE WORST
+# ANSWER THIS PRODUCT CAN GIVE. `message_text` reads three shapes — text,
+# button, interactive — and every other type came back None and was dropped
+# with no reply at all. That is invisible to the gate diagnostics, invisible to
+# the owner, and indistinguishable to the diner from a business ignoring them.
+# Found on 2026-09-19: one diner sent something mid-order that was not text and
+# was never answered again, while every other diner on the same number was
+# served normally, because nothing about their state had changed and so every
+# retry took the identical silent path.
+UNREADABLE_REPLY = (
+    "Sorry — I can only read typed messages, so I missed that one. "
+    "Could you type it instead?"
+)
+
+# The same thing, for a diner who sent their location while being asked where
+# to deliver. Worth its own sentence because it is the ONE case where the diner
+# did something entirely reasonable — arguably more useful than what we asked
+# for — and a generic "I can only read typed messages" would read as the bot
+# being obtuse rather than limited.
+PINNED_ADDRESS_REPLY = (
+    "Thanks for the pin! I can't take a delivery address from a location yet — "
+    "please type it out, including the flat or house number."
+)
+
+#: Inbound types that are NOT somebody asking for something, and must stay
+#: silent.
+#:
+#: ⚠️ A REPLY TO A REACTION IS A BOT THAT CANNOT BE THUMBS-UPPED WITHOUT
+#: ARGUING BACK. `reaction` is an emoji placed on a message we already
+#: answered; `system` is WhatsApp telling us about a number change; neither is
+#: a question. The default for everything NOT in this set is to answer, so a
+#: type Meta adds later fails towards saying something rather than towards the
+#: silence this whole change exists to remove.
+_NO_REPLY_TYPES = frozenset({"reaction", "system", "request_welcome", "ephemeral"})
+
 
 # ---------------------------------------------------------------- extraction
 
@@ -892,6 +929,10 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
     engine = get_router()
 
     async with SessionLocal() as db:
+        # Diners already told, this envelope, that we could not read what they
+        # sent. See the album note at the point it is checked.
+        unreadable_told: set[str] = set()
+
         for phone_number_id, _contacts, message in routing.iter_messages(payload):
             provider_message_id = message.get("id") or ""
             diner_wa_id = message.get("from") or ""
@@ -1440,10 +1481,49 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
 
             text = typed
             if not text:
+                kind = message.get("type") or "unknown"
                 log.info(
-                    "ignoring unsupported message type %r for restaurant %s",
-                    message.get("type"), restaurant_id,
+                    "unreadable message type %r for restaurant %s",
+                    kind, restaurant_id,
                 )
+                if kind in _NO_REPLY_TYPES:
+                    continue
+
+                # ⚠️ ONE SENTENCE PER DINER PER ENVELOPE, NOT PER MESSAGE. A
+                # photo album arrives as several `image` messages inside ONE
+                # webhook envelope, and answering each would send four
+                # identical apologies for what the diner experienced as a
+                # single action. The idempotency guard cannot collapse them —
+                # they are genuinely different messages with different ids.
+                if diner_wa_id in unreadable_told:
+                    continue
+                unreadable_told.add(diner_wa_id)
+
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+
+                # ⚠️ THE ADDRESS STAGE GETS ITS OWN SENTENCE. A diner asked
+                # "where should we deliver this?" who answers with a pin has
+                # given a better answer than the one requested, and telling
+                # them the bot only reads typed messages — without naming what
+                # they actually did — reads as not having noticed.
+                body = UNREADABLE_REPLY
+                if kind == "location" and await navigation.awaiting_address(
+                    db, restaurant_id, diner_wa_id
+                ):
+                    body = PINNED_ADDRESS_REPLY
+
+                await _send_all(
+                    channel,
+                    render.addressed([payloads.text("", body)], diner_wa_id),
+                )
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.ignored
+                    )
+                    await db.commit()
                 continue
 
             try:
