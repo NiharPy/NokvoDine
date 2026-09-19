@@ -46,7 +46,31 @@ async def register_vendor(db: AsyncSession, restaurant) -> None:
     rather than "something is broken here".
     """
     from app.billing import cashfree
+    from app.core.config import settings
     from app.orders import payments
+
+    # ⚠️ **A VENDOR EXISTS FOR EASY SPLIT, SO WITHOUT EASY SPLIT THERE IS
+    # NOTHING TO REGISTER.** This was the one consumer of
+    # `DINER_PAYMENTS_SPLIT_ENABLED` that did not read it. `payments.enabled`
+    # branches on it, `payments.checkout` branches on it, and
+    # `app/orders/settlements.py` is the whole stopgap it selects — a human
+    # transfers the share and stamps `split_at`. Only this route tried to
+    # register a vendor regardless, so a deployment correctly configured for
+    # manual settlement still made a doomed call to Cashfree on every save.
+    #
+    # ⚠️ AND THE FAILURE LANDED ON THE WRONG PERSON. Easy Split being off is a
+    # fact about NOKVO'S MERCHANT ACCOUNT, not about the account number the
+    # operator just typed, so no correction they can make will fix it — but the
+    # handler below reports a 4xx as "the payment provider would not accept
+    # this account", which reads as exactly that. An operator was told their
+    # restaurant's bank details were rejected when they were saved and correct.
+    if not settings.diner_payments_split_enabled:
+        log.info(
+            "split settlement is off; restaurant %s needs no Cashfree vendor "
+            "and will be paid by transfer against the ledger",
+            restaurant.id,
+        )
+        return
 
     try:
         await payments.ensure_vendor(db, restaurant)
@@ -66,6 +90,31 @@ async def register_vendor(db: AsyncSession, restaurant) -> None:
         # ⚠️ AND A REFUSAL IS NOT AN OUTAGE. A 4xx is a 400 to the caller: the
         # data is wrong and retrying changes nothing. Only an unreachable
         # gateway earns a 503 and the word "again".
+        # ⚠️ **OUR ACCOUNT'S STATE IS NEVER THE OPERATOR'S PROBLEM.** "Merchant
+        # not enabled with easy splits" is Cashfree describing NOKVO, and it
+        # arrives as a 4xx — so without this it becomes "the payment provider
+        # would not accept this account" in front of somebody holding a
+        # perfectly good account number, with no correction available to them.
+        #
+        # The details are saved and that is genuinely sufficient: the manual
+        # ledger needs a bank account and nothing from Cashfree. So this is a
+        # state to log, not an error to raise.
+        #
+        # ⚠️ MATCHED ON THE MESSAGE, WHICH IS BRITTLE, AND KEPT ANYWAY. The
+        # alternative is blocking onboarding on a string we do not control, and
+        # a false negative here costs one spurious error message while a false
+        # positive costs a restaurant. It is also a belt-and-braces path: with
+        # `DINER_PAYMENTS_SPLIT_ENABLED` set correctly the early return above
+        # means we never get here at all.
+        if "not enabled with easy split" in str(exc).lower():
+            log.warning(
+                "Easy Split is not enabled on the merchant account, so "
+                "restaurant %s has no vendor and must be settled by transfer. "
+                "Cashfree said: %s",
+                restaurant.id, str(exc)[:200],
+            )
+            return
+
         refused = exc.status_code is not None and 400 <= exc.status_code < 500
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST if refused

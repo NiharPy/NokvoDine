@@ -94,6 +94,11 @@ CONFIG_NOT_CREDENTIAL = {
     # does not boot. `false` and `0` are also the safe values, which is the
     # combination that makes them right to ship.
     "PAYOUTS_ENABLED", "PAYOUT_MINIMUM_PAISE",
+    # README §132. Not a credential — it names WHO allocates the restaurant's
+    # share, and it must ship filled in for the same boolean reason: blank is a
+    # boot failure, and `false` is both the safe value and the true one until
+    # Cashfree enables Easy Split on the merchant account.
+    "DINER_PAYMENTS_SPLIT_ENABLED",
     # README §125. Four names that are configuration in the same sense as
     # DEBUG above: two switches, a Deepgram LANGUAGE (`multi` or `te`), and a
     # list of restaurant ids. None is a credential — `DEEPGRAM_API_KEY` is, and

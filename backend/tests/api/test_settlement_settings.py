@@ -100,3 +100,79 @@ async def test_registered_account_cannot_be_changed_from_settings(owner, restaur
     await db.refresh(restaurant)
     assert restaurant.bank_account_number == BANK["bank_account_number"]
     cashfree.create_vendor.assert_awaited_once()
+
+
+# ------------------------------------------- settling without Easy Split (§132)
+
+
+async def test_saving_a_bank_account_does_not_register_a_vendor_without_split(
+    owner, restaurant, db, monkeypatch
+):
+    """⚠️ A VENDOR EXISTS FOR EASY SPLIT, SO WITHOUT IT THERE IS NOTHING TO
+    REGISTER.
+
+    `payments.enabled` and `payments.checkout` both branch on
+    `DINER_PAYMENTS_SPLIT_ENABLED`, and `app/orders/settlements.py` is the whole
+    stopgap it selects. This route was the one consumer that ignored it, so a
+    deployment correctly configured for manual settlement still made a call to
+    Cashfree on every save — one that cannot succeed until Easy Split is
+    activated.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "diner_payments_split_enabled", False)
+
+    response = await owner.patch("/api/settlement", json=BANK)
+
+    assert response.status_code == 200, response.text
+    cashfree.create_vendor.assert_not_awaited()
+
+    # The bank details are saved, which is everything the manual ledger needs:
+    # `settlements.mark_settled` asks Cashfree nothing.
+    await db.refresh(restaurant)
+    assert restaurant.bank_account_number == BANK["bank_account_number"]
+    assert restaurant.bank_ifsc == BANK["bank_ifsc"]
+    assert restaurant.cashfree_vendor_id is None
+
+
+async def test_easy_split_being_off_at_cashfree_is_not_the_operators_problem(
+    owner, restaurant, db
+):
+    """⚠️ "Merchant not enabled with easy splits" DESCRIBES NOKVO, NOT THE
+    ACCOUNT THE OPERATOR TYPED.
+
+    It arrives as a 4xx, so without special handling it was reported as "the
+    payment provider would not accept this account" — in front of somebody
+    holding a perfectly good account number, with no correction available to
+    them. The save is genuinely complete; the restaurant is settled by transfer
+    against the ledger until Cashfree activates the product.
+    """
+    cashfree.create_vendor.side_effect = cashfree.CashfreeError(
+        "Merchant not enabled with easy splits", status_code=400
+    )
+
+    response = await owner.patch("/api/settlement", json=BANK)
+
+    assert response.status_code == 200, response.text
+    await db.refresh(restaurant)
+    assert restaurant.bank_account_number == BANK["bank_account_number"]
+    assert restaurant.cashfree_vendor_id is None
+
+
+async def test_a_real_rejection_still_reaches_the_operator(owner, restaurant, db):
+    """⚠️ THE GUARD ON THE GUARD. Suppressing our own account's state must not
+    suppress a refusal the operator CAN act on — a wrong IFSC, a name Cashfree
+    will not take. Those name a field, and §132's rule is that the gateway's own
+    words reach whoever has to fix them."""
+    cashfree.create_vendor.side_effect = cashfree.CashfreeError(
+        "bank_ifsc : invalid IFSC code", status_code=400
+    )
+
+    response = await owner.patch("/api/settlement", json=BANK)
+
+    assert response.status_code == 400
+    assert "invalid IFSC code" in response.json()["detail"]
+    # Saved anyway — retyping an account number is the chance to make the typo
+    # that sends money to a stranger.
+    await db.refresh(restaurant)
+    assert restaurant.bank_account_number == BANK["bank_account_number"]
