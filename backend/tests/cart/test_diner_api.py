@@ -50,6 +50,11 @@ async def api(db, monkeypatch):
     from fastapi import FastAPI
 
     monkeypatch.setattr(settings, "diner_api_key", KEY)
+    # This suite tests cart HTTP behavior. In-memory SQLite shares one physical
+    # connection across sessions; it cannot isolate a cancelled optional read.
+    # Taste lookup/cancellation is covered with separate real connections in
+    # tests/taste/test_fallback.py.
+    monkeypatch.setattr(settings, "taste_graph_enabled", False)
     stub = StubRouter()
 
     app = FastAPI()
