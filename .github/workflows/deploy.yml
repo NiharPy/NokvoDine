@@ -164,6 +164,24 @@ jobs:
           AZURE_KEY_VAULT: ${{ vars.AZURE_KEY_VAULT }}
         run: bash scripts/sync-secrets.sh
 
+      - name: Render the Alertmanager config
+        # ⚠️ BEFORE `compose up`, AND THE ORDER IS LOAD-BEARING.
+        # `docker-compose.prod.yml` bind-mounts /opt/nokvo/alertmanager.yml as a
+        # SINGLE FILE, and a bind mount whose source does not exist does not
+        # fail — Docker creates a DIRECTORY at that path. Alertmanager then
+        # exits on an unreadable config in a restart loop, and no later render
+        # can replace a directory with a file without a human on the droplet.
+        #
+        # ⚠️ IT NEVER FAILS THE DEPLOY. Alerting being unconfigured or
+        # half-configured writes a blackhole receiver and warns; a release must
+        # not be blocked by the notification path. Read the step's log to see
+        # which happened.
+        #
+        # ⚠️ AND IT RUNS EVERY TIME, so a rotated SMTP password reaches
+        # Alertmanager without anybody remembering to re-render.
+        working-directory: /opt/nokvo/app
+        run: bash scripts/render-alertmanager.sh
+
       - name: Build and migrate
         working-directory: /opt/nokvo/app
         # ⚠️ `--env-file` ON EVERY CALL, BECAUSE COMPOSE ONLY AUTO-LOADS A FILE

@@ -79,3 +79,131 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "{{ $value }} live tenant(s) have no {{ $labels.flow }} flow"
+
+      - alert: InboundQueueStalled
+        # ⚠️ THE INBOUND HALF OF THE SILENCE. `BackgroundLoopStalled` above
+        # covers this loop too — it registers a heartbeat like the other
+        # thirteen — but a backlog is the symptom that shows up FIRST and the
+        # one a diner actually feels: messages arriving, the webhook answering
+        # 200, and nobody being replied to. A drain that is keeping up sits at
+        # single digits even on a busy night.
+        expr: nokvo_inbound_pending > 100
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "Inbound WhatsApp messages are not being drained"
+          description: >
+            {{ $value }} messages are queued. Diners are writing in and not
+            being answered.
+
+      - alert: NotificationBacklog
+        # The outbound half, and the failure `app/core/observability.py` was
+        # written about: orders accepted, kitchens working, no diner told
+        # anything. Held rows (a paused conversation) count here too, which is
+        # deliberate — they are still people waiting.
+        expr: nokvo_notifications_pending > 200
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Diner notifications are not being sent"
+
+      - alert: HttpServerErrors
+        # ⚠️ THE METRIC EXISTED AND NOTHING WATCHED IT. `RequestContextMiddleware`
+        # has been counting every response by route and status since the
+        # middleware was written; a 500-storm on `/api/orders` was still
+        # invisible unless somebody opened a dashboard.
+        #
+        # A RATIO, NOT A RATE: a fixed threshold means a busy night pages and a
+        # quiet morning with everything broken does not. The right-hand clause
+        # keeps a single 500 against three requests at 4am from being an
+        # incident.
+        expr: >
+          sum(rate(nokvo_http_requests_total{status=~"5.."}[10m]))
+            / sum(rate(nokvo_http_requests_total[10m])) > 0.05
+          and sum(rate(nokvo_http_requests_total[10m])) > 0.1
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 5% of requests are failing"
+
+      - alert: LoopErrorsSustained
+        # ⚠️ THE OTHER HALF OF THE HEARTBEAT, AND IT HAD NO RULE. `beat()` is
+        # stamped in a `finally` on purpose, so a loop erroring on EVERY tick
+        # is still "alive" and `BackgroundLoopStalled` stays quiet — the module
+        # docstring argues at length for that split and then only one side of
+        # it was ever alerted on. This is the side that says a running loop is
+        # getting nothing done.
+        expr: sum by (loop) (rate(nokvo_loop_errors_total[15m])) > 0.05
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.loop }} is erroring on most ticks"
+
+      - alert: AddressVerificationUnconfigured
+        # `reason="unconfigured"` sustained means Google Places is not working
+        # and EVERY diner is being sent back to retype an address forever —
+        # which looks identical to people mistyping unless this is watched.
+        # See the counter's own note in `app/core/observability.py`.
+        expr: >
+          sum(rate(
+            nokvo_address_verification_retries_total{reason="unconfigured"}[15m]
+          )) > 0
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "No diner can confirm an address — Places is unconfigured"
+
+      - alert: BotSilentToDiners
+        # ⚠️ THIS RULE IS THE ONE THAT WOULD HAVE CAUGHT §150 AND §152, AND
+        # NEITHER WAS FOUND BY A MACHINE — both were found by a person asking
+        # why a customer had been ignored, three days and four days in.
+        #
+        # ⚠️ IT ALERTS ON CORRECT BEHAVIOUR, WHICH IS UNUSUAL AND DELIBERATE.
+        # `bot_enabled` is the owner's switch and they are entitled to hold it
+        # off; this does not say the switch is wrong. It says real diners are
+        # writing in and being answered by nobody, which is a thing the owner
+        # should be reminded of while it is happening rather than told about
+        # by the customer afterwards.
+        #
+        # 30m, and a rate rather than a count: flipping the switch off for a
+        # quiet ten minutes to take over a conversation must not page. Half an
+        # hour of steadily arriving, steadily unanswered messages is not that.
+        expr: >
+          sum(rate(nokvo_messages_gated_total{reason="bot_disabled"}[30m])) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Diners are messaging a bot that is switched off"
+          description: >
+            Inbound messages are being marked ignored because bot_enabled is
+            False. Nobody is answering them. If this is deliberate it can be
+            silenced; if it is not, the switch is on the console's WhatsApp
+            page.
+
+      - alert: ConversationPausedTooLong
+        # The per-diner gate. It self-expires in ten minutes and slides while
+        # the owner keeps typing, so a sustained hour of it means either a very
+        # long hand-run conversation or — the failure worth catching — echoes
+        # of our OWN sends not being recognised and re-pausing the bot on
+        # itself. `handle_echoes` has a ledger check for exactly that, and a
+        # send that returns no message id slips past it.
+        expr: >
+          sum(rate(nokvo_messages_gated_total{reason="conversation_paused"}[1h])) > 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "A conversation has been paused for over an hour"
+
+      - alert: Watchdog
+        # ⚠️ ALWAYS FIRING, ON PURPOSE. Every other rule in this file tells you
+        # something is wrong; nothing tells you that the chain carrying them —
+        # Prometheus evaluating, Alertmanager routing, Gmail delivering — has
+        # itself stopped, and a monitoring stack that fails closed looks
+        # exactly like a system with no problems.
+        #
+        # Alertmanager routes this to its own receiver on a 24h repeat. It is
+        # the ABSENCE of the daily mail that is the signal.
+        expr: vector(1)
+        labels: {severity: none}
+        annotations:
+          summary: "Alerting is alive"

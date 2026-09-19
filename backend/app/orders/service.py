@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.cart.errors import CartError
+from app.core.observability import INVOICE_FAILURES, ORDERS
 from app.cart.options import needs_customization
 from app.cart.spice import SPICE_GROUP_TITLE
 from app.cart.service import CartService
@@ -825,6 +826,11 @@ class OrderService:
         await self._queue_self_delivery(order, previous)
         await self._issue_invoice(order, status)
         await self._db.commit()
+        # ⚠️ AFTER THE COMMIT, SO THE COUNTER CANNOT DISAGREE WITH THE DATABASE.
+        # Incrementing beside `order.status = status` above would count
+        # transitions that a later failure in this unit of work rolled back —
+        # a metric that says more orders were accepted than exist.
+        ORDERS.labels(status=status.value).inc()
         await self._db.refresh(order)
         await self._settle_money(order, previous)
         return order
@@ -886,6 +892,14 @@ class OrderService:
         try:
             await invoicing.issue(self._db, order, restaurant)
         except Exception:  # noqa: BLE001 — never fail a delivery for a document
+            # ⚠️ COUNTED AS WELL AS LOGGED, AND THE COUNTER IS THE POINT.
+            # Completing the order anyway is correct — the food was delivered —
+            # which is exactly why this failure has no other symptom. Nothing
+            # errors, the diner is served, and a tax document simply does not
+            # exist until somebody goes looking months later.
+            # `InvoiceIssueFailing` in `deploy/prometheus/alerts.yml` fires on
+            # any increase over an hour.
+            INVOICE_FAILURES.inc()
             log.exception(
                 "could not issue an invoice for order %s; it completed anyway",
                 order.code,

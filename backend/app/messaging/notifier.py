@@ -34,7 +34,13 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.observability import beat, capture_loop_error, register_loop
+from app.core.observability import (
+    NOTIFICATIONS_PENDING,
+    beat,
+    capture_loop_error,
+    due,
+    register_loop,
+)
 from app.channels import payloads, registry
 from app.channels.base import Channel, SendError
 from app.messaging.gate import paused as bot_paused, record_sent as record_bot_sent
@@ -178,6 +184,25 @@ class Notifier:
                 .scalars()
                 .all()
             )
+            # ⚠️ BEFORE THE EARLY RETURN, so a drained queue reads zero rather
+            # than holding the last backlog's value. Same reasoning, and the
+            # same partial index (`ix_notifications_pending`), as
+            # `OutboxRelay.drain_once`.
+            #
+            # ⚠️ AND THIS IS THE NUMBER THAT MATTERS MOST ON THIS DASHBOARD.
+            # A notification stuck pending is a diner who was never told
+            # anything — the exact silence `app/core/observability.py` was
+            # written about. Rows held for a paused conversation are counted
+            # too, deliberately: they are still diners waiting.
+            if due("notifications_pending"):
+                NOTIFICATIONS_PENDING.set(
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(Notification)
+                        .where(Notification.status == NotificationStatus.pending)
+                    )
+                    or 0
+                )
             if not rows:
                 return 0
 

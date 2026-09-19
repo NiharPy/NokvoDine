@@ -39,10 +39,16 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.observability import beat, capture_loop_error, register_loop
+from app.core.observability import (
+    OUTBOX_PENDING,
+    beat,
+    capture_loop_error,
+    due,
+    register_loop,
+)
 from app.events.publisher import ORDERS_TOPIC, Publisher, PublishError
 from app.models.outbox import OutboxEvent, OutboxStatus
 
@@ -195,6 +201,24 @@ class OutboxRelay:
                 .scalars()
                 .all()
             )
+            # ⚠️ BEFORE THE EARLY RETURN, SO AN EMPTY QUEUE SETS THE GAUGE TO
+            # ZERO. Measuring only on a tick that found work would leave the
+            # last backlog's value pinned on the dashboard forever after the
+            # backlog cleared — a gauge that can rise and never fall is worse
+            # than no gauge, because it trains everyone to ignore it.
+            #
+            # `ix_outbox_pending` is partial on `status = 'pending'`, so this
+            # is an index-only scan of the backlog itself, not of the table.
+            # `due` throttles it to the scrape interval; see its docstring.
+            if due("outbox_pending"):
+                OUTBOX_PENDING.set(
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(OutboxEvent)
+                        .where(OutboxEvent.status == OutboxStatus.pending)
+                    )
+                    or 0
+                )
             if not rows:
                 return 0
 

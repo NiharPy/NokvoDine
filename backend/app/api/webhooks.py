@@ -68,6 +68,7 @@ from app.cart.options import groups_for
 from app.cart.pipeline import Effect
 from app.core.config import settings
 from app.core.db import SessionLocal
+from app.core.observability import MESSAGES_GATED
 from app.models.messaging import BotSentMessage, MessageStatus
 from app.models.restaurant import Restaurant
 from app.models.menu import MenuItem
@@ -997,9 +998,25 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # run first, or a paused conversation could still get a catalog
             # order applied, a Flow answered, or a reply composed by the LLM
             # — the entire point is that NONE of that happens.
-            if not await gate.bot_enabled(db, restaurant_id) or await gate.paused(
-                db, restaurant_id, diner_wa_id
-            ):
+            # ⚠️ EVALUATED SEPARATELY RATHER THAN IN ONE `or`, SO THE METRIC
+            # CAN SAY WHICH GATE CLOSED. The short-circuit is preserved
+            # exactly — `paused()` is still not queried when the switch is
+            # already off — but "the owner switched the bot off" and "the
+            # owner is typing to this one diner right now" are different
+            # incidents with different fixes, and a single counter that
+            # conflated them would answer neither.
+            gated: str | None = None
+            if not await gate.bot_enabled(db, restaurant_id):
+                gated = "bot_disabled"
+            elif await gate.paused(db, restaurant_id, diner_wa_id):
+                gated = "conversation_paused"
+
+            if gated:
+                # ⚠️ THE ONLY SIGNAL THIS PATH EMITS, AND IT EXISTS BECAUSE
+                # THIS WENT UNNOTICED TWICE. Staying quiet is correct
+                # behaviour; being INVISIBLE while doing it is what cost §150
+                # three days and §152 another four. See `MESSAGES_GATED`.
+                MESSAGES_GATED.labels(reason=gated).inc()
                 # Still CLAIMED, not just dropped. `Notifier._within_window`
                 # reads `processed_messages` as WhatsApp's 24h customer-service
                 # window; skipping the claim would both make this diner look

@@ -107,6 +107,39 @@ services:
     logging: *logging
     networks: [observe]
 
+  # ⚠️ THE THING THAT MAKES THE ALERT RULES MEAN ANYTHING. Prometheus had been
+  # evaluating them into its own web UI, on a loopback port, for weeks.
+  #
+  # ⚠️ ITS CONFIG IS NOT IN THIS REPOSITORY AND MUST NOT BE. It holds the SMTP
+  # password, so `scripts/render-alertmanager.py` writes it to /opt/nokvo —
+  # beside `.env.prod`, ABOVE the directory `deploy.yml` rsyncs with `--delete`,
+  # for the same reason that file lives there.
+  #
+  # ⚠️ THE DEPLOY RENDERS IT BEFORE `compose up`, AND THE RENDER ALWAYS WRITES
+  # A FILE — a blackhole receiver when no address is configured, never nothing.
+  # A bind mount whose source does not exist does not fail: Docker CREATES A
+  # DIRECTORY at that path, Alertmanager exits on the unreadable config in a
+  # restart loop, and the next render can never replace a directory with a
+  # file. One missing variable would have permanently broken alerting in a way
+  # that needs a human on the droplet to undo.
+  alertmanager:
+    image: prom/alertmanager:latest
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # Needed for the "source" link in a notification to be clickable from a
+      # tunnel; harmless otherwise.
+      - --web.external-url=http://localhost:9093
+    volumes:
+      - /opt/nokvo/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    # Loopback like the rest of the stack: an open Alertmanager lets anyone
+    # silence every alert you have.
+    ports: ["127.0.0.1:9093:9093"]
+    logging: *logging
+    networks: [observe]
+
   loki:
     image: grafana/loki:3.3.2
     restart: unless-stopped
@@ -158,5 +191,6 @@ volumes:
   caddy_data:
   caddy_config:
   prometheus_data:
+  alertmanager_data:
   loki_data:
   grafana_data:

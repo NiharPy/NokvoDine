@@ -12,6 +12,13 @@ from sqlalchemy.exc import IntegrityError
 
 from app.channels import payloads, registry, routing
 from app.core import crypto
+from app.core.observability import (
+    INBOUND_PENDING,
+    beat,
+    capture_loop_error,
+    due,
+    register_loop,
+)
 from app.core.db import as_utc
 from app.core.config import settings
 from app.models.inbound import InboundMessage
@@ -25,6 +32,32 @@ log = logging.getLogger("nokvo.inbox")
 # Review keeps the failed delivery's evidence and deduplication claim, but it
 # must not hold the customer's future messages behind an unprocessable head.
 ACTIVE = ("pending", "processing")
+
+#: ⚠️ THE FOURTEENTH LOOP, AND THE ONE THAT HAD NO HEARTBEAT.
+#: `app/core/observability.py` argues that a background loop dying silently is
+#: this architecture's worst failure mode, and names the notifier — the
+#: OUTBOUND half — as the example. This worker is the INBOUND half and was
+#: missing from that list: if this task dies, webhooks still return 200, rows
+#: still land in `inbound_messages`, and NOBODY IS EVER ANSWERED AGAIN, while
+#: `/ready` reports ok and `BackgroundLoopStalled` has no series to fire on.
+LOOP = "inbox"
+
+#: ⚠️ NOT THE 0.5s SLEEP BETWEEN PASSES, AND THE DIFFERENCE MATTERS.
+#: `drain_once` walks every waiting partition and `_process` runs the whole
+#: chat pipeline for each — a Deepgram transcription and an LLM turn. One tick
+#: on a busy night legitimately runs for tens of seconds, so an interval taken
+#: from the sleep would put the stale threshold at 1.5s and fire
+#: `BackgroundLoopStalled` against a loop that is working perfectly, and flap
+#: `/ready` to 503 while it did. `app/core/observability.py:stale_loops` makes
+#: exactly this argument for its factor of three: a readiness check that flaps
+#: on ordinary latency gets muted, which costs more than it catches.
+#:
+#: So `beat` is ALSO stamped per partition inside `drain_once`, which means the
+#: heartbeat advances THROUGH a long tick rather than only at the end of one.
+#: With that, the only thing 30s (stale at 90s) has to cover is a single
+#: message taking longer than a minute and a half, which is past every timeout
+#: on that path.
+INTERVAL = 30.0
 
 
 def envelope(phone, message):
@@ -84,9 +117,25 @@ class InboxWorker:
         if settings.voice_ordering_enabled and not settings.inbound_queue_enabled:
             raise RuntimeError("Voice ordering requires INBOUND_QUEUE_ENABLED")
         if not settings.inbound_queue_enabled:
+            # ⚠️ LOGGED, BECAUSE THIS SWITCHES OFF THE INBOUND HALF OF THE
+            # PRODUCT. Returning silently meant a mistyped or missing
+            # `INBOUND_QUEUE_ENABLED` looked exactly like a healthy boot:
+            # webhooks still 200, rows still land in `inbound_messages`, and
+            # nothing ever drains them. No heartbeat is registered on this
+            # path on purpose — a loop that was never meant to run must not
+            # alert as a dead one.
+            log.warning(
+                "inbound queue disabled (INBOUND_QUEUE_ENABLED is false) — "
+                "queued messages will not be drained and no diner will be "
+                "answered"
+            )
             return
         if not crypto.configured():
             raise RuntimeError("Inbound queue requires the credentials encryption key")
+        # ⚠️ BEFORE THE TASK EXISTS, so a worker that dies on its first tick is
+        # a STALE heartbeat rather than a missing series — an alert cannot fire
+        # on a metric that was never created. See `register_loop`.
+        register_loop(LOOP, INTERVAL)
         self.task = asyncio.create_task(self._run(), name="whatsapp-inbox")
 
     async def stop(self):
@@ -99,8 +148,17 @@ class InboxWorker:
         while not self.stopping.is_set():
             try:
                 await self.drain_once()
-            except Exception:
+            except Exception as exc:
                 log.exception("inbound drain failed; queued work retained")
+                # Counted, and reported to Sentry at most once an hour for this
+                # loop, exactly as the other thirteen do.
+                capture_loop_error(LOOP, exc)
+            finally:
+                # ⚠️ `finally`, SO A TICK THAT RAISED STILL COUNTS AS ALIVE.
+                # The heartbeat answers "is this loop running", not "is it
+                # succeeding"; `nokvo_loop_errors_total` is what says it is
+                # unhappy.
+                beat(LOOP)
             try:
                 await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
             except TimeoutError:
@@ -111,6 +169,23 @@ class InboxWorker:
             ids = (await locks.execute(select(func.min(InboundMessage.id)).where(
                 InboundMessage.status.in_(ACTIVE)
             ).group_by(InboundMessage.partition).order_by(func.min(InboundMessage.id)))).scalars().all()
+            # ⚠️ THE ROWS, NOT `len(ids)`. The select above collapses each
+            # conversation to its OLDEST waiting message, so its length is a
+            # count of busy conversations — which is what this loop processes,
+            # and is not the backlog. Ten diners with fifty queued messages
+            # each would read as 10.
+            #
+            # Include quarantined deliveries in the operator's backlog even
+            # though they no longer block runnable work for that conversation.
+            if due("inbound_pending"):
+                INBOUND_PENDING.set(
+                    await locks.scalar(
+                        select(func.count())
+                        .select_from(InboundMessage)
+                        .where(InboundMessage.status.in_(ACTIVE + ("needs_review",)))
+                    )
+                    or 0
+                )
             for identifier in ids:
                 row = await locks.get(InboundMessage, identifier)
                 # ⚠️ `as_utc`, NOT `.replace(tzinfo=UTC)`. asyncpg returns AWARE
@@ -129,6 +204,13 @@ class InboxWorker:
                 finally:
                     if postgres:
                         await locks.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+                    # ⚠️ PER PARTITION, NOT JUST PER TICK. A drain working
+                    # through a backlog of conversations is alive, and the
+                    # heartbeat has to say so while it is still working — see
+                    # `INTERVAL`. In the `finally` for the same reason the
+                    # tick-level beat is: a message that raised still proves
+                    # the loop is running.
+                    beat(LOOP)
                 if self.stopping.is_set():
                     break
 

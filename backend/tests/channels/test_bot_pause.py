@@ -507,3 +507,131 @@ def test_a_non_echo_field_yields_nothing():
     an echo in the diner pipeline is the bot answering its own owner."""
     envelope = echo_envelope("pnid-live", to=DINER_A, field="messages")
     assert list(routing.iter_echoes(envelope)) == []
+
+
+# ------------------------------------------------- the silence is now counted
+
+
+async def test_a_switched_off_bot_counts_every_diner_it_ignores(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    """⚠️ THE GATE WAS CORRECT AND COMPLETELY INVISIBLE, TWICE.
+
+    §150 lost 54 messages over three days and §152 another 73 in twenty-four
+    hours, both to this exact branch, and both were found by a person asking
+    why a customer had been ignored — never by a machine. Staying quiet is the
+    right behaviour; emitting nothing while doing it is what made it cost days.
+
+    `BotSilentToDiners` in `deploy/prometheus/alerts.yml` reads this counter.
+    """
+    from app.core.observability import REGISTRY
+    from app.models.whatsapp import WhatsAppAccount
+
+    account = await make_account(restaurant, phone_number_id="pnid-live")
+    account.bot_enabled = False
+    await db.commit()
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+    monkeypatch.setattr(webhooks, "handle_message", _no_reply_pipeline([]))
+
+    def counted(reason: str) -> float:
+        return (
+            REGISTRY.get_sample_value("nokvo_messages_gated_total", {"reason": reason})
+            or 0.0
+        )
+
+    before = counted("bot_disabled")
+    # ⚠️ A DELTA, NOT AN ABSOLUTE. `REGISTRY` is process-wide and every other
+    # test in this file that exercises the pause has already moved that label.
+    paused_before = counted("conversation_paused")
+
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_A, wamid="wamid.GATE1"),
+        ChannelProvider.gupshup,
+    )
+
+    assert fake_channel.sent == [], "the switch must still silence the reply"
+    assert counted("bot_disabled") == before + 1
+
+    # ⚠️ AND IT IS LABELLED `bot_disabled`, NOT LUMPED IN WITH THE PAUSE.
+    # Restaurant-wide "somebody must flip a switch back" and per-diner "the
+    # owner is typing right now, this clears itself in ten minutes" are
+    # different incidents; a counter that conflated them would answer neither.
+    #
+    # It also proves the short-circuit survived: with the switch off,
+    # `gate.paused` is never consulted, so its label cannot move.
+    assert counted("conversation_paused") == paused_before
+
+
+async def test_a_paused_conversation_is_counted_under_its_own_reason(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    """The per-diner gate, which is what silences ONE diner while every other
+    conversation on the same number is served normally."""
+    from app.core.observability import REGISTRY
+    from app.models.whatsapp import WhatsAppAccount
+
+    await make_account(restaurant, phone_number_id="pnid-live")
+    db.add(
+        DinerSession(
+            restaurant_id=restaurant.id,
+            diner_wa_id=DINER_A,
+            bot_paused_until=datetime.now(UTC) + timedelta(minutes=5),
+        )
+    )
+    await db.commit()
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+    monkeypatch.setattr(webhooks, "handle_message", _no_reply_pipeline([]))
+
+    def counted(reason: str) -> float:
+        return (
+            REGISTRY.get_sample_value("nokvo_messages_gated_total", {"reason": reason})
+            or 0.0
+        )
+
+    before = counted("conversation_paused")
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_A, wamid="wamid.GATE2"),
+        ChannelProvider.gupshup,
+    )
+
+    assert fake_channel.sent == []
+    assert counted("conversation_paused") == before + 1
+
+
+async def test_an_answered_diner_is_not_counted_as_gated(
+    monkeypatch, sessions, db, restaurant, make_account, fake_channel
+):
+    """⚠️ THE GUARD ON THE ALERT. A counter that also ticked on the happy path
+    would put `BotSilentToDiners` permanently above zero and make it useless —
+    the same way a gauge that can rise and never fall trains people to ignore
+    it."""
+    from app.core.observability import REGISTRY
+
+    await make_account(restaurant, phone_number_id="pnid-live")
+
+    monkeypatch.setattr(webhooks, "SessionLocal", sessions)
+    monkeypatch.setattr(
+        webhooks.registry, "provider_for", lambda s, r: _returns(fake_channel)
+    )
+    monkeypatch.setattr(webhooks, "handle_message", _no_reply_pipeline([]))
+
+    def total() -> float:
+        return sum(
+            REGISTRY.get_sample_value("nokvo_messages_gated_total", {"reason": r}) or 0.0
+            for r in ("bot_disabled", "conversation_paused")
+        )
+
+    before = total()
+    await webhooks.handle_inbound(
+        message_envelope("pnid-live", diner=DINER_B, wamid="wamid.GATE3"),
+        ChannelProvider.gupshup,
+    )
+    assert total() == before

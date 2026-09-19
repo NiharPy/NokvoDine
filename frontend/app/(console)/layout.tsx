@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { AuthProvider } from "@/components/AuthContext";
+import BotOffBanner from "@/components/BotOffBanner";
 import NavBar from "@/components/NavBar";
 
 /**
@@ -16,6 +17,11 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
   return (
     <AuthProvider>
       <NavBar />
+      {/* ⚠️ ABOVE THE CONTENT AND BELOW THE NAV, ON EVERY CONSOLE PAGE. A bot
+          that has been switched off answers nobody, and twice now that state
+          was only discovered when a customer complained days later — see
+          §150 and §152. It renders nothing unless the bot is actually off. */}
+      <BotOffBanner />
       {/* ⚠️ LESS VERTICAL PADDING ON A PHONE, NOT LESS HORIZONTAL. `py-8` is
           about a third of the visible height above the fold on a handset,
           spent before any content appears; the side gutters are what stop

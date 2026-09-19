@@ -10,6 +10,10 @@ this package exists to prevent.
 from __future__ import annotations
 
 import abc
+import contextlib
+import re
+
+from app.core.observability import WHATSAPP_SENDS
 
 
 class SendError(RuntimeError):
@@ -24,6 +28,62 @@ class SendError(RuntimeError):
     def __init__(self, message: str, *, permanent: bool = False) -> None:
         super().__init__(message)
         self.permanent = permanent
+
+
+_CODE = re.compile(r'"code"\s*:\s*(\d+)')
+
+
+def error_code(exc: Exception) -> int | None:
+    """Meta's numeric error code, dug out of the message.
+
+    `SendError` carries `permanent` but not the code, and the code is the part
+    that distinguishes "this number can never send" from "this recipient is
+    unreachable". Parsing the message is unlovely; changing `MetaChannel`'s
+    exception shape to thread a code through every caller is worse.
+
+    ⚠️ LIVES HERE, NEXT TO THE EXCEPTION IT PARSES, rather than in
+    `app/identity/sender.py` where it was written. Two callers need it now —
+    the sign-in chain, which picks the next number on a dead-sender code, and
+    `record_send` below, which labels the metric with it — and `sender.py`
+    already imports this module, so the other direction would be a cycle.
+    """
+    found = _CODE.search(str(exc))
+    return int(found.group(1)) if found else None
+
+
+@contextlib.contextmanager
+def record_send(provider: str):
+    """Count one outbound send attempt, by outcome and Meta error code.
+
+    ⚠️ AT THE CHANNEL, FOR THE REASON `blocked_recipient` GIVES ABOVE: outbound
+    WhatsApp is reached from the notifier, the rider notifier, the wallet
+    warner, the webhook reply path, sign-in codes, the campaign sender and the
+    platform bot. A counter incremented at those call sites is a counter that
+    is missing from the eighth one somebody adds next month.
+
+    ⚠️ THE ERROR CODE IS A LABEL BECAUSE 131037 AND 131030 ARE DIFFERENT
+    PROBLEMS. "This number has no approved display name" and "this recipient is
+    not on the allow-list" both look like silence from the outside, and months
+    of sign-in codes were lost to the first before anyone noticed. The label is
+    what lets a dashboard tell them apart. Meta's codes are a small bounded
+    set, so it is safe as a label; `"none"` covers a transport failure, which
+    has no code at all.
+
+    Wraps only the HTTP attempt — never the development allow-list guard, which
+    returns before this and is not a send.
+    """
+    try:
+        yield
+    except SendError as exc:
+        WHATSAPP_SENDS.labels(
+            provider=provider,
+            outcome="error",
+            error_code=str(error_code(exc) or "none"),
+        ).inc()
+        raise
+    WHATSAPP_SENDS.labels(
+        provider=provider, outcome="ok", error_code="none"
+    ).inc()
 
 
 def blocked_recipient(payload: dict) -> str | None:
@@ -109,7 +169,12 @@ class NullChannel(Channel):
         return False
 
     async def send(self, payload: dict) -> str:
-        raise SendError(self._reason, permanent=False)
+        # Counted like any other failure: a tenant with no usable connection is
+        # invisible otherwise — nothing raises past the notifier, which parks
+        # the row and retries forever. `provider="null"` on the dashboard is a
+        # connection that was never made, not a send that failed.
+        with record_send(self.name):
+            raise SendError(self._reason, permanent=False)
 
     async def mark_read(self, message_id: str) -> None:
         return None

@@ -18,7 +18,7 @@ import logging
 
 import httpx
 
-from app.channels.base import Channel, SendError, blocked_recipient
+from app.channels.base import Channel, SendError, blocked_recipient, record_send
 from app.channels.gupshup_partner import encode_meta_payload
 from app.core.config import settings
 
@@ -98,7 +98,8 @@ class GupshupChannel(Channel):
                 held, payload,
             )
             return ""
-        data = await self._post(payload)
+        with record_send(self.name):
+            data = await self._post(payload)
         # Meta's own response shape, because this is a passthrough.
         messages = data.get("messages") or [{}]
         return messages[0].get("id", "") if isinstance(messages, list) else ""

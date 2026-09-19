@@ -18323,3 +18323,325 @@ find out was for a person to ask. The switch's purpose is silence, so silence
 is correct — but silence with no operator signal means a mis-tap costs days. A
 console banner while `bot_enabled` is off, and an alert on ignored-message
 volume, would have caught this on the first night.
+
+## 151. The alerts had been firing into nothing (2026-09-19)
+
+§150 closed with *"an alert on ignored-message volume would have caught this on
+the first night"*. That turned out to understate the problem: on 2026-09-19 an
+observability review found that **three of the seven alert rules could never
+have fired at all**, and there was no Alertmanager for any of them to fire
+into.
+
+### ⚠️ Three alerts watched metrics that nothing incremented
+
+`app/core/observability.py` declared them. `deploy/prometheus/alerts.yml` wrote
+rules against them. Nothing in the application ever wrote to them.
+
+| Metric | Its rule | What was writing it |
+| --- | --- | --- |
+| `nokvo_whatsapp_sends_total` | `WhatsAppSendsFailing` | nothing |
+| `nokvo_invoice_issue_failures_total` | `InvoiceIssueFailing` | nothing |
+| `nokvo_outbox_pending` | `OutboxBacklog` | nothing |
+| `nokvo_orders_total` | — | nothing |
+| `nokvo_notifications_pending` | — | nothing |
+
+⚠️ **NONE OF THIS LOOKED BROKEN, AND THAT IS THE WHOLE LESSON.** The metric was
+declared, so `/metrics` rendered it. The rule was valid, so Prometheus loaded
+it and showed it green. A counter that nothing increments produces **no series
+at all**, and `sum(rate(...))` over no series is empty — so `WhatsAppSendsFailing`
+was not a broken alert, it was a *silent* one, in a file whose entire subject is
+that silence is this architecture's dangerous failure mode.
+
+The WhatsApp one is the sharpest. That counter's own comment says 131037 and
+131030 "are both already known failure modes here and both are invisible
+today", and records that months of sign-in codes were silently refused before
+anyone noticed. It was still true the day it was read back.
+
+### Where the send counter went, and why not at the call sites
+
+There are twenty-odd `channel.send(...)` call sites — the notifier, the rider
+notifier, the wallet warner, the webhook reply path, sign-in codes, the
+campaign sender, the platform bot. `record_send` sits in `app/channels/base.py`
+instead, wrapping the HTTP attempt in the three `Channel` implementations, for
+exactly the reason `blocked_recipient` already lives there: **a rule at the
+call sites is a rule that is missing from the next call site somebody adds.**
+
+⚠️ The development allow-list guard returns *before* the wrapper. A dev process
+inflating the success counter would make the error ratio meaningless.
+
+⚠️ `NullChannel` is counted too, as `provider="null"`. A tenant with no usable
+connection raises a non-permanent `SendError`, so the notifier parks the row and
+retries forever — correct, and completely quiet. It is now a visible number.
+
+`error_code` moved from `app/identity/sender.py` to sit beside the `SendError`
+it parses; the sign-in chain imports it back. Two callers now need it, and
+`sender.py` already imports `channels.meta`, so the other direction was a cycle.
+
+### ⚠️ The queue depths are counted by the loops, never by the scrape
+
+`/metrics` is scraped every fifteen seconds forever, and a gauge that ran a
+`COUNT(*)` would turn monitoring into load — the module said so and then had no
+gauge at all. The count now happens in the loop that already holds a session,
+against the partial indexes that already exist (`ix_outbox_pending`,
+`ix_notifications_pending`, `ix_inbound_status`), throttled by `due()` to the
+scrape interval. A gauge updated more often than it is read is work nobody can
+observe.
+
+⚠️ **MEASURED BEFORE THE EARLY RETURN**, in all three loops. A gauge written
+only on a tick that found work can rise and never fall: the last backlog's
+value stays pinned on the dashboard forever after it clears, and an alert that
+can rise and never fall trains everyone to ignore it.
+
+### ⚠️ There were fourteen loops and thirteen heartbeats
+
+`InboxWorker` — the loop that drains inbound WhatsApp messages — had no
+`register_loop`, no `beat`, and no `capture_loop_error`. §66 named the notifier
+as the example of a loop whose death is a silence; that is the **outbound**
+half. The inbound half was missing from the list entirely: if that task dies,
+Meta's webhooks still get their 200, rows still land in `inbound_messages`, and
+nobody is ever answered again, while `/ready` reports ok and
+`BackgroundLoopStalled` has no series to fire on. It is the same failure as
+§150, arrived at from a different direction.
+
+⚠️ **ITS INTERVAL IS NOT THE 0.5s SLEEP BETWEEN PASSES.** `drain_once` walks
+every waiting partition and `_process` runs the whole chat pipeline for each —
+a Deepgram transcription and an LLM turn — so one tick legitimately runs for
+tens of seconds. An interval taken from the sleep would put the stale threshold
+at 1.5s and fire `BackgroundLoopStalled` against a loop working perfectly,
+flapping `/ready` to 503 while it did, which is precisely the flapping §66
+chose its factor of three to avoid. So `beat` is stamped **per partition**
+inside the drain as well, the heartbeat advances *through* a long tick, and the
+interval is 30s.
+
+⚠️ `INBOUND_QUEUE_ENABLED=false` now logs. It returned silently, so a mistyped
+variable looked exactly like a healthy boot — webhooks answering 200, rows
+landing, nothing draining. It still registers no heartbeat: a loop that was
+never meant to run must not alert as a dead one.
+
+### ⚠️ And nothing routed any of it
+
+`deploy/prometheus/prometheus.yml` had no `alerting:` block and there was no
+Alertmanager. Every rule resolved to a red row in a web UI **bound to
+127.0.0.1**, reachable only over an SSH tunnel somebody would have to open, for
+an unrelated reason, while the incident was still happening.
+
+⚠️ **EMAIL, NOT A WHATSAPP MESSAGE FROM OUR OWN SENDER**, though we own one.
+`ApiDown` and `BackgroundLoopStalled` are precisely the states in which this
+product cannot send a WhatsApp message. An alert channel that shares a failure
+domain with the thing it watches goes quiet exactly when it matters; Gmail's
+SMTP is somebody else's uptime, which is the point. It reuses the `SMTP_*`
+block, so alerting works exactly when support mail does.
+
+⚠️ **THE CONFIG IS RENDERED, NOT COMMITTED.** It holds `smtp_auth_password` and
+Alertmanager does not read environment variables. `scripts/render-alertmanager.py`
+writes it to `/opt/nokvo/alertmanager.yml` — beside `.env.prod`, **above** the
+directory `deploy.yml` rsyncs with `--delete` — and only substitutes a closed
+set of placeholders, so the Go template syntax in the mail subject survives.
+
+⚠️ **IT ALWAYS WRITES A FILE, AND THAT IS NOT TIDINESS.** Compose bind-mounts
+that path as a single file, and a bind mount whose source is missing does not
+fail — **Docker creates a directory there**, Alertmanager exits on the
+unreadable config in a restart loop, and no later render can replace a
+directory with a file without a human on the droplet. One unset variable would
+have permanently broken alerting. An unconfigured droplet therefore gets a
+valid config with a blackhole receiver: explicitly going nowhere, rather than
+nowhere by accident. For the same reason it never fails the deploy — a release
+must not be blocked by the notification path.
+
+⚠️ **AND IT IS CHOWNED TO uid 65534.** `prom/alertmanager` runs as `nobody`, so
+a 0600 file owned by the deploy user is unreadable to it: the container exits
+on "permission denied" before parsing a single rule. Handing the file to that
+uid keeps it 0600 — the mailbox password is in it — while the one process that
+needs it can read it.
+
+### ⚠️ The Watchdog is the only thing that watches the watcher
+
+Every rule says something is wrong. Nothing said that the chain carrying them —
+Prometheus evaluating, Alertmanager routing, Gmail delivering — had itself
+stopped, and **a monitoring stack that fails closed looks exactly like a system
+with no problems.** `Watchdog` is `vector(1)`: always firing, routed to its own
+receiver on a 24h repeat. It is the *absence* of the daily mail that is the
+signal.
+
+`ApiDown` inhibits the rest, so a droplet that went down sends one alert that
+explains everything rather than nine that do not. The inhibit rule excludes
+`ApiDown` itself and matches on `severity`, so the Watchdog — `severity: none`
+— still gets through. A dead man's switch silenced by an outage is a dead man's
+switch that reports the outage as normal.
+
+### Six rules added
+
+`HttpServerErrors` (a **ratio**, not a rate — a fixed threshold pages on a busy
+night and stays quiet on a broken morning), `LoopErrorsSustained` (the other
+half of the heartbeat: §66 argued at length that `beat()` in a `finally` means
+a loop erroring every tick is still "alive", then only ever alerted on one side
+of that split), `InboundQueueStalled`, `NotificationBacklog`,
+`AddressVerificationUnconfigured`, and `Watchdog`.
+
+| | |
+| --- | --- |
+| Instrumentation | `app/channels/base.py` — `record_send`, `error_code`; `app/orders/service.py`; `app/events/relay.py`; `app/messaging/notifier.py`; `app/messaging/inbox.py` |
+| Sampling | `app/core/observability.py` — `due()`, `INBOUND_PENDING` |
+| Routing | `deploy/alertmanager/`, `scripts/render-alertmanager.{py,sh}`, `docker-compose.prod.yml`, `deploy.yml` |
+| Rules | `deploy/prometheus/alerts.yml` (7 → 13), `prometheus.yml` |
+| Tests | `tests/observability/test_alert_coverage.py` (10), `tests/observability/test_queue_depth.py` (6) |
+
+⚠️ **`test_the_alerted_metrics_are_the_ones_covered_below` is deliberately a
+maintenance burden.** Adding a rule to `alerts.yml` fails the suite until
+somebody proves, in that package, that something writes the metric it watches.
+That is the whole difference between an alert and a decoration, and it is the
+test that would have caught this.
+
+3,908 backend tests pass.
+
+### Still open
+
+**No Grafana dashboards.** `deploy/grafana/provisioning/` contains datasources
+and nothing else, so a rebuilt droplet comes up with a working Grafana that has
+nothing on it. Every metric needed to build them now exists and is written.
+
+**The frontend is dark.** No browser error reporting of any kind. The tracker
+`/t/`, the rider page `/r/` and the order-history page `/h/` are where diners
+and riders actually are, and a JS exception on any of them is unobservable.
+
+**The stack shares a droplet with the thing it watches.** Prometheus, Loki,
+Grafana and now Alertmanager all die with the box. UptimeRobot on `/ready` is
+the only external check, and the Watchdog mail is the only thing that would
+report the alerting itself being gone.
+
+**§150's ignored-message alert still does not exist.** The gate that silently
+dropped 54 messages emits no metric, so there is still nothing to alert on.
+`bot_enabled` being off is a deliberate silence and a console banner is
+probably the right answer rather than a page — but neither is built.
+
+## 152. The switch was off again, and nothing said so — again (2026-09-19)
+
+Reported as: *"I turned on the bot and got a text from a number, but the bot
+isn't texting him, and it's texting everyone else. On Tuesday it said 'Sorry —
+I couldn't reach the kitchen system just then' and then never texted him back
+despite many hi's."*
+
+`Diagnose → bot`, run against production, answered it in four lines.
+
+### What was actually true
+
+| | |
+| --- | --- |
+| `bot_enabled` | **False**, since 08:08:28Z — flipped through the console by the owner account |
+| inbound, last 24h | **73, every one `ignored`** — zero processed |
+| conversation pause | **active** on the reported number until 09:49:34Z |
+| last 5 deliveries | 09:40:50–51Z, all `ignored`, five inside one second |
+
+⚠️ **IT WAS NOT THIS DINER. IT WAS EVERYONE.** The audit log shows the switch
+flipped True → False → True → False in ninety-six seconds that morning and then
+stayed off for ninety minutes. Every diner on the number was being ignored the
+whole time.
+
+⚠️ **AND "IT'S TEXTING EVERYONE ELSE" WAS TRUE, WHICH IS WHY THIS READS AS ONE
+DINER'S PROBLEM.** `Notifier.drain_once` is deliberately **not** gated on
+`bot_enabled` — §66's rule that an order already placed is still owed its
+status updates. So while the switch is off, order updates keep going out and
+conversation replies do not. From the outside that is indistinguishable from a
+bot that works for everybody except one person.
+
+⚠️ **TUESDAY WAS A SEPARATE, REAL FAULT.** `PIPELINE_DOWN_REPLY` is sent when
+`handle_message` raises — that one is genuine. Everything after it was the
+switch, which has been off almost continuously since. The diner's
+`last_diner_message_at` still read Tuesday because the gate `continue`s above
+the stamp: a message ignored never updates the session it was ignored for.
+
+### ⚠️ Two gates, and they are both correct
+
+`app/api/webhooks.py:handle_inbound` stops above every branch for two
+independent reasons, and neither is a bug:
+
+- **`bot_enabled`** — restaurant-wide, the owner's own switch. Somebody must
+  turn it back on.
+- **a conversation pause** — one diner, set by `handle_echoes` when the owner
+  is seen answering by hand, sliding, self-expiring in ten minutes.
+
+The second is why the reported number would have stayed silent for ten more
+minutes *even with the switch back on*, while every other conversation was
+served. That is the shape the report described, and it was the smaller half.
+
+### ⚠️ The fault is that correct behaviour emitted nothing at all
+
+This path composes no reply, raises nothing, logs nothing an operator sees, and
+marks the message `ignored` in a table nobody reads. It is indistinguishable —
+from outside **and from inside** — from a business ignoring its customers.
+
+§150 lost 54 messages over three days to this branch. §152 lost 73 in
+twenty-four hours, four days later, to the same branch. **Both were found by a
+person asking, never by a machine.** §150 closed by naming the remedy and not
+building it:
+
+> *A console banner while `bot_enabled` is off, and an alert on ignored-message
+> volume, would have caught this on the first night.*
+
+Both now exist.
+
+`nokvo_messages_gated_total{reason}` counts every message the gate refuses.
+⚠️ **THE `reason` LABEL IS THE POINT**, not decoration: `bot_disabled` means
+somebody must flip a switch and `conversation_paused` means wait ten minutes.
+The two gates are evaluated separately rather than in one `or` so the counter
+can tell them apart — the short-circuit is preserved exactly, `gate.paused` is
+still never queried when the switch is already off.
+
+`BotSilentToDiners` fires after thirty minutes of steadily arriving, steadily
+unanswered messages. ⚠️ **IT ALERTS ON CORRECT BEHAVIOUR**, which is unusual
+and deliberate: it does not claim the switch is wrong, it says real people are
+writing in and being answered by nobody. Turning the bot off for a quiet ten
+minutes to take a conversation over does not trip it.
+
+`ConversationPausedTooLong` covers the other label. A pause sustained for an
+hour is either a very long hand-run conversation or the failure worth
+catching — echoes of our own sends not being recognised, re-pausing the bot on
+itself. A send that returns no message id slips past `handle_echoes`' ledger
+check, and that is exactly how it would look.
+
+### ⚠️ The banner is in the console shell, and is not dismissible
+
+Not on the WhatsApp page. That page already says "Switched off" twice, and it
+is the page nobody opens during a service — the switch is set once and then
+lived with. The entire failure is that the state is invisible from where the
+owner works, so it renders above every console page, Orders most of all.
+
+A notice you can close is a notice that gets closed during a lunch rush and
+never seen again, which is the outcome it exists to prevent. It disappears when
+the bot is turned back on and at no other time. It re-reads on navigation: the
+console is a single-page app, and without that it would keep accusing an owner
+who had just fixed it.
+
+### The inbox head-of-line bug was real, and was not this
+
+`8e22bb7` — `ACTIVE` no longer contains `needs_review`, so a quarantined
+delivery stops holding a conversation's later messages behind it. That is a
+genuine silencer with exactly this symptom, it was found while reading this
+report, and it deployed at 09:39Z. It is **not** what was biting today: these
+messages reached `ignored`, which happens in `handle_inbound`, downstream of
+the queue entirely.
+
+| | |
+| --- | --- |
+| Counter | `app/core/observability.py` — `MESSAGES_GATED` |
+| Gate | `app/api/webhooks.py` — `gated` split out of the `or` |
+| Rules | `deploy/prometheus/alerts.yml` — `BotSilentToDiners`, `ConversationPausedTooLong` (13 → 15) |
+| Banner | `frontend/components/BotOffBanner.tsx`, `frontend/app/(console)/layout.tsx` |
+| Tests | `tests/channels/test_bot_pause.py` (+3) |
+
+3,916 backend tests pass.
+
+### Still open
+
+**Nothing turns the switch back on, and nothing asks.** The alert tells you the
+bot is off; a `repair` task that flips it would close the loop without a
+console visit, and does not exist.
+
+**The pause cannot be inspected per diner.** `Diagnose → bot` prints up to five
+active pauses, which is enough to spot one and not enough to answer "why is
+this number paused" — the echo that set it is not recorded anywhere.
+
+**An unledgered send can still pause the bot on itself.** `gate.record_sent`
+returns early on an empty `provider_message_id`, and `MetaChannel.send` returns
+`""` whenever Meta's response carries no id. `ConversationPausedTooLong` would
+now catch the symptom; nothing prevents the cause.

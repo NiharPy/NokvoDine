@@ -132,6 +132,38 @@ def forget_loops() -> None:
     _BEATS.clear()
 
 
+# ------------------------------------------------------------- sampling
+
+#: Last time each throttled measurement was taken.
+_SAMPLED: dict[str, float] = {}
+
+
+def due(key: str, every: float = 15.0) -> bool:
+    """True at most once per `every` seconds for `key`.
+
+    ⚠️ THIS IS WHAT LETS A QUEUE-DEPTH GAUGE BE A `COUNT(*)` WITHOUT BECOMING
+    LOAD. The module rule above still holds — the SCRAPE touches no database —
+    but a queue depth has to come from somewhere, and the honest place is the
+    loop that already has a session open and an index on exactly that
+    predicate. The danger is the tick RATE: the relay ticks every 2 seconds
+    under load, and a count per tick would mean the busiest moment on the
+    platform is also when monitoring adds the most queries.
+
+    15 seconds by default because that is the scrape interval. A gauge updated
+    more often than it is read is work nobody can observe.
+    """
+    now = time.time()
+    if now - _SAMPLED.get(key, 0.0) < every:
+        return False
+    _SAMPLED[key] = now
+    return True
+
+
+def forget_samples() -> None:
+    """Test seam, so a test does not inherit another test's throttle."""
+    _SAMPLED.clear()
+
+
 # -------------------------------------------------------------------- http
 
 REQUESTS = _counter(
@@ -168,6 +200,28 @@ FLOW_SKIPS = _counter(
     "nokvo_flow_skips_total",
     "Times a WhatsApp Flow was not sent, by reason.",
     ("flow", "reason"),
+)
+
+#: ⚠️ DINERS WHO WROTE IN AND WERE DELIBERATELY NOT ANSWERED, AND THE ONLY
+#: NUMBER THAT WOULD HAVE CAUGHT EITHER OF THE TWO INCIDENTS THAT MADE IT.
+#:
+#: Both gates in `app/api/webhooks.py:handle_inbound` are CORRECT — a switched
+#: off bot must stay quiet, and a conversation the owner is running by hand
+#: must not be talked over. That correctness is exactly the problem: the path
+#: logs nothing an operator sees, composes no reply, raises nothing, and marks
+#: the message `ignored` in a table nobody reads. It is indistinguishable, from
+#: outside and from inside, from a business ignoring its customers.
+#:
+#: §150: 54 messages dropped over three days, found only because a person
+#: asked. §152: 73 in twenty-four hours, same cause, four days later.
+#:
+#: `reason` separates them because the fixes are different: `bot_disabled` is
+#: restaurant-wide and somebody must flip a switch back; `conversation_paused`
+#: is one diner and self-expires in ten minutes.
+MESSAGES_GATED = _counter(
+    "nokvo_messages_gated_total",
+    "Inbound diner messages deliberately not answered, by which gate closed.",
+    ("reason",),
 )
 
 #: ⚠️ ORDERS FORGOTTEN BECAUSE THE DINER WENT SILENT — the only measurement of
@@ -246,6 +300,15 @@ INVOICE_FAILURES = _counter(
 OUTBOX_PENDING = _gauge("nokvo_outbox_pending", "Undrained outbox events.")
 NOTIFICATIONS_PENDING = _gauge(
     "nokvo_notifications_pending", "Unsent diner notifications."
+)
+
+#: ⚠️ THE INBOUND HALF, AND THE ONE WITH NO OTHER SYMPTOM. An undrained outbox
+#: eventually shows up as a diner not being told something; an undrained INBOX
+#: is a diner who wrote in and got nothing back, while the webhook still
+#: answers 200 to Meta and the rows pile up in `inbound_messages`. Set by
+#: `InboxWorker.drain_once`, which already reads that table.
+INBOUND_PENDING = _gauge(
+    "nokvo_inbound_pending", "Inbound messages waiting to be processed."
 )
 
 # --------------------------------------------------------------------- llm

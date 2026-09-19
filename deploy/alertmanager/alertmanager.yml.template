@@ -1,0 +1,118 @@
+# Where a firing alert actually goes. Rendered to /opt/nokvo/alertmanager.yml
+# by `scripts/render-alertmanager.py` at deploy time.
+#
+# ⚠️ THIS FILE EXISTS BECAUSE THE ALERTS DID NOT REACH ANYBODY. Seven rules had
+# been evaluating in `deploy/prometheus/alerts.yml` for weeks with no
+# `alerting:` block and no Alertmanager to point it at — so `BackgroundLoopStalled`
+# fired into the Prometheus UI, on a port bound to 127.0.0.1, reachable only
+# over an SSH tunnel somebody would have to open for an unrelated reason while
+# the incident was still happening. The whole premise of
+# `app/core/observability.py` is that the dangerous failure here is a SILENCE;
+# an alerting pipeline that is itself silent reproduces the bug it was built to
+# catch.
+#
+# ⚠️ EMAIL, AND NOT A WHATSAPP MESSAGE FROM OUR OWN SENDER, though we own one.
+# `ApiDown` and `BackgroundLoopStalled` are precisely the states in which this
+# product cannot send a WhatsApp message — an alert channel that shares a
+# failure domain with the thing it watches goes quiet exactly when it matters.
+# Gmail's SMTP is somebody else's uptime, which is the point.
+#
+# ⚠️ IT IS RENDERED RATHER THAN COMMITTED, because `smtp_auth_password` is a
+# credential and Alertmanager does not read environment variables. Only the
+# placeholders below are substituted, so Go template syntax in the headers
+# survives untouched.
+
+global:
+  resolve_timeout: 5m
+  smtp_smarthost: "${SMTP_HOST}:${SMTP_PORT}"
+  smtp_from: "${SMTP_FROM_EMAIL}"
+  smtp_auth_username: "${SMTP_USERNAME}"
+  smtp_auth_password: "${SMTP_PASSWORD}"
+  # STARTTLS on 587. Never false: this carries the mailbox password.
+  smtp_require_tls: true
+
+route:
+  receiver: ops
+  # ⚠️ GROUPED BY `loop` AS WELL AS `alertname`, so nine loops stalling on one
+  # dead database arrive as nine lines in one mail rather than nine mails.
+  group_by: [alertname, loop]
+  group_wait: 30s
+  group_interval: 5m
+  # ⚠️ 24h, NOT 4h. This reaches one person's inbox. An unresolved warning
+  # re-sent every four hours is how a real alert gets a filter rule written
+  # against it, and a filtered alert is a deleted alert.
+  repeat_interval: 24h
+
+  routes:
+    # The heartbeat below is not an incident; it must never be grouped with one
+    # or share its repeat interval.
+    - matchers: [alertname="Watchdog"]
+      receiver: heartbeat
+      group_wait: 0s
+      repeat_interval: 24h
+
+    # ⚠️ CRITICAL SKIPS THE WAIT. `group_wait` exists to batch related alerts,
+    # which is worth 30 seconds for a warning and is not worth it for "the API
+    # is not being scraped".
+    - matchers: [severity="critical"]
+      receiver: ops
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1h
+
+receivers:
+  - name: ops
+    email_configs:
+      - to: "${ALERT_EMAIL_TO}"
+        # ⚠️ ON, AND IT IS HALF THE VALUE. A stalled loop that recovers on its
+        # own is still worth knowing about, and without the resolve mail there
+        # is no way to tell an incident that ended from one nobody looked at.
+        send_resolved: true
+        headers:
+          Subject: >-
+            [{{ .Status | toUpper }}{{ if eq .Status "firing" }} {{ .Alerts.Firing | len }}{{ end }}]
+            {{ .CommonLabels.alertname }}{{ if .CommonLabels.loop }} ({{ .CommonLabels.loop }}){{ end }}
+        text: >-
+          {{ range .Alerts }}{{ .Annotations.summary }}
+
+          {{ .Annotations.description }}
+
+          labels: {{ range $k, $v := .Labels }}{{ $k }}={{ $v }} {{ end }}
+          started: {{ .StartsAt }}
+
+          {{ end }}
+
+  # ⚠️ THE DEAD MAN'S SWITCH, AND THE ONLY THING THAT WATCHES THE WATCHER.
+  # Every rule above tells you something is wrong. Nothing tells you the chain
+  # that carries them — Prometheus evaluating, Alertmanager routing, Gmail
+  # accepting — has itself stopped working, and a monitoring stack that fails
+  # closed looks exactly like a system with no problems.
+  #
+  # `Watchdog` always fires, so this mail arrives once a day forever. It is the
+  # ABSENCE of it that is the signal: no watchdog mail means no alert of any
+  # kind can reach you, whatever else the dashboards say.
+  - name: heartbeat
+    email_configs:
+      - to: "${ALERT_EMAIL_TO}"
+        send_resolved: false
+        headers:
+          Subject: "[watchdog] nokvo alerting is alive"
+        text: >-
+          This arrives daily and means the alert path works end to end:
+          Prometheus is evaluating rules, Alertmanager is routing them, and mail
+          is being delivered. If it stops arriving, assume no alert can reach
+          you and check the observability stack.
+
+inhibit_rules:
+  # ⚠️ AN UNREACHABLE API MAKES EVERY OTHER RULE MEANINGLESS. Without this, a
+  # droplet that went down sends "the outbox is not draining", "WhatsApp sends
+  # are failing" and nine stalled loops alongside the one alert that explains
+  # all of them.
+  # ⚠️ `alertname!="ApiDown"` ON THE TARGET so the rule cannot swallow the one
+  # alert it is protecting, and `severity` is matched rather than "everything"
+  # so the Watchdog — which carries `severity: none` — still gets through. A
+  # dead man's switch silenced by an outage is a dead man's switch that reports
+  # the outage as normal.
+  - source_matchers: [alertname="ApiDown"]
+    target_matchers: [alertname!="ApiDown", severity=~"warning|critical"]
+    equal: [deployment]

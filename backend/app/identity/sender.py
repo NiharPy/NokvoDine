@@ -59,13 +59,13 @@ noticed is `name_status`. `app/core/config.py` records the check.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.channels import payloads
+from app.channels.base import error_code
 from app.channels.meta import MetaChannel, SendError
 from app.core.config import settings
 from app.core.crypto import decrypt_json
@@ -90,20 +90,12 @@ DEAD_SENDER_CODES = frozenset({131037, 133010, 132000, 132001, 190, 200, 100})
 #: created on the spot and the send retried once. The rest are not.
 MISSING_TEMPLATE_CODES = frozenset({132000, 132001})
 
-_CODE = re.compile(r'"code"\s*:\s*(\d+)')
-
-
-def error_code(exc: Exception) -> int | None:
-    """Meta's numeric error code, dug out of the message.
-
-    `SendError` carries `permanent` but not the code, and the code is the part
-    that distinguishes "this number can never send" from "this recipient is
-    unreachable". Parsing the message is unlovely; changing `MetaChannel`'s
-    exception shape to thread a code through every caller, for one caller, is
-    worse.
-    """
-    found = _CODE.search(str(exc))
-    return int(found.group(1)) if found else None
+#: ⚠️ `error_code` MOVED TO `app/channels/base.py`, next to the `SendError` it
+#: parses, and is re-exported here because this module's readers expect it.
+#: It has a second caller now — `record_send` labels the WhatsApp send metric
+#: with it, so the dashboard can tell 131037 from 131030 — and a helper two
+#: callers share belongs beside the thing it understands. The import above
+#: keeps `app.identity.sender.error_code` resolving for existing readers.
 
 
 @dataclass(frozen=True, slots=True)

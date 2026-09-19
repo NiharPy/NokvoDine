@@ -17,7 +17,7 @@ import logging
 
 import httpx
 
-from app.channels.base import Channel, SendError, blocked_recipient
+from app.channels.base import Channel, SendError, blocked_recipient, record_send
 
 log = logging.getLogger("nokvo.channels.meta")
 
@@ -97,7 +97,8 @@ class MetaChannel(Channel):
                 held, payload,
             )
             return ""
-        data = await self._post(payload)
+        with record_send(self.name):
+            data = await self._post(payload)
         return (data.get("messages") or [{}])[0].get("id", "")
 
     async def mark_read(self, message_id: str) -> None:
