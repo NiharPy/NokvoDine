@@ -301,6 +301,31 @@ def list_(
     }
 
 
+def location_request(to: str, body: str) -> dict:
+    """Ask the diner to send a pin, using WhatsApp's own location button.
+
+    ⚠️ THIS CARRIES NO PAYLOAD, WHICH IS THE WHOLE REASON THE REPLY IDS IN
+    `app/platform_bot/recommend.py` CARRY COORDINATES. Meta's
+    `location_request_message` has a body and nothing else — no `action`
+    payload to hide a craving in, and the `location` message that comes back
+    quotes this request by id but does not echo its text. So a bot that asks
+    "what are you in the mood for?" and then asks for a pin has, by the time
+    the pin arrives, no way to remember the craving without writing it down.
+    The platform bot does not write anything down; see that module's docstring
+    for what it does instead.
+    """
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "location_request_message",
+            "body": {"text": clip_body(body, BODY_TEXT)},
+            "action": {"name": "send_location"},
+        },
+    }
+
+
 def buttons(
     to: str,
     body: str,

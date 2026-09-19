@@ -974,6 +974,15 @@ class Settings(BaseSettings):
     # "further afield" with no ranking claim at all.
     discovery_browse_km: float = 6.0
 
+    # ⚠️ THE PLATFORM BOT'S OWN RADIUS, AND IT IS NOT `discovery_radius_km`.
+    # The web surface tightens to 2.0 as coverage grows (README §64); the
+    # WhatsApp front door is a different bargain. A diner there has spent a
+    # message and shared a live pin to get an answer, so an empty reply costs
+    # them more than a slightly wider one does. 5 km is the brief's upper
+    # bound, chosen because the message that comes back has to be worth the
+    # location they just handed over.
+    platform_radius_km: float = 5.0
+
     # ⚠️ HOW FAR THE PAGE LOOKS AT ALL, and it must be WIDER than the browse
     # band above or the last rail lies. Candidates are found with a bounding
     # box, and a box is bigger than the circle inside it — so a box drawn at

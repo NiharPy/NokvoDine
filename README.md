@@ -18060,3 +18060,183 @@ without the other". A shared constant is only shared while both readers are
 asking the same question. Where a guard protects something physical — a rider,
 somebody's money — it spells out its own states next to the sentence that says
 why, and pays the duplication.
+
+---
+
+## 148. The Maps key could call thirty-five APIs; it needs two (2026-09-19)
+
+The in-house delivery system depends on Google in exactly two places, and both
+were already working before this section existed:
+
+| What | Service | Where |
+| --- | --- | --- |
+| Address autocomplete and details | `places.googleapis.com` — Places API (New) | `app/chat/places.py:38-39` |
+| The tracking map's D and R markers | `static-maps-backend.googleapis.com` — Maps Static API | `app/api/self_delivery.py:357` |
+
+That is the whole list. Nothing else here calls Google: a rider's position comes
+from the browser's `watchPosition` (`app/r/[token]/page.tsx:97`), and distance is
+the local haversine in `app/core/geo.py` — not Distance Matrix, not Routes.
+Address components come out of the Details field mask, so **the Geocoding API is
+not a dependency either**, which is the one most likely to be enabled on the
+assumption that it is.
+
+### What was actually wrong
+
+Both were enabled and both worked. The problem was the key.
+
+Google's Maps Platform onboarding creates its keys with an `apiTargets` list of
+**all thirty-five Maps APIs** and no application restriction at all — no IP
+allowlist, no referrer rule. Two such keys existed here, created a second apart
+on 2026-09-03, identical to each other. Verified from a laptop that is not the
+droplet: the key answered, which is the proof that no application restriction
+was in force. It also reached Geocoding and the legacy Places API, neither of
+which any line of this codebase calls.
+
+⚠️ THE DEFAULT LOOKS LIKE A RESTRICTION AND IS NOT. The console shows an API
+restriction list, so the key reads as "restricted" at a glance. A list naming
+every API Google sells restricts nothing. This is why the fix is *narrowing* a
+list rather than adding one, and why it is easy to look at this screen and
+conclude it was already handled.
+
+Both keys are now pinned to the two services above:
+
+```
+gcloud services api-keys update <uid> --project=plenary-cat-507505-c8 \
+  --api-target=service=places.googleapis.com \
+  --api-target=service=static-maps-backend.googleapis.com
+```
+
+Confirmed after the change: autocomplete 200 with five suggestions, details 200
+with coordinates, the static map 200 as a real PNG, and Geocoding now
+`REQUEST_DENIED — This API key is not authorized to use this service or API`.
+That last line is the one that proves the narrowing took; the first three prove
+it took nothing away.
+
+### Still open: no IP restriction
+
+The keys remain callable from anywhere. Pinning one to the droplet's egress IP
+(`206.189.133.47`) is the right next step and was deliberately not done here,
+because **it is not known which of the two keys production holds**. Pinning the
+wrong one fails every diner's address silently — `app/chat/places.py` is built to
+swallow exactly that kind of refusal and hand back the verbatim address, so the
+symptom is not an error, it is a slow drift back to Phase A behaviour with
+`nokvo_address_verification_retries_total` as the only witness.
+
+The order that closes it: identify prod's key, pin that one to the droplet,
+leave the other unrestricted for local development.
+
+### Why this is worth a section at all
+
+An unrestricted key with billing attached is not a bug until it leaks, and this
+one is genuinely hard to leak — `frontend/lib/api.ts:1339` proxies the static map
+through our own backend, and `app/api/places.py` does the same for autocomplete,
+both specifically so the key never reaches a browser. That care is exactly what
+makes the key's own permissions easy to stop thinking about. The proxy controls
+who can *ask*; the key restriction controls what the credential can *do* if it
+ever gets out. They are different defences and only one of them was in place.
+
+---
+
+## 149. The front door learned to recommend, and still remembers nobody (2026-09-19)
+
+§65 made NOKVO's own number a greeting and two links. It is now a recommender:
+share a pin, or say what you want, and it names kitchens within 5 km with a
+`wa.me` link into each one's own WhatsApp.
+
+Almost none of it is new. `/dine` already had every part:
+
+| What | Where | Was already |
+| --- | --- | --- |
+| sentence → `Craving` | `app/discovery/query.py` | mechanical, no model |
+| craving + pin → kitchens | `app/api/discovery.py:find_places` | fail-open, bounded |
+| pin alone → kitchens | `app/discovery/market.py:market` | tiered, rotated, radius-bound |
+| history → preferences | `app/taste/graph.py:profile_for` | consent-gated |
+
+`app/platform_bot/recommend.py` chooses between two of those retrievals and
+reorders the result. ⚠️ IT INVENTS NO SCORE. Each of those modules documents a
+rule it exists to protect — the radius rule, constraints filtering rather than
+scoring, tier-on-facts-rotate-inside-the-tier — and a second ranking written
+next to them would quietly become a competing answer to the same question.
+
+### The pin rides in the reply ids
+
+The number still writes nothing, and keeping that was the whole difficulty. A
+recommendation needs two facts and WhatsApp delivers them in two messages: text
+carries no location, a location carries no text. A bot that stores neither has
+forgotten the craving by the time the pin lands.
+
+So the coordinates go out in the reply ids of the follow-up list:
+
+```
+nokvo:rec:12.97160:77.61690:biryani
+```
+
+Tapping a row is a complete request — pin and craving in one id — answered
+without anything having been stored. The pin lives exactly as long as the
+message it is printed on, which is the shortest life a copy of somebody's
+location can have while still being useful twice.
+
+⚠️ AND IT COSTS SOMETHING, SAID PLAINLY. A craving TYPED after a pin cannot be
+paired with it, so that path re-asks, and on a phone that reads as a nag. The
+list makes the tap the common path; it does not make the typed path good. A
+few minutes of stored pin would fix it and would also be the first thing this
+number ever remembered about anyone — which is a decision, not a patch.
+
+### Four choices, made deliberately
+
+**The craving is parsed, not inferred.** `query.py` refuses a model call twice
+on cost (README §2, §32) and the front door inherits that. A sentence `parse()`
+cannot read comes back empty and the diner is asked what they want — which is
+what a model would do when it guessed wrong, only silently and for money.
+
+**The handoff is `wa.me`, and the diner sends the first message.** A
+restaurant's 24-hour window opens on a message the DINER sent. One sent on
+their behalf would not open it, and would be NOKVO speaking inside a
+conversation the diner believes is theirs.
+
+**The greeting's third button is spent.** "Near me" took the last of Meta's
+three slots. A fourth is no longer something that can be added, only something
+that replaces one of these, and `test_there_are_exactly_three_buttons_and_they_fit`
+is where that gets discovered.
+
+**`platform_radius_km = 5.0`, separate from `discovery_radius_km`.** The web
+value tightens to 2.0 as coverage grows (§64); this one is a different bargain.
+A diner here has spent a message and handed over a live pin, so an empty reply
+costs them more than a slightly wider one does.
+
+### Two things found on the way
+
+**The taste consent asked in WhatsApp is the MARKETING one.**
+`app/marketing/consent.py` is wired into the chat flow;
+`app/taste/consent.py` — the cross-restaurant gate `profile_for` actually
+reads — is wired only into `app/api/diner.py`, the web history page. So
+personalisation here is live but mostly dormant: it works for diners who
+granted it on the web and is correctly invisible to everyone else. ⚠️ THE GATE
+IS NOT BYPASSED TO WAKE IT UP. `profile_for` is called with
+`PLATFORM_SCOPE = 0`, an id no row can hold, so a consented diner gets their
+whole profile and an un-consented one matches zero edges — the right answer to
+"what may the front door know about you", reached without weakening RULE 1.
+
+**Demo listings had to be excluded here specifically.** Neither `find_places`
+nor `market` filters `is_demo`; they carry it and let the caller decide, which
+is right — on the web a seeded card is a populated marketplace. Here the card
+is a `wa.me` link, and `app/models/restaurant.py` calls this a correctness
+requirement rather than bookkeeping: *"a demo listing presented to a diner as a
+real business is a restaurant that cannot fill the order."*
+
+| | |
+| --- | --- |
+| The recommender | `app/platform_bot/recommend.py` |
+| The dispatch | `app/platform_bot/handler.py` — `replies_for` |
+| The words | `app/platform_bot/copy.py` |
+| Location button | `app/channels/payloads.py` — `location_request` |
+| The call site | `app/api/webhooks.py` — passes the whole message now |
+| Tests | `tests/platform_bot/test_recommend.py` (37) |
+
+3,881 backend tests pass.
+
+### Still open
+
+Nothing on this number has been exercised against a real pin yet — the tests
+cover the logic and the fixtures, not Meta's `location_request_message` on a
+real handset. The first real test is a pin sent to +1 555-197-4355.

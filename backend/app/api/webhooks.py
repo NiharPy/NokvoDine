@@ -916,8 +916,13 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     if channel is not None:
                         if provider_message_id:
                             await channel.mark_read(provider_message_id)
+                        # ⚠️ THE WHOLE MESSAGE, NOT JUST ITS REPLY ID. The
+                        # platform bot recommends kitchens now, so it needs
+                        # the words that were typed and the pin that was
+                        # shared — neither of which survives `reply_id`, and
+                        # a location does not survive `message_text` either.
                         await platform_bot.handle(
-                            channel, diner_wa_id, reply_id(message)
+                            channel, diner_wa_id, message
                         )
                         continue
                     log.warning(

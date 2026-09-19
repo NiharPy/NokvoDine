@@ -63,3 +63,90 @@ EXPIRED_PAGE = (
     "This link has expired. Message NOKVO Dine on WhatsApp and tap "
     f"“{ORDERS_BUTTON}” for a fresh one."
 )
+
+
+# ------------------------------------------------------- finding somewhere
+
+#: 20 max. Replaces nothing — it sits beside the two that were already here,
+#: spending the third and last button slot the greeting had left.
+NEARBY_BUTTON = "Near me"
+
+ASK_LOCATION = (
+    "Share your location and I'll find kitchens near you — what they're good "
+    "at, how far, and whether they're open."
+)
+
+
+def ask_location_for(terms: str) -> str:
+    """The same request, when we already know what they're hungry for.
+
+    ⚠️ THE CRAVING IS ECHOED BACK BECAUSE IT IS ABOUT TO BE FORGOTTEN.
+    `recommend.py` explains why: the pin arrives in a message of its own and
+    this bot stores nothing between the two. Saying "looking for biryani" is
+    the only record that survives, and it is the diner's — if the pin comes
+    back and the craving did not, they can see what was lost and say it again.
+    """
+    if not terms:
+        return ASK_LOCATION
+    return (
+        f"Looking for *{terms}*. Share your location and I'll find it near "
+        "you."
+    )
+
+
+def picks_body(terms: str, radius_km: float, lines: list[str]) -> str:
+    """The kitchens themselves.
+
+    ⚠️ THE RADIUS IS STATED, NOT IMPLIED. `app/discovery/market.py` refuses to
+    call anything outside it a recommendation; a diner told "near you" cannot
+    check that claim, and one told "within 5 km" can.
+    """
+    opening = (
+        f"*{terms}* within {radius_km:g} km:" if terms
+        else f"Kitchens within {radius_km:g} km of you:"
+    )
+    tail = (
+        "\n\nTap a link to open their WhatsApp — your message is ready, you "
+        "just send it."
+    )
+    return opening + "\n\n" + "\n\n".join(lines) + tail
+
+
+def nothing_nearby(radius_km: float) -> str:
+    """When the radius came back empty.
+
+    ⚠️ IT SAYS WHY, AND IT DOES NOT WIDEN THE RADIUS TO SAVE FACE. A kitchen
+    20 km away dressed up as a local pick is the exact thing the radius rule
+    exists to stop, and "nothing yet" is a sentence a diner can act on — by
+    waiting, or by ordering from somewhere they already know.
+    """
+    return (
+        f"Nothing within {radius_km:g} km of you yet — we're still signing "
+        "kitchens up in your area.\n\nTry a different dish, or tap "
+        f"*{ORDERS_BUTTON}* to reorder something you've had before."
+    )
+
+
+#: The follow-up list. Each row's id carries the diner's pin (see
+#: `recommend.encode`), so tapping one asks a new question without asking for
+#: their location a second time.
+#:
+#: ⚠️ TEN ROWS IS THE HARD CAP across all sections and these are eight, leaving
+#: room for two without a payload that Meta rejects whole. The terms are fed to
+#: `app/discovery/query.parse`, so each one has to be a word that parser can
+#: actually read — a mood like "something light" would come back empty.
+SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("biryani", "Biryani"),
+    ("dosa", "Dosa & idli"),
+    ("pizza", "Pizza"),
+    ("burger", "Burgers"),
+    ("chinese", "Chinese"),
+    ("thali", "Thali & meals"),
+    ("dessert", "Dessert"),
+    ("vegetarian", "Vegetarian"),
+)
+
+SHORTCUT_SECTION = "Popular right now"
+SHORTCUT_BODY = "Or pick a craving and I'll search the same area."
+#: 20 max.
+SHORTCUT_BUTTON = "Browse cravings"

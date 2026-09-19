@@ -46,13 +46,21 @@ def test_the_greeting_and_the_question_are_one_message():
     assert body.rstrip().endswith("?"), "the greeting has to ask something"
 
 
-def test_there_are_exactly_two_buttons_and_they_fit():
+def test_there_are_exactly_three_buttons_and_they_fit():
     """⚠️ META TRUNCATES SILENTLY. A button title over 20 characters loses its
-    tail with no error anywhere, and reads to a diner as a typo."""
+    tail with no error anywhere, and reads to a diner as a typo.
+
+    THREE IS NOW THE CEILING, NOT A BUDGET WITH ROOM IN IT. This asserted two
+    while the greeting held a spare slot; the recommender spent it on "Near
+    me". A fourth button is not a thing that can be added — it is a thing that
+    has to replace one of these — and this test is where that is discovered.
+    """
     buttons = _buttons(_greeting())
 
-    assert len(buttons) == 2
-    assert [b["id"] for b in buttons] == [handler.DISCOVER, handler.ORDERS]
+    assert len(buttons) == 3
+    assert [b["id"] for b in buttons] == [
+        handler.NEARBY, handler.DISCOVER, handler.ORDERS
+    ]
     for button in buttons:
         assert 0 < len(button["title"]) <= 20, button
     assert len(_greeting()["interactive"]["header"]["text"]) <= 60
@@ -66,8 +74,20 @@ def test_the_button_ids_cannot_collide_with_a_restaurants():
 
     assert handler.DISCOVER.startswith("nokvo:")
     assert handler.ORDERS.startswith("nokvo:")
+    assert handler.NEARBY.startswith("nokvo:")
     assert not render.is_cart_action(handler.DISCOVER)
     assert not render.is_menu_action(handler.ORDERS)
+
+    # ⚠️ AND THE MINTED ONES TOO. `recommend.encode` builds an id per message
+    # rather than using a constant, so the prefix rule has to be asserted
+    # against something it actually produces — a constant here would pass
+    # while the ids on the wire drifted.
+    from app.platform_bot import recommend
+
+    minted = recommend.encode(12.9716, 77.6169, "biryani")
+    assert minted.startswith("nokvo:")
+    assert not render.is_cart_action(minted)
+    assert not render.is_menu_action(minted)
 
 
 # ------------------------------------------------------------------- the two
@@ -161,4 +181,10 @@ async def test_a_send_failure_does_not_escape():
         async def send(self, payload):
             raise SendError("nope")
 
+    await handler.handle(Broken(), WA_ID, {})  # must not raise
+
+    # ⚠️ AND A MESSAGE THAT IS NOT A MESSAGE AT ALL. `handle` takes the raw
+    # dict off the webhook now rather than a parsed reply id, so "malformed"
+    # includes shapes that have no `.get` — the contract is a fast 200
+    # whatever happened, and None is the cheapest proof of it.
     await handler.handle(Broken(), WA_ID, None)  # must not raise
