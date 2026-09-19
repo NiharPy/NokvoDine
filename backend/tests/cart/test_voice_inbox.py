@@ -14,6 +14,7 @@ from app.core import crypto
 from app.core.config import settings
 from app.messaging.inbox import InboxWorker, enqueue, envelope
 from app.models.inbound import InboundMessage
+from app.models.messaging import MessageStatus, ProcessedMessage
 from app.models.whatsapp import ChannelProvider
 from tests.cart.conftest import DINER
 from tests.cart.test_flow_dispatch import chat  # noqa: F401
@@ -167,6 +168,82 @@ async def test_unknown_mutation_outcome_is_not_replayed(chat, sessions, db, monk
     await InboxWorker(sessions).drain_once()
     row = (await db.execute(select(InboundMessage))).scalar_one()
     assert row.status == "needs_review"
+
+
+@pytest.mark.parametrize("failure", ["crash", "caught", "failed"])
+async def test_quarantined_delivery_does_not_silence_future_messages(
+    chat, sessions, db, monkeypatch, failure,
+):
+    """A claimed failure is never replayed, but fresh messages still run."""
+    for identifier in ("bad", "hi-1", "hi-2"):
+        await enqueue(db, envelope("flow-phone", message(identifier)), ChannelProvider.gupshup)
+    other = {**message("other-customer"), "from": "919999999998"}
+    await enqueue(db, envelope("flow-phone", other), ChannelProvider.gupshup)
+    seen = []
+
+    async def handle(payload, provider):
+        incoming = next(webhooks.routing.iter_messages(payload))[2]
+        identifier = incoming["id"]
+        seen.append(identifier)
+        async with sessions() as session:
+            guard = IdempotencyGuard(session)
+            assert await guard.claim(identifier, chat.account.restaurant_id, incoming["from"])
+            if identifier == "bad":
+                if failure == "failed":
+                    await guard.fail(identifier, "pipeline error")
+                elif failure == "crash":
+                    raise RuntimeError("crash after claim")
+                return
+            await guard.complete(identifier)
+
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+    # Recreate the worker between passes, as on a process restart.
+    for _ in range(5):
+        await InboxWorker(sessions).drain_once()
+        async with sessions() as session:
+            bad = (await session.execute(select(InboundMessage).where(
+                InboundMessage.provider_message_id == "bad"))).scalar_one()
+            if bad.status == "pending":
+                # Advance past the retry delay without making the test sleep.
+                bad.available_at = datetime.now(UTC) - timedelta(seconds=1)
+                await session.commit()
+    rows = (await db.execute(select(InboundMessage).order_by(InboundMessage.id)
+                            .execution_options(populate_existing=True))).scalars().all()
+    assert [row.status for row in rows] == ["needs_review", "done", "done", "done"]
+    assert seen.count("bad") == 1
+    assert seen.index("hi-1") < seen.index("hi-2")
+    assert "other-customer" in seen
+    assert all(not row.payload_encrypted and row.completed_at for row in rows)
+    claim = (await db.execute(select(ProcessedMessage).where(
+        ProcessedMessage.provider_message_id == "bad"))).scalar_one()
+    assert claim.status == (MessageStatus.failed if failure == "failed" else MessageStatus.received)
+    # Provider redelivery still cannot re-enqueue the failed mutation.
+    assert await enqueue(db, envelope("flow-phone", message("bad")), ChannelProvider.gupshup) == 0
+
+
+async def test_exhausted_unclaimed_failure_does_not_block_next_message(
+    chat, sessions, db, monkeypatch,
+):
+    for identifier in ("poison", "fresh"):
+        await enqueue(db, envelope("flow-phone", message(identifier)), ChannelProvider.gupshup)
+    first = (await db.execute(select(InboundMessage).order_by(InboundMessage.id))).scalars().first()
+    first.attempts = 2
+    await db.commit()
+    seen = []
+
+    async def handle(payload, provider):
+        identifier = next(webhooks.routing.iter_messages(payload))[2]["id"]
+        if identifier == "poison":
+            raise RuntimeError("cannot process this delivery")
+        seen.append(identifier)
+
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+    worker = InboxWorker(sessions)
+    await worker.drain_once()
+    await worker.drain_once()
+    await db.refresh(first)
+    assert first.status == "needs_review" and first.attempts == 3
+    assert seen == ["fresh"]
 
 
 async def test_unclear_audio_asks_for_repeat_without_pipeline(chat, sessions, db, monkeypatch):

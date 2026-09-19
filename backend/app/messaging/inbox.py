@@ -22,7 +22,9 @@ from app.models.whatsapp import ChannelProvider, WhatsAppAccount
 from app.messaging import gate
 
 log = logging.getLogger("nokvo.inbox")
-ACTIVE = ("pending", "processing", "needs_review")
+# Review keeps the failed delivery's evidence and deduplication claim, but it
+# must not hold the customer's future messages behind an unprocessable head.
+ACTIVE = ("pending", "processing")
 
 
 def envelope(phone, message):
@@ -111,8 +113,6 @@ class InboxWorker:
             ).group_by(InboundMessage.partition).order_by(func.min(InboundMessage.id)))).scalars().all()
             for identifier in ids:
                 row = await locks.get(InboundMessage, identifier)
-                if row.status == "needs_review":
-                    continue
                 # ⚠️ `as_utc`, NOT `.replace(tzinfo=UTC)`. asyncpg returns AWARE
                 # datetimes and `.replace` RELABELS one rather than converting
                 # it — the bug `app/core/db.py:as_utc` exists to end, having

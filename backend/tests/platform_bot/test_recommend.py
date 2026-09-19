@@ -350,9 +350,11 @@ async def test_the_near_me_button_asks_for_a_pin():
     assert replies[0]["interactive"]["type"] == "location_request_message"
 
 
-async def test_the_old_buttons_still_hand_out_their_links():
+async def test_the_old_buttons_still_hand_out_their_links(monkeypatch):
     """⚠️ THE RECOMMENDER WAS ADDED BESIDE THESE, NOT OVER THEM. README §65's
     two links are what this number did before and still does."""
+    # Link generation needs a configured public origin; CI has no local .env.
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.example.test")
     for button in (handler.DISCOVER, handler.ORDERS):
         replies = await handler.replies_for(
             {
@@ -364,4 +366,4 @@ async def test_the_old_buttons_still_hand_out_their_links():
             },
             "919999999999",
         )
-        assert "http" in replies[0]["text"]["body"]
+        assert "https://dine.example.test/" in replies[0]["text"]["body"]
