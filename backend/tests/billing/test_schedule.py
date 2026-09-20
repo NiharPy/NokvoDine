@@ -68,6 +68,12 @@ def test_a_twelve_month_term_spans_exactly_twelve_months():
     assert s.term_end(consent, 12) == date(2027, 9, 18)
 
 
+def test_mandate_expiry_is_after_first_charge_even_for_one_month():
+    consent = date(2026, 9, 18)
+    assert s.mandate_expiry_date(consent, 1) == date(2026, 10, 19)
+    assert s.mandate_expiry_date(consent, 1) > s.payment_start_date(consent)
+
+
 def test_every_term_length_lands_on_the_anchor_day():
     consent = date(2026, 9, 18)
     for months in (1, 3, 6, 9, 12):

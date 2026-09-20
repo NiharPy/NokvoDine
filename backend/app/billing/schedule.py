@@ -127,6 +127,17 @@ def term_end(anchor: date, term_months: int) -> date:
     return add_months(anchor, term_months)
 
 
+def mandate_expiry_date(anchor: date, term_months: int) -> date:
+    """Return an expiry strictly after the first recurring charge.
+
+    For a one-month term, both dates otherwise land on ``anchor + 1 month``.
+    Gateways reject an expiry equal to the first charge even though the
+    contract's final billing date is otherwise correct, so leave the mandate
+    open through the following calendar day.
+    """
+    return term_end(anchor, term_months) + timedelta(days=1)
+
+
 def payment_start_date(anchor: date) -> date:
     """`si_details.paymentStartDate` — the first RECURRING debit.
 

@@ -563,7 +563,7 @@ async def consent_form(
             customer_email=restaurant.support_email or "billing@nokvo.in",
             customer_name=restaurant.name,
             first_charge_time=_iso(schedule.payment_start_date(today)),
-            expiry_time=_iso(schedule.term_end(today, row.term_months)),
+            expiry_time=_iso(schedule.mandate_expiry_date(today, row.term_months)),
             return_url=surl,
         )
         session = str(body.get("subscription_session_id") or "")
@@ -600,7 +600,7 @@ async def consent_form(
     details = payu.si_details(
         amount_paise=plan.monthly_paise,
         start=schedule.payment_start_date(today),
-        end=schedule.term_end(today, row.term_months),
+        end=schedule.mandate_expiry_date(today, row.term_months),
     )
     return payu.checkout_params(
         txnid=row.mandate_txnid,
