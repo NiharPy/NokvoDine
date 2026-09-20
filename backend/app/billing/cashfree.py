@@ -49,6 +49,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -236,6 +237,12 @@ async def get_order(order_id: str) -> dict:
 # ------------------------------------------------------------- subscriptions
 
 
+def provider_plan_name(name: str) -> str:
+    """Return the restricted name format accepted by Cashfree subscriptions."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", " ", name).strip()
+    return cleaned[:100] or "NOKVO Dine Subscription"
+
+
 async def create_subscription(
     *,
     subscription_id: str,
@@ -271,7 +278,7 @@ async def create_subscription(
             "customer_phone": customer_phone,
         },
         "plan_details": {
-            "plan_name": plan_name[:100],
+            "plan_name": provider_plan_name(plan_name),
             "plan_type": "PERIODIC",
             "plan_amount": rupees(amount_paise),
             "plan_currency": "INR",

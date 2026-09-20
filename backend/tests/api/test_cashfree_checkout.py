@@ -43,6 +43,12 @@ TOKEN = "callback-token-high-entropy"
 TIMESTAMP = "1757836800"
 
 
+def test_cashfree_plan_name_removes_unsupported_punctuation():
+    assert cashfree.provider_plan_name("NOKVO Dine 6 Months — Marketing + Reminders") == (
+        "NOKVO Dine 6 Months Marketing Reminders"
+    )
+
+
 @pytest.fixture(autouse=True)
 def cashfree_configured(monkeypatch):
     monkeypatch.setattr(settings, "cashfree_app_id", APP_ID)
