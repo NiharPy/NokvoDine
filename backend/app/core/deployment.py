@@ -137,6 +137,17 @@ class UnsafeSettings(RuntimeError):
 def _unsafe(settings) -> list[str]:
     problems: list[str] = []
 
+    if settings.is_production and (
+        settings.payu_mode != "live"
+        or not settings.payu_key
+        or not settings.payu_salt
+        or not settings.payu_callback_token
+    ):
+        problems.append(
+            "Production subscriptions require PAYU_MODE=live and complete "
+            "PayU credentials; Cashfree is not a production fallback."
+        )
+
     if settings.allow_unsigned_webhooks:
         problems.append(
             "ALLOW_UNSIGNED_WEBHOOKS is on. Meta's X-Hub-Signature-256 would "

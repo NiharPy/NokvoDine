@@ -460,12 +460,13 @@ async def create_restaurant(
                 plan_code=plan.code,
                 term_months=plan.months,
                 status=SubscriptionStatus.pending_mandate,
-                # PayU is the production subscription gateway. Keep the
-                # Cashfree fallback for legacy/test deployments until their
-                # secret store has been populated with PayU credentials.
+                # PayU is the only production subscription gateway. Cashfree
+                # remains available only for legacy/test deployments while
+                # their existing mandates are being retired.
                 gateway=(
                     "payu"
-                    if settings.payu_mode == "live"
+                    if settings.is_production
+                    or settings.payu_mode == "live"
                     or (
                         settings.payu_key
                         and settings.payu_salt
