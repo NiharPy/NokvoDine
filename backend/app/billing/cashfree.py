@@ -212,7 +212,7 @@ async def create_order(
     if customer_email:
         payload["customer_details"]["customer_email"] = customer_email
     if customer_name:
-        payload["customer_details"]["customer_name"] = customer_name
+        payload["customer_details"]["customer_name"] = provider_customer_name(customer_name)
     if note:
         payload["order_note"] = note[:200]
     if expires_at:
@@ -241,6 +241,12 @@ def provider_plan_name(name: str) -> str:
     """Return the restricted name format accepted by Cashfree subscriptions."""
     cleaned = re.sub(r"[^A-Za-z0-9]+", " ", name).strip()
     return cleaned[:100] or "NOKVO Dine Subscription"
+
+
+def provider_customer_name(name: str) -> str:
+    """Return the customer name format accepted by Cashfree."""
+    cleaned = re.sub(r"[^A-Za-z0-9.]", "", name)
+    return cleaned[:100] or "Customer"
 
 
 async def create_subscription(
@@ -301,7 +307,7 @@ async def create_subscription(
     if customer_email:
         payload["customer_details"]["customer_email"] = customer_email
     if customer_name:
-        payload["customer_details"]["customer_name"] = customer_name
+        payload["customer_details"]["customer_name"] = provider_customer_name(customer_name)
     if first_charge_time:
         payload["subscription_first_charge_time"] = first_charge_time
     if expiry_time:

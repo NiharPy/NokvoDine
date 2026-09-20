@@ -49,6 +49,10 @@ def test_cashfree_plan_name_removes_unsupported_punctuation():
     )
 
 
+def test_cashfree_customer_name_removes_unsupported_punctuation():
+    assert cashfree.provider_customer_name("A&B's Café (North)") == "ABsCafNorth"
+
+
 @pytest.fixture(autouse=True)
 def cashfree_configured(monkeypatch):
     monkeypatch.setattr(settings, "cashfree_app_id", APP_ID)
