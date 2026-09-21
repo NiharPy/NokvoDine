@@ -76,9 +76,20 @@ REC = "nokvo:rec"
 #: you", reached without weakening the rule or adding a second code path to it.
 PLATFORM_SCOPE = 0
 
-#: Five names is a screenful on a phone. Past that the diner is reading a
-#: directory rather than a recommendation, and the sixth is never tapped.
-MAX_PICKS = 5
+#: ⚠️ EIGHT, AND THE ARGUMENT THIS REPLACES IS WORTH KEEPING VISIBLE. It was
+#: five, because "five names is a screenful on a phone. Past that the diner is
+#: reading a directory rather than a recommendation, and the sixth is never
+#: tapped." That reasoning was never measured — there is no tap-through data on
+#: this surface yet — and it was traded for reach on 2026-09-21: a front door
+#: signing kitchens up in one city shows more of them than one curating a
+#: shortlist. The cost is real and is the old comment's: names seven and eight
+#: are below the fold, and if they are never tapped this should go back to five
+#: rather than stay at eight out of habit.
+#:
+#: The message is plain text (4096-character ceiling), not an interactive body,
+#: so eight picks at roughly 110 characters each is nowhere near a limit. The
+#: constraint here is the diner's attention, not Meta's.
+MAX_PICKS = 8
 
 #: Coordinate precision in a reply id. Five decimals is about a metre — far
 #: past what a delivery radius can act on, and short enough that the id stays

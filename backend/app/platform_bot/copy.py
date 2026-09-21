@@ -21,9 +21,10 @@ button is a button that reads as a typo.
 HEADER = "NOKVO Dine"
 
 GREETING = (
-    "Hi! 👋 I'm NOKVO Dine — I help you find somewhere good to eat, and I "
-    "keep hold of your past orders.\n\n"
-    "What would you like to do?"
+    "Hey 👋 I'm NOKVO Dine.\n\n"
+    "Tell me what you're in the mood for — *biryani*, *dosa*, *something "
+    "spicy* — and I'll find the kitchens near you that actually do it well.\n\n"
+    "What are you hungry for?"
 )
 
 #: 20 max, both of them.
@@ -34,10 +35,10 @@ ORDERS_BUTTON = "My orders"
 def discover_body(url: str) -> str:
     """The reply to "Find a place"."""
     return (
-        "Here you go — kitchens near you, with what they're good at:\n\n"
+        "Here's what's cooking near you 👇\n\n"
         f"{url}\n\n"
-        "Tap a place you like and you'll land in their WhatsApp with the "
-        "message ready. You send it yourself."
+        "Tap whichever one tempts you and I'll drop you into their WhatsApp "
+        "with the message already typed — you just hit send."
     )
 
 
@@ -50,10 +51,10 @@ def orders_body(url: str) -> str:
     again" and "the link is broken".
     """
     return (
-        "Your orders, newest first — with a tax invoice you can download for "
-        f"each one:\n\n{url}\n\n"
-        "_This link is just for you and stops working in an hour. Tap "
-        f"*{ORDERS_BUTTON}* again whenever you need a fresh one._"
+        "Everything you've ordered, newest first — each one with an invoice "
+        f"you can download:\n\n{url}\n\n"
+        "_That link is just for you, and it stops working in an hour. Tap "
+        f"*{ORDERS_BUTTON}* any time for a fresh one._"
     )
 
 
@@ -72,8 +73,8 @@ EXPIRED_PAGE = (
 NEARBY_BUTTON = "Near me"
 
 ASK_LOCATION = (
-    "Share your location and I'll find kitchens near you — what they're good "
-    "at, how far, and whether they're open."
+    "Share your location and I'll tell you what's good around you — what "
+    "they cook, how far they are, and who's actually open right now."
 )
 
 
@@ -89,8 +90,8 @@ def ask_location_for(terms: str) -> str:
     if not terms:
         return ASK_LOCATION
     return (
-        f"Looking for *{terms}*. Share your location and I'll find it near "
-        "you."
+        f"*{terms}* — good shout. Share your location and I'll find who does "
+        "it best near you."
     )
 
 
@@ -102,12 +103,12 @@ def picks_body(terms: str, radius_km: float, lines: list[str]) -> str:
     check that claim, and one told "within 5 km" can.
     """
     opening = (
-        f"*{terms}* within {radius_km:g} km:" if terms
-        else f"Kitchens within {radius_km:g} km of you:"
+        f"Best *{terms}* within {radius_km:g} km of you:" if terms
+        else f"Here's what's good within {radius_km:g} km of you:"
     )
     tail = (
-        "\n\nTap a link to open their WhatsApp — your message is ready, you "
-        "just send it."
+        "\n\nTap any of them to open their WhatsApp — your message is already "
+        "written, you just hit send."
     )
     return opening + "\n\n" + "\n\n".join(lines) + tail
 
@@ -121,9 +122,9 @@ def nothing_nearby(radius_km: float) -> str:
     waiting, or by ordering from somewhere they already know.
     """
     return (
-        f"Nothing within {radius_km:g} km of you yet — we're still signing "
-        "kitchens up in your area.\n\nTry a different dish, or tap "
-        f"*{ORDERS_BUTTON}* to reorder something you've had before."
+        f"Nothing within {radius_km:g} km of you just yet — we're still "
+        "signing kitchens up around you.\n\nTry a different dish, or tap "
+        f"*{ORDERS_BUTTON}* to reorder something you already know you like."
     )
 
 
@@ -147,6 +148,6 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
 )
 
 SHORTCUT_SECTION = "Popular right now"
-SHORTCUT_BODY = "Or pick a craving and I'll search the same area."
+SHORTCUT_BODY = "Fancy something else? Pick one and I'll search the same spot."
 #: 20 max.
 SHORTCUT_BUTTON = "Browse cravings"
