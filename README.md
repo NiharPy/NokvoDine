@@ -46,9 +46,17 @@ Submitted for App Review: `whatsapp_business_messaging` and
 passed. `catalog_management` was deliberately dropped — no catalog code exists,
 so its screencast requirement was unsatisfiable.
 
-After approval, **Access Verification** lifts Embedded Signup from 10 to 200 new
-restaurants per rolling 7 days. Past 200/week requires Meta Business Partner
-status.
+**Access Verification is DONE.** WhatsApp Manager → Partner overview reads
+`0 out of 200 — Customers onboarded this week` (checked 2026-09-21). Meta grants
+the 200 only on Business Verification + App Review + Access Verification
+together, so the limit itself is the proof all three passed. Past 200/week
+requires Meta Business Partner status.
+
+⚠️ **Onboarding throughput is therefore NOT the constraint on the Hyderabad
+plan, and planning as though it were costs months on paper.** At 10/week, 300
+restaurants reads as ~7 months of provisioning; at 200/week it is ~1.5 weeks and
+sales is the only limit. Check the Partner overview panel before repeating the
+10/week figure — it was stale here for an unknown period.
 
 ---
 
