@@ -33,6 +33,10 @@ decision, not afterwards.
 | Business portfolio | `2294520288050384` |
 | Test WABA | `1883338595976435` |
 | Test phone number ID | `1342343178954784` |
+| **Production WABA** (NOKVO Dine) | `1629716961837594` |
+| **Production phone number** | +91 78160 02797 |
+| **Production phone number ID** | `1288601484342062` |
+| Bawarchi WABA (first restaurant) | `1059385616740544` |
 
 The two apps are **deliberately split** so an ads-side problem on the legacy app
 can never threaten the WhatsApp integration.
@@ -205,6 +209,7 @@ recording is watching real software handle real WhatsApp messages.
 | `model_router.py` | `ModelRouter → QwenProvider` seam; optional |
 | `menu.json` | Demo restaurant: Spice Route Kitchen, Banjara Hills |
 | `verify_whatsapp.py` | End-to-end check of the real webhook — signed Meta payloads, asserts Postgres |
+| `scripts/add-whatsapp-number.py` | Attach a real number to a WABA, verify, register on Cloud API, subscribe the WABA — each step asserted |
 | `send.sh` | Bare cURL send, kept as the minimal fallback demo |
 | `start.sh` | Loads `.env`, runs `webhook.py` |
 | `RUNBOOK.md` | Screencast recording script and Meta setup walkthrough |
@@ -732,6 +737,17 @@ refusing preflight, not a flag day).
 | 2026-08-27 | **The column ships with its consumer**, not ahead of it. `app/api/discovery.py` reads tags in all three matching paths — substring, fuzzy fallback and the craving search — so it is a search surface from the first commit rather than a text field waiting for a use. |
 | 2026-08-27 | **A tag match is attributed to `cuisine`, not a fourth `matched_on` value.** A tag is the kitchen describing what it cooks, which is the claim `cuisine` makes; widening the union would mean teaching every consumer a distinction the diner cannot see. A real `cuisine` still wins when both hit. |
 | 2026-08-27 | **Tags are bounded in the schema (12 × 24 chars), not at the column** — every tag becomes another `ilike` term on the path a diner waits on, so an unbounded array is a performance problem wearing a product's clothes. Lowercased and de-duplicated rather than refused; insertion order kept, because the first tag is the one a kitchen leads with. |
+| 2026-09-21 | **NOKVO's own number goes on a new production WABA in the NOKVO AI LLP portfolio**, not on the app's auto-created test WABA `1883338595976435`. A number cannot be moved between WABAs freely, so attaching the production discovery number to a test account is a decision that is expensive to reverse and free to avoid. |
+| 2026-09-21 | **Adding a phone number is scripted, not clicked** — `scripts/add-whatsapp-number.py`. Only two steps in the flow genuinely need a human: creating the WABA (no Graph API exists for your own) and reading the OTP off the handset. Everything else is six API calls, each of which reads its result back before reporting success. |
+| 2026-09-21 | **`request_code` and `verify_code` refuse user tokens.** Meta's docs require a System User token for both, so the dev-console token that works for sends is not sufficient to onboard a number — a distinct failure from the ordinary 24h expiry, and it surfaces as the same code 190. |
+| 2026-09-21 | **The production number lives on its own WABA `1629716961837594`, named NOKVO Dine** — not on a restaurant's WABA. +91 78160 02797 was first added to a Bawarchi WABA unverified, then moved before registration, which is the only window in which moving is free. |
+| 2026-09-21 | **The Cloud API phone number ID is `1288601484342062`, not the `1371242646069347` shown on the phone profile panel.** Business Suite surfaces a *profile* ID next to the display name that looks like a phone number ID and is not one. |
+| 2026-09-21 | **The WABA was registered but not subscribed** — section 2's trap, found live. The number could send while every inbound message went nowhere, because the app-level callback on `dine.nokvo.org` says nothing about which WABAs feed it. Fixed via the Subscribe webhooks toggle and confirmed by reading `subscribed_apps` back over the API, not by trusting the toggle. |
+| 2026-09-21 | **`subscribe` verifies before it writes.** Re-posting `subscribed_apps` needs write scope that a read-only token lacks, so an already-subscribed WABA failed its own check. The read-back is what proves the state; the POST is skipped when the app is already listed. |
+| 2026-09-21 | **The platform sender is cut over in Azure Key Vault, not in a file.** `pull-secrets.py --sync-new` manages every variable in `/opt/nokvo/.env.prod` and **vault values win**, so editing that file on the droplet is overwritten on the next sync. `platform-phone-number-id` 1342343178954784 → `1288601484342062`; `platform-display-number` 15551974355 → `917816002797`. Superseded versions stay enabled in the vault, so rollback is a version restore. |
+| 2026-09-21 | **`platform-display-number` was pointing at Meta's US test number** (`15551974355`). That value is the `wa.me` link a diner taps, so every handoff this product has produced sent a Hyderabad diner to a +1 555 test line. It was unset on the laptop and wrong in production — the two surfaces disagreed and only production mattered. |
+| 2026-09-21 | **`backend/.env` is read by nothing.** The app loads `_ENV_FILE`, default `.env.dev`; the repo-root `.env` belongs to the stdlib demo's `send.sh`/`start.sh`. `backend/.env` is a leftover still carrying a live never-expiring system-user token, as do four `.env.bak*` files beside it — the exact shape of the incident `config.py`'s own comment says renamed the dev file. Editing it changes nothing; reading it leaks a credential. |
+| 2026-09-21 | **A vault write is not a deployment.** `env_file` is applied when a container is CREATED, so the new number reaches the bot only after `scripts/sync-secrets.sh` on the droplet followed by `up -d --no-deps api`. Port 22 admits `103.105.103.61/32` alone; the repo ships through a self-hosted runner instead. |
 | 2026-08-27 | **A restaurant's menu is imported from its own PDF.** An Embedded Signup restaurant arrives connected and with an empty menu, and cannot take an order until every dish is typed in. `app/menu/` reads the PDF, proposes dishes, and a human accepts them. |
 | 2026-08-27 | **Extraction proposes; it never writes a menu row.** `menu_imports` and `menu_import_items` are invisible to diners, discovery, the catalog and orders. `MenuImporter.publish()` is the only writer of a `MenuItem`, and it is README §5's pricing rule expressed as code rather than described. |
 | 2026-08-27 | **An unreadable price is stored NULL, never guessed**, and publishing refuses an accepted dish that still has one — by name. A null forces the reviewer to look; a plausible wrong number does not, and that number would reach a diner as a real order at a real price. |
