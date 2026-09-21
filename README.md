@@ -868,6 +868,10 @@ refusing preflight, not a flag day).
 | 2026-09-21 | **`api/marketing.py` pays through Cashfree and imported PayU's return URL.** One token in an import: an owner's campaign payment returned into a POST-only route by GET, or — once the PayU token was unset — could not be built at all, answering 503 about a gateway the route never touches. A failing test had been saying so. See [§154](#154-campaign-payments-returned-into-the-wrong-gateways-door-2026-09-21). |
 | 2026-09-21 | **A campaign return now lands on `/marketing`.** `mk…` matches no subscription, so the owner was redirected to the restaurant list; `billing/service.py` already routes an inbound verdict by that prefix, and the outbound redirect now reads it too. |
 | 2026-09-21 | **A bare `catch {}` on a money path is a deleted bug report.** The rep's calm sentence was the only record of a TypeError whose stack named the faulting line. Both checkout call sites now log the real error before showing it. |
+| 2026-09-21 | **The platform sender's health was never asked, by anything.** `health_status` was requested in one place — `_flow_health`, which loops over tenant `WhatsAppAccount` rows and their cart flows. NOKVO's own number has no tenant row, so every sign-in code, wallet warning and rider handover went through a sender nothing had read back. `diagnose platform` asks. See [§155](#155-the-other-sender-nothing-had-ever-asked-about-2026-09-21). |
+| 2026-09-21 | **The platform WABA id is derived from Meta's answer, never stored as a setting.** `health_status` names the WABA in its entities, so the read-back is the source. A second vault value would make a sender cutover a two-value edit with one that can be forgotten — which is exactly the `platform-display-number` fault found the same day. |
+| 2026-09-21 | **A missing template and a wrong-language template are reported as different faults.** Meta refuses both identically, but one is a submission and the other is a settings change. Both happened on 2026-09-21 — the cutover orphaned all three templates, and `en` against `en_US` would have refused the two that survived. |
+| 2026-09-21 | **The platform report does not stop at the first fault.** Billing and template approval are fixed by different people in different places; returning on the WABA block would send somebody to Meta twice. A test pins it. |
 | 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
 | 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
@@ -18906,3 +18910,90 @@ unwriteable; two functions and a comment only make it documented.
 **No test opens a real campaign payment end to end.** The marketing tests stub
 Cashfree, so the address handed to `create_order` is asserted by the two unit
 tests above and by nothing that exercises the round trip.
+
+
+## 155. The other sender, nothing had ever asked about (2026-09-21)
+
+Asked before a rollout: *"if i add payment method this is sorted right?"*
+
+Partly — and the check that would answer it did not exist for the number that
+matters most.
+
+### One probe, and it covered the wrong half
+
+`health_status` was requested in exactly one place in this repository:
+`_flow_health`, reached from `diagnose checkout`. It loops over
+`WhatsAppAccount` rows and asks Meta about each tenant's `cart_flow_v3_id` and
+`cart_flow_v2_id`. That is the right question for ordering.
+
+⚠️ **THE PLATFORM SENDER HAS NO `WhatsAppAccount` ROW.** It is
+`platform_phone_number_id` in the vault, it is not a tenant, and it carries
+every sign-in code, wallet warning and rider handover this product sends. Its
+health was a guess from the day it was configured — and on this same day it was
+cut over to a new WABA, which is precisely when a guess is wrong.
+
+So `diagnose checkout` reporting `WABA is BLOCKED [141006]` says nothing at all
+about whether NOKVO's own number can send. Two senders, one probe.
+
+### The four gates, in the order a send falls through them
+
+    1. a sender is configured at all
+    2. `name_status`      APPROVED, or every send is 131037 and nothing else
+    3. `health_status`    the WABA behind it — the 141006 §116 found live
+    4. the template       APPROVED on THIS WABA, in THIS language
+
+Gate 2 is the one `config.py` already documented and asked a human to check by
+hand: *"Check the field by hand when setting this."* A field that must be read
+by hand is a field nobody reads.
+
+⚠️ **GATE 4 IS TWO FAILURES WITH ONE SYMPTOM**, and both landed on 2026-09-21.
+A template belongs to a WABA, so the cutover orphaned `nokvo_login_code`,
+`nokvo_wallet_low` and `nokvo_rider_handover` onto the WABA they came from. And
+`self_delivery_template_language` defaults to `en` where the templates exist as
+`en_US`, which Meta treats as a different translation and refuses just as hard.
+The report prints them differently because the fixes are different: one is a
+submission and a wait, the other is a settings change. The wrong-language line
+names the languages that **do** exist, which is the actionable half.
+
+### The WABA id is read back, not configured
+
+Nothing in the vault holds it. It could have become
+`PLATFORM_WABA_ID` — and then a sender cutover would be a two-value edit with a
+value that can be forgotten, which is the exact shape of the
+`platform-display-number` fault found hours earlier: the id pointed at
+production while the link a diner taps pointed at Meta's US test line.
+
+`health_status` names the WABA in its own entities, so the answer is derived
+from the same call that asks the question. When Meta names no WABA the report
+says the templates are unverified rather than passing quietly.
+
+### ⚠️ It does not stop at the first fault
+
+`diagnose bot` reports gates in the order `handle_inbound` applies them because
+a message stops at the first closed one. This is the opposite case: a blocked
+WABA and an unapproved template are fixed by different people in different
+places, and returning early on the first would send somebody to Meta twice. All
+four gates are evaluated and every failure is listed.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Task | `app/diagnose.py` — `_platform()`, and `platform` in the dispatch |
+| Workflow | `.github/workflows/diagnose.yml` — a `platform` choice, read-only |
+| Tests | `tests/channels/test_diagnose_platform.py` (+12) |
+
+Every test stands up a failure this product has actually had: the +1 555 display
+number, the orphaned template, the `en`/`en_US` mismatch, `PENDING_REVIEW`,
+141006, and a 190 that is two different faults wearing one code.
+
+### Still open
+
+**It is a probe, not a monitor.** Somebody has to dispatch it. The two faults it
+checks for are both silent — 131037 and a missing template refuse a send that
+nothing retries — and the natural home for a recurring check is the hourly
+`OnboardingReconciler`, which already re-reads tenant state on a timer.
+
+**Nothing checks the tenant senders' `name_status`.** `_flow_health` asks about
+flows; this asks about the platform number. A restaurant's own connected number
+can sit at `PENDING_REVIEW` with the same total silence and no task covers it.

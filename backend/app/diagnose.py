@@ -2,6 +2,7 @@
 
     python -m app.diagnose bot
     python -m app.diagnose riders      can an order actually reach a door
+    python -m app.diagnose platform    can NOKVO's own number send
 
 ⚠️ THIS EXISTS BECAUSE THE ANSWER LIVES SOMEWHERE THE PERSON ASKING CANNOT
 REACH. Production Postgres admits a short list of IPs and SSH admits one; a
@@ -1327,6 +1328,256 @@ def _minutes(start, end) -> str:
     return f"{int((end - start).total_seconds() // 60)}m"
 
 
+async def _platform() -> int:
+    """Can NOKVO's OWN number send, and are the templates on it approved?
+
+    ⚠️ NOTHING IN THIS REPOSITORY HAS EVER ASKED. `health_status` is requested
+    in exactly one other place — `_flow_health`, which loops over tenant
+    `WhatsAppAccount` rows and their cart flows. The platform sender is not a
+    tenant and has no row: it is `platform_phone_number_id` in the vault, it
+    carries every sign-in code, wallet warning and rider handover the product
+    sends, and its health was a guess from the day it was configured.
+
+    ⚠️ AND A CUTOVER IS EXACTLY WHEN A GUESS IS WRONG. A template belongs to a
+    WABA, not to a business, so moving the sender on 2026-09-21 orphaned all
+    three of them. They were recreated on the new WABA, and a recreated
+    template re-enters Meta's review — an owner cannot sign in to the console
+    until `whatsapp_login_template` is APPROVED *there*, which is the first
+    thing a newly onboarded restaurant does.
+
+    The gates, in the order a send falls through them:
+
+        1. a sender is configured at all
+        2. `name_status`      APPROVED, or every send is 131037 and nothing else
+        3. `health_status`    the WABA behind it — the 141006 §116 found live
+        4. the template       APPROVED on THIS WABA, in THIS language
+
+    ⚠️ GATE 4 IS TWO FAILURES, NOT ONE, and the second is the quieter. A
+    template that exists under a different language tag is a different
+    translation as far as Meta is concerned, so `en` against an `en_US`
+    template is refused exactly as hard as a template that was never created.
+    Both are printed, because the fixes are not the same.
+
+    Read-only: it GETs and never writes. The header's rule is about writes —
+    `checkout` has asked Meta for `health_status` since §116.
+    """
+    import httpx
+
+    from app.channels.meta import GRAPH_VERSION
+    from app.core.config import settings
+
+    # `name_status` values Meta will actually send from. Anything else —
+    # PENDING_REVIEW, DECLINED, NONE — cannot, ever, and a display name under
+    # review cannot be edited back (Meta answers 2015347), so a number that
+    # enters PENDING_REVIEW without approval is spent rather than waiting.
+    CAN_SEND = {"APPROVED", "AVAILABLE_WITHOUT_REVIEW"}
+
+    problems: list[str] = []
+    pid = settings.platform_phone_number_id
+    token = settings.platform_access_token
+
+    print(f"platform sender    {pid or 'UNSET'}")
+    print(f"display number     {settings.platform_display_number or 'UNSET'}")
+
+    # ⚠️ UNSET IS A STATE, NOT A FAULT, and it changes what the product does
+    # rather than breaking it: sign-in falls back to the restaurant's own
+    # connected number, while rider handover and wallet warnings REFUSE rather
+    # than sending free-form text into a shut 24-hour window. Worth one exit
+    # code all the same — a deployment that MEANT to have a sender and does not
+    # looks identical from the console.
+    if not pid or not token:
+        print("\nNOKVO has no number of its own on this deployment.")
+        print("  sign-in       falls back to the restaurant's own number")
+        print("  rider, wallet refuse to send at all")
+        return 1
+
+    async with httpx.AsyncClient(timeout=15.0) as http:
+        try:
+            r = await http.get(
+                f"https://graph.facebook.com/{GRAPH_VERSION}/{pid}",
+                params={
+                    "fields": "display_phone_number,verified_name,name_status,"
+                              "quality_rating,health_status",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            node = r.json() or {}
+        except Exception as exc:  # noqa: BLE001 — a probe must not crash
+            print(f"\nunreachable ({type(exc).__name__}) — Meta was not asked")
+            return 1
+
+        # ⚠️ 190 IS TWO DIFFERENT FAULTS WEARING ONE CODE. An ordinary 24-hour
+        # expiry and "this endpoint requires a System User token" both surface
+        # as 190, and the second is not fixed by refreshing anything.
+        if "error" in node:
+            err = node["error"] or {}
+            print(f"\n⚠️ Meta refused the read: [{err.get('code')}] "
+                  f"{err.get('message')}")
+            if err.get("code") == 190:
+                print("   190 is BOTH an expired token and a token of the wrong"
+                      " KIND — `request_code`/`verify_code` need a System User"
+                      " token, and a dev-console token that sends fine still"
+                      " fails here.")
+            return 1
+
+        live = node.get("display_phone_number") or ""
+        digits = "".join(c for c in live if c.isdigit())
+        print(f"verified name      {node.get('verified_name') or 'unknown'}")
+        print(f"Meta says it is    {live or 'unknown'}")
+        print(f"quality rating     {node.get('quality_rating') or 'unknown'}")
+
+        # ⚠️ THE CHECK THAT WOULD HAVE CAUGHT THE +1 555 LINE. `platform-display-
+        # number` is what a diner taps in a `wa.me` link and is stored
+        # SEPARATELY from the opaque id, so the two can disagree silently and
+        # only the link is visible to anybody outside. It pointed at Meta's US
+        # test number while the id pointed at production.
+        configured = settings.platform_display_number
+        if configured and digits and digits != configured:
+            print(f"\n⚠️ THE LINK AND THE SENDER ARE DIFFERENT NUMBERS.")
+            print(f"   diners are sent to  +{configured}")
+            print(f"   the bot receives on +{digits}")
+            problems.append(
+                f"`platform-display-number` is {configured} and the number "
+                f"Meta reports is {digits} — every `wa.me` handoff this "
+                f"product produces goes to a number the bot never reads"
+            )
+
+        name_status = node.get("name_status") or "unknown"
+        named = name_status in CAN_SEND
+        print(f"name_status        {name_status}{'' if named else '   ⚠️'}")
+        if not named:
+            problems.append(
+                f"`name_status` is {name_status}: every send from this number "
+                f"returns 131037 and there is no other symptom. A name under "
+                f"review cannot be edited back — pick a different number"
+            )
+
+        health = node.get("health_status") or {}
+        overall = health.get("can_send_message") or "unknown"
+        print(f"can_send_message   {overall}"
+              f"{'' if overall == 'AVAILABLE' else '   ⚠️'}")
+
+        # ⚠️ THE WABA ID COMES FROM META'S OWN ANSWER, NOT FROM A SETTING.
+        # Nothing in the vault holds it, and adding one would make a sender
+        # cutover a two-value edit with a value that can be forgotten — which
+        # is precisely the `platform-display-number` fault above. The health
+        # entities name the WABA, so the read-back is the source.
+        waba_id = ""
+        for entity in health.get("entities", []):
+            if entity.get("entity_type") == "WABA" and entity.get("id"):
+                waba_id = str(entity["id"])
+            if entity.get("can_send_message") == "AVAILABLE":
+                continue
+            print(f"    {entity.get('entity_type')} is "
+                  f"{entity.get('can_send_message')}")
+            for err in entity.get("errors") or []:
+                print(f"      [{err.get('error_code')}] "
+                      f"{err.get('error_description')}")
+                print(f"      fix: {err.get('possible_solution')}")
+                problems.append(
+                    f"{entity.get('entity_type')} is "
+                    f"{entity.get('can_send_message')}: "
+                    f"[{err.get('error_code')}] {err.get('error_description')}"
+                )
+
+        # Only the templates THIS deployment actually names. A WABA carries
+        # whatever it carries; what matters is whether the three this code
+        # sends through are approved on it, in the language this code asks for.
+        wanted = [
+            ("sign-in code", settings.whatsapp_login_template,
+             settings.whatsapp_login_template_language),
+            ("rider handover", settings.self_delivery_template,
+             settings.self_delivery_template_language),
+            ("wallet low", settings.wallet_low_template,
+             settings.wallet_low_template_language),
+        ]
+        wanted = [w for w in wanted if w[1]]
+
+        print("\ntemplates this deployment sends through:")
+        if not wanted:
+            print("  none configured — every templated send refuses")
+        elif not waba_id:
+            # Not fatal to the rest of the report, and worth saying plainly:
+            # the templates are the half of this that a cutover breaks.
+            print("  ⚠️ Meta's answer named no WABA, so they cannot be listed.")
+            problems.append(
+                "the WABA behind the platform sender could not be derived from "
+                "`health_status`, so template approval is still unverified — "
+                "the one thing a sender cutover is most likely to have broken"
+            )
+        else:
+            print(f"  on WABA {waba_id}")
+            try:
+                r = await http.get(
+                    f"https://graph.facebook.com/{GRAPH_VERSION}/{waba_id}"
+                    "/message_templates",
+                    params={"fields": "name,status,language,category",
+                            "limit": 200},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                body = r.json() or {}
+            except Exception as exc:  # noqa: BLE001
+                print(f"  unreachable ({type(exc).__name__})")
+                return 1
+
+            if "error" in body:
+                err = body["error"] or {}
+                print(f"  ⚠️ Meta refused the list: [{err.get('code')}] "
+                      f"{err.get('message')}")
+                problems.append(
+                    "the templates on the platform WABA could not be read, so "
+                    "their approval is unverified"
+                )
+                rows = []
+            else:
+                rows = body.get("data") or []
+
+            for label, name, language in wanted:
+                same_name = [t for t in rows if t.get("name") == name]
+                exact = [t for t in same_name
+                         if t.get("language") == language]
+                if not same_name:
+                    # ⚠️ THE ORPHANING FAILURE. A template belongs to a WABA,
+                    # so a sender that moved left every one of these behind on
+                    # the WABA it came from.
+                    print(f"  {label:<15} {name} [{language}]  MISSING   ⚠️")
+                    problems.append(
+                        f"`{name}` does not exist on WABA {waba_id} at all — "
+                        f"{label} refuses to send. A template belongs to a "
+                        f"WABA, so a sender that moved left it behind"
+                    )
+                    continue
+                if not exact:
+                    others = sorted({str(t.get("language")) for t in same_name})
+                    print(f"  {label:<15} {name} [{language}]  WRONG "
+                          f"LANGUAGE   ⚠️  exists as {', '.join(others)}")
+                    problems.append(
+                        f"`{name}` exists on the WABA but not in `{language}` "
+                        f"— Meta treats {', '.join(others)} as different "
+                        f"translations and refuses the send"
+                    )
+                    continue
+                status = str(exact[0].get("status") or "unknown")
+                ok = status == "APPROVED"
+                print(f"  {label:<15} {name} [{language}]  {status}"
+                      f"{'' if ok else '   ⚠️'}")
+                if not ok:
+                    problems.append(
+                        f"`{name}` is {status} on WABA {waba_id}: {label} "
+                        f"cannot be sent until Meta approves it"
+                    )
+
+    print("\n" + "=" * 60)
+    if problems:
+        print("WHY A SEND FROM NOKVO'S OWN NUMBER WOULD FAIL, first cause first:")
+        for problem in problems:
+            print(f"  • {problem}")
+        return 1
+    print("The platform sender can send, and every template it needs is")
+    print("APPROVED on its WABA in the language this deployment asks for.")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
@@ -1336,6 +1587,8 @@ def main(argv: list[str]) -> int:
         return asyncio.run(_riders())
     if len(argv) >= 2 and argv[1] == "checkout":
         return asyncio.run(_checkout())
+    if len(argv) >= 2 and argv[1] == "platform":
+        return asyncio.run(_platform())
     if len(argv) >= 2 and argv[1] == "flow-exchange":
         return asyncio.run(_flow_exchange())
     if len(argv) >= 2 and argv[1] == "flow-message":
