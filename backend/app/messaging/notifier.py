@@ -300,6 +300,18 @@ class Notifier:
 
     async def _payload(self, db, row) -> dict:
         """What actually goes on the wire for one notification."""
+        if row.kind is NotificationKind.order_paid and row.order_code:
+            # ⚠️ THE BUTTON RIDES THE CONFIRMATION RATHER THAN FOLLOWING IT.
+            # A second message offering to cancel would arrive after the one
+            # that says the order is placed, and reads as the platform having
+            # second thoughts. It is also the only moment the window is
+            # certainly still open: this row is written on `pending_payment ->
+            # new`, and the kitchen has not seen the order before it.
+            from app.chat.render import order_cancel_button
+
+            payload = order_cancel_button(row.order_code, row.body)
+            payload["to"] = row.diner_wa_id
+            return payload
         if row.kind is not NotificationKind.order_preparing:
             return payloads.text(row.diner_wa_id, row.body)
 

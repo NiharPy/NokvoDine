@@ -258,11 +258,53 @@ UNDO = "undo"
 
 _CART_ACTIONS = (CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, CLEAR, UNDO)
 
+#: Cancel a PLACED order, from the button on its payment confirmation.
+#:
+#: ⚠️ **DELIBERATELY NOT IN `_CART_ACTIONS`.** `navigation.py` states the rule
+#: this obeys: cancelling an ORDER and emptying a CART are different acts, and
+#: conflating them "would let 'cancel my order' silently discard a cart while
+#: the real order stood". This id carries an order code for exactly that
+#: reason — it can only ever mean one placed order, never the basket.
+ORDER_CANCEL = "ordercancel"
+
 
 def is_cart_action(reply_id: str | None) -> bool:
     if not reply_id:
         return False
     return reply_id.split(":", 1)[0] in _CART_ACTIONS
+
+
+def order_cancel_code(reply_id: str | None) -> str | None:
+    """The order code inside a cancel button's id, or None if this isn't one.
+
+    Never raises: a reply id is diner-supplied by the time it returns through
+    the webhook, and a malformed one must read as "not our button" rather than
+    as an error — the same contract `recommend.decode` holds on the platform
+    number.
+    """
+    if not reply_id:
+        return None
+    head, _, code = reply_id.partition(":")
+    if head != ORDER_CANCEL or not code:
+        return None
+    return code
+
+
+def order_cancel_button(order_code: str, body: str) -> dict:
+    """The payment confirmation, with the one action it earns.
+
+    ⚠️ ONE BUTTON, NOT TWO. There is no "keep it" — the diner keeping their
+    order is what happens if they do nothing, and offering it would turn a
+    confirmation into a question. The tap still goes through
+    `plan_cancellation`'s confirmation step, so a mis-tap costs a sentence
+    rather than a dinner.
+    """
+    from app.channels import payloads
+
+    return payloads.buttons(
+        "", body,
+        [{"id": f"{ORDER_CANCEL}:{order_code}", "title": "Cancel order"}],
+    )
 
 
 def cart_summary(lines: list, totals) -> dict:

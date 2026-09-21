@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.billing import cashfree
 from app.core.config import settings
 from app.core.db import as_utc
-from app.models.order import Order, OrderStatus
+from app.models.order import CancelledBy, Order, OrderStatus
 from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.orders.payments")
@@ -105,6 +105,40 @@ def refund_id_for(order: Order) -> str:
     A random id would make each of those a second payment out.
     """
     return f"rf{order.code}"
+
+
+def refundable_paise(order: Order) -> int:
+    """How much of a cancelled order goes back, in paise.
+
+    ⚠️ **ONE HOME FOR THIS RULE, AND `refund_for` ALREADY SAYS WHY.** Three
+    independent callers cancel an order — the console, the SLA sweeper and a
+    diner — and a refund rule written at a call site is a rule the other two
+    do not follow. The same argument that made `refund_for` serve every path
+    applies to the amount it asks for.
+
+    THE RULE: the service fee is retained ONLY when the DINER changed their
+    mind. It is a charge for work already done — the order was taken, priced
+    and put in front of a kitchen — and retaining it is what stops a free
+    place-and-cancel loop.
+
+    ⚠️ **AND IT IS NOT RETAINED WHEN NOKVO OR THE RESTAURANT FAILED.** A diner
+    whose order was refused, or whose order nobody looked at until the sweeper
+    killed it, did nothing wrong, and billing them for our supply-side failure
+    is a chargeback with a customer-service call attached. `CancelledBy` exists
+    precisely because "the three cases need very different responses"; this is
+    one of those responses.
+
+    ⚠️ **THE ORDER'S OWN FEE, NEVER THE CONSTANT.** `SERVICE_CHARGE_PAISE` is
+    what a cart costs TODAY. What this diner was charged is on the row, and an
+    order placed when the fee was different must retain what it actually paid.
+
+    Floored at zero, because a total that is somehow below the fee must not
+    turn a refund into a charge.
+    """
+    total = int(order.total_paise or 0)
+    if order.cancelled_by is not CancelledBy.diner:
+        return total
+    return max(0, total - int(order.service_paise or 0))
 
 
 def vendor_id_for(restaurant_id: int) -> str:
@@ -426,11 +460,31 @@ async def refund_for(db: AsyncSession, order: Order, *, reason: str = "") -> Non
         # deterministic and Cashfree is idempotent on it — but it is also
         # pointless, and the webhook is what will finish this.
         return
+
+    # ⚠️ FIXED ON THE FIRST ATTEMPT, THEN SPENT. A retry must ask for the same
+    # figure: Cashfree is idempotent on `refund_id`, so a second, different
+    # amount under the same id is not a correction — it is ignored, and the
+    # difference is money a diner never sees. Recomputing here would also read
+    # `cancelled_by` as it is now rather than as it was when the refund was
+    # decided.
+    if order.refund_amount_paise is None:
+        order.refund_amount_paise = refundable_paise(order)
+    amount = int(order.refund_amount_paise)
+
+    if amount <= 0:
+        # Nothing is owed — the whole payment was the retained fee. Settled
+        # rather than left open, because an unsettled row is one the reconciler
+        # retries forever against a gateway that will refuse a zero refund.
+        order.refunded_at = datetime.now(UTC)
+        await db.commit()
+        log.info("order %s cancelled with nothing refundable", order.code)
+        return
+
     try:
         body = await cashfree.refund(
             order.payment_txnid,
             refund_id_for(order),
-            int(order.total_paise),
+            amount,
             note=reason or f"order {order.code} cancelled",
         )
     except cashfree.CashfreeError as exc:

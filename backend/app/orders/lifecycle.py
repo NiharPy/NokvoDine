@@ -230,9 +230,31 @@ class OrderLifecycle:
 
         # Confirmed. The write itself belongs to OrderService, which emits the
         # cancellation event in the same transaction.
-        from app.orders.service import OrderService
+        from app.orders.service import InvalidTransition, OrderService
 
-        cancelled = await OrderService(self._db).cancel(restaurant_id, order.code)
+        # ⚠️ THE WINDOW IS RE-CHECKED AT THE WRITE, NOT ONLY AT THE READ ABOVE.
+        # `_recent` ran before the diner was asked to confirm, and a person
+        # takes seconds to answer — which is long enough for the kitchen to
+        # accept. Passing the window down means the decision is made against
+        # the locked row rather than against what was true when we asked.
+        try:
+            cancelled = await OrderService(self._db).cancel(
+                restaurant_id, order.code, only_from=DINER_CANCELLABLE_FROM
+            )
+        except InvalidTransition:
+            # The kitchen won. Nothing was written, no refund was asked for,
+            # and the diner gets the same answer they would have got a second
+            # earlier — including the offer to have the restaurant call, which
+            # is the only thing that can still help them.
+            log.info("diner cancel lost the race on %s", order.code)
+            return CancelOutcome(
+                CancelDecision.too_late,
+                order=order,
+                message=(
+                    f"The kitchen just started order {order.code}, so I can't "
+                    f"cancel it from here. I'll ask the restaurant to call you."
+                ),
+            )
         log.info("diner cancelled %s", cancelled.code)
         return CancelOutcome(
             CancelDecision.cancelled,

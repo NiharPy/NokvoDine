@@ -1208,6 +1208,42 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     await db.commit()
                 continue
 
+            # ---- "Cancel order", from the button on a payment confirmation
+            #
+            # ⚠️ IT ASKS RATHER THAN CANCELS. `confirmed=False` returns
+            # `needs_confirmation`, exactly as typing "cancel my order" does —
+            # the button is a shortcut to the question, not past it. A thumb
+            # that lands on the wrong row of a busy chat costs a sentence.
+            #
+            # The code travels in the id, so this can only ever mean the order
+            # the button was printed on. `plan_cancellation` still re-checks
+            # the window, and `OrderService.cancel` re-checks it again under a
+            # row lock — the kitchen may have accepted since this was sent.
+            cancel_code = render.order_cancel_code(tapped)
+            if cancel_code:
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                # The domain owner directly, rather than the API layer's
+                # private `_handle_order_intent`: that function exists to fold
+                # this into the cart's `CartOutcome` shape for the agent, and
+                # there is no cart here — just a button with an order code on
+                # it.
+                from app.orders.lifecycle import OrderLifecycle
+
+                outcome = await OrderLifecycle(db).plan_cancellation(
+                    restaurant_id, diner_wa_id,
+                    confirmed=False, code=cancel_code,
+                )
+                await channel.send(payloads.text(diner_wa_id, outcome.message))
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
             # ---- a cart tap: view, edit, +/-, remove, checkout
             if render.is_cart_action(tapped):
                 if provider_message_id and not await IdempotencyGuard(db).claim(

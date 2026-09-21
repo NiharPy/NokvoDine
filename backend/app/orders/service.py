@@ -778,6 +778,7 @@ class OrderService:
         *,
         reason: "RejectionReason | None" = None,
         by: CancelledBy | None = None,
+        only_from: "frozenset[OrderStatus] | None" = None,
     ) -> Order:
         """Move an order through its lifecycle, emitting the change.
 
@@ -785,10 +786,28 @@ class OrderService:
         cancelled order said nothing about who ended it or why, which made the
         22.8-hour backlog of 2026-08-19 unanalysable after the fact — and left
         the diner with "cancelled" and no explanation.
+
+        ⚠️ **`only_from` NARROWS `_ALLOWED` FOR ONE CALLER, AND IT IS CHECKED
+        UNDER THE LOCK.** `_ALLOWED` says what an order may do; it does not say
+        who may ask. A diner may cancel only before the kitchen accepts, but
+        `preparing -> cancelled` is legal — a restaurant does it all day — so
+        the diner's narrower window cannot be expressed as a transition rule.
+
+        Checking it against a row read a moment earlier is a race with money on
+        both sides: the kitchen taps Accept, `split_on_accept` sends the
+        restaurant its share, and the diner's cancel lands on an order that is
+        already cooking and already paid out. The row is therefore read FOR
+        UPDATE and the window re-checked against what is committed now, so the
+        two taps serialise and the loser is told the truth.
         """
-        order = await self._owned(restaurant_id, code)
+        order = await self._owned(restaurant_id, code, for_update=only_from is not None)
         if status is order.status:
             return order  # idempotent: the console can double-tap safely
+        if only_from is not None and order.status not in only_from:
+            raise InvalidTransition(
+                f"{order.code} is {order.status.value} and can no longer be "
+                f"cancelled from there"
+            )
         if status not in _ALLOWED[order.status]:
             raise InvalidTransition(
                 f"{order.code} is {order.status.value} and cannot become {status.value}"
@@ -912,11 +931,18 @@ class OrderService:
         *,
         by: CancelledBy = CancelledBy.diner,
         reason: str | None = None,
+        only_from: "frozenset[OrderStatus] | None" = None,
     ) -> Order:
         """Cancel, attributing it. Defaults to the diner, because this is the
-        path `OrderLifecycle` uses and a diner asking is the common case."""
+        path `OrderLifecycle` uses and a diner asking is the common case.
+
+        `only_from` is the caller's own window, re-checked under a row lock —
+        see `set_status`. The diner's path passes `DINER_CANCELLABLE_FROM`; the
+        console and the sweeper pass nothing, because a restaurant may cancel
+        from any state the lifecycle allows.
+        """
         order = await self.set_status(
-            restaurant_id, code, OrderStatus.cancelled, by=by
+            restaurant_id, code, OrderStatus.cancelled, by=by, only_from=only_from
         )
         if reason and not order.cancellation_reason:
             order.cancellation_reason = reason
@@ -926,14 +952,30 @@ class OrderService:
     async def get(self, restaurant_id: int, code: str) -> Order:
         return await self._owned(restaurant_id, code)
 
-    async def _owned(self, restaurant_id: int, code: str) -> Order:
-        order = (
-            await self._db.execute(
-                select(Order)
-                .where(Order.code == code, Order.restaurant_id == restaurant_id)
-                .options(selectinload(Order.items))
-            )
-        ).scalar_one_or_none()
+    async def _owned(
+        self, restaurant_id: int, code: str, *, for_update: bool = False
+    ) -> Order:
+        """This restaurant's order, optionally locked for the rest of the
+        transaction.
+
+        ⚠️ `for_update` IS OFF BY DEFAULT ON PURPOSE. Almost every caller reads
+        an order to show it to somebody, and a read that takes a row lock turns
+        a busy orders board into a queue behind whichever tab is slowest. Only
+        a caller about to decide something on the strength of the status it
+        just read has any business holding it — see `set_status`'s `only_from`.
+
+        `of=Order` because the eager load joins `order_items`: an unqualified
+        FOR UPDATE would try to lock the joined rows too, which Postgres
+        refuses on an outer join and which would be the wrong rows anyway.
+        """
+        stmt = (
+            select(Order)
+            .where(Order.code == code, Order.restaurant_id == restaurant_id)
+            .options(selectinload(Order.items))
+        )
+        if for_update:
+            stmt = stmt.with_for_update(of=Order)
+        order = (await self._db.execute(stmt)).scalar_one_or_none()
         # Same 404-for-both rule as the rest of the tenant-scoped code: not
         # found and not yours are indistinguishable to a caller.
         if order is None:

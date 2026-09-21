@@ -287,6 +287,20 @@ class Order(Base):
     #: Why a refund has not happened, kept verbatim from the gateway. A failed
     #: refund is money owed to a person, so it must not vanish into a log line.
     refund_error: Mapped[str | None] = mapped_column(String(500))
+    #: What we asked the gateway to give back, in paise. **Decided once, at the
+    #: moment of cancellation, and then spent rather than recomputed.**
+    #:
+    #: ⚠️ IT CANNOT BE DERIVED AT REFUND TIME, AND A RETRY IS WHY.
+    #: `refund_id_for` is deterministic and Cashfree is idempotent on it, so a
+    #: retry that arrives at a DIFFERENT figure is either silently ignored or
+    #: an error — and both of those are a diner owed money nobody can see.
+    #: Recomputing would also read `cancelled_by` and `service_paise` as they
+    #: are NOW, when what is owed was fixed by what was true THEN.
+    #:
+    #: NULL means "cancelled before this column existed", and
+    #: `refundable_paise` falls back to the full total for those — the
+    #: behaviour they were cancelled under.
+    refund_amount_paise: Mapped[int | None] = mapped_column(BigInteger)
 
     # ------------------------------------------------------ where it is going
     #

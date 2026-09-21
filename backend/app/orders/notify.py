@@ -134,9 +134,35 @@ def _money_sentence(order: Order) -> str:
 
     The bank timing is named because it is the question that follows, and
     because it is the bank's, not ours.
+
+    ⚠️ **A RETAINED FEE IS STATED, NOT QUIETLY SUBTRACTED.** A diner told their
+    money is "on its way back" who then receives less than they paid reads it
+    as a short refund and opens a dispute. The kept amount and the reason are
+    named here, in the message that breaks the news, rather than left for them
+    to work out from a bank statement days later.
     """
     if order.paid_at is None:
         return " and you haven't been charged."
+
+    from app.orders.payments import refundable_paise
+
+    # The stored figure when there is one, because that is what was actually
+    # asked for. Otherwise the same function that is about to ask — this
+    # sentence is written in the cancelling transaction and `refund_for` runs
+    # after the commit, so the column is usually still NULL here. One function
+    # either way, so the sentence and the request cannot disagree.
+    amount = (
+        int(order.refund_amount_paise)
+        if order.refund_amount_paise is not None
+        else refundable_paise(order)
+    )
+    kept = int(order.total_paise or 0) - amount
+    if kept > 0:
+        return (
+            f" {rupees(amount)} of your {rupees(order.total_paise)} is on its "
+            f"way back to the way you paid — the {rupees(kept)} service fee is "
+            f"not returned when you cancel. Most banks take 5-7 working days."
+        )
     return (
         f" Your payment of {rupees(order.total_paise)} is on its way back to "
         f"the way you paid — most banks take 5-7 working days."
@@ -211,7 +237,15 @@ def payment_received(
             f"✅ Payment received — {_rupees(order.total_paise)}.\n\n"
             f"Order *{order.code}* is with {restaurant_name} now. I'll let you "
             f"know as soon as they start cooking — usually about "
-            f"{prep_time_minutes} minutes once they do."
+            f"{prep_time_minutes} minutes once they do.\n\n"
+            # ⚠️ THE WINDOW AND ITS COST ARE STATED BEFORE THE BUTTON IS
+            # PRESSED, not after. A diner who taps Cancel and only then learns
+            # the fee is kept has been charged for a surprise; one who reads it
+            # here has made a choice. The window is named in the kitchen's
+            # terms ("until they start cooking") rather than the schema's
+            # ("while the order is `new`"), because that is what they can see.
+            f"_You can cancel until they start cooking — the "
+            f"{_rupees(order.service_paise)} service fee isn't refunded._"
         ),
     )
 

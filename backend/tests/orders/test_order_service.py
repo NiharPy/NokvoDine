@@ -377,3 +377,61 @@ async def test_a_non_collision_integrity_error_is_not_retried(
 
     # Attempted exactly once — not retried, not recursed.
     assert calls == 1
+
+
+# ------------------------------------------------- the diner's cancel window
+#
+# ⚠️ **`_ALLOWED` SAYS WHAT AN ORDER MAY DO, NOT WHO MAY ASK.** A restaurant
+# cancels from `preparing` all day, so `preparing -> cancelled` is a legal
+# transition — which means the diner's narrower window cannot be expressed as
+# a transition rule and has to be carried by the caller.
+#
+# The race this guards is worth stating plainly: the diner is shown a Cancel
+# button, takes a few seconds to confirm, and in those seconds the kitchen taps
+# Accept. `split_on_accept` has then already sent the restaurant its share. If
+# the cancel still lands, NOKVO refunds a diner for an order it has already
+# paid out on, and nothing in the system says so.
+async def test_a_diner_cannot_cancel_once_the_kitchen_has_accepted(
+    orders, carts, restaurant, menu
+):
+    from app.orders.lifecycle import DINER_CANCELLABLE_FROM
+
+    await _stock_cart(carts, restaurant, menu)
+    order = await orders.place_order(restaurant.id, DINER)
+    await orders.set_status(restaurant.id, order.code, OrderStatus.preparing)
+
+    with pytest.raises(InvalidTransition):
+        await orders.cancel(
+            restaurant.id, order.code, only_from=DINER_CANCELLABLE_FROM
+        )
+
+    fresh = await orders.get(restaurant.id, order.code)
+    assert fresh.status is OrderStatus.preparing, "the refusal must not half-write"
+
+
+async def test_a_restaurant_may_still_cancel_from_preparing(
+    orders, carts, restaurant, menu
+):
+    """The same transition, without the window. Proves `only_from` narrowed one
+    caller rather than the lifecycle — a kitchen that runs out mid-cook must
+    still be able to stop."""
+    await _stock_cart(carts, restaurant, menu)
+    order = await orders.place_order(restaurant.id, DINER)
+    await orders.set_status(restaurant.id, order.code, OrderStatus.preparing)
+
+    cancelled = await orders.cancel(restaurant.id, order.code)
+    assert cancelled.status is OrderStatus.cancelled
+
+
+async def test_the_window_permits_a_cancel_before_acceptance(
+    orders, carts, restaurant, menu
+):
+    from app.orders.lifecycle import DINER_CANCELLABLE_FROM
+
+    await _stock_cart(carts, restaurant, menu)
+    order = await orders.place_order(restaurant.id, DINER)
+
+    cancelled = await orders.cancel(
+        restaurant.id, order.code, only_from=DINER_CANCELLABLE_FROM
+    )
+    assert cancelled.status is OrderStatus.cancelled
