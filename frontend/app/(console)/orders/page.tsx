@@ -17,6 +17,7 @@ import {
   type DeliveryStatus,
   type Order,
   type OrderStatus,
+  type RejectionReason,
   type RiderLink,
   type RunStatus,
 } from "@/lib/api";
@@ -259,16 +260,36 @@ function RiderRow({ order }: { order: Order }) {
   );
 }
 
+/**
+ * The five reasons the API will accept, in the order a kitchen reaches for
+ * them.
+ *
+ * ⚠️ LABELS ONLY, NOT THE DINER'S WORDING. `REJECTION_WORDING` in
+ * `app/models/order.py` owns the sentence the diner receives, and copying
+ * those sentences here would give one message two sources that drift apart.
+ * These are what the OWNER picks from; what the DINER reads is decided there.
+ */
+const REJECTION_REASONS: { reason: RejectionReason; label: string }[] = [
+  { reason: "out_of_stock", label: "Run out of something" },
+  { reason: "too_busy", label: "Kitchen is too busy" },
+  { reason: "closing", label: "Closing for the day" },
+  { reason: "cannot_deliver", label: "Can’t deliver to that address" },
+  { reason: "other", label: "Something else" },
+];
+
 function OrderCard({
   order,
   onMove,
   busy,
 }: {
   order: Order;
-  onMove: (order: Order, to: OrderStatus) => void;
+  onMove: (order: Order, to: OrderStatus, reason?: RejectionReason) => void;
   busy: boolean;
 }) {
   const advance = nextStatus(order.status);
+  // Armed, not fired. Rejecting is irreversible and refunds a paid order, so
+  // the first tap asks why rather than doing it.
+  const [rejecting, setRejecting] = useState(false);
 
   return (
     <article className="rounded-xl border border-black/10 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
@@ -357,15 +378,44 @@ function OrderCard({
         </button>
       )}
 
-      {isCancellable(order.status) && (
-        <button
-          onClick={() => onMove(order, "cancelled")}
-          disabled={busy}
-          className="mt-2 w-full rounded-lg border border-black/15 px-3 py-2 text-sm text-neutral-600 transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:text-neutral-400 dark:hover:bg-white/5"
-        >
-          Can&rsquo;t fulfil this
-        </button>
-      )}
+      {isCancellable(order.status) &&
+        (rejecting ? (
+          <div className="mt-2 rounded-lg border border-black/15 p-2 dark:border-white/15">
+            <p className="px-1 pb-2 text-xs text-neutral-500">
+              Why? The diner is told, in their own message.
+            </p>
+            <div className="space-y-1">
+              {REJECTION_REASONS.map(({ reason, label }) => (
+                <button
+                  key={reason}
+                  onClick={() => {
+                    setRejecting(false);
+                    onMove(order, "cancelled", reason);
+                  }}
+                  disabled={busy}
+                  className="w-full rounded-md px-2 py-1.5 text-left text-sm text-neutral-700 transition hover:bg-black/5 disabled:opacity-50 dark:text-neutral-300 dark:hover:bg-white/5"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setRejecting(false)}
+              disabled={busy}
+              className="mt-1 w-full rounded-md px-2 py-1.5 text-sm font-medium transition hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
+            >
+              Keep the order
+            </button>
+          </div>
+        ) : (
+          <button
+            onClick={() => setRejecting(true)}
+            disabled={busy}
+            className="mt-2 w-full rounded-lg border border-black/15 px-3 py-2 text-sm text-neutral-600 transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:text-neutral-400 dark:hover:bg-white/5"
+          >
+            Can&rsquo;t fulfil this
+          </button>
+        ))}
     </article>
   );
 }
@@ -379,7 +429,7 @@ function Column({
 }: {
   status: OrderStatus;
   orders: Order[];
-  onMove: (order: Order, to: OrderStatus) => void;
+  onMove: (order: Order, to: OrderStatus, reason?: RejectionReason) => void;
   busyId: number | null;
   emptyText: string;
 }) {
@@ -456,10 +506,10 @@ export default function OrdersPage() {
     };
   }, []);
 
-  async function move(order: Order, to: OrderStatus) {
+  async function move(order: Order, to: OrderStatus, reason?: RejectionReason) {
     setBusyId(order.id);
     try {
-      const updated = await setOrderStatus(order.id, to);
+      const updated = await setOrderStatus(order.id, to, reason);
       setOrders((prev) =>
         (prev ?? []).map((o) => (o.id === updated.id ? updated : o)),
       );

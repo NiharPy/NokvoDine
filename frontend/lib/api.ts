@@ -779,10 +779,29 @@ export const deleteMenuItemImage = (id: number) =>
 export const getOrders = (status?: OrderStatus) =>
   request<Order[]>(`/api/orders${status ? `?status=${status}` : ""}`);
 
-export const setOrderStatus = (id: number, status: OrderStatus) =>
+/**
+ * Why a kitchen turned an order down.
+ *
+ * Mirrors `RejectionReason` in `app/models/order.py`, which maps each one to
+ * the sentence the diner actually receives. The API REFUSES a cancellation
+ * with no reason (422), so this is not decoration — an order cannot be
+ * rejected without one.
+ */
+export type RejectionReason =
+  | "out_of_stock"
+  | "too_busy"
+  | "closing"
+  | "cannot_deliver"
+  | "other";
+
+export const setOrderStatus = (
+  id: number,
+  status: OrderStatus,
+  reason?: RejectionReason,
+) =>
   request<Order>(`/api/orders/${id}`, {
     method: "PATCH",
-    body: JSON.stringify({ status }),
+    body: JSON.stringify(reason ? { status, reason } : { status }),
   });
 
 // ---------------------------------------------------------------- analytics

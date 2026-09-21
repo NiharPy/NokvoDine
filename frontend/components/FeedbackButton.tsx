@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname } from "next/navigation";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
@@ -22,6 +22,12 @@ export default function FeedbackButton() {
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  //: The control that opened the dialog, so focus can go back where it came
+  //: from. Closing a modal and dropping focus to the top of the document is
+  //: how a keyboard user loses their place on the page.
+  const openerRef = useRef<HTMLButtonElement>(null);
 
   async function send() {
     const trimmed = message.trim();
@@ -43,15 +49,42 @@ export default function FeedbackButton() {
     }
   }
 
-  function close() {
+  const close = useCallback(() => {
     setOpen(false);
     setError(null);
     setSent(false);
-  }
+    openerRef.current?.focus();
+  }, []);
+
+  // The same three things `MenuItemDialog` does, and for the same reasons:
+  // Escape closes, the page behind stops scrolling under the modal, and both
+  // are undone on unmount. This dialog claimed `aria-modal` without any of
+  // them, which tells a screen reader the rest of the page is inert while
+  // leaving it reachable by keyboard.
+  useEffect(() => {
+    if (!open) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") close();
+    }
+    document.addEventListener("keydown", onKey);
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = previous;
+    };
+  }, [open, close]);
+
+  // Focus starts where the typing does. Guarded on `sent` so the confirmation
+  // is not interrupted by focus jumping to a textarea that is no longer shown.
+  useEffect(() => {
+    if (open && !sent) textareaRef.current?.focus();
+  }, [open, sent]);
 
   return (
     <>
       <button
+        ref={openerRef}
         type="button"
         onClick={() => setOpen(true)}
         className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
@@ -61,12 +94,21 @@ export default function FeedbackButton() {
 
       {open && (
         <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="feedback-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 px-4 py-6"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/35 px-4 py-6"
+          onMouseDown={(event) => {
+            // Only a click that STARTS on the backdrop closes — a drag that
+            // ends there after selecting text in the textarea should not throw
+            // away what was typed. Same rule as `MenuItemDialog`.
+            if (!panelRef.current?.contains(event.target as Node)) close();
+          }}
         >
-          <div className="w-full max-w-lg rounded-lg border border-black/10 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-neutral-950">
+          <div
+            ref={panelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="feedback-title"
+            className="w-full max-w-lg rounded-lg border border-black/10 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-neutral-950"
+          >
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h2 id="feedback-title" className="text-lg font-semibold">
@@ -112,6 +154,7 @@ export default function FeedbackButton() {
                 <label className="block">
                   <span className="text-sm font-medium">What should we know?</span>
                   <textarea
+                    ref={textareaRef}
                     value={message}
                     onChange={(event) => setMessage(event.target.value)}
                     rows={6}
