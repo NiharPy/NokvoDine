@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { openPayUCheckout } from "@/lib/payu";
+import { openCheckout as openCashfreeCheckout } from "@/lib/cashfree";
 import { formatPaise } from "@/lib/money";
 import {
   ApiError,
@@ -10,7 +11,7 @@ import {
   startCheckout,
   type CreateRestaurantInput,
   type CreatedRestaurant,
-  type PayUCheckout,
+  type SubscriptionCheckout,
 } from "@/lib/api";
 
 /**
@@ -46,7 +47,7 @@ export default function PayStep({
   created: CreatedRestaurant | null;
   onCreated: (result: CreatedRestaurant) => void;
 }) {
-  const [checkout, setCheckout] = useState<PayUCheckout | null>(null);
+  const [checkout, setCheckout] = useState<SubscriptionCheckout | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const started = useRef(false);
@@ -134,13 +135,19 @@ export default function PayStep({
           // ⚠️ ON A CLICK, NEVER ON MOUNT. An auto-open navigates the rep off
           // the wizard before they have read the amount, and a re-render would
           // do it twice.
-          try {
-            openPayUCheckout(checkout);
-          } catch {
-            setProblem(
-              "Could not open the payment page. Nothing has been charged — try again in a moment.",
-            );
-          }
+          void (async () => {
+            try {
+              if ("action" in checkout) {
+                openPayUCheckout(checkout);
+              } else {
+                await openCashfreeCheckout(checkout.session_id, checkout.mode);
+              }
+            } catch {
+              setProblem(
+                "Could not open the payment page. Nothing has been charged — try again in a moment.",
+              );
+            }
+          })();
         }}
         className="mt-5 rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-neutral-700 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
       >
@@ -148,8 +155,8 @@ export default function PayStep({
       </button>
 
       <p className="mt-3 text-xs text-neutral-500">
-        This leaves the console and opens PayU. You will be brought back
-        here once the payment is done.
+        This leaves the console and opens the payment gateway. You will be
+        brought back here once the payment is done.
       </p>
     </div>
   );

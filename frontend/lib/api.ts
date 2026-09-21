@@ -2001,8 +2001,17 @@ export const connectWhatsApp = (restaurantId: number, body: ConnectInput) =>
 /** Signed PayU checkout fields; submit every returned field unchanged. */
 export type PayUCheckout = { action: string; fields: Record<string, string> };
 
+/** Cashfree's short-lived subscription session. */
+export type CashfreeCheckout = {
+  subscription_id: string;
+  session_id: string;
+  mode: string;
+};
+
+export type SubscriptionCheckout = PayUCheckout | CashfreeCheckout;
+
 export const startCheckout = (restaurantId: number) =>
-  request<PayUCheckout>(
+  request<SubscriptionCheckout>(
     `/api/admin/restaurants/${restaurantId}/subscription/checkout`,
     { method: "POST" },
   );
