@@ -540,7 +540,20 @@ async def consent_form(
     ONE mandate until that one fails; `mandate_txnid` is unique, so the database
     agrees.
     """
-    # Legacy Cashfree rows remain usable while their mandates are migrated.
+    # A pending legacy row may have been created before the production cutover
+    # and never reached Cashfree (no mandate_id). Re-route that safe-to-retry
+    # state to PayU so production never sends a subscription to Cashfree.
+    if (
+        settings.is_production
+        and row.gateway == "cashfree"
+        and row.status is SubscriptionStatus.pending_mandate
+        and not row.mandate_id
+    ):
+        row.gateway = "payu"
+        await db.commit()
+
+    # Registered Cashfree mandates remain tied to Cashfree until explicitly
+    # migrated; they are never silently duplicated at another gateway.
     if row.gateway == "cashfree":
         if not cashfree.configured():
             raise cashfree.NotConfigured("CASHFREE_APP_ID / CASHFREE_SECRET_KEY are unset")

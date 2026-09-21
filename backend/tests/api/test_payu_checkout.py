@@ -245,6 +245,23 @@ async def test_checkout_refuses_when_payu_is_not_configured(staff, db, monkeypat
     assert response.status_code == 503
 
 
+async def test_production_reroutes_pending_legacy_rows_to_payu(staff, db, monkeypatch):
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "billing_callback_token", TOKEN)
+    created = await _create(staff)
+    rid = created["restaurant"]["id"]
+    sub = await db.scalar(select(Subscription).where(Subscription.restaurant_id == rid))
+    sub.gateway = "cashfree"
+    await db.commit()
+
+    response = await staff.post(f"/api/admin/restaurants/{rid}/subscription/checkout")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["action"] == "https://test.payu.in/_payment"
+    await db.refresh(sub)
+    assert sub.gateway == "payu"
+
+
 async def test_checkout_refuses_without_a_public_base_url(staff, db, monkeypatch):
     """⚠️ The return URL is inside the hash, so a wrong one fails at PayU —
     after the owner has entered their card. Refuse up front instead."""
@@ -418,4 +435,3 @@ async def test_a_failed_return_sends_the_browser_back_without_paying(staff, db):
         select(Subscription).where(Subscription.restaurant_id == rid)
     )
     assert sub.status is SubscriptionStatus.pending_mandate
-
