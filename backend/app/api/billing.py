@@ -42,6 +42,7 @@ from app.billing import cashfree, golive, payu, service
 from app.core.admin import SuperAdmin
 from app.core.config import settings
 from app.core.db import as_utc, get_session
+from app.marketing.campaigns import is_campaign_txnid
 from app.models import Restaurant, Subscription
 from app.models.plan import BY_CODE
 
@@ -138,6 +139,14 @@ async def show(
 @router.post(
     "/restaurants/{restaurant_id}/subscription/checkout",
     response_model=CheckoutOut,
+    # ⚠️ **WITHOUT THIS, A CASHFREE CHECKOUT CARRIES `"action": null` AND THE
+    # CONSOLE POSTS IT TO PayU.** One model covers two gateways, so every field
+    # of the other one serializes as null rather than being absent — and the
+    # browser discriminated on key presence, for which null is present. Every
+    # Cashfree mandate died in `Object.entries(null)` with "could not open the
+    # payment page". `lib/api.ts` now reads values too; this makes the body
+    # honest about which gateway answered.
+    response_model_exclude_none=True,
 )
 async def checkout(
     restaurant_id: int, db: SessionDep, actor: SuperAdmin
@@ -404,15 +413,11 @@ async def payu_return(
     )
 
 
-async def _returning_subscription(
-    request: Request, db: AsyncSession
-) -> Subscription | None:
-    """The subscription this return belongs to, read-only.
+async def _returning_id(request: Request) -> str:
+    """The transaction id this return carries, from wherever it was put.
 
     Cashfree may hand the id back on the query string or in a form body
-    depending on the surface, so both are read. An id we do not recognise is
-    None rather than an error — it is routinely the other environment sharing
-    this endpoint, exactly as the webhook's 200 rule describes.
+    depending on the surface, so both are read.
     """
     identifier = (request.query_params.get("subscription_id")
                   or request.query_params.get("order_id") or "").strip()
@@ -424,6 +429,21 @@ async def _returning_subscription(
             ).strip()
         except Exception:  # noqa: BLE001 — a bodyless GET is the normal case
             identifier = ""
+    return identifier
+
+
+async def _returning_subscription(
+    identifier: str, db: AsyncSession
+) -> Subscription | None:
+    """The subscription one of our ids belongs to, read-only.
+
+    ⚠️ TAKES THE ID, NOT THE REQUEST, so the caller reads the body once and
+    both the prefix test and the lookup see the same string.
+
+    An id we do not recognise is None rather than an error — it is routinely the
+    other environment sharing this endpoint, exactly as the webhook's 200 rule
+    describes.
+    """
     if not identifier:
         return None
     return await db.scalar(
@@ -459,6 +479,22 @@ async def billing_return(
     """
     _guard(path_token)
 
+    # ⚠️ **TWO PRODUCTS RETURN THROUGH THIS ONE ROUTE, AND THE PREFIX IS HOW
+    # THEY ARE TOLD APART** — the rule `billing/service.py` already applies to
+    # an inbound verdict, read here for an outbound redirect. `mk…` is a
+    # campaign, and a campaign has no subscription to look up, so without this
+    # an owner who had just paid for one was sent to the restaurant LIST: not a
+    # failure, since the webhook is what marks anything paid, but no answer
+    # either to the question they had just spent money on.
+    identifier = await _returning_id(request)
+    base = (settings.public_base_url or "").rstrip("/")
+    if is_campaign_txnid(identifier):
+        # ⚠️ NO `paid=1` HINT. The marketing page reads its campaigns from the
+        # server, which is the same rule the connect page states about its own
+        # query string: a redirect is unverifiable, so it may carry a
+        # destination and never a verdict.
+        return RedirectResponse(f"{base}/marketing", status_code=303)
+
     # ⚠️ **NO SIGNATURE CHECK HERE, AND NO WRITE EITHER.** The old PayU return
     # was a signed POST, so it could safely share `_handle` with the webhook.
     # Cashfree returns the browser with a plain redirect carrying nothing to
@@ -466,9 +502,8 @@ async def billing_return(
     # ever completed a payment. What makes that safe is that this route only
     # READS: the webhook is the sole thing that marks anything paid, which is the
     # line §124 drew and §129 restated.
-    row = await _returning_subscription(request, db)
+    row = await _returning_subscription(identifier, db)
 
-    base = (settings.public_base_url or "").rstrip("/")
     if row is None:
         # Nothing here knows the transaction. Somewhere neutral.
         return RedirectResponse(f"{base}/admin/restaurants", status_code=303)

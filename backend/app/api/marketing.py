@@ -23,7 +23,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.billing import _return_url as billing_return_url
+# ⚠️ **THE CASHFREE ONE, BECAUSE THIS MODULE PAYS THROUGH CASHFREE.** It used
+# to import `_return_url`, which is PayU's — so a campaign paid for with
+# `cashfree.create_order` handed Cashfree an address under
+# `/api/webhooks/billing/payu/return/…`. That is a POST route guarded by
+# `PAYU_CALLBACK_TOKEN`, and Cashfree returns the browser with a GET, so the
+# owner's money moved and their browser landed on a 405. On a deployment that
+# has finished the migration and unset the PayU token it was worse and quieter:
+# the URL could not be built at all, so freezing a campaign answered 503 naming
+# a gateway this product no longer uses.
+from app.api.billing import _cashfree_return_url as billing_return_url
 from app.billing import cashfree
 from app.core.config import settings
 from app.core.db import get_session

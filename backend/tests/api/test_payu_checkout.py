@@ -219,6 +219,25 @@ async def test_asking_twice_reuses_the_same_transaction_id(staff, db):
     assert first["txnid"] == second["txnid"]
 
 
+async def test_a_payu_checkout_carries_no_cashfree_keys(staff, db):
+    """The mirror of the Cashfree assertion, and the other half of the contract.
+
+    ⚠️ ONE MODEL, TWO GATEWAYS, AND THE BROWSER PICKS A BRANCH FROM THE KEYS.
+    A PayU form arriving with `session_id: null` is the same trap read the other
+    way round — see `test_a_cashfree_checkout_carries_no_payu_keys`.
+    """
+    created = await _create(staff)
+    rid = created["restaurant"]["id"]
+
+    body = (
+        await staff.post(f"/api/admin/restaurants/{rid}/subscription/checkout")
+    ).json()
+
+    assert "session_id" not in body
+    assert "mode" not in body
+    assert body.keys() == {"action", "fields"}
+
+
 async def test_checkout_refuses_once_the_mandate_is_registered(staff, db):
     """Re-signing would take a second ₹7,500 and leave two mandates, where
     cancelling one would cancel nothing."""

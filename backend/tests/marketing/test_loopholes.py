@@ -368,6 +368,13 @@ def test_the_return_url_refuses_a_misconfigured_deployment(monkeypatch):
 
     `app/api/billing.py` wrote both guards and said why; the marketing copy
     reimplemented the string and kept neither.
+
+    ⚠️ **AND THE TOKEN IT NAMES IS WHICH GATEWAY THIS MODULE PAYS THROUGH.**
+    `BILLING_CALLBACK_TOKEN` is Cashfree's, and this module mints its orders with
+    `cashfree.create_order`. For a while the import was `_return_url` — PayU's —
+    which guards `PAYU_CALLBACK_TOKEN` instead, so this assertion failed while a
+    live campaign payment returned into a POST-only PayU route by GET. The
+    failing half of this test was the true half.
     """
     from fastapi import HTTPException
 
@@ -381,3 +388,20 @@ def test_the_return_url_refuses_a_misconfigured_deployment(monkeypatch):
     monkeypatch.setattr(settings, "billing_callback_token", "")
     with pytest.raises(HTTPException):
         billing_return_url()
+
+
+def test_the_return_url_is_the_one_cashfree_can_actually_reach(monkeypatch):
+    """⚠️ A GET ROUTE UNDER THE CASHFREE TOKEN, NOT PayU's POST-ONLY ONE.
+
+    Asserting only that a misconfigured deployment refuses says nothing about
+    where a configured one sends the owner, which is where the real fault lived.
+    """
+    from app.api.marketing import billing_return_url
+
+    monkeypatch.setattr(settings, "public_base_url", "https://dine.example/")
+    monkeypatch.setattr(settings, "billing_callback_token", "tok-high-entropy")
+
+    url = billing_return_url()
+
+    assert url == "https://dine.example/api/webhooks/billing/return/tok-high-entropy"
+    assert "/payu/" not in url

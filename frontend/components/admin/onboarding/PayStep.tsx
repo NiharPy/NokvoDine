@@ -8,6 +8,7 @@ import { formatPaise } from "@/lib/money";
 import {
   ApiError,
   createRestaurant,
+  isPayUCheckout,
   startCheckout,
   type CreateRestaurantInput,
   type CreatedRestaurant,
@@ -137,12 +138,20 @@ export default function PayStep({
           // do it twice.
           void (async () => {
             try {
-              if ("action" in checkout) {
+              if (isPayUCheckout(checkout)) {
                 openPayUCheckout(checkout);
               } else {
-                await openCashfreeSubscriptionCheckout(checkout.session_id, checkout.mode);
+                await openCashfreeSubscriptionCheckout(
+                  checkout.session_id,
+                  checkout.mode,
+                );
               }
-            } catch {
+            } catch (err) {
+              // ⚠️ THE REAL ERROR GOES TO THE CONSOLE. A bare `catch {}` is what
+              // hid the null-`fields` TypeError through three release attempts:
+              // the rep read “try again in a moment” and engineering had nothing
+              // to read at all. The rep still gets the calm sentence.
+              console.error("subscription checkout failed to open", err);
               setProblem(
                 "Could not open the payment page. Nothing has been charged — try again in a moment.",
               );

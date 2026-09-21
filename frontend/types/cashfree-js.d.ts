@@ -17,11 +17,16 @@ declare module "@cashfreepayments/cashfree-js" {
     /** `_self` navigates this tab; `_modal` opens an overlay. */
     redirectTarget?: "_self" | "_blank" | "_top" | "_modal";
     returnUrl?: string;
+    /** ⚠️ MUST EQUAL THE MODE `load` WAS GIVEN, or the SDK refuses the call. */
+    mode?: "sandbox" | "production";
   }
 
   export interface SubscriptionCheckoutOptions {
+    /** ⚠️ `subscription_session_id`, NOT an order's `payment_session_id`. */
     subsSessionId: string;
     redirectTarget?: "_self" | "_blank" | "_top" | "_modal";
+    /** ⚠️ MUST EQUAL THE MODE `load` WAS GIVEN, or the SDK refuses the call. */
+    mode?: "sandbox" | "production";
   }
 
   export interface CheckoutResult {

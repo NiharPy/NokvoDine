@@ -2010,6 +2010,26 @@ export type CashfreeCheckout = {
 
 export type SubscriptionCheckout = PayUCheckout | CashfreeCheckout;
 
+/**
+ * Which gateway minted this checkout — decided BY VALUE, never by key presence.
+ *
+ * ⚠️ **`"action" in checkout` IS WHAT MADE CASHFREE UNREACHABLE.** One pydantic
+ * model covers both gateways, so a Cashfree checkout arrived as
+ * `{"action": null, "fields": null, "session_id": "…"}` — every key present, two
+ * of them null. `in` is true for a key holding null, so EVERY Cashfree checkout
+ * took the PayU branch and died in `Object.entries(null)` before the session id
+ * was ever read. Three commits then “fixed” a branch nothing reached.
+ *
+ * The route now drops its nulls and this reads the values anyway, so neither
+ * side alone can bring the fault back.
+ */
+export function isPayUCheckout(
+  checkout: SubscriptionCheckout,
+): checkout is PayUCheckout {
+  const maybe = checkout as Partial<PayUCheckout>;
+  return typeof maybe.action === "string" && !!maybe.action && !!maybe.fields;
+}
+
 export const startCheckout = (restaurantId: number) =>
   request<SubscriptionCheckout>(
     `/api/admin/restaurants/${restaurantId}/subscription/checkout`,

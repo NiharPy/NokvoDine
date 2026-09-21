@@ -831,6 +831,10 @@ refusing preflight, not a flag day).
 | 2026-09-16 | **An unreachable gateway leaves a batch queued, not failed.** No status means the call never landed and a transfer may be in flight; failing it would return the orders for a second batch to pay. |
 | 2026-09-16 | **A refund on an already-settled order is absorbed by NOKVO and counted.** Uncapped by decision, so `refunded_after_payout()` puts it on the Settler tab rather than in a bank statement. |
 | 2026-09-16 | **Postgres forbids a subquery in an index predicate**, so "one live batch per order" is enforced by a flag on the item row rather than by a partial index over `payouts.status`. |
+| 2026-09-21 | **A pydantic optional serializes as `null`, not as an absent key — so `"action" in checkout` was true for every Cashfree checkout.** The console posted a null PayU form instead of opening the mandate, and three commits then fixed a branch nothing reached. The route drops its nulls and the browser discriminates by value; neither alone is the fix. See [§153](#153-cashfree-checkout-was-unreachable-and-three-commits-fixed-a-dead-branch-2026-09-21). |
+| 2026-09-21 | **`api/marketing.py` pays through Cashfree and imported PayU's return URL.** One token in an import: an owner's campaign payment returned into a POST-only route by GET, or — once the PayU token was unset — could not be built at all, answering 503 about a gateway the route never touches. A failing test had been saying so. See [§154](#154-campaign-payments-returned-into-the-wrong-gateways-door-2026-09-21). |
+| 2026-09-21 | **A campaign return now lands on `/marketing`.** `mk…` matches no subscription, so the owner was redirected to the restaurant list; `billing/service.py` already routes an inbound verdict by that prefix, and the outbound redirect now reads it too. |
+| 2026-09-21 | **A bare `catch {}` on a money path is a deleted bug report.** The rep's calm sentence was the only record of a TypeError whose stack named the faulting line. Both checkout call sites now log the real error before showing it. |
 | 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
 | 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
@@ -18688,3 +18692,184 @@ this number paused" — the echo that set it is not recorded anywhere.
 returns early on an empty `provider_message_id`, and `MetaChannel.send` returns
 `""` whenever Meta's response carries no id. `ConversationPausedTooLong` would
 now catch the symptom; nothing prevents the cause.
+
+## 153. Cashfree checkout was unreachable, and three commits fixed a dead branch (2026-09-21)
+
+Reported as: *"during onboarding, im trying to subscribe, but its saying this:
+Could not open the payment page. Nothing has been charged — try again in a
+moment."*
+
+### What was actually true
+
+`POST /api/admin/restaurants/{id}/subscription/checkout` was returning a valid
+Cashfree session. The console never read it.
+
+One `CheckoutOut` model covers both gateways, and every field is optional so
+that one route can answer for either. FastAPI serializes an unset optional as
+`null`, not as an absent key — so a Cashfree checkout went over the wire as:
+
+    {"action": null, "fields": null,
+     "subscription_id": "nk1-2609-…", "session_id": "sess_…", "mode": "production"}
+
+`PayStep.tsx` and `SubscriptionCard.tsx` discriminated the union with
+`if ("action" in checkout)`. ⚠️ **`in` IS TRUE FOR A KEY HOLDING `null`.** Every
+Cashfree checkout therefore took the PayU branch, reached
+`Object.entries(checkout.fields)` with `fields === null`, and threw
+`TypeError: Cannot convert undefined or null to object` — synchronously, inside
+a `try` whose `catch {}` bound no error and logged nothing.
+
+The rep saw "could not open the payment page". The session id sat unread in the
+same object.
+
+### ⚠️ This is why the last three commits changed nothing
+
+`2d06cee`, `32f6280` and `63474fe` all edited the Cashfree branch — switching it
+from `openCheckout` to `subscriptionsCheckout`, widening the SDK types to match.
+Every one of those edits was correct. None of them ran, because control never
+reached that branch. A fix that cannot be disproven by testing it is the same
+shape of trap [§2](#2-the-trap-that-cost-hours) records: the failure is upstream
+of the code being changed.
+
+`63474fe`'s change was *also* necessary and is kept — a mandate session is a
+`subscription_session_id` and only `subscriptionsCheckout` posts it to
+`/view/sessions/checkout/subs`. It simply was not sufficient on its own.
+
+### Both sides now refuse to reintroduce it
+
+**The wire is honest.** The route carries `response_model_exclude_none=True`, so
+a Cashfree body has exactly `{subscription_id, session_id, mode}` and a PayU body
+exactly `{action, fields}`. The declared TypeScript union is now the truth rather
+than an aspiration.
+
+**And the browser reads values anyway.** `isPayUCheckout()` in `lib/api.ts` asks
+whether `action` is a non-empty string and `fields` is present, never whether a
+key exists. ⚠️ **NEITHER FIX ALONE IS THE FIX** — a later route that forgets the
+flag, or a later model that gains a field, must not be able to reopen this.
+
+**The mode is normalized once.** Every checkout method in cashfree.js v3 compares
+the `mode` in its options against the one the factory was built with and refuses
+on a mismatch with a message no rep can act on. `lib/cashfree.ts` resolves the
+server's string once and hands the same value to `load()` and to the checkout
+call, so the two cannot drift.
+
+**An empty session is named.** `openSubscriptionCheckout` refuses a blank session
+id with "the gateway returned no subscription session" rather than letting the
+SDK answer `subsSessionId is missing in options`.
+
+### ⚠️ The bare `catch {}` is what made this cost three releases
+
+The rep's calm sentence is correct and stays. What was wrong is that it was the
+*only* record — a TypeError with a stack pointing straight at `Object.entries`
+was constructed, caught and dropped. Both call sites now `console.error` the real
+error before setting the message. A swallowed exception on a money path is not
+politeness, it is a deleted bug report.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Route | `app/api/billing.py` — `response_model_exclude_none=True` on the checkout |
+| Guard | `frontend/lib/api.ts` — `isPayUCheckout()`, by value |
+| Callers | `PayStep.tsx`, `SubscriptionCard.tsx` — guard swapped, real error logged |
+| SDK | `frontend/lib/cashfree.ts` — one normalized mode, empty-session guards |
+| Types | `frontend/types/cashfree-js.d.ts` — `mode` on both option shapes |
+| Tests | `tests/api/test_cashfree_checkout.py`, `tests/api/test_payu_checkout.py` (+2) |
+
+The two new tests assert which keys are **present**, not what they hold. Asserting
+values is what the existing checkout tests did, and it is exactly what let this
+through: `body["session_id"].startswith("sess_")` passes perfectly on a body that
+also carries `"action": null`. Both fail on the pre-fix route.
+
+1,161 API and billing tests pass; `next build` and `tsc --noEmit` are clean.
+
+### Still open
+
+**Nothing has exercised the Cashfree mandate against production yet.** This
+restores the path the console takes; whether `POST /pg/subscriptions` and the
+authorization page behave on live credentials is a separate fact, and the one
+low-value test mandate in the cutover checklist is still unrun.
+
+**`billing_return_url()` does not refuse a misconfigured deployment.**
+`tests/marketing/test_loopholes.py::test_the_return_url_refuses_a_misconfigured_deployment`
+fails on `main` and failed before this change. The marketing copy of the guard
+`app/api/billing.py` wrote does not raise on an empty `PUBLIC_BASE_URL` — the
+exact failure that test exists to prevent. Untouched here; it is its own fix.
+
+## 154. Campaign payments returned into the wrong gateway's door (2026-09-21)
+
+Found while fixing [§153](#153-cashfree-checkout-was-unreachable-and-three-commits-fixed-a-dead-branch-2026-09-21):
+`tests/marketing/test_loopholes.py::test_the_return_url_refuses_a_misconfigured_deployment`
+was failing on `main`, and had been. The test was right.
+
+### One import, and it named the other gateway
+
+`api/marketing.py` takes a campaign payment with `cashfree.create_order`. It
+built the return address with:
+
+    from app.api.billing import _return_url as billing_return_url
+
+⚠️ **`_return_url` IS PayU's.** It returns
+`/api/webhooks/billing/payu/return/{PAYU_CALLBACK_TOKEN}`. Cashfree's is
+`_cashfree_return_url`, under `/api/webhooks/billing/return/{BILLING_CALLBACK_TOKEN}`.
+So an owner paying for a campaign was handed an address belonging to a gateway
+that had nothing to do with their payment. Two ways that fails, and the quieter
+one is the worse:
+
+* **PayU token still set.** `payu_return` is a **POST** route; Cashfree returns
+  the browser with a **GET**. Money moves, and the owner lands on a 405.
+* **PayU token unset** — which is what finishing the migration looks like. The
+  URL cannot be built at all, so `_return_url` raises before `create_order` is
+  reached and freezing a campaign answers 503: *"PAYU_CALLBACK_TOKEN is unset…"*.
+  A message naming a gateway this product no longer uses, on a route that never
+  touches it.
+
+The test asserted the `BILLING_CALLBACK_TOKEN` guard — Cashfree's — because that
+is the token the correct function checks. It was not a stale test. It was the
+only thing in the repository that knew.
+
+### ⚠️ Why a green suite did not catch the rest of it
+
+§130 removed a duplicated return-URL string from `api/marketing.py` and replaced
+it with an import, and the import is genuinely better — one definition, both
+guards, no drift. What the import could not express is *which* of two
+definitions this module needs. `_return_url` and `_cashfree_return_url` have the
+same shape, the same return type and adjacent names; picking the wrong one is a
+one-token mistake that type checking cannot see and that no test exercised,
+because the marketing tests stub the gateway and never read the address.
+
+### And the return route now knows a campaign when it sees one
+
+`billing_return` looked the id up as `Subscription.mandate_txnid`. A campaign's
+id is `mk…`, matches no subscription, and fell through to the `row is None`
+branch — so an owner who had just paid for a campaign was redirected to the
+restaurant **list**. Not a lost payment; the webhook is still the only thing that
+marks anything paid. But no answer either to what they had just spent money on.
+
+`billing/service.py` already routes an inbound verdict by that prefix. The same
+rule now decides an outbound redirect, and `mk…` goes back to `/marketing`.
+
+⚠️ **AND IT CARRIES NO `paid=1`.** The marketing page reads its campaigns from
+the server, which is what the connect page says about its own query string: a
+redirect is unverifiable, so it may carry a destination and never a verdict.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Import | `app/api/marketing.py` — `_cashfree_return_url`, and why it is that one |
+| Route | `app/api/billing.py` — `mk…` returns to `/marketing`; id read once |
+| Tests | `test_loopholes.py` (+1, and one that was already failing), `test_cashfree_checkout.py` (+1) |
+
+All three fail on the pre-fix source. **4,004 backend tests pass, 21 skipped** —
+the suite is green for the first time since this was introduced.
+
+### Still open
+
+**Nothing stops the next wrong import.** Both return-URL builders are private,
+identically shaped and one letter apart in intent. A single `return_url(gateway)`
+taking the gateway the caller is actually paying through would make the mistake
+unwriteable; two functions and a comment only make it documented.
+
+**No test opens a real campaign payment end to end.** The marketing tests stub
+Cashfree, so the address handed to `create_order` is asserted by the two unit
+tests above and by nothing that exercises the round trip.

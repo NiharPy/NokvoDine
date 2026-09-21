@@ -256,6 +256,31 @@ async def test_the_checkout_returns_a_session_for_the_sdk(staff, db, gateway):
     assert body["mode"] == "sandbox"
 
 
+async def test_a_cashfree_checkout_carries_no_payu_keys(staff, db, gateway):
+    """⚠️ **THE BUG THAT MADE CASHFREE UNREACHABLE FOR THREE RELEASES.**
+
+    One `CheckoutOut` covers both gateways, so without `response_model_exclude_none`
+    a Cashfree checkout answered `{"action": null, "fields": null, "session_id": …}`.
+    The console discriminated the union with `"action" in checkout`, and `in` is
+    true for a key holding null — so every Cashfree mandate took the PayU branch
+    and died in `Object.entries(null)`, showing the rep "could not open the
+    payment page" while the session id sat unread beside it.
+
+    Asserting the VALUES is what the old tests did, and it is exactly what let
+    this through. The contract is which keys are PRESENT.
+    """
+    created = await _create(staff)
+    rid = created["restaurant"]["id"]
+
+    body = (
+        await staff.post(f"/api/admin/restaurants/{rid}/subscription/checkout")
+    ).json()
+
+    assert "action" not in body
+    assert "fields" not in body
+    assert body.keys() == {"subscription_id", "session_id", "mode"}
+
+
 async def test_the_checkout_amount_comes_from_the_plan_not_the_request(
     staff, db, gateway
 ):
@@ -528,6 +553,23 @@ async def test_the_return_alone_collects_nothing(staff, db):
     )
     assert sub.charges_collected == 0
     assert sub.status is SubscriptionStatus.pending_mandate
+
+
+async def test_a_campaign_return_lands_back_on_marketing(staff, db):
+    """⚠️ TWO PRODUCTS RETURN THROUGH ONE ROUTE, AND `mk…` IS A CAMPAIGN.
+
+    A campaign has no subscription to look up, so the lookup found nothing and
+    the owner — who had just paid for a campaign — was sent to the restaurant
+    LIST. Not a lost payment, since the webhook is the only thing that marks
+    anything paid, but no answer either to what they had just spent money on.
+    """
+    response = await staff.get(
+        f"/api/webhooks/billing/return/{TOKEN}?order_id=mk7-2609-abcd1234",
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/marketing")
 
 
 async def test_an_unknown_return_goes_somewhere_neutral(staff, db):

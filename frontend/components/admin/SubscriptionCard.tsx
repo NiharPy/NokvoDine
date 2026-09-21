@@ -8,6 +8,7 @@ import { formatPaise } from "@/lib/money";
 import {
   ApiError,
   getSubscription,
+  isPayUCheckout,
   startCheckout,
   type SubscriptionView,
 } from "@/lib/api";
@@ -96,12 +97,18 @@ export default function SubscriptionCard({
       // ⚠️ NO HIDDEN FORM AND NO NEXT-TICK SUBMIT ANY MORE. PayU needed the
       // inputs rendered before they could be posted; Cashfree takes a session
       // id, so the click opens checkout directly.
-      if ("action" in checkout) {
+      if (isPayUCheckout(checkout)) {
         openPayUCheckout(checkout);
       } else {
-        await openCashfreeSubscriptionCheckout(checkout.session_id, checkout.mode);
+        await openCashfreeSubscriptionCheckout(
+          checkout.session_id,
+          checkout.mode,
+        );
       }
     } catch (err) {
+      // The gateway's own words are lost to the rep by design; keep them for
+      // whoever has to explain why a payment page did not open.
+      console.error("subscription checkout failed to open", err);
       setProblem(
         err instanceof ApiError ? err.message : "Could not start the payment.",
       );
