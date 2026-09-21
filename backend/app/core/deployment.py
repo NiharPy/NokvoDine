@@ -138,14 +138,14 @@ def _unsafe(settings) -> list[str]:
     problems: list[str] = []
 
     if settings.is_production and (
-        settings.payu_mode != "live"
-        or not settings.payu_key
-        or not settings.payu_salt
-        or not settings.payu_callback_token
+        settings.cashfree_mode != "production"
+        or not settings.cashfree_app_id
+        or not settings.cashfree_secret_key
+        or not settings.cashfree_webhook_secret
     ):
         problems.append(
-            "Production subscriptions require PAYU_MODE=live and complete "
-            "PayU credentials; Cashfree is not a production fallback."
+            "Production subscriptions require CASHFREE_MODE=production and "
+            "complete Cashfree credentials."
         )
 
     if settings.allow_unsigned_webhooks:
