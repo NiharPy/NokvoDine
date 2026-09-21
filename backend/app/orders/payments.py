@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -107,6 +107,23 @@ def refund_id_for(order: Order) -> str:
     return f"rf{order.code}"
 
 
+#: When v3 of the customer terms takes effect, and with it the retained fee.
+#:
+#: ⚠️ **§15 IS A PROMISE AND THIS IS HOW IT IS KEPT.** "The version in force when
+#: you placed an order is the version that governs it" — and under v2 the ₹7.50
+#: came back on every pre-delivery cancellation. An order placed under v2 and
+#: cancelled next week is still a v2 order, so the date is compared against
+#: `created_at` (when the diner agreed) and never against "now" (when they
+#: happened to cancel).
+#:
+#: IST, because the effective date in the document is a date a person in
+#: Hyderabad reads, and midnight UTC would retain the fee for five and a half
+#: hours on the 27th — on orders the published terms still cover.
+SERVICE_FEE_RETAINED_FROM = datetime(
+    2026, 9, 28, tzinfo=timezone(timedelta(hours=5, minutes=30))
+)
+
+
 def refundable_paise(order: Order) -> int:
     """How much of a cancelled order goes back, in paise.
 
@@ -138,7 +155,24 @@ def refundable_paise(order: Order) -> int:
     total = int(order.total_paise or 0)
     if order.cancelled_by is not CancelledBy.diner:
         return total
+    if not governed_by_v3(order):
+        # A v2 order. Section 15 says v2 governs it, and v2 refunded the charge.
+        return total
     return max(0, total - int(order.service_paise or 0))
+
+
+def governed_by_v3(order: Order) -> bool:
+    """Whether the v3 terms — and so the retained fee — apply to this order.
+
+    ⚠️ **SHARED WITH THE COPY, ON PURPOSE.** The confirmation message tells the
+    diner the fee is not refunded if they cancel. For an order placed under v2
+    that sentence is false, and a product that tells somebody their money is
+    gone when the published terms say otherwise is worse than one that simply
+    keeps it. One predicate means the sentence and the arithmetic cannot
+    disagree about which contract this order was placed under.
+    """
+    placed = as_utc(order.created_at) if order.created_at else None
+    return placed is None or placed >= SERVICE_FEE_RETAINED_FROM
 
 
 def vendor_id_for(restaurant_id: int) -> str:

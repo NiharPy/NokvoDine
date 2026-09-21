@@ -18,12 +18,12 @@ _amount` is the guard for.
 from __future__ import annotations
 
 import itertools
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app.models.order import CancelledBy, Order, OrderItem, OrderStatus
-from app.orders.payments import refundable_paise
+from app.orders.payments import SERVICE_FEE_RETAINED_FROM, refundable_paise
 
 pytestmark = pytest.mark.asyncio
 
@@ -33,7 +33,18 @@ SERVICE = 750
 TOTAL = 46650
 
 
-def cancelled(by: CancelledBy, *, total: int = TOTAL, service: int = SERVICE) -> Order:
+#: A moment safely inside v3. Every test that is not about the boundary uses it,
+#: so none of them silently depend on what today's date happens to be.
+UNDER_V3 = SERVICE_FEE_RETAINED_FROM + timedelta(days=1)
+
+
+def cancelled(
+    by: CancelledBy,
+    *,
+    total: int = TOTAL,
+    service: int = SERVICE,
+    placed: datetime = UNDER_V3,
+) -> Order:
     """A cancelled order, in memory. No database: `refundable_paise` is a pure
     function of the row and testing it through a session would only be testing
     the session."""
@@ -42,6 +53,7 @@ def cancelled(by: CancelledBy, *, total: int = TOTAL, service: int = SERVICE) ->
         status=OrderStatus.cancelled, subtotal_paise=40000, tax_paise=2000,
         delivery_paise=3900, service_paise=service, total_paise=total,
         is_demo=False, paid_at=datetime.now(UTC), cancelled_by=by,
+        created_at=placed,
     )
 
 
@@ -80,3 +92,34 @@ async def test_an_unattributed_cancellation_refunds_in_full():
     order = cancelled(CancelledBy.diner)
     order.cancelled_by = None
     assert refundable_paise(order) == TOTAL
+
+
+# ------------------------------------------------ the version that governs it
+#
+# ⚠️ **SECTION 15 OF THE TERMS IS A PROMISE, AND THESE ARE THE TESTS OF IT.**
+# "The version in force when you placed an order is the version that governs
+# it." v2 refunded the service charge on every pre-delivery cancellation; v3
+# retains it when the diner cancels. An order placed under v2 and cancelled
+# next week is still a v2 order, and refunding it short would be a breach of a
+# document we published.
+async def test_an_order_placed_under_v2_is_refunded_in_full():
+    order = cancelled(
+        CancelledBy.diner, placed=SERVICE_FEE_RETAINED_FROM - timedelta(seconds=1)
+    )
+    assert refundable_paise(order) == TOTAL
+
+
+async def test_an_order_placed_the_instant_v3_begins_retains_the_fee():
+    order = cancelled(CancelledBy.diner, placed=SERVICE_FEE_RETAINED_FROM)
+    assert refundable_paise(order) == TOTAL - SERVICE
+
+
+async def test_the_boundary_is_read_in_ist_not_utc():
+    """The effective date is a date somebody in Hyderabad reads. Midnight UTC
+    would retain the fee for five and a half hours on the 27th — on orders the
+    published terms still covered."""
+    from datetime import timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    late_on_the_27th = datetime(2026, 9, 27, 23, 59, tzinfo=ist)
+    assert refundable_paise(cancelled(CancelledBy.diner, placed=late_on_the_27th)) == TOTAL

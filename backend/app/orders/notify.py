@@ -123,6 +123,18 @@ def _cancellation_body(order: Order, restaurant_name: str) -> str:
     )
 
 
+def _governed_by_v3(order: Order) -> bool:
+    """Whether the retained-fee terms apply to this order.
+
+    Imported lazily for the same reason `_money_sentence` does it: `payments`
+    reaches back into this module for cancellation wording, and a module-level
+    import would close the circle.
+    """
+    from app.orders.payments import governed_by_v3
+
+    return governed_by_v3(order)
+
+
 def _money_sentence(order: Order) -> str:
     """What happened to the diner's money, if any of it moved.
 
@@ -244,8 +256,18 @@ def payment_received(
             # here has made a choice. The window is named in the kitchen's
             # terms ("until they start cooking") rather than the schema's
             # ("while the order is `new`"), because that is what they can see.
-            f"_You can cancel until they start cooking — the "
-            f"{_rupees(order.service_paise)} service fee isn't refunded._"
+            #
+            # ⚠️ AND THE COST IS ONLY MENTIONED WHEN IT IS TRUE. Under the v2
+            # terms the charge came back on any pre-acceptance cancellation, so
+            # for an order placed before v3 takes effect this sentence would be
+            # a claim our own published document contradicts.
+            + (
+                f"_You can cancel until they start cooking — the "
+                f"{_rupees(order.service_paise)} service fee isn't refunded._"
+                if _governed_by_v3(order)
+                else "_You can cancel until they start cooking, and you'll be "
+                "refunded in full._"
+            )
         ),
     )
 

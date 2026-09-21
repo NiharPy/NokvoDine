@@ -66,8 +66,13 @@ async def test_the_restaurant_agreement_is_not_served_here(client: AsyncClient):
 
 # ------------------------------------------------- what the consent rests on
 
+#: ⚠️ **THESE ARE THE VERSIONS CASHFREE WAS SHOWN.** Bumping one here is not a
+#: test edit — a payment aggregator onboards a merchant partly on its published
+#: refund policy, so a version that changes what is refunded has to be
+#: re-submitted to them. `customer-terms` moved to v3 on 2026-09-21; until
+#: Cashfree has the new document, what they hold and what a diner reads differ.
 @pytest.mark.parametrize("slug,version", [
-    ("customer-terms", "v2"), ("customer-privacy", "v3"),
+    ("customer-terms", "v3"), ("customer-privacy", "v3"),
     ("restaurant-privacy", "v2"),
 ])
 async def test_cashfree_versions_are_published(client, slug, version):
@@ -76,11 +81,33 @@ async def test_cashfree_versions_are_published(client, slug, version):
     assert "Cashfree Payments India Private Limited" in body["markdown"].replace("\n", " ")
 
 
-async def test_customer_refund_terms_include_the_service_charge(client):
-    body = (await client.get("/api/legal/customer-terms")).json()["markdown"]
-    assert "full amount paid, including the ₹7.50 service charge" in body
+async def test_customer_refund_terms_say_who_ended_the_order(client):
+    """v3 splits the service charge by WHO cancelled, and the document has to
+    say both halves out loud — the half we keep and the half we do not. A terms
+    page that only mentions the retention reads as a fee grab; one that only
+    mentions the refund is what `refundable_paise` would contradict."""
+    raw = (await client.get("/api/legal/customer-terms")).json()["markdown"]
+    # Whitespace-insensitive: where a sentence happens to wrap is a formatting
+    # detail, and a test that breaks on a reflow teaches people to reflow less.
+    body = " ".join(raw.split())
+    assert "rejected by the Restaurant" in body
+    assert "including the ₹7.50 service charge**, is refunded" in body
+    assert "**except the ₹7.50 service charge**" in body
+    # The wording this replaced, and the wording it must not become.
     assert "**non-refundable** once" not in body
     assert "**60 minutes**" in body
+
+
+async def test_the_retained_fee_takes_effect_with_notice(client):
+    """Section 15 promises notice before a material change. Retaining a charge
+    that v2 refunded is material, so the effective date must be in the document
+    and must match the date the code starts retaining it."""
+    from app.orders.payments import SERVICE_FEE_RETAINED_FROM
+
+    body = (await client.get("/api/legal/customer-terms")).json()["markdown"]
+    assert "Effective 28 September 2026" in body
+    assert (SERVICE_FEE_RETAINED_FROM.year, SERVICE_FEE_RETAINED_FROM.month,
+            SERVICE_FEE_RETAINED_FROM.day) == (2026, 9, 28)
 
 
 async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):

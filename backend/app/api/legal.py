@@ -68,7 +68,13 @@ DOCUMENTS: tuple[Document, ...] = (
         title="Customer Terms of Service",
         audience="customer",
         directory="customer-terms",
-        version="v2",
+        # v3 retains the ₹7.50 service charge when the DINER cancels. v2 refunded
+        # it in every pre-delivery case, so this is a material change and §15
+        # requires notice: it is dated 28 Sep 2026, and
+        # `payments.SERVICE_FEE_RETAINED_FROM` is the same instant, because §15
+        # also promises that the version in force when an order was placed is
+        # the version that governs it. Publishing this early is the notice.
+        version="v3",
     ),
     Document(
         slug="customer-privacy",
