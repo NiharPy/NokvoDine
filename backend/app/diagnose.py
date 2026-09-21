@@ -3,6 +3,7 @@
     python -m app.diagnose bot
     python -m app.diagnose riders      can an order actually reach a door
     python -m app.diagnose platform    can NOKVO's own number send
+    python -m app.diagnose login       why did an owner get no sign-in code
 
 ⚠️ THIS EXISTS BECAUSE THE ANSWER LIVES SOMEWHERE THE PERSON ASKING CANNOT
 REACH. Production Postgres admits a short list of IPs and SSH admits one; a
@@ -1578,6 +1579,197 @@ async def _platform() -> int:
     return 0
 
 
+def _masked(phone: str | None) -> str:
+    """Last four digits only.
+
+    ⚠️ A WORKFLOW LOG IS READABLE BY ANYONE WHO CAN DISPATCH ONE, and an
+    owner's mobile number is the credential this whole sign-in rests on.
+    `send-errors` already refuses to print a diner's message body into this
+    log for the same reason. Four digits is enough for somebody to recognise
+    their own number and not enough to be one.
+    """
+    digits = "".join(c for c in (phone or "") if c.isdigit())
+    return f"••••{digits[-4:]}" if len(digits) >= 4 else "(none)"
+
+
+async def _login() -> int:
+    """Why did an owner get no sign-in code?
+
+    ⚠️ THE ROUTE CANNOT TELL THEM AND MUST NOT. `/whatsapp/request` answers an
+    identical 202 for a known number, an unknown one and a delivery failure —
+    deliberately, because anything else makes it an oracle for which phone
+    numbers run restaurants on NOKVO. That is the right call and it means the
+    person who did not get a code has no information at all, and neither does
+    anybody helping them. This is where the answer lives.
+
+    Three causes, and they are indistinguishable from the outside:
+
+        1. the number matched no `owner_phone`   no row, no send, no error
+        2. the send was refused                  a row, `last_error`, Meta's words
+        3. the send was ACCEPTED and dropped     a row, accepted, never delivered
+
+    ⚠️ CAUSE 3 IS THE ONE THAT LOOKS LIKE SUCCESS FROM INSIDE. `accepted_at`
+    is Graph returning 200, which means queued, not delivered — on 2026-08-27 a
+    WABA with no currency configured accepted every code and delivered none,
+    and the database showed a green tick for codes nobody received. Only a
+    `delivered` status webhook sets `delivered_at`.
+
+    ⚠️ AND CAUSE 1 LEAVES NOTHING BEHIND ANYWHERE, which is why this task
+    prints the restaurants first. An absence of rows is not evidence that
+    sending is broken; it is evidence that nothing was ever asked to send.
+    """
+    # ⚠️ IMPORTED HERE, NOT AT MODULE LEVEL, and that is what makes this task
+    # testable. The module-level `SessionLocal` binding is resolved at import
+    # time, so patching `app.core.db` would not reach it — and it would not
+    # fail loudly either: the task would quietly open the real `DATABASE_URL`,
+    # which on a laptop is a months-old sqlite file. The same reasoning
+    # `_riders` and `_courier` already follow.
+    from app.core.db import SessionLocal
+    from app.models.login_code import LoginCode
+
+    now = datetime.now(UTC)
+    problems: list[str] = []
+
+    async with SessionLocal() as db:
+        restaurants = (
+            (await db.execute(select(Restaurant).order_by(Restaurant.id)))
+            .scalars().all()
+        )
+        accounts = {
+            a.restaurant_id: a
+            for a in (
+                await db.execute(select(WhatsAppAccount))
+            ).scalars().all()
+        }
+
+        print("who can sign in:")
+        if not restaurants:
+            print("  no restaurants exist on this deployment")
+            problems.append("there are no restaurants, so no number can sign in")
+        for r in restaurants:
+            account = accounts.get(r.id)
+            # The restaurant's own number is the SECOND sender in the chain
+            # (`identity/sender.py`), so whether it is live changes what a
+            # failure of the platform number costs this particular owner.
+            own = (
+                f"own number {account.status.value}"
+                if account is not None and account.status is not None
+                else "no own number"
+            )
+            if r.owner_phone:
+                print(f"  restaurant {r.id}  {r.name[:28]:<28} "
+                      f"owner_phone {_masked(r.owner_phone)}  {own}")
+            else:
+                print(f"  restaurant {r.id}  {r.name[:28]:<28} "
+                      f"owner_phone NOT SET   ⚠️  {own}")
+                problems.append(
+                    f"restaurant {r.id} ({r.name}) has no `owner_phone`, so "
+                    f"NOBODY can sign in to it — every request for it matches "
+                    f"no restaurant and is answered 202 like any other"
+                )
+
+        since = now - timedelta(hours=24)
+        codes = (
+            (await db.execute(
+                select(LoginCode)
+                .where(LoginCode.created_at > since)
+                .order_by(LoginCode.id.desc())
+                .limit(20)
+            )).scalars().all()
+        )
+
+        print("\nsign-in codes requested in the last 24h:")
+        if not codes:
+            # ⚠️ THIS IS AN ANSWER, NOT AN EMPTY RESULT. A request that reaches
+            # the route always writes a row before anything is sent, so no row
+            # means the number typed resolved to no restaurant at all.
+            print("  none.")
+            print("  ⚠️ A REQUEST THAT REACHES THE ROUTE ALWAYS WRITES A ROW")
+            print("     before it sends anything. No row means the number typed")
+            print("     matched no `owner_phone` above — compare the last four")
+            print("     digits. The 202 is identical either way by design.")
+            problems.append(
+                "no sign-in code has been requested in 24h: the number being "
+                "typed does not match any `owner_phone`, or the request is not "
+                "reaching the API at all"
+            )
+
+        for c in codes:
+            if c.delivered_at:
+                verdict = "DELIVERED"
+                flag = ""
+            elif c.failed_at:
+                verdict = "FAILED"
+                flag = "   ⚠️"
+            elif c.accepted_at:
+                # Queued by Meta and never confirmed. Within a minute or two
+                # this is ordinary; an hour later it is the 2026-08-27 trap.
+                # `as_utc`, because SQLite hands back a naive datetime and
+                # Postgres an aware one. Subtracting the wrong pair raises.
+                stale = (now - as_utc(c.accepted_at)) > timedelta(minutes=5)
+                verdict = "accepted, NOT DELIVERED" if stale else "accepted, in flight"
+                flag = "   ⚠️" if stale else ""
+            else:
+                verdict = "NEVER SENT"
+                flag = "   ⚠️"
+
+            print(f"  {as_utc(c.created_at):%H:%M:%SZ}  {_masked(c.phone)}  "
+                  f"restaurant {c.restaurant_id}  "
+                  f"via {c.sent_from or 'nobody'}  {verdict}{flag}")
+            if c.last_error:
+                # Meta's own words, verbatim: they are addressed to whoever has
+                # to fix it, and a paraphrase loses the instruction.
+                print(f"      Meta: {c.last_error}")
+            if c.consumed_at:
+                print("      (used — this one signed somebody in)")
+
+        delivered = [c for c in codes if c.delivered_at]
+        accepted_only = [
+            c for c in codes
+            if c.accepted_at and not c.delivered_at and not c.failed_at
+            and (now - as_utc(c.accepted_at)) > timedelta(minutes=5)
+        ]
+        never_sent = [
+            c for c in codes if not c.accepted_at and not c.failed_at
+        ]
+        failed = [c for c in codes if c.failed_at]
+
+        if failed:
+            problems.append(
+                f"{len(failed)} code(s) were refused outright — Meta's reason is "
+                f"printed above and is the thing to fix"
+            )
+        if never_sent:
+            problems.append(
+                f"{len(never_sent)} code(s) were written down and never reached "
+                f"a sender at all: every number in `senders_for` was unusable "
+                f"(no platform sender, and the restaurant's own account not "
+                f"ACTIVE or its credentials undecryptable)"
+            )
+        if accepted_only:
+            problems.append(
+                f"{len(accepted_only)} code(s) were ACCEPTED by Meta and never "
+                f"delivered. An acknowledgement is not evidence — a WABA that "
+                f"cannot send business-initiated messages (a blocked payment "
+                f"method, an unconfigured currency) accepts and drops. Run "
+                f"`diagnose platform`"
+            )
+        if codes and not problems and not delivered:
+            problems.append(
+                "codes are in flight but none has been confirmed delivered yet"
+            )
+
+    print("\n" + "=" * 60)
+    if problems:
+        print("WHY AN OWNER WOULD GET NO CODE, first cause first:")
+        for problem in problems:
+            print(f"  • {problem}")
+        return 1
+    print("Codes are being requested and delivered. If somebody still has none,")
+    print("the number they are typing is not the one on their restaurant.")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
@@ -1589,6 +1781,8 @@ def main(argv: list[str]) -> int:
         return asyncio.run(_checkout())
     if len(argv) >= 2 and argv[1] == "platform":
         return asyncio.run(_platform())
+    if len(argv) >= 2 and argv[1] == "login":
+        return asyncio.run(_login())
     if len(argv) >= 2 and argv[1] == "flow-exchange":
         return asyncio.run(_flow_exchange())
     if len(argv) >= 2 and argv[1] == "flow-message":

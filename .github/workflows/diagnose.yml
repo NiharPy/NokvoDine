@@ -34,6 +34,7 @@ on:
           - settings       # would the production safety check let this boot
           - checkout       # which rung of the checkout ladder "Place order" reaches
           - platform       # can NOKVO's OWN number send, and are its templates approved
+          - login          # why did a restaurant owner get no sign-in code
           - send-errors    # what Meta said when a flow send was refused
           - flow-endpoint  # why an open Flow showed "Something went wrong"
           - flow-message   # can the checkout message already in the chat still be answered
@@ -93,6 +94,13 @@ jobs:
             # reads back the templates on that WABA, which is the half a
             # sender cutover orphans.
             platform)     CMD="python -m app.diagnose platform" ;;
+            # ⚠️ THE ROUTE ANSWERS AN IDENTICAL 202 FOR EVERY OUTCOME, so
+            # that nobody can use it to discover which numbers run
+            # restaurants. That is correct and it leaves the person who got
+            # no code with nothing to go on. This reads `login_codes`, where
+            # the three causes are actually distinguishable. Phone numbers
+            # are printed as their last four digits only.
+            login)        CMD="python -m app.diagnose login" ;;
             flow-message) CMD="python -m app.diagnose flow-message" ;;
             flow-published) CMD="python -m app.diagnose flow-published" ;;
             # ⚠️ NOT `exec` — this reads the CONTAINER LOG rather than running

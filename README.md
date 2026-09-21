@@ -872,6 +872,10 @@ refusing preflight, not a flag day).
 | 2026-09-21 | **The platform WABA id is derived from Meta's answer, never stored as a setting.** `health_status` names the WABA in its entities, so the read-back is the source. A second vault value would make a sender cutover a two-value edit with one that can be forgotten — which is exactly the `platform-display-number` fault found the same day. |
 | 2026-09-21 | **A missing template and a wrong-language template are reported as different faults.** Meta refuses both identically, but one is a submission and the other is a settings change. Both happened on 2026-09-21 — the cutover orphaned all three templates, and `en` against `en_US` would have refused the two that survived. |
 | 2026-09-21 | **The platform report does not stop at the first fault.** Billing and template approval are fixed by different people in different places; returning on the WABA block would send somebody to Meta twice. A test pins it. |
+| 2026-09-21 | **`/whatsapp/request` answers an identical 202 for every outcome, so nothing outside the database can say why an owner got no code.** That is correct — anything else makes the route an oracle for which numbers run restaurants — and its cost is that the person helping has nothing either. `diagnose login` reads `login_codes`, where the three causes separate. See [§156](#156-an-owner-with-no-sign-in-code-and-a-202-that-cannot-say-why-2026-09-21). |
+| 2026-09-21 | **No row is an answer, and it is the opposite of the obvious one.** A request that reaches the route writes a row BEFORE it sends anything, so an empty table does not mean sending is broken — it means nothing was ever asked to send, i.e. the number typed matched no `owner_phone`. |
+| 2026-09-21 | **Phone numbers are printed as their last four digits.** A diagnose report is read in a workflow log by anyone who can dispatch one, and an owner's mobile is the credential the whole sign-in rests on — the same care `send-errors` takes with a diner's message body. |
+| 2026-09-21 | **A task that opens a database must import `SessionLocal` INSIDE the function.** The module-level binding is resolved at import time, so the documented test patch on `app.core.db` cannot reach it — and it fails silently rather than loudly, opening the real `DATABASE_URL`, which on a laptop is a months-old sqlite file. Caught by a test failing on a column that has existed for weeks. |
 | 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
 | 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
@@ -18997,3 +19001,93 @@ nothing retries — and the natural home for a recurring check is the hourly
 **Nothing checks the tenant senders' `name_status`.** `_flow_health` asks about
 flows; this asks about the platform number. A restaurant's own connected number
 can sit at `PENDING_REVIEW` with the same total silence and no task covers it.
+
+
+## 156. An owner with no sign-in code, and a 202 that cannot say why (2026-09-21)
+
+Reported as: *"im trying to login to restaurant console but im not getting any
+otp from the number"*
+
+The obvious answer was the 141006 block found an hour earlier — a sign-in code
+is a template send, which is business-initiated, which is exactly what that
+error stops. `diagnose send-errors` said **"no send failures logged in the last
+3h"**, which is not the confirmation it looks like and not a refutation either:
+the container had been recreated twenty minutes before, and `docker compose
+logs` covers the current container only.
+
+### Three causes, one 202
+
+`/whatsapp/request` answers an identical 202 for a known number, an unknown one
+and a delivery failure. ⚠️ **THAT IS THE RIGHT CALL AND IT IS WHY NOBODY CAN
+ANSWER THIS.** Anything else makes the endpoint an oracle for which phone
+numbers run restaurants on NOKVO. The cost is that the owner has no
+information, and neither does anyone helping them.
+
+    1. the number matched no `owner_phone`   no row, no send, no error
+    2. the send was refused                  a row, and Meta's own words
+    3. the send was ACCEPTED and dropped     a row, accepted, never delivered
+
+Only `login_codes` separates them, and nothing read it.
+
+⚠️ **CAUSE 3 LOOKS LIKE SUCCESS FROM INSIDE.** `accepted_at` is Graph returning
+200 — queued, not delivered. On 2026-08-27 a WABA with no currency configured
+accepted every code and delivered none, and the database showed a green tick for
+codes nobody received. Only a `delivered` status webhook sets `delivered_at`.
+The report flags accepted-and-undelivered only after five minutes, because a
+status webhook arrives seconds to minutes later and a task that cries wolf on
+every healthy sign-in is a task people stop reading.
+
+### ⚠️ An empty table is an answer, and it points the opposite way
+
+A request that reaches the route writes its row **before** anything is sent. So
+no rows does not mean sending is broken — it means nothing was ever asked to
+send, which is cause 1 and sends you to `restaurants.owner_phone` rather than to
+Meta. Somebody chasing a blocked WABA would never reach that conclusion on their
+own, so the report states it in full rather than printing "none" and stopping.
+
+That is also why the restaurants are printed first, with whether each has an
+`owner_phone` at all. A restaurant without one cannot be signed in to by anybody,
+and every request for it is answered 202 exactly like a valid one.
+
+### The last four digits, and nothing more
+
+A diagnose report is read in a workflow log by anyone who can dispatch one, and
+an owner's mobile number is the credential this whole sign-in rests on.
+`send-errors` already refuses to print a diner's message body into that log for
+the same reason. Four digits is enough for somebody to recognise their own
+number and not enough to be one. A test asserts the full number never appears.
+
+### ⚠️ And a bug the tests caught that production would have hidden
+
+`_login` first used the module-level `SessionLocal`. `test_diagnose_riders`
+documents the patch that makes these tasks testable — monkeypatch
+`app.core.db` — and it works only because `_riders` re-imports the factory
+**inside** the function. A module-level binding is resolved at import time and
+the patch slides past it silently, opening the real `DATABASE_URL`: on a laptop,
+a months-old sqlite file. It surfaced as `no such column:
+restaurants.business_type` — a column that has existed for weeks — which is
+precisely the shape of failure that would have been read as "my test setup is
+wrong" and worked around.
+
+The second fix was `as_utc` on `accepted_at` before subtracting: SQLite hands
+back a naive datetime and Postgres an aware one, and production would never have
+shown it.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Task | `app/diagnose.py` — `_login()`, `_masked()`, and `login` in the dispatch |
+| Workflow | `.github/workflows/diagnose.yml` — a `login` choice, read-only |
+| Tests | `tests/channels/test_diagnose_login.py` (+8) |
+
+### Still open
+
+**It reports the last 24 hours and 20 rows, not one owner.** `diagnose.yml`'s
+task is a closed choice with no free-form input — deliberately, since anyone who
+can dispatch a workflow can run it — so a phone number cannot be passed in. For
+one restaurant that is the same thing; it will not be at fifty.
+
+**Nothing reconciles a code that was accepted and never confirmed.** The row
+sits `accepted_at` set and `delivered_at` null forever, and only this task ever
+looks.
