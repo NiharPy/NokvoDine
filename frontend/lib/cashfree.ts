@@ -35,3 +35,21 @@ export async function openCheckout(
     redirectTarget: "_self",
   });
 }
+
+/** Open Cashfree's hosted subscription authorization page. */
+export async function openSubscriptionCheckout(
+  sessionId: string,
+  mode: CheckoutMode,
+): Promise<void> {
+  const { load } = await import("@cashfreepayments/cashfree-js");
+  const cashfree = await load({
+    mode: mode === "production" ? "production" : "sandbox",
+  });
+  if (!cashfree) throw new Error("Could not load the payment gateway.");
+
+  const result = await cashfree.subscriptionsCheckout({
+    subsSessionId: sessionId,
+    redirectTarget: "_self",
+  });
+  if (result?.error?.message) throw new Error(result.error.message);
+}

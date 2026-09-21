@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { openPayUCheckout } from "@/lib/payu";
-import { openCheckout as openCashfreeCheckout } from "@/lib/cashfree";
+import { openSubscriptionCheckout as openCashfreeSubscriptionCheckout } from "@/lib/cashfree";
 import { formatPaise } from "@/lib/money";
 import {
   ApiError,
@@ -140,7 +140,7 @@ export default function PayStep({
               if ("action" in checkout) {
                 openPayUCheckout(checkout);
               } else {
-                await openCashfreeCheckout(checkout.session_id, checkout.mode);
+                await openCashfreeSubscriptionCheckout(checkout.session_id, checkout.mode);
               }
             } catch {
               setProblem(
