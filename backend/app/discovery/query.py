@@ -204,6 +204,31 @@ def _take_veg(text: str) -> tuple[str, bool | None]:
     return text, None
 
 
+# A token a menu could hold. `fold` does not transliterate — it says so — so a
+# Telugu or Devanagari word survives it intact and reaches the database looking
+# exactly like a search term.
+#
+# ⚠️ THIS IS THE ONE FAILURE IN HERE THAT WAS INVISIBLE RATHER THAN EMPTY, and
+# it broke the promise README §30 makes about answering in the diner's own
+# script. "నాకు కారంగా ఏదైనా కావాలి" is a perfectly ordinary message on this
+# surface; folded, it stayed Telugu, and `_fuzzy_hit`'s completeness rule then
+# required every one of those words to near-match a Latin menu name. Nothing
+# ever did, so the diner was told "nothing within 5 km of you just yet" — the
+# market blamed for a parser's limit, with no error anywhere to say otherwise.
+#
+# Dropping them is not a loss of capability: it turns a confidently wrong
+# search into an EMPTY craving, which this module's contract already covers —
+# "an empty craving means do not search". `app/platform_bot/understand.py`
+# reads that emptiness as the signal to romanise the message with a model,
+# which is the only way a Telugu craving can reach a Latin menu at all.
+_LATIN = re.compile(r"[a-z]")
+
+
+def _searchable(token: str) -> bool:
+    """Could a menu written in English plausibly contain this token?"""
+    return bool(_LATIN.search(token))
+
+
 def _terms(text: str) -> tuple[str, ...]:
     """Whatever is left that a menu could plausibly be searched for.
 
@@ -213,6 +238,8 @@ def _terms(text: str) -> tuple[str, ...]:
     seen: list[str] = []
     for token in text.split():
         if len(token) < MIN_TERM_LENGTH or token.isdigit():
+            continue
+        if not _searchable(token):
             continue
         if token in STOPWORDS or token in seen:
             continue

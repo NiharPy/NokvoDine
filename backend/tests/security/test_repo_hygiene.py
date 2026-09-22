@@ -114,6 +114,23 @@ CONFIG_NOT_CREDENTIAL = {
     # §132: an opt-in feature switch, not a credential. Templates keep it off.
     "DINER_PAYMENTS_ENABLED",
     "DEEPGRAM_LANGUAGE", "ORDERING_PILOT_RESTAURANT_IDS",
+    # README §157. A hostname on a private compose network, and it carries no
+    # secret to carry: the redis service has no password and no published port
+    # — `docker-compose.prod.yml` argues at length that the absence of `ports:`
+    # IS the security control, because an exposed Redis with no password is
+    # among the most reliably exploited services on the internet. Anyone who
+    # can read `redis://redis:6379/0` can already read the compose file that
+    # names the service.
+    #
+    # ⚠️ AND IT MUST SHIP FILLED IN, WHICH IS THE WHOLE REASON IT IS HERE. A
+    # blank `REDIS_URL` is not a cautious default: both of its users fail open
+    # and log nothing, so an unset value silently drops every rate limit back to
+    # per-worker counters (doubled across the two workers, reset on every
+    # deploy) and leaves `app/platform_bot/memory.py` holding nothing. Shipping
+    # the real value is what makes "on unless you remove it" both true and
+    # visible — the same argument the booleans above are here on, reached from
+    # the opposite direction.
+    "REDIS_URL",
 }
 
 #: What each template may carry ON TOP of the shared set above.

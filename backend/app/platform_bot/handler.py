@@ -1,27 +1,46 @@
 """The bot on NOKVO's own number.
 
-⚠️ NO MODEL CALL, ANYWHERE IN HERE, AND THAT SURVIVED THE RECOMMENDER. The
-front door now reads a craving out of a sentence, which is exactly the job an
-LLM would be reached for — and `app/discovery/query.py` already refuses that
-call twice on cost grounds (README §2, §32) for the surface this one borrows
-from. `parse()` runs in microseconds, costs nothing, and is exhaustively
-testable. A sentence it cannot read comes back empty and the diner is asked
-what they want, which is what a model would have to do anyway when it guessed
-wrong — only silently, and for money. The restaurant agents are where a model
-earns its place; the front door still is not.
+⚠️ THERE IS A MODEL CALL IN HERE NOW, AND THIS DOCSTRING USED TO SAY THERE
+NEVER WOULD BE. The old text is worth quoting rather than deleting, because
+most of it is still true and it is the reason the new path is gated as
+narrowly as it is:
 
-⚠️ AND IT IS NOT A RESTAURANT. `app/api/webhooks.py` reaches this only for a
-number that resolves to NO tenant and matches `platform_phone_number_id`, so
-nothing here can touch a restaurant's orders, cart, or menu. It reads the
-sender's `wa_id`, the words they sent and the pin they chose to share, and it
-writes nothing at all — see `app/platform_bot/recommend.py` for how a
-recommender manages that, and what it costs.
+    "`parse()` runs in microseconds, costs nothing, and is exhaustively
+     testable. A sentence it cannot read comes back empty and the diner is
+     asked what they want, which is what a model would have to do anyway when
+     it guessed wrong — only silently, and for money. The restaurant agents are
+     where a model earns its place; the front door still is not."
 
-WHAT REPLACED WHAT. Until now this number ran the stdlib ordering demo
+What that missed is set out at length in `app/platform_bot/understand.py`, and
+it comes to one thing: the front door's failures were not empty, they were
+CONFIDENT. "What's good for a first date?" parsed to the term `date` and
+searched menus for it. A Telugu sentence survived folding intact and was handed
+to a LIKE query against Latin menu names, so the diner was told "nothing within
+5 km of you just yet" — the market blamed for a parser's limit. Neither reaches
+the "comes back empty, so ask" escape hatch the argument rested on.
+
+So the parser still answers what it is good at, and `understand.needs_model`
+is the gate: a tapped row or a bare dish name never reaches a model and costs
+exactly what it always cost. A question, a mood, or anything in Indic script
+does.
+
+⚠️ AND IT IS STILL NOT A RESTAURANT. `app/api/webhooks.py` reaches this only
+for a number that resolves to NO tenant and matches `platform_phone_number_id`,
+so nothing here can touch a restaurant's orders, cart, or menu. What it reads
+is the sender's `wa_id`, the words they sent, and the pin they chose to share.
+
+⚠️ WHAT IT WRITES CHANGED, AND THAT IS THE OTHER REVERSAL. This module used to
+write "nothing at all". It now holds a pin, a craving and a register in Redis
+for ten minutes — see `app/platform_bot/memory.py` for why that became
+unavoidable the moment voice notes worked, and for the mechanism that keeps it
+defensible. It fails open to statelessness, so the old behaviour is a
+configuration rather than a lost one.
+
+WHAT REPLACED WHAT. Until 2026-08-26 this number ran the stdlib ordering demo
 (`webhook.py` -> `agent.py`, "Welcome to Spice Route Kitchen"). README §6 kept
 that frozen because it was the code path a Meta reviewer might re-test; App
-Review was approved on 2026-08-26, so the number is free to become what the
-product always described: the central discovery bot. See README §65.
+Review was approved, so the number became what the product always described:
+the central discovery bot. See README §65, and §157 for this change.
 """
 
 from __future__ import annotations
@@ -30,17 +49,19 @@ import logging
 
 from app.channels import payloads
 from app.channels.base import Channel, SendError
+from app.core.config import settings
 from app.core.db import SessionLocal
-from app.discovery.query import parse
-from app.platform_bot import copy, recommend
-from app.platform_bot.links import discover_url, history_url
+from app.discovery.query import Craving, parse
+from app.platform_bot import copy, memory, recommend, understand
+from app.platform_bot.links import discover_url, history_url, signup_url
+from app.router.normalize import detect_language
 
 log = logging.getLogger("nokvo.platform_bot")
 
-#: The two button ids. Namespaced so they can never collide with the cart and
-#: menu ids in `app/chat/render.py` — those travel on a restaurant's number and
-#: these on NOKVO's, but one shared prefix would make that separation an
-#: accident rather than a rule.
+#: The two static button ids. Namespaced so they can never collide with the
+#: cart and menu ids in `app/chat/render.py` — those travel on a restaurant's
+#: number and these on NOKVO's, but one shared prefix would make that
+#: separation an accident rather than a rule.
 DISCOVER = "nokvo:discover"
 ORDERS = "nokvo:orders"
 #: The third and last button slot. `recommend.REC` ids are namespaced under the
@@ -49,8 +70,8 @@ ORDERS = "nokvo:orders"
 NEARBY = "nokvo:nearby"
 
 
-def greeting() -> dict:
-    """One message: who this is, and the two things it does.
+def greeting(language: str | None = None) -> dict:
+    """One message: who this is, and the three things it does.
 
     ⚠️ ONE MESSAGE, NOT TWO. A greeting followed by a separate "what would you
     like?" is two notifications for one thought, and on a phone the second
@@ -65,33 +86,34 @@ def greeting() -> dict:
     """
     return payloads.buttons(
         "",  # `render.addressed` fills `to`, exactly as the cart path does.
-        copy.GREETING,
+        copy.greeting(language),
         [
-            {"id": NEARBY, "title": copy.NEARBY_BUTTON},
-            {"id": DISCOVER, "title": copy.DISCOVER_BUTTON},
-            {"id": ORDERS, "title": copy.ORDERS_BUTTON},
+            {"id": NEARBY, "title": copy.nearby_button(language)},
+            {"id": DISCOVER, "title": copy.discover_button(language)},
+            {"id": ORDERS, "title": copy.orders_button(language)},
         ],
         header=copy.HEADER,
     )
 
 
-def reply_for(reply_id: str | None, wa_id: str) -> list[dict]:
-    """What to send back. Pure, so the whole bot is testable without a network.
+def reply_for(
+    reply_id: str | None, wa_id: str, language: str | None = None
+) -> list[dict]:
+    """What to send back for a static tap.
 
-    ⚠️ ANYTHING UNRECOGNISED GREETS. A diner who types "hi", or "menu", or
-    nothing intelligible, gets the two buttons rather than an apology — the
-    greeting IS the fallback, because there is nothing else this number can
-    usefully do and a bot that says "I didn't understand" while holding two
+    ⚠️ ANYTHING UNRECOGNISED GREETS. A diner who types "hi", or nothing
+    intelligible, gets the buttons rather than an apology — the greeting IS the
+    fallback, because a bot that says "I didn't understand" while holding three
     buttons is just being difficult.
     """
     if reply_id == DISCOVER:
-        return [payloads.text("", copy.discover_body(discover_url()))]
+        return [payloads.text("", copy.discover_body(discover_url(), language))]
     if reply_id == ORDERS:
         # ⚠️ MINTED PER TAP, NEVER CACHED. The token expires within the hour
         # and a diner who comes back tomorrow must get a live link, not a dead
         # one — see `links.py` on why a short life stands in for revocation.
-        return [payloads.text("", copy.orders_body(history_url(wa_id)))]
-    return [greeting()]
+        return [payloads.text("", copy.orders_body(history_url(wa_id), language))]
+    return [greeting(language)]
 
 
 def reply_id(message: dict) -> str | None:
@@ -134,11 +156,19 @@ def location_of(message: dict) -> tuple[float, float] | None:
 
 
 def words_of(message: dict) -> str:
-    """What the diner typed, or the title of what they tapped.
+    """What the diner typed, said, or tapped the title of.
 
     Mirrors `app/api/webhooks.py:message_text` — an interactive reply carries
     the diner-visible TITLE, and that is the string a craving is parsed out of,
     because it is the one the diner believes they said.
+
+    ⚠️ A TRANSCRIBED VOICE NOTE ARRIVES HERE AS A TEXT MESSAGE and is
+    deliberately indistinguishable from a typed one. `app/messaging/inbox.py`
+    rewrites the audio message into `{"type": "text", "_source": "voice"}`
+    before anything in this module sees it, which is the same shape the
+    restaurant path has used since voice ordering shipped. Nothing below needs
+    to know how the words arrived, and a branch that knew would be a branch
+    that could disagree with the one on the restaurant side.
     """
     if message.get("type") == "text":
         return str((message.get("text") or {}).get("body") or "").strip()
@@ -150,23 +180,112 @@ def words_of(message: dict) -> str:
     return ""
 
 
-async def _recommend(wa_id: str, lat: float, lng: float, text: str) -> list[dict]:
+async def _recommend(
+    db,
+    wa_id: str,
+    lat: float,
+    lng: float,
+    craving: Craving,
+    *,
+    language: str | None = None,
+    said: str = "",
+) -> list[dict]:
     """Kitchens near a pin, or a plain apology — never an exception.
 
-    ⚠️ ITS OWN SESSION, OPENED HERE. `handle` is called from the webhook's
-    no-tenant branch, which holds a session scoped to routing and resolves no
-    restaurant; borrowing it would tie the front door's reads to a transaction
-    opened for a different purpose. Discovery is read-only, so a session of its
-    own costs nothing and cannot contend with a restaurant's order writes.
+    `said` is the diner's own words, and passing them is what turns a list into
+    an answer: `recommend.answer` narrates over the picks only when it has both
+    the question and a register to answer it in. An empty `said` takes the
+    deterministic heading and costs no second model call, which is the tapped
+    and dish-name path.
     """
     try:
-        async with SessionLocal() as db:
-            return await recommend.answer(
-                db, wa_id=wa_id, lat=lat, lng=lng, text=text
-            )
+        return await recommend.answer(
+            db,
+            wa_id=wa_id,
+            lat=lat,
+            lng=lng,
+            craving=craving,
+            language=language,
+            said=said,
+        )
     except Exception as exc:  # noqa: BLE001 - a diner must still get an answer
         log.exception("recommendation failed for %s: %s", wa_id, exc)
-        return [payloads.text("", copy.nothing_nearby(0))]
+        return [
+            payloads.text(
+                "", copy.nothing_nearby(settings.platform_radius_km, language)
+            )
+        ]
+
+
+async def _typed(db, wa_id: str, said: str, tapped: str | None) -> list[dict]:
+    """A sentence, a voice note, or a dish name — the path the model gates.
+
+    The order here is the whole of the new behaviour:
+
+      1. Detect the register once, from the words themselves.
+      2. Parse mechanically. Free, and right for a dish name.
+      3. Ask the model ONLY if `needs_model` says the parse cannot be trusted.
+      4. Remember whatever was learned, so a pin arriving next can use it.
+      5. Answer with a pin if we have one, ask for one if we do not.
+    """
+    language = detect_language(said) if said else None
+    craving = parse(said)
+    kind = "find"
+    prose = ""
+
+    if understand.needs_model(said, craving):
+        understood = await understand.understand(db, said, language or "und")
+        if understood is not None:
+            kind = understood.kind
+            prose = understood.reply
+            # ⚠️ THE MODEL'S CRAVING WINS ONLY WHEN IT FOUND SOMETHING. A
+            # `find` it could not extract terms from still has the parser's
+            # constraints — "something under 400" is a real craving the regex
+            # reads perfectly well — and discarding those to honour an empty
+            # extraction would make the model call a downgrade.
+            if kind == "find" and not understood.craving.is_empty():
+                craving = understood.craving
+
+    if kind == "owner":
+        # Nothing to remember: they are not a diner and the next message from
+        # them is a different conversation.
+        return [payloads.text("", copy.owner_body(signup_url(), language))]
+
+    if kind == "chat":
+        await memory.remember(wa_id, language=language)
+        if prose:
+            return [payloads.text("", prose)]
+        return reply_for(tapped, wa_id, language)
+
+    await memory.remember(wa_id, craving=craving, language=language)
+
+    # ⚠️ THE REMEMBERED PIN IS WHAT MAKES A TYPED CRAVING WORK AT ALL AFTER A
+    # SHARE. `recommend.py` documented the gap this closes: "a craving the
+    # diner TYPES after sharing a pin cannot be paired with it — that path
+    # re-asks for the pin, and on a phone that reads as a nag."
+    known = await memory.recall(wa_id)
+    if known.pin is not None:
+        return await _recommend(
+            db,
+            wa_id,
+            known.pin[0],
+            known.pin[1],
+            craving,
+            language=language,
+            said=said,
+        )
+
+    if not craving.is_empty():
+        return [
+            payloads.location_request(
+                "", copy.ask_location_for(" ".join(craving.terms), language)
+            )
+        ]
+
+    # A `find` with no craving and no pin is somebody who has said they are
+    # hungry and nothing more. Asking for the pin first is the wrong order —
+    # the greeting asks the cheaper question.
+    return reply_for(tapped, wa_id, language)
 
 
 async def replies_for(message: dict, wa_id: str) -> list[dict]:
@@ -174,8 +293,18 @@ async def replies_for(message: dict, wa_id: str) -> list[dict]:
 
     The order of these branches is the whole dispatch, and it runs from most
     specific to least: a pin, then a tapped row that carries a pin, then a
-    request for one, then the static links, then the greeting that catches
-    everything else.
+    request for one, then the static links, then the words — typed or spoken —
+    and finally the greeting that catches everything else.
+
+    ⚠️ ONE SESSION FOR THE TURN, OPENED HERE. It used to be opened inside the
+    recommendation branch, on the argument that borrowing the webhook's routing
+    session would tie discovery reads to a transaction opened for another
+    purpose. That argument still holds and this still does not borrow it — but
+    the turn now needs a session in two places (the spend cap in
+    `understand.py` and the retrieval in `recommend.py`), and two sessions for
+    one message is two of twenty-two connections on a cluster that is already
+    oversubscribed. Discovery is read-only, so one session cannot contend with
+    a restaurant's order writes either way.
     """
     # ⚠️ A MESSAGE THAT IS NOT A DICT IS STILL A MESSAGE THIS MUST SURVIVE.
     # `handle`'s contract is that nothing escapes to the webhook, and the
@@ -184,38 +313,57 @@ async def replies_for(message: dict, wa_id: str) -> list[dict]:
     if not isinstance(message, dict):
         message = {}
 
-    pin = location_of(message)
-    if pin is not None:
-        # ⚠️ NO CRAVING TRAVELS WITH A PIN. WhatsApp sends the location in a
-        # message of its own, so whatever was typed before it is gone by now —
-        # `recommend.py` sets out why nothing here remembers it. An empty
-        # craving is answered by the pin-only retrieval, and the list that
-        # comes back carries these coordinates so the next question is a tap.
-        return await _recommend(wa_id, pin[0], pin[1], "")
-
-    tapped = reply_id(message)
-    carried = recommend.decode(tapped)
-    if carried is not None:
-        lat, lng, term = carried
-        return await _recommend(wa_id, lat, lng, term)
-
-    if tapped == NEARBY:
-        return [payloads.location_request("", copy.ASK_LOCATION)]
-
-    if tapped in (DISCOVER, ORDERS):
-        return reply_for(tapped, wa_id)
-
-    # A typed sentence with a craving in it earns a location request; one
-    # without gets the greeting, which `reply_for` documents as the fallback.
-    craving = parse(words_of(message))
-    if not craving.is_empty():
-        return [
-            payloads.location_request(
-                "", copy.ask_location_for(" ".join(craving.terms))
+    async with SessionLocal() as db:
+        pin = location_of(message)
+        if pin is not None:
+            # ⚠️ NO CRAVING TRAVELS WITH A PIN — WhatsApp sends the location in
+            # a message of its own, so whatever was typed before it is gone
+            # from this payload. What is NOT gone, since 2026-09-22, is the
+            # memory: the craving the greeting echoed back ("*biryani* — good
+            # shout") is recalled here and actually searched for, which is the
+            # promise that sentence was making and could not keep.
+            await memory.remember(wa_id, pin=pin)
+            known = await memory.recall(wa_id)
+            return await _recommend(
+                db,
+                wa_id,
+                pin[0],
+                pin[1],
+                known.craving or Craving(),
+                language=known.language,
             )
-        ]
 
-    return reply_for(tapped, wa_id)
+        tapped = reply_id(message)
+        carried = recommend.decode(tapped)
+        if carried is not None:
+            lat, lng, term = carried
+            known = await memory.recall(wa_id)
+            # The pin in the id is authoritative over the remembered one: it is
+            # the pin printed on the message the diner is looking at.
+            await memory.remember(wa_id, pin=(lat, lng))
+            return await _recommend(
+                db, wa_id, lat, lng, parse(term), language=known.language
+            )
+
+        known = await memory.recall(wa_id)
+
+        if tapped == NEARBY:
+            return [
+                payloads.location_request("", copy.ask_location(known.language))
+            ]
+
+        if tapped in (DISCOVER, ORDERS):
+            return reply_for(tapped, wa_id, known.language)
+
+        said = words_of(message)
+        if not said:
+            # An image, a sticker, a contact card, or an audio message that
+            # never became a transcript. The greeting is the honest answer and
+            # `inbox.py` has already said its own piece about a failed voice
+            # note, in the diner's register, before this is reached.
+            return [greeting(known.language)]
+
+        return await _typed(db, wa_id, said, tapped)
 
 
 async def handle(channel: Channel, wa_id: str, message: dict) -> None:

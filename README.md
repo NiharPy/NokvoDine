@@ -19091,3 +19091,230 @@ one restaurant that is the same thing; it will not be at fifty.
 **Nothing reconciles a code that was accepted and never confirmed.** The row
 sits `accepted_at` set and `delivered_at` null forever, and only this task ever
 looks.
+
+---
+
+## 157. The front door could not read a sentence, a script, or a voice note (2026-09-22)
+
+§149 gave NOKVO's own number a recommender and left it a keyword parser. This
+makes it read what a diner actually said — in English, Hindi, Telugu, Hinglish
+or Tenglish, typed or spoken.
+
+Three failures, and the reason none of them had ever been reported is that all
+three failed CONFIDENTLY rather than emptily.
+
+| What a diner sent | What happened | Why nobody noticed |
+| --- | --- | --- |
+| "What's good for a first date?" | searched menus for the term `date` | `parse()` did not come back empty, so the "empty means ask" path never fired |
+| "నాకు కారంగా ఏదైనా కావాలి" | Telugu tokens sent to a LIKE query against Latin menu names | answered "nothing within 5 km of you just yet" — the market blamed for a parser |
+| a voice note | dropped on the floor, answered with the greeting | `inbox.py` gated transcription on `restaurant_id is not None`, and this number has no tenant |
+
+### The model call §65 and §149 both refused
+
+`app/platform_bot/handler.py` opened with "⚠️ NO MODEL CALL, ANYWHERE IN HERE",
+and `app/discovery/query.py` refuses the same call twice on cost grounds. Most
+of that argument survives and is why the new path is gated as narrowly as it is:
+
+> `parse()` runs in microseconds, costs nothing, and is exhaustively testable. A
+> sentence it cannot read comes back empty and the diner is asked what they want,
+> which is what a model would have to do anyway when it guessed wrong.
+
+What it assumed is that every message is an attempt to name a dish, and that the
+only failure is failing to name one. The table above is three counter-examples,
+and the middle one broke a promise §30 makes explicitly.
+
+**`understand.needs_model` is the gate, and it is biased towards the free path.**
+A tapped row or a bare dish name never reaches a model, so "biryani" costs what
+it always cost — asserted by `test_understand.py`, including for every one of
+the eight shortcut rows. A question word, a `?`, more than two words, or any
+Indic character sends it to `app/platform_bot/understand.py`.
+
+### It runs on nano, and that was a capacity decision
+
+`routing.json` gives `mistral-small` and `deepseek-flash` 20 units each — 20K
+TPM, which at a composed prompt plus an 800-token reservation is roughly eight
+messages a minute for the whole platform. Azure's limiter charges
+`prompt + max_completion_tokens` whether they are used or not (§21).
+
+This is the highest-volume unauthenticated surface in the product. Pointing it
+at those tiers would have made the front door compete with restaurant ordering
+for them, so it is pointed at `gpt-5-4-nano` and its 5000 units instead. Two
+calls per model-gated turn: an extraction (~220 tokens out) and, only after
+retrieval, a narration (~320).
+
+**Every call fails open to the parser.** A model outage, a 429, malformed JSON,
+a tripped `llm_daily_token_cap` and unset Azure credentials all return `None`,
+and the bot answers exactly as it did before this change. The spend lands in
+`llm_calls` under `platform_bot:extract` / `platform_bot:narrate`, so §66's
+daily cap covers the front door without a second counter.
+
+⚠️ **THE NARRATION IS SHOWN THE KITCHENS AND TOLD IT MAY NAME NO OTHERS**, and
+runs strictly after retrieval. An invented kitchen here is a `wa.me` link to a
+business that will not answer, which `app/models/restaurant.py` already calls a
+correctness requirement rather than bookkeeping.
+
+### The five registers
+
+`detect_language` already returned `en / hi / te / hi-en / te-en` for the router,
+so `copy.py`'s tables are keyed on its tags directly — no mapping layer, and
+therefore no mapping layer to drift. Strings are hand-written, following
+`app/chat/voice.py:_REFUSALS`: they are fixed, short, and the first thing this
+product says to a stranger.
+
+⚠️ **META TRUNCATES BUTTONS SILENTLY AND INDIC SCRIPT COUNTS COMBINING MARKS**,
+so a translation that reads short can measure long. `copy._assert_complete()`
+runs at import and checks every button against 20 characters and every list row
+against 24. A missing translation or an over-long button fails the build rather
+than the product.
+
+⚠️ **THE SHORTCUT TERMS STAY LATIN WHILE THEIR TITLES TRANSLATE.** Each row id
+carries its term into `parse` and on to a menu match; only the title is read by
+the diner. Translating both would have made the Telugu list search for Telugu
+words and find nothing — the exact bug being fixed.
+
+And `query._searchable` now drops tokens with no Latin letters. That turns a
+confidently wrong search into an empty craving, which the module's contract
+already covers, and which `needs_model` reads as the signal to romanise.
+
+### The first thing this number has ever remembered
+
+§149 ended on this, and called it a decision rather than a patch:
+
+> A craving TYPED after a pin cannot be paired with it, so that path re-asks,
+> and on a phone that reads as a nag. A few minutes of stored pin would fix it
+> and would also be the first thing this number ever remembered about anyone.
+
+Voice made the broken half the common one — somebody who records "kuch spicy
+chahiye, paas mein" has nothing to tap. So `app/platform_bot/memory.py` holds a
+pin, a craving and a register for ten minutes. What makes it defensible is the
+mechanism, not a policy:
+
+- **Redis, never Postgres.** No table, no migration, no row to browse, nothing
+  in a backup.
+- **`--save "" --appendonly no`**, already in the compose file. Nothing reaches
+  disk; a restart forgets everyone by construction.
+- **One key per diner with a TTL Redis enforces**, re-armed on each message so
+  ten minutes means ten minutes of silence. Nothing sweeps it, so no dead loop
+  can turn a short memory into a permanent one.
+- **Five decimals**, the precision `recommend.encode` already prints into reply
+  ids — it stores nothing that was not already crossing WhatsApp in plain text.
+
+The reply-id trick is **kept and is not redundant**: the memory fails open, and
+with `REDIS_URL` unset the ids are what keep the tapped path working.
+
+### ⚠️ REDIS_URL is set in production, and the repository says it is not
+
+Wiring the memory raised the question and the repository answered it wrongly.
+`REDIS_URL` appeared in no template, no `infra/secrets.map` and no workflow, so
+a grep says `settings.redis_url` is `""` — which would mean every rate limit has
+been counting **per worker** (doubled across the two, reset on every deploy) and
+that the new memory would hold nothing. Both fail open and log nothing, so
+neither would ever have surfaced as an error.
+
+**It is set.** The proof is a tagging quirk worth writing down, because it
+inverts the obvious reading:
+
+- The vault holds `redis-url` = `redis://redis:6379/0`, created **2026-09-05**.
+- It is **untagged**, and `--discover-vault` only loads secrets tagged
+  `nokvo-environment=production` (`pull-secrets.py:160`). So it is invisible to
+  vault discovery.
+- But `set_secret` writes **no tags at all**, and `--sync-new` only ever seeds a
+  secret whose variable is already in the droplet's file (`pull-secrets.py:424`,
+  `env not in local` → raise).
+
+So an untagged secret is not an orphan — **it is evidence of a line in
+`/opt/nokvo/.env.prod`**. 31 secrets are tagged; the ~30 untagged ones
+(`DOMAIN`, `PUBLIC_BASE_URL`, `AZURE_AI_ENDPOINT` …) are the ones seeded from
+that file, and all of them demonstrably work.
+
+⚠️ **THE GENERAL LESSON, WHICH IS THE PART WORTH KEEPING.** This repository is
+not a complete description of its own production environment, and the gap is
+one-directional and silent: `/opt/nokvo/.env.prod` is deliberately outside
+rsync's reach and outside git, so a variable can be live for weeks while every
+committed file implies it is unset. Checking the vault — `az keyvault secret
+list`, and the tag — is the cheap way to ask production rather than ask the
+repository. Both templates now carry `REDIS_URL` so the next grep agrees with
+the droplet.
+
+⚠️ And `Ceiling` has **no Redis path at all** (`limiter()` calls
+`ceiling.allow()` in-process), so the global chat ceiling stays 600/hour *per
+worker* until that is changed separately.
+
+### Voice on a number with no tenant row
+
+`transcribe` needed a `WhatsAppAccount` to decrypt credentials from, and the
+platform number has none by definition — `registry.platform_channel` states the
+rule. Rather than a fake tenant row (a restaurant that exists only to hold a
+secret, and then shows up in every query that counts restaurants),
+`voice.PlatformSender` is the same non-row shape, carrying the environment token
+in plaintext because there is nothing to decrypt.
+
+⚠️ **ONE `download`, SO THE SSRF GUARDS CANNOT DRIFT.** A second download
+function for the platform number is how the media-URL host check, the port
+check and the size cap diverge; `tests/platform_bot/test_voice.py` runs the same
+refusal cases against the platform sender that `tests/cart/` runs against a
+tenant.
+
+Telugu and Hindi both work here for the reason they work at every restaurant:
+`_FALLBACK` retries with the other Deepgram setting when the first is unsure.
+There is no `voice_language` column to read, so `None` follows
+`DEEPGRAM_LANGUAGE` and the retry closes the gap.
+
+⚠️ **`VOICE_ORDERING_ENABLED` NOW HAS A WIDER BLAST RADIUS THAN IT DID.**
+`ORDERING_PILOT_RESTAURANT_IDS` cannot narrow the front door — there is no id
+for the list to hold — so turning voice on for one pilot kitchen turns it on for
+every stranger who messages the discovery bot. Intended (discovery has no cart
+to get wrong), but it is now a two-surface switch.
+
+The refusal wording is deliberately **not** `voice.refusal`'s. That one ends
+every sentence with "nothing was added", because on a restaurant's number a
+voice note is an order and silence on the cart is what makes someone send it
+twice. This number has no cart; the useful thing to say is what to do next.
+
+### A restaurant owner is no longer asked what they are hungry for
+
+"Do you list restaurants? I have a cloud kitchen in Kondapur" used to get the
+greeting. It is now a third `kind` from the extractor and answers with
+`links.signup_url()`. §1 records that onboarding throughput is not the
+constraint on the Hyderabad plan and sales is — and this number is where inbound
+sales lands.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `app/platform_bot/understand.py` — the gate, the extractor, the narrator |
+| New | `app/platform_bot/memory.py` — ten minutes, in Redis, failing open |
+| Rewrote | `app/platform_bot/handler.py` — the dispatch, one session per turn |
+| Rewrote | `app/platform_bot/copy.py` — five registers, asserted complete at import |
+| Changed | `app/platform_bot/recommend.py` — takes a `Craving`, narrates after retrieval |
+| Changed | `app/discovery/query.py` — `_searchable` drops non-Latin tokens |
+| Changed | `app/chat/voice.py` — `PlatformSender`, `_credentials`, one `download` |
+| Changed | `app/messaging/inbox.py` — the platform audio branch and its refusal arm |
+| Changed | `app/platform_bot/links.py` — `signup_url` |
+| Config | `platform_memory_ttl_seconds`; `REDIS_URL` documented in both env templates (it was already live) |
+| Tests | `test_understand.py` (+35), `test_memory.py` (+13), `test_multilingual.py` (+39), `test_voice.py` (+19) — platform_bot 72 → 141 |
+
+### Still open
+
+**None of the five registers has been read by a native speaker.** The strings
+are hand-written and the character limits are asserted; the wording is not. The
+Telugu and Hindi in `voice.py:_REFUSALS` shipped the same way, so this is the
+established bar and not a new risk — but it is a bar, not a verification.
+
+**The narration prompt is unbenchmarked.** §20's router has 1,500 cases and the
+cart has 213; this has none. The rule that matters most — never name a kitchen
+that was not retrieved — is enforced only by the prompt, and §21 measured 19% of
+classifier labels changing between identical runs. A `violates_script` check
+catches the wrong script; nothing catches an invented restaurant.
+
+**`needs_model` will send most typed messages to a model.** "More than two
+words" is most sentences. The free path covers taps and dish names, which is the
+common case by volume — but that is an assumption about traffic on a surface
+with no tap-through data, the same gap §149 flagged when it went from five picks
+to eight.
+
+**The spend cap takes the prose, not the product.** At
+`llm_daily_token_cap` the front door silently reverts to keyword behaviour.
+That is the right failure, and there is no alert on it — only an ERROR line in
+`app/core/limits.py`.

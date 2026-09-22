@@ -244,7 +244,58 @@ class InboxWorker:
             # messages never touch it and pay for no extra query.
             voice_language: str | None = None
             try:
-                if message.get("type") == "audio" and restaurant_id is not None:
+                if message.get("type") == "audio" and restaurant_id is None:
+                    # ---- a voice note on NOKVO's own number
+                    #
+                    # ⚠️ THIS BRANCH IS WHY VOICE ON THE FRONT DOOR DID NOTHING
+                    # AT ALL. The condition below used to read
+                    # `restaurant_id is not None`, and the platform number
+                    # resolves to no tenant by definition — so an audio message
+                    # skipped transcription entirely, reached
+                    # `platform_bot.words_of` as a message with no text, and was
+                    # answered with the greeting. A diner who spoke their
+                    # craving got "what are you hungry for?" back, which is the
+                    # worst possible reply to somebody who has just said it.
+                    #
+                    # ⚠️ AND IT IS GUARDED BY THE PHONE NUMBER, NOT ONLY BY THE
+                    # MISSING TENANT. Both conditions in that order, exactly as
+                    # `app/api/webhooks.py` does it: an unroutable number that
+                    # is not ours must not have its media fetched with NOKVO's
+                    # own access token.
+                    if phone and phone == settings.platform_phone_number_id:
+                        from app.chat.voice import platform_sender
+                        from app.platform_bot.understand import VOICE_KEYTERMS
+
+                        sender = platform_sender()
+                        if not settings.voice_ordering_enabled:
+                            raise VoiceError("not_enabled")
+                        if sender is None:
+                            raise VoiceError("not_configured")
+                        # ⚠️ NO `voice_language` TO READ, AND NOTHING TO READ IT
+                        # FROM. The restaurant path passes
+                        # `Restaurant.voice_language` to decide which Deepgram
+                        # request is made FIRST. There is no restaurant here, so
+                        # this passes None and `transcribe` follows
+                        # `DEEPGRAM_LANGUAGE` — and, crucially, still retries
+                        # with the other setting when the first is unsure. The
+                        # Telugu/Hindi pair works on this number for the same
+                        # reason it works at every restaurant: the fallback,
+                        # not the configuration.
+                        transcript = await transcribe(
+                            sender,
+                            str((message.get("audio") or {}).get("id", "")),
+                            VOICE_KEYTERMS,
+                            language=None,
+                        )
+                        row.audio_seconds = transcript.seconds
+                        message = {"id": message["id"], "from": diner,
+                                   "type": "text",
+                                   "text": {"body": transcript.text},
+                                   "_source": "voice"}
+                        data["message"] = message
+                        row.payload_encrypted = crypto.encrypt_json(data)
+                        await db.commit()
+                elif message.get("type") == "audio" and restaurant_id is not None:
                     allowed = await gate.bot_enabled(db, restaurant_id) and not await gate.paused(db, restaurant_id, diner)
                     if allowed:
                         account = (await db.execute(select(WhatsAppAccount).where(
@@ -302,6 +353,36 @@ class InboxWorker:
                 if exc.retryable and row.attempts < 3:
                     row.status = "pending"
                     row.available_at = datetime.now(UTC) + timedelta(seconds=2 ** row.attempts)
+                elif restaurant_id is None:
+                    # ---- the same failure, on NOKVO's own number
+                    #
+                    # ⚠️ A SEPARATE ARM BECAUSE EVERY PIECE OF THE ONE BELOW
+                    # NEEDS A RESTAURANT. `provider_for` returns a NullChannel
+                    # for a null tenant and would swallow the apology;
+                    # `RecordingChannel` records a bot send against a
+                    # restaurant; `IdempotencyGuard` guards a cart mutation.
+                    # None of the three has a meaning here, and this number has
+                    # no cart to reassure anybody about — so it says what to do
+                    # next instead, in the register the diner last typed in.
+                    from app.platform_bot import copy as platform_copy, memory
+
+                    channel = registry.platform_channel()
+                    if channel is not None:
+                        known = await memory.recall(diner)
+                        await channel.send(payloads.text(
+                            diner,
+                            platform_copy.voice_refusal(
+                                exc.reason,
+                                settings.voice_max_seconds,
+                                known.language,
+                            ),
+                        ))
+                    else:
+                        log.warning(
+                            "a voice note failed on the platform number and no "
+                            "platform credentials are configured to apologise with"
+                        )
+                    _finish(row, "done")
                 else:
                     # No mutation occurred; record the customer-service window
                     # and send an honest, deterministic retry prompt.

@@ -17,16 +17,14 @@ quietly become a competing answer to the same question. This module chooses
 between two existing retrievals and reorders their output by the diner's own
 stated likes. It does not invent a score.
 
-THE STATELESS PROBLEM, AND HOW THE REPLY IDS SOLVE IT
+THE STATELESS PROBLEM, AND THE TWO THINGS THAT NOW SOLVE IT
 
-The bot on this number writes nothing (README §65), and that was kept when the
-recommender was added. It creates one genuine difficulty. A recommendation
-needs two facts — where the diner is, and what they want — and WhatsApp
-delivers them in two separate messages: text carries no location, and a
-location pin carries no text. A bot that remembers neither has, at the moment
+A recommendation needs two facts — where the diner is, and what they want — and
+WhatsApp delivers them in two separate messages: text carries no location, and
+a location pin carries no text. A bot that remembers neither has, at the moment
 the pin lands, forgotten the craving that prompted it.
 
-So the coordinates travel in the reply ids instead of in a table:
+The first answer was to put the coordinates in the reply ids instead of a table:
 
     nokvo:rec:12.97160:77.61690:biryani
 
@@ -36,11 +34,18 @@ the bot answers it without ever having stored where anybody is. The pin lives
 exactly as long as the message it is printed on, which is the shortest life any
 copy of somebody's location can have while still being useful twice.
 
-⚠️ WHAT THIS COSTS, SAID PLAINLY. A craving the diner TYPES after sharing a pin
-cannot be paired with it — that path re-asks for the pin, and on a phone that
-reads as a nag. The list exists to make the tap the common path, not to hide
-that the typed path is worse. Storing the pin for a few minutes would fix it
-and would also be the first thing this number ever remembered about anyone.
+⚠️ THAT TRICK STAYS, AND IT IS NOT REDUNDANT. `app/platform_bot/memory.py`
+closed the gap this docstring used to end on — "a craving the diner TYPES after
+sharing a pin cannot be paired with it" — by holding a pin, a craving and a
+register in Redis for ten minutes. But the memory FAILS OPEN: with `REDIS_URL`
+unset there is no store at all, and the reply ids are what keep the tapped path
+working in that configuration. Two mechanisms for two different failures, not
+one replacing the other.
+
+⚠️ AND WHAT IT STILL COSTS. A diner whose Redis lookup missed is asked for
+their pin again, which on a phone reads as a nag. `copy.ask_location_for` echoes
+the craving back for exactly that case: it is the diner's own record of what was
+lost, and it was load-bearing before the memory existed.
 """
 
 from __future__ import annotations
@@ -56,7 +61,7 @@ from app.core.config import settings
 from app.core.similarity import fold
 from app.discovery.market import market
 from app.discovery.query import Craving, parse
-from app.platform_bot import copy
+from app.platform_bot import copy, understand
 from app.taste import graph
 
 log = logging.getLogger("nokvo.platform_bot.recommend")
@@ -316,15 +321,35 @@ async def picks_for(
     return picks[:MAX_PICKS]
 
 
-def render(picks: list[Pick], lat: float, lng: float, craving: Craving) -> list[dict]:
+def render(
+    picks: list[Pick],
+    lat: float,
+    lng: float,
+    craving: Craving,
+    language: str | None = None,
+    prose: str = "",
+) -> list[dict]:
     """The picks as WhatsApp messages: the names, then a way to ask again.
 
-    Two messages, and the second one is the stateless trick: every row carries
-    this pin, so the next craving costs the diner a tap instead of another
-    location share.
+    Two messages, and the second one is the trick that predates the memory:
+    every row carries this pin, so the next craving costs the diner a tap
+    instead of another location share. That still works when Redis does not,
+    which is why it was kept rather than replaced.
+
+    `prose` is the model's answer to what was actually asked. It REPLACES the
+    static heading rather than sitting above it — see `copy.picks_body` on why
+    two openings is one too many — and is empty on every path the model did not
+    touch, which is the tapped and dish-name path.
     """
     if not picks:
-        return [payloads.text("", copy.nothing_nearby(settings.platform_radius_km))]
+        return [
+            payloads.text(
+                "",
+                copy.nothing_nearby(
+                    settings.platform_radius_km, language, opening=prose
+                ),
+            )
+        ]
 
     lines = []
     for pick in picks:
@@ -344,32 +369,72 @@ def render(picks: list[Pick], lat: float, lng: float, craving: Craving) -> list[
         payloads.text(
             "",
             copy.picks_body(
-                " ".join(craving.terms), settings.platform_radius_km, lines
+                " ".join(craving.terms),
+                settings.platform_radius_km,
+                lines,
+                language,
+                opening=prose,
             ),
         )
     ]
 
-    shortcuts = copy.SHORTCUTS
+    # ⚠️ THE TERMS STAY LATIN WHILE THE TITLES TRANSLATE. Each row id carries
+    # `term` into `query.parse`, and since 2026-09-22 `query._searchable` drops
+    # Indic script — so a translated term would search for a Telugu word
+    # against a Latin menu and find nothing. `copy.shortcuts` keeps the two
+    # apart on purpose; this is the caller that depends on it.
     rows = [
         {"id": encode(lat, lng, term), "title": title, "description": ""}
-        for term, title in shortcuts
+        for term, title in copy.shortcuts(language)
     ]
     out.append(
         payloads.list_(
             "",
             copy.HEADER,
-            copy.SHORTCUT_BODY,
-            copy.SHORTCUT_BUTTON,
-            [{"title": copy.SHORTCUT_SECTION, "rows": rows}],
+            copy.s("shortcut_body", language),
+            copy.s("shortcut_button", language),
+            [{"title": copy.s("shortcut_section", language), "rows": rows}],
         )
     )
     return out
 
 
 async def answer(
-    db: AsyncSession, *, wa_id: str, lat: float, lng: float, text: str
+    db: AsyncSession,
+    *,
+    wa_id: str,
+    lat: float,
+    lng: float,
+    craving: Craving | None = None,
+    text: str = "",
+    language: str | None = None,
+    said: str = "",
 ) -> list[dict]:
-    """One pin plus whatever was asked for, as messages ready to send."""
-    craving = parse(text) if text else Craving()
+    """One pin plus whatever was asked for, as messages ready to send.
+
+    ⚠️ TAKES A `Craving` NOW, NOT ONLY A STRING, because the caller may already
+    have one the parser could not have produced. `handler.py` runs the
+    mechanical parse and — when `understand.needs_model` says the sentence is
+    beyond it — a model extraction, and handing this the raw text again would
+    throw that away and re-parse it with the parser that had already failed.
+    `text` is kept for callers that have only a string; it is parsed here
+    exactly as before.
+
+    ⚠️ AND THE NARRATION RUNS AFTER RETRIEVAL, NEVER BEFORE. The model is shown
+    the kitchens that were actually found and told it may name no others — see
+    `understand._NARRATE_SYSTEM`. A model asked to recommend before the search
+    would invent a restaurant, and on this surface an invented kitchen is a
+    `wa.me` link to a business that will not answer, which
+    `app/models/restaurant.py` already calls a correctness requirement rather
+    than bookkeeping.
+    """
+    if craving is None:
+        craving = parse(text) if text else Craving()
     picks = await picks_for(db, wa_id=wa_id, lat=lat, lng=lng, craving=craving)
-    return render(picks, lat, lng, craving)
+
+    prose = ""
+    if said:
+        prose = await understand.narrate(
+            db, said, language or "und", picks, settings.platform_radius_km
+        )
+    return render(picks, lat, lng, craving, language, prose)

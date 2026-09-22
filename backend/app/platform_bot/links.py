@@ -85,3 +85,21 @@ def history_url(wa_id: str) -> str:
 def discover_url() -> str:
     """`{PUBLIC_BASE_URL}/dine` — no token, nothing personal, shareable."""
     return f"{settings.public_base_url.rstrip('/')}/dine"
+
+
+def signup_url() -> str:
+    """Where a restaurant owner goes to list their kitchen.
+
+    `{PUBLIC_BASE_URL}/` — the `(kitchens)` route group, which its own layout
+    notes is what makes `/` the page that asks a restaurant to join. No token:
+    this is a public marketing page and the form behind it is `/api/join`,
+    which `app/api/partners.py` keeps unauthenticated on purpose — "an account
+    they do not have is the thing they are applying for".
+
+    Added for `app/platform_bot/handler.py`'s owner branch. Until 2026-09-22 a
+    restaurant owner who messaged the platform number was answered with "what
+    are you hungry for?", which README §1 makes the expensive kind of wrong:
+    onboarding throughput is not the constraint on the Hyderabad plan, sales
+    is, and this number is where inbound sales lands.
+    """
+    return f"{settings.public_base_url.rstrip('/')}/"

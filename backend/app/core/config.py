@@ -991,6 +991,19 @@ class Settings(BaseSettings):
     # location they just handed over.
     platform_radius_km: float = 5.0
 
+    # ⚠️ HOW LONG THE FRONT DOOR MAY REMEMBER A DINER, AND THE ONLY SWITCH
+    # THAT TURNS THAT MEMORY OFF IS `REDIS_URL`. `app/platform_bot/memory.py`
+    # holds a pin and a craving for this long so the two halves of one question
+    # — text carries no location, a pin carries no text — can be paired. With
+    # `REDIS_URL` unset there is no store and the bot is stateless, which is
+    # what it was before 2026-09-22 and remains a supported configuration.
+    #
+    # Ten minutes is how long a diner plausibly takes to read eight kitchens
+    # and decide, re-armed on every message so it measures silence rather than
+    # conversation length. Long enough to be useful twice, short enough that
+    # nobody's location is sitting in a cache an hour after they asked.
+    platform_memory_ttl_seconds: int = 600
+
     # ⚠️ HOW FAR THE PAGE LOOKS AT ALL, and it must be WIDER than the browse
     # band above or the last rail lies. Candidates are found with a bounding
     # box, and a box is bigger than the circle inside it — so a box drawn at

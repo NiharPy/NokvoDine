@@ -44,11 +44,69 @@ def validate_audio(data: bytes) -> float:
     return duration
 
 
+class PlatformSender(NamedTuple):
+    """The platform number, shaped like a `WhatsAppAccount` for `download`.
+
+    ⚠️ THE PLATFORM NUMBER HAS NO ROW, AND THAT IS NOT AN OVERSIGHT.
+    `app/channels/registry.py:platform_channel` states the rule: "every other
+    channel here is built from a `whatsapp_accounts` record belonging to a
+    tenant; the platform number belongs to no tenant by definition, and its
+    credentials live in the environment." Voice needed the same credentials to
+    fetch media, so it gets the same non-row — rather than a fake tenant row,
+    which would be a restaurant that exists only to hold a secret and would
+    then show up in every query that counts restaurants.
+
+    ⚠️ `credentials` IS PLAINTEXT WHERE AN ACCOUNT'S IS ENCRYPTED, BECAUSE
+    THERE IS NOTHING TO DECRYPT. `credentials_encrypted` protects a secret at
+    rest in Postgres; this one is already in the process environment, and
+    encrypting it here so that `download` could immediately decrypt it would
+    add a ceremony that protects nothing and a key that can be wrong.
+    """
+
+    credentials: dict
+    phone_number_id: str
+    provider: ChannelProvider = ChannelProvider.meta_cloud
+    provider_app_id: str | None = None
+
+
+def platform_sender():
+    """The platform number as a media source, or None when unconfigured.
+
+    Returns None rather than raising, for the reason `platform_channel` gives:
+    the caller has something specific to log — a diner sent a voice note to
+    NOKVO's own number and nothing could fetch it — and that is worth telling
+    apart from a transcription failure.
+    """
+    from app.core.config import settings as _settings
+
+    if not (_settings.platform_phone_number_id and _settings.platform_access_token):
+        return None
+    return PlatformSender(
+        credentials={"access_token": _settings.platform_access_token},
+        phone_number_id=_settings.platform_phone_number_id,
+    )
+
+
+def _credentials(account) -> dict:
+    """The provider secrets for whatever was passed, decrypted if need be.
+
+    One function so the SSRF and size guards in `download` below are reached by
+    exactly one code path regardless of where the token came from. A second
+    download function for the platform number is how those guards drift apart,
+    and they are the guards that keep a diner-supplied media id from becoming a
+    request to an address of the sender's choosing.
+    """
+    plain = getattr(account, "credentials", None)
+    if isinstance(plain, dict):
+        return plain
+    return crypto.decrypt_json(account.credentials_encrypted)
+
+
 async def download(account, media_id: str, client: httpx.AsyncClient) -> bytes:
     # Never fetch a URL supplied in the webhook or by a diner.
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", media_id):
         raise VoiceError("invalid_media_id")
-    credentials = crypto.decrypt_json(account.credentials_encrypted)
+    credentials = _credentials(account)
     if account.provider is ChannelProvider.meta_cloud:
         headers = {"Authorization": f"Bearer {credentials['access_token']}"}
         response = await client.get(
