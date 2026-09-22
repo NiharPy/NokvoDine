@@ -186,6 +186,61 @@ async def test_a_hinglish_craving_asks_for_a_pin_in_hinglish():
     assert interactive["body"]["text"] == copy.ask_location_for("biryani", "hi-en")
 
 
+@pytest.mark.parametrize(
+    ("message", "register"),
+    [
+        ("hi", "en"),
+        ("hello", "en"),
+        ("good morning", "en"),
+        # ⚠️ ROMANISED GREETINGS READ AS ENGLISH, AND THAT IS LEFT ALONE.
+        # `detect_language`'s `_HINDI_ROMAN` set holds no greetings, so
+        # "namaste" is `en`. Adding them there would fix this one message and
+        # change the detected register for short messages on EVERY restaurant
+        # conversation, since the router shares that function — a wide change
+        # to fix a narrow thing.
+        #
+        # It is also not clearly wrong: Indian English speakers say namaste
+        # constantly, and the register is re-detected the moment the diner says
+        # what they actually want, which is the message that matters.
+        ("namaste", "en"),
+        ("नमस्ते", "hi"),
+        ("నమస్కారం", "te"),
+    ],
+)
+async def test_saying_hello_gets_the_three_buttons_in_the_right_register(
+    message, register
+):
+    """⚠️ THE FIRST MESSAGE A STRANGER EVER RECEIVES, AND IT REGRESSED ONCE.
+
+    "hi" reached the model, came back as `chat`, and was sent as a plain TEXT
+    message — so the three buttons, which are the only way into the product
+    from this number, were simply absent. Anything that removes them from a
+    greeting is a broken front door however good the sentence is.
+    """
+    replies = await handler.replies_for(
+        {"type": "text", "text": {"body": message}}, WA_ID
+    )
+
+    assert len(replies) == 1
+    interactive = replies[0]["interactive"]
+    assert interactive["type"] == "button", "a greeting must carry the buttons"
+    assert interactive["body"]["text"] == copy.greeting(register)
+
+    ids = [b["reply"]["id"] for b in interactive["action"]["buttons"]]
+    assert ids == [handler.NEARBY, handler.DISCOVER, handler.ORDERS]
+
+
+async def test_an_off_topic_answer_still_carries_the_buttons():
+    """A `chat` has nothing to retrieve, so a reply with no next step is a dead
+    end. The model's sentence replaces the body; the buttons are not its to
+    spend."""
+    message = handler.greeting("en", body="We only do food, I'm afraid.")
+
+    assert message["interactive"]["body"]["text"] == "We only do food, I'm afraid."
+    ids = [b["reply"]["id"] for b in message["interactive"]["action"]["buttons"]]
+    assert ids == [handler.NEARBY, handler.DISCOVER, handler.ORDERS]
+
+
 async def test_english_is_unchanged_by_all_of_this():
     """The regression that matters most: four new registers must not have cost
     the one that was already shipping."""

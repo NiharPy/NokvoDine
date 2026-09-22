@@ -109,6 +109,73 @@ def test_an_empty_message_costs_nothing():
     assert understand.needs_model("   ", Craving()) is False
 
 
+# ------------------------------------------------------------ saying hello
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "hi", "Hi!", "hello", "hey", "HELLO", "yo", "hi there", "hello anna",
+        "good morning", "good evening", "start", "menu",
+        "namaste", "namaskaram", "salaam",
+        "నమస్కారం", "నమస్తే", "नमस्ते", "नमस्कार",
+    ],
+)
+def test_hello_never_reaches_a_model(message):
+    """⚠️ THE ONE MESSAGE THE FRONT DOOR MUST GET RIGHT.
+
+    "hi" folds to a single stopword, so it produces an empty craving — which
+    the gate read as "the parser found nothing, ask the model". The model
+    answered `chat` with a sentence, and the handler sent that sentence as
+    plain text: the three buttons were missing from the first message a
+    stranger ever receives from this number.
+
+    The reply to hello is fixed, hand-written per register, and carries
+    buttons. It costs nothing and varies in nothing.
+    """
+    assert understand.is_greeting(message) is True
+    assert understand.needs_model(message, parse(message)) is False
+
+
+def test_namaste_is_a_greeting_and_not_a_dish():
+    """⚠️ IT IS NOT IN `query.STOPWORDS`, so `parse` read it as a search TERM
+    and a diner who said hello in Hindi was answered "*namaste* — good shout,
+    share your location and I'll find who does it best near you."
+
+    This asserts the parser still does that — the handler must not depend on
+    `parse` having been fixed, because the fix is to answer before it runs.
+    """
+    assert parse("namaste").terms == ("namaste",), (
+        "if this changed, the greeting check is no longer the only thing "
+        "standing between hello and a menu search"
+    )
+    assert understand.is_greeting("namaste") is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "hi what is good near me",
+        "hello whats open now",
+        "hey can you find biryani",
+        "good morning i want something spicy",
+    ],
+)
+def test_a_greeting_with_a_question_after_it_is_a_question(message):
+    """⚠️ EVERY WORD HAS TO BE A GREETING, NOT MERELY THE FIRST ONE. A check
+    that fired on the opening word would answer the buttons and never read the
+    rest of the sentence."""
+    assert understand.is_greeting(message) is False
+    assert understand.needs_model(message, parse(message)) is True
+
+
+def test_a_greeting_beside_a_dish_name_is_not_a_greeting():
+    """"hello biryani" is an order, not a hello. It stays on the free parser
+    path, which is where a dish name belongs."""
+    assert understand.is_greeting("hello biryani") is False
+    assert parse("hello biryani").terms == ("biryani",)
+
+
 # ------------------------------------------------ never trusting the answer
 
 

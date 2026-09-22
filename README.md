@@ -19308,6 +19308,13 @@ that was not retrieved — is enforced only by the prompt, and §21 measured 19%
 classifier labels changing between identical runs. A `violates_script` check
 catches the wrong script; nothing catches an invented restaurant.
 
+**A romanised greeting is answered in English.** `detect_language`'s
+`_HINDI_ROMAN` set holds no greetings, so "namaste" reads as `en` while
+"नमस्ते" reads as `hi`. Adding greetings to that set would fix one message and
+change the detected register for short messages on every restaurant
+conversation — the router shares the function — so it was left alone. The
+register is re-detected the moment the diner says what they want.
+
 **`needs_model` will send most typed messages to a model.** "More than two
 words" is most sentences. The free path covers taps and dish names, which is the
 common case by volume — but that is an assumption about traffic on a surface

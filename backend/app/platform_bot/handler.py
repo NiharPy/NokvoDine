@@ -70,8 +70,13 @@ ORDERS = "nokvo:orders"
 NEARBY = "nokvo:nearby"
 
 
-def greeting(language: str | None = None) -> dict:
+def greeting(language: str | None = None, *, body: str = "") -> dict:
     """One message: who this is, and the three things it does.
+
+    `body` replaces the hand-written greeting text — and only the text. It is
+    how an off-topic question gets an actual answer without losing the buttons
+    underneath it; see the `chat` branch in `_typed`. Empty on every other path,
+    which is every path a stranger's first message takes.
 
     ⚠️ ONE MESSAGE, NOT TWO. A greeting followed by a separate "what would you
     like?" is two notifications for one thought, and on a phone the second
@@ -86,7 +91,7 @@ def greeting(language: str | None = None) -> dict:
     """
     return payloads.buttons(
         "",  # `render.addressed` fills `to`, exactly as the cart path does.
-        copy.greeting(language),
+        body or copy.greeting(language),
         [
             {"id": NEARBY, "title": copy.nearby_button(language)},
             {"id": DISCOVER, "title": copy.discover_button(language)},
@@ -229,6 +234,25 @@ async def _typed(db, wa_id: str, said: str, tapped: str | None) -> list[dict]:
       5. Answer with a pin if we have one, ask for one if we do not.
     """
     language = detect_language(said) if said else None
+
+    # ⚠️ HELLO IS ANSWERED BEFORE ANYTHING ELSE RUNS, AND BEFORE `parse`.
+    # Two faults met on this one message and both are cut off here rather than
+    # patched downstream:
+    #
+    #   * it reached a model, which answered `chat` with a sentence that was
+    #     sent as plain text — so the three buttons, the only way into the
+    #     product from this number, were missing from the first message a
+    #     stranger ever receives;
+    #   * "namaste" is not in `query.STOPWORDS`, so it survived `parse` as a
+    #     search TERM and a diner who said hello in Hindi was told
+    #     "*namaste* — good shout, share your location".
+    #
+    # The reply to a greeting is fixed, hand-written per register, and carries
+    # the buttons. It should cost nothing and vary in nothing.
+    if understand.is_greeting(said):
+        await memory.remember(wa_id, language=language)
+        return [greeting(language)]
+
     craving = parse(said)
     kind = "find"
     prose = ""
@@ -253,9 +277,19 @@ async def _typed(db, wa_id: str, said: str, tapped: str | None) -> list[dict]:
 
     if kind == "chat":
         await memory.remember(wa_id, language=language)
-        if prose:
-            return [payloads.text("", prose)]
-        return reply_for(tapped, wa_id, language)
+        # ⚠️ THE BUTTONS TRAVEL WITH IT, WHATEVER THE MODEL SAID. This branch
+        # used to send `prose` as a plain text message, which quietly removed
+        # the only three routes into the product from a reply the diner was
+        # most likely to be reading first. A `chat` is by definition a message
+        # with nothing to retrieve, so an answer with no next step is a dead
+        # end — and `reply_for` has always documented the greeting as the
+        # fallback precisely because a bot holding three buttons should offer
+        # them rather than explain itself.
+        #
+        # The model's sentence replaces the BODY when it has one, so an
+        # off-topic question is actually answered; the buttons underneath are
+        # not its to spend.
+        return [greeting(language, body=prose)]
 
     await memory.remember(wa_id, craving=craving, language=language)
 

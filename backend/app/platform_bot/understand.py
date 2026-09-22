@@ -164,6 +164,67 @@ _ASKING_INDIC = ("क्या", "कैसे", "कहाँ", "कहां",
 #: covers "chicken biryani" and "masala dosa"; three starts to be prose.
 _DISH_NAME_MAX_WORDS = 2
 
+#: Somebody saying hello, in the five registers and the ways people actually
+#: type them.
+#:
+#: ⚠️ THIS EXISTS BECAUSE "hi" WAS THE ONE MESSAGE THE FRONT DOOR MUST GET
+#: RIGHT AND THE ONE IT GOT MOST WRONG. Two separate faults met on it:
+#:
+#:   * `needs_model` sent it to a model, because "hi" folds to a single
+#:     stopword and so produces an empty craving — which the gate reads as "the
+#:     parser found nothing, ask the model". The model answered `chat` with a
+#:     sentence, and the handler sent that sentence as PLAIN TEXT. The three
+#:     buttons — the only way into the product from this number — were gone
+#:     from the very first message a stranger ever receives.
+#:   * "namaste" is not in `query.STOPWORDS`, so it survived as a search TERM.
+#:     A diner who said hello in Hindi was answered with "*namaste* — good
+#:     shout, share your location and I'll find who does it best near you."
+#:
+#: Both are now answered before either mechanism runs. A greeting is the one
+#: message whose correct reply is fixed, known in advance, and carries buttons,
+#: so it should cost nothing and vary in nothing.
+_GREETING_WORDS = frozenset(
+    """
+    hi hii hiii hey heyy hello helo hllo hlo yo start menu begin
+    good morning afternoon evening night day
+    there bro bruh boss anna akka bhai bhaiya yaar dude sir madam
+    namaste namaskar namaskaram namaskaaram vanakkam salaam salam
+    assalamualaikum walaikumsalam adaab
+    """.split()
+)
+#: Whole messages, matched before folding — these are greetings in scripts
+#: `_GREETING_WORDS` cannot hold.
+_GREETING_INDIC = frozenset(
+    """
+    नमस्ते नमस्कार हैलो हेलो हाय सलाम आदाब
+    నమస్తే నమస్కారం హలో హాయ్ సలాం
+    """.split()
+)
+
+#: Past this, a message that opens with a greeting is not only a greeting.
+#: "hi there" is two; "hi what is good near me" has to reach the model.
+_GREETING_MAX_WORDS = 3
+
+
+def is_greeting(text: str) -> bool:
+    """Is this message nothing but somebody saying hello?
+
+    ⚠️ EVERY WORD MUST BE A GREETING, NOT MERELY ONE OF THEM. "hi, what's good
+    near you?" opens with a greeting and is a question, and a check that fired
+    on the first word would answer it with the buttons and never read the rest.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+
+    if raw.strip(" .,!?-…") in _GREETING_INDIC:
+        return True
+
+    words = fold(raw).split()
+    if not words or len(words) > _GREETING_MAX_WORDS:
+        return False
+    return all(word in _GREETING_WORDS for word in words)
+
 
 def has_indic(text: str) -> bool:
     """Devanagari or Telugu anywhere in the message.
@@ -188,6 +249,13 @@ def needs_model(text: str, craving: Craving) -> bool:
     raw = (text or "").strip()
     if not raw:
         return False  # An empty message is a greeting, not a question.
+
+    # ⚠️ BEFORE THE INDIC CHECK, OR "నమస్కారం" BUYS A MODEL CALL TO BE TOLD IT
+    # IS A GREETING. The reply to hello is fixed and hand-written in every
+    # register; there is nothing for a model to add and a button layout for it
+    # to lose. See `is_greeting`.
+    if is_greeting(raw):
+        return False
 
     if has_indic(raw):
         return True
