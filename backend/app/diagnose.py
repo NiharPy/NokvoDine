@@ -1303,6 +1303,54 @@ async def _riders() -> int:
                   f"{'pings ' + str(pings) if pings else 'NO POSITION EVER'}"
                   f"{'  ' + ', '.join(legs) if legs else ''}")
 
+            # ⚠️ THE COUNT CANNOT TELL THE TWO FAILURES APART, AND THEY NEED
+            # OPPOSITE FIXES. "9 pings" reads like success and is the symptom
+            # of the real problem: a rider's handset reports every few seconds
+            # while the page is in front of them and STOPS THE MOMENT THE
+            # SCREEN LOCKS — every mobile browser suspends a backgrounded
+            # `watchPosition`, and a rider puts the phone in their pocket. The
+            # diner then watches a marker frozen at the kitchen while the food
+            # is halfway to them.
+            #
+            # The gap distribution is what separates that from "the rider
+            # declined the permission" (no pings at all) and from "it works"
+            # (a gap near the reporting ceiling). Printed for every tracked
+            # run, because the fix is only provable by this number moving.
+            if pings >= 2:
+                stamps = [
+                    at for at in (
+                        as_utc(value) for value in (
+                            await db.execute(
+                                select(DeliveryPing.recorded_at)
+                                .where(DeliveryPing.run_id == run.id)
+                                .order_by(DeliveryPing.recorded_at)
+                            )
+                        ).scalars().all()
+                    ) if at is not None
+                ]
+                gaps = sorted(
+                    (b - a).total_seconds() for a, b in zip(stamps, stamps[1:])
+                )
+                if gaps:
+                    typical = gaps[len(gaps) // 2]
+                    worst = gaps[-1]
+                    covered = (stamps[-1] - stamps[0]).total_seconds()
+                    print(f"      cadence: typical {typical:.0f}s, "
+                          f"worst gap {worst / 60:.1f}m, "
+                          f"covering {covered / 60:.0f}m of the trip")
+                    # The reporting ceiling is ten seconds; anything past a
+                    # minute means the page was not running, not that the
+                    # rider was still.
+                    if worst > 120:
+                        problems.append(
+                            f"run #{run.id} went {worst / 60:.0f} minutes "
+                            "without a position while the trip was live — the "
+                            "rider's page was backgrounded or the screen "
+                            "locked. A browser cannot report location from a "
+                            "pocketed phone; see the wake lock in "
+                            "`frontend/app/r/[token]/page.tsx`"
+                        )
+
         if started and not tracked:
             problems.append(
                 "not one started trip has a single position behind it: the "

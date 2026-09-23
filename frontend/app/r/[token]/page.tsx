@@ -152,10 +152,14 @@ export default function RiderPage({
       (err) => {
         setLocation(err.code === err.PERMISSION_DENIED ? "denied" : "unavailable");
       },
-      // `maximumAge: 0` — never hand back a cached fix. It was 15s, which is
-      // longer than the reporting ceiling now is, so the handset could satisfy
-      // a watch with a position older than the interval meant to bound it.
-      { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
+      // ⚠️ `maximumAge: 0` WAS A MISTAKE AND IS REVERTED. Demanding a fresh
+      // fix every time means a handset that cannot get one — in a lift, under
+      // a flyover, in a building — produces NOTHING rather than something
+      // slightly old. A ten-second-old position is a street away at delivery
+      // speed; no position at all is a marker frozen at the kitchen. The
+      // diner's page already dims a stale fix and says how old it is, so the
+      // honest trade is to send what the phone has.
+      { enableHighAccuracy: true, maximumAge: 10_000, timeout: 30_000 },
     );
 
     return () => {
@@ -164,6 +168,102 @@ export default function RiderPage({
       // of the last one's distance bookkeeping.
       lastPlace.current = null;
     };
+  }, [started, token]);
+
+  // ------------------------------------------------------- keeping it alive
+  //
+  // ⚠️ THE BUG THIS EXISTS FOR, AND IT IS THE WHOLE REASON TRACKING "DID NOT
+  // WORK". Every mobile browser suspends a backgrounded page: the screen locks,
+  // the rider pockets the phone, and `watchPosition` stops delivering. Nothing
+  // errors. The rider sees a page that says the kitchen can see them, the diner
+  // sees a marker frozen where the trip began, and the server has a handful of
+  // pings clustered around the moments somebody happened to look at the screen.
+  // Production bore this out before it was fixed: one nine-minute trip reported
+  // four positions.
+  //
+  // A screen wake lock is the only lever a web page has. It is not a cure — the
+  // rider can still lock the phone deliberately, and iOS below 16.4 has no wake
+  // lock at all — which is why `location` below now tells the truth instead of
+  // claiming the kitchen can see them.
+  const [awake, setAwake] = useState(false);
+
+  useEffect(() => {
+    if (!started) return;
+    // `navigator.wakeLock` is absent on older iOS; the feature check is the
+    // support matrix.
+    const api = navigator.wakeLock;
+    if (!api) return;
+
+    let sentinel: WakeLockSentinel | null = null;
+    let dropped = false;
+
+    const hold = async () => {
+      if (document.visibilityState !== "visible" || sentinel) return;
+      try {
+        const held = await api.request("screen");
+        if (dropped) {
+          void held.release().catch(() => {});
+          return;
+        }
+        sentinel = held;
+        setAwake(true);
+        // ⚠️ RE-ACQUIRED, NOT ACQUIRED ONCE. The platform releases the lock
+        // every time the page is hidden — a notification, a glance at Maps —
+        // and it does not come back on its own.
+        held.addEventListener("release", () => {
+          sentinel = null;
+          setAwake(false);
+        });
+      } catch {
+        setAwake(false);
+      }
+    };
+
+    void hold();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void hold();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return () => {
+      dropped = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      void sentinel?.release().catch(() => {});
+      setAwake(false);
+    };
+  }, [started]);
+
+  // ⚠️ AND A POSITION THE MOMENT THE PAGE COMES BACK. However long the phone
+  // was asleep, the first thing the diner should get is where the rider is NOW
+  // — not whenever the watch next happens to fire. This deliberately ignores
+  // the distance gate: after a gap, "they have not moved 40 metres" is not a
+  // reason to stay silent, because the diner has been looking at a stale dot.
+  useEffect(() => {
+    if (!started) return;
+    if (typeof navigator === "undefined" || !navigator.geolocation) return;
+
+    const catchUp = () => {
+      if (document.visibilityState !== "visible") return;
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const here = {
+            lat: position.coords.latitude,
+            lng: position.coords.longitude,
+          };
+          lastSent.current = Date.now();
+          lastPlace.current = here;
+          void sendPing(token, {
+            ...here,
+            accuracy: position.coords.accuracy,
+          }).catch(() => {});
+        },
+        () => {},
+        { enableHighAccuracy: true, maximumAge: 30_000, timeout: 15_000 },
+      );
+    };
+
+    document.addEventListener("visibilitychange", catchUp);
+    return () => document.removeEventListener("visibilitychange", catchUp);
   }, [started, token]);
 
   async function advance() {
@@ -315,16 +415,36 @@ export default function RiderPage({
         </p>
       )}
 
+      {/* ⚠️ THIS USED TO SAY "The kitchen can see where you are" AND STOP
+          THERE, WHICH WAS THE MOST MISLEADING LINE ON THE PAGE. It was true for
+          as long as the rider was looking at it and false from the second the
+          screen locked — and the rider, having granted the permission and been
+          thanked for it, had no way to know the sharing had stopped. The
+          sentence a rider needs is not "thank you", it is "this only works
+          while this screen is on". */}
       {started && (
-        <p className="mt-4 text-center text-sm text-neutral-500">
-          {location === "watching"
-            ? "The kitchen can see where you are."
-            : location === "denied"
-              ? "Location is off, so nobody can see where you are. The delivery still works."
-              : location === "unavailable"
-                ? "This phone can't share a location. The delivery still works."
-                : "Asking for your location…"}
-        </p>
+        <div className="mt-6">
+          {location === "watching" ? (
+            <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 px-5 py-4">
+              <p className="text-base font-semibold text-emerald-700 dark:text-emerald-300">
+                Sharing your location
+              </p>
+              <p className="mt-1 text-sm text-emerald-800/80 dark:text-emerald-200/80">
+                {awake
+                  ? "This screen will stay on until you mark the order delivered. Leave the phone on the mount, or keep this page open."
+                  : "Keep this page open — sharing stops when the phone locks or you switch apps, and the customer's map freezes where you were."}
+              </p>
+            </div>
+          ) : (
+            <p className="text-center text-sm text-neutral-500">
+              {location === "denied"
+                ? "Location is off, so nobody can see where you are. The delivery still works."
+                : location === "unavailable"
+                  ? "This phone can't share a location. The delivery still works."
+                  : "Asking for your location…"}
+            </p>
+          )}
+        </div>
       )}
     </Shell>
   );
