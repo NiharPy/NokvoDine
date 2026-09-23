@@ -1,0 +1,68 @@
+# Build the rider's Android app and hand back an installable APK.
+#
+# ⚠️ ITS OWN WORKFLOW, DELIBERATELY NOT A JOB IN `ci.yml`. CI is the gate
+# `deploy.yml` waits on, so a job added there can stop a backend release. An
+# Android toolchain is the least stable thing in this repository — SDK
+# licences, Gradle versions, a plugin that moved — and none of that should be
+# able to hold up a fix to the product that actually serves traffic.
+#
+# ⚠️ AND IT EXISTS BECAUSE NOBODY SHOULD NEED AN ANDROID SDK TO GET THE APK.
+# The runner has one. `scripts/deploy.sh` and `deploy.yml` already make the same
+# argument about the droplet: the machine that is already set up should do the
+# work, rather than a laptop being talked through installing something.
+name: Rider APK
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "rider-android/**"
+      - ".github/workflows/rider-apk.yml"
+  pull_request:
+    paths:
+      - "rider-android/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build
+        working-directory: rider-android
+        # `assembleDebug`, which is signed with the SDK's own debug key. That is
+        # installable by sideload and is all a pilot needs; a release build wants
+        # a keystore this repository deliberately does not hold.
+        run: gradle --no-daemon assembleDebug
+
+      - name: Name it something a rider can recognise
+        working-directory: rider-android
+        run: |
+          set -euo pipefail
+          built=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$built"
+          cp "$built" "nokvo-rider-${GITHUB_SHA::7}.apk"
+          ls -lh nokvo-rider-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nokvo-rider-apk
+          path: rider-android/nokvo-rider-*.apk
+          # Long enough to pilot with, short enough that old builds do not
+          # accumulate as installable artefacts nobody is tracking.
+          retention-days: 30

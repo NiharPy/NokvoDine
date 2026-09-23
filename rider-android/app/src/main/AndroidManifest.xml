@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!--
+      ⚠️ THE TWO LINES THIS ENTIRE APP EXISTS FOR.
+
+      A web page cannot report location once it is backgrounded — every mobile
+      browser suspends it, which is why a rider's phone went silent the moment
+      the screen locked and the diner watched a marker frozen at the kitchen.
+      A foreground service is the platform's sanctioned answer: it shows a
+      permanent notification and in exchange Android does not let Doze or
+      battery optimisation kill it.
+
+      ⚠️ AND `ACCESS_BACKGROUND_LOCATION` IS DELIBERATELY ABSENT. It is not
+      needed when location is only read by a foreground service of type
+      `location` that was started while the app was in front of the rider —
+      which is exactly what happens here, on a tap of "Start delivery". Asking
+      for it anyway would be the single hardest permission to get past Play
+      Store review, for a capability this app does not use.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+
+    <!-- From API 33 the service's own notification needs this, and a
+         foreground service without a visible notification is not one. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- GPS is the point; a phone without it cannot do the job this app is
+         for, but the app still installs and still shows the delivery. -->
+    <uses-feature
+        android:name="android.hardware.location.gps"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.NokvoRider"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!--
+              ⚠️ ONE LINK, BOTH WORLDS. The rider is sent exactly the same
+              WhatsApp link as today. With the app installed Android opens it
+              here; without it, the browser opens the same page and the rider
+              gets the wake-locked web fallback. Nothing regresses for anyone
+              who has not installed this.
+
+              `autoVerify` makes it open silently rather than showing a
+              disambiguation dialog — which needs assetlinks.json served from
+              https://dine.nokvo.org/.well-known/. Until that is published the
+              link still works; Android just asks the rider which app to use.
+            -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="dine.nokvo.org"
+                    android:pathPrefix="/r/" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".TrackingService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+    </application>
+</manifest>

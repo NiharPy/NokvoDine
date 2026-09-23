@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- The pin, centred inside the 72dp safe zone of an adaptive icon. -->
+    <group android:translateX="30" android:translateY="30">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M24,4C15.16,4 8,11.16 8,20c0,12 16,28 16,28s16,-16 16,-28c0,-8.84 -7.16,-16 -16,-16zM24,25.5c-3.04,0 -5.5,-2.46 -5.5,-5.5s2.46,-5.5 5.5,-5.5 5.5,2.46 5.5,5.5 -2.46,5.5 -5.5,5.5z" />
+    </group>
+</vector>
