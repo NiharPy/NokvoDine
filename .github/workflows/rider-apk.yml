@@ -37,11 +37,18 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
+      # ⚠️ NO `setup-android` ACTION. The runner image already ships the SDK
+      # with its licences accepted; the action tried to install the obsolete
+      # `tools` package on top and failed the build on it. Using what is
+      # already there is both faster and one fewer thing to break.
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
+
+      - name: Show the SDK the runner already has
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          ls "${ANDROID_HOME}/platforms" 2>/dev/null || echo "(AGP will fetch the platform)"
 
       - name: Build
         working-directory: rider-android
