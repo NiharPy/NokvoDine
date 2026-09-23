@@ -2,6 +2,7 @@
 
 import { use, useCallback, useEffect, useRef, useState } from "react";
 
+import { metresBetween } from "@/lib/track/mercator";
 import {
   ApiError,
   deliverRun,
@@ -34,8 +35,27 @@ import {
  * way, because "the browser stopped asking" is not a privacy guarantee.
  */
 
-/** How often a position is reported while the trip is live. */
-const PING_MS = 30_000;
+/** The longest a position may go unreported while the trip is live.
+ *
+ *  ⚠️ THIS IS A CEILING, NOT A CADENCE — `MOVED_M` below is what usually fires.
+ *  It was thirty seconds, which put a hard floor under how live the diner's
+ *  page could ever be: a rider doing 25 km/h covers two hundred metres between
+ *  reports, so the marker on the diner's map was, at worst, two streets behind
+ *  the bike no matter how fast anything else in the system ran. */
+const PING_MS = 10_000;
+
+/** Report immediately once the rider has actually moved this far, whatever the
+ *  timer says.
+ *
+ *  ⚠️ DISTANCE RATHER THAN A SHORTER TIMER, AND THE DIFFERENCE IS THE BATTERY.
+ *  A rider waiting at a light produces no movement and therefore no requests;
+ *  a rider on a clear road produces one every few seconds, which is exactly
+ *  when the diner's map has something new to show. A timer alone cannot tell
+ *  those apart and has to be wrong in one direction or the other.
+ *
+ *  Forty metres is above the noise floor of a phone GPS in a city — below it,
+ *  a parked bike would report a jitter of its own making all afternoon. */
+const MOVED_M = 40;
 
 function rupees(paise: number): string {
   return `₹${(paise / 100).toLocaleString("en-IN", {
@@ -85,6 +105,7 @@ export default function RiderPage({
   // wakes the GPS on a battery the rider needs for the rest of the shift. The
   // interval below throttles what is SENT, not what is measured.
   const lastSent = useRef(0);
+  const lastPlace = useRef<{ lat: number; lng: number } | null>(null);
   const started = run?.status === "started";
 
   useEffect(() => {
@@ -97,26 +118,52 @@ export default function RiderPage({
     const watch = navigator.geolocation.watchPosition(
       (position) => {
         setLocation("watching");
+
         const now = Date.now();
-        if (now - lastSent.current < PING_MS) return;
-        lastSent.current = now;
-        void sendPing(token, {
+        const here = {
           lat: position.coords.latitude,
           lng: position.coords.longitude,
+        };
+
+        // Send when they have MOVED, or when the ceiling is up — whichever
+        // comes first. The first fix of a trip always goes, because a rider
+        // standing still outside the kitchen is still a rider the diner is
+        // waiting to see appear.
+        const since = lastPlace.current;
+        const travelled = since ? metresBetween(since, here) : Infinity;
+        if (travelled < MOVED_M && now - lastSent.current < PING_MS) return;
+
+        lastSent.current = now;
+        lastPlace.current = here;
+        void sendPing(token, {
+          ...here,
           accuracy: position.coords.accuracy,
         }).catch(() => {
           // Deliberately silent. A dropped position is not the rider's problem
           // and there is nothing for them to do about it — the next fix will
           // carry the same information a few seconds later.
+          //
+          // ⚠️ AND THE BOOKKEEPING ABOVE IS NOT ROLLED BACK. Rewinding it on a
+          // failure turns one dead patch of road into a burst of retries the
+          // moment the signal returns, all carrying positions the rider has
+          // already left.
         });
       },
       (err) => {
         setLocation(err.code === err.PERMISSION_DENIED ? "denied" : "unavailable");
       },
-      { enableHighAccuracy: true, maximumAge: 15_000, timeout: 20_000 },
+      // `maximumAge: 0` — never hand back a cached fix. It was 15s, which is
+      // longer than the reporting ceiling now is, so the handset could satisfy
+      // a watch with a position older than the interval meant to bound it.
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
     );
 
-    return () => navigator.geolocation.clearWatch(watch);
+    return () => {
+      navigator.geolocation.clearWatch(watch);
+      // A trip that stops and starts again is a new journey, not a continuation
+      // of the last one's distance bookkeeping.
+      lastPlace.current = null;
+    };
   }, [started, token]);
 
   async function advance() {

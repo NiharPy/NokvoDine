@@ -29,24 +29,32 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typing import Annotated
 
 from app.core.config import settings
-from app.core.db import get_session
+from app.core.db import get_session, get_sessionmaker
 from app.core.ratelimit import SlidingWindow, limiter
-from app.models.order import Order
+from app.models.order import Order, OrderStatus
 from app.models.restaurant import Restaurant
 from app.models.self_delivery import DeliveryRun
+from pydantic import BaseModel
+
 from app.schemas.self_delivery import (
     FeedbackIn,
+    MapFrameOut,
     PingIn,
     RunItemOut,
     RunOut,
     TrackOut,
+    TrackPoint,
 )
-from app.self_delivery import runs, tracking
+from app.self_delivery import mapframe, runs, tracking
 
 log = logging.getLogger("nokvo.api.self_delivery")
 
@@ -54,9 +62,19 @@ router = APIRouter(prefix="/api/track", tags=["self-delivery"])
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
-#: Generous, because the page polls. A rider on a moving bike reports every
-#: thirty seconds and reloads whenever the signal drops, so the limit is here to
-#: stop a runaway client rather than to ration a human.
+#: For the SSE route only — see `app/core/db.py:get_sessionmaker`. A streaming
+#: handler that took `SessionDep` would hold one pooled connection for as long
+#: as a diner leaves the page open.
+SessionMakerDep = Annotated[
+    "async_sessionmaker[AsyncSession]", Depends(get_sessionmaker)
+]
+
+#: Generous, because these routes are called by machines on a human's behalf. A
+#: rider on a moving bike reports whenever they have covered forty metres —
+#: roughly every few seconds at speed, and not at all at a traffic light — and
+#: reloads whenever the signal drops. The ceiling is here to stop a runaway
+#: client, not to ration a human: two a second, sustained for a minute, is a
+#: loop rather than a delivery.
 _LIMIT = SlidingWindow(limit=120, window=60.0)
 
 _limited = Depends(limiter(_LIMIT, "delivery updates"))
@@ -211,9 +229,29 @@ async def _order_or_404(db: AsyncSession, token: str):
         ) from None
 
 
+#: The basemap the page asks for when it has not measured itself yet — a
+#: phone-width map at a sane aspect. Clamped in `mapframe.frame_for` either way,
+#: so a hand-typed size cannot ask Google for something it will refuse.
+_DEFAULT_MAP_W = 600
+_DEFAULT_MAP_H = 340
+
+MapWidth = Annotated[int, Query(alias="w", ge=mapframe.MIN_SIZE, le=mapframe.MAX_SIZE)]
+MapHeight = Annotated[int, Query(alias="h", ge=mapframe.MIN_SIZE, le=mapframe.MAX_SIZE)]
+
+
 @router.get("/order/{token}", response_model=TrackOut, dependencies=[_limited])
-async def read_tracking(token: str, db: SessionDep) -> TrackOut:
-    """Where the order is, and — while a trip is live — where the rider is."""
+async def read_tracking(
+    token: str,
+    db: SessionDep,
+    w: MapWidth = _DEFAULT_MAP_W,
+    h: MapHeight = _DEFAULT_MAP_H,
+) -> TrackOut:
+    """Where the order is, and — while a trip is live — where the rider is.
+
+    `w`/`h` are the size of the map the page has room for, in CSS pixels. They
+    change only which frame is suggested; every other field is the same answer
+    at any size.
+    """
     from app.models.order import STATUS_LABELS
     from app.models.self_delivery import DeliveryPartner
 
@@ -221,7 +259,9 @@ async def read_tracking(token: str, db: SessionDep) -> TrackOut:
     restaurant = await db.get(Restaurant, order.restaurant_id)
 
     run = await tracking.live_run(db, order.id)
-    position = await tracking.position_of(db, run)
+    fix = await tracking.fix_of(db, run)
+    position = (fix.lat, fix.lng) if fix else None
+    trail = await tracking.trail_of(db, run)
 
     rider_name = None
     if position is not None and run is not None and run.partner_id:
@@ -243,6 +283,20 @@ async def read_tracking(token: str, db: SessionDep) -> TrackOut:
 
     given = await tracking.feedback_for(db, order.id)
 
+    # What the map has to hold. While a rider is moving, the journey that
+    # matters is rider-to-door and the kitchen is behind them — including it
+    # would zoom the picture out to fit a building the diner has stopped caring
+    # about. Before that, the two ends ARE the story.
+    origin = (
+        (restaurant.latitude, restaurant.longitude) if restaurant else (None, None)
+    )
+    door = (order.delivery_lat, order.delivery_lng)
+    frame = mapframe.frame_for(
+        [position, door] if position else [door, origin],  # type: ignore[list-item]
+        width=w,
+        height=h,
+    )
+
     return TrackOut(
         code=order.code,
         status=order.status,
@@ -261,9 +315,153 @@ async def read_tracking(token: str, db: SessionDep) -> TrackOut:
             tracking.courier_label_of(carrier)
             if (courier_url or courier_rider) else None
         ),
+        rider_reported_at=fix.recorded_at if fix else None,
+        rider_accuracy_m=fix.accuracy_m if fix else None,
+        rider_trail=[
+            TrackPoint(
+                lat=ping.lat,
+                lng=ping.lng,
+                at=ping.recorded_at,
+                accuracy_m=ping.accuracy_m,
+            )
+            for ping in trail
+        ],
+        dest_lat=order.delivery_lat,
+        dest_lng=order.delivery_lng,
+        origin_lat=origin[0],
+        origin_lng=origin[1],
+        map=(
+            MapFrameOut(
+                center_lat=frame.center_lat,
+                center_lng=frame.center_lng,
+                zoom=frame.zoom,
+                width=frame.width,
+                height=frame.height,
+                key=frame.key,
+            )
+            if frame
+            else None
+        ),
         can_review=tracking.can_review(order),
         my_rating=given.rating if given else None,
         my_comment=given.comment if given else None,
+    )
+
+
+# ------------------------------------------------------------------ live
+#
+# ⚠️ WHY A STREAM REPLACED A POLL. The page used to re-read this route every
+# fifteen seconds and re-fetch a rendered map alongside it. That is the wrong
+# shape twice over: a rider who has not moved costs two requests anyway, and a
+# rider who HAS moved is invisible for up to fifteen seconds — on a page whose
+# entire promise is "where is my rider right now". Held open, the server pushes
+# the moment the answer changes and says nothing at all when it has not.
+#
+# The polling route above is still there, and not only for compatibility: it is
+# the first paint (so the page renders before a stream connects) and it is the
+# fallback for a network that eats `text/event-stream`, which some Indian mobile
+# proxies do.
+
+#: How often the stream looks for a change. A rider reports every few seconds,
+#: so this is the floor on how late the diner can be — and it is two indexed
+#: single-row reads against a session that is opened and closed around them.
+_STREAM_TICK = 2.5
+
+#: A comment line, often enough that no proxy in between decides the connection
+#: is idle and closes it. Costs one colon.
+_STREAM_KEEPALIVE = 20.0
+
+#: ⚠️ EVERY STREAM IS CLOSED AND REOPENED AT THIS AGE, DELIBERATELY. A phone
+#: left on a table overnight otherwise holds a connection forever, and a
+#: connection that has been open for hours is the one most likely to be a dead
+#: socket nobody has noticed. `EventSource` reconnects on its own when the
+#: server closes, so the cost of a cycle is one request an hour and the benefit
+#: is that a leaked connection cannot outlive it.
+_STREAM_MAX_AGE = 3600.0
+
+
+def _sse(event: str, payload: object) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+
+@router.get("/order/{token}/stream", dependencies=[_limited])
+async def stream_tracking(
+    token: str,
+    request: Request,
+    sessions: SessionMakerDep,
+    w: MapWidth = _DEFAULT_MAP_W,
+    h: MapHeight = _DEFAULT_MAP_H,
+):
+    """The same answer as `GET /order/{token}`, pushed when it changes.
+
+    Three events, and a client that understands only `tracking` still works:
+
+      * `tracking` — the whole `TrackOut`, sent once on connect and then only
+        when something in it differs. Whole rather than a delta because the
+        page has to survive a reconnect that missed messages, and a 600-byte
+        object every few minutes is not worth a patch protocol.
+      * `settled` — the order is delivered or cancelled. Nothing further can
+        change, so the page stops reconnecting rather than being told the same
+        thing forever on somebody's battery.
+      * `gone` — the token stopped resolving. The page says so instead of
+        retrying a 404 for an hour.
+    """
+    async def events():
+        # `retry` is the browser's reconnect delay, and it is stated rather than
+        # defaulted: Chrome's own default is three seconds, Safari's is far
+        # longer, and a rider's position is not worth a ten-second gap.
+        yield "retry: 3000\n\n"
+
+        previous: str | None = None
+        started = asyncio.get_running_loop().time()
+        spoke = started
+
+        while True:
+            now = asyncio.get_running_loop().time()
+            if await request.is_disconnected() or now - started > _STREAM_MAX_AGE:
+                return
+
+            # ⚠️ A SESSION PER TICK, NEVER ONE FOR THE STREAM. `get_sessionmaker`
+            # in `app/core/db.py` argues it: a dependency that yields is not
+            # released until the response ends, and this response ends when the
+            # diner closes the tab.
+            async with sessions() as db:
+                try:
+                    current = await read_tracking(token, db, w, h)
+                except HTTPException as refused:
+                    if refused.status_code == status.HTTP_404_NOT_FOUND:
+                        yield _sse("gone", {"message": refused.detail})
+                        return
+                    raise
+
+            payload = current.model_dump(mode="json")
+            encoded = json.dumps(payload, sort_keys=True, default=str)
+
+            if encoded != previous:
+                previous = encoded
+                spoke = now
+                yield _sse("tracking", payload)
+            elif now - spoke >= _STREAM_KEEPALIVE:
+                spoke = now
+                yield ": still here\n\n"
+
+            if current.status in (OrderStatus.completed, OrderStatus.cancelled):
+                yield _sse("settled", {"status": current.status.value})
+                return
+
+            await asyncio.sleep(_STREAM_TICK)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            # Azure Container Apps does not buffer, but an nginx in front of it
+            # would — and a buffered SSE stream is a page that shows nothing for
+            # a minute and then everything at once.
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -290,31 +488,138 @@ async def leave_feedback(
     return await read_tracking(token, db)
 
 
+# --------------------------------------------------------------- the map key
+#
+# ⚠️ SERVED AT RUNTIME RATHER THAN BAKED INTO THE BUNDLE, which is a deployment
+# decision and not a security one. `frontend/Dockerfile` records the trap:
+# `NEXT_PUBLIC_*` is inlined at BUILD time, so a key delivered that way cannot
+# be added, rotated or revoked without rebuilding and redeploying the frontend
+# image. Every other credential in this system lives in the backend's
+# environment; this one now does too, and turning the interactive map on is a
+# backend restart.
+#
+# ⚠️ AND IT IS PUBLIC BY CONSTRUCTION, WHICH IS NOT THE SAME AS UNPROTECTED. A
+# Maps JavaScript key is fetched by every viewer of every page that draws a map
+# — there is no version of this API where the browser does not hold the key.
+# What protects it is the HTTP-referrer restriction set on it in Google Cloud
+# Console, so an endpoint that hands it out is no more exposed than the script
+# tag that would otherwise carry it.
+
+
+class MapConfigOut(BaseModel):
+    """How the diner's page should draw its map."""
+
+    #: The Maps JavaScript key, or null when none is configured — in which case
+    #: the page falls back to the server-proxied static basemap and the map is a
+    #: picture rather than something you can pan.
+    browser_key: str | None = None
+
+
+@router.get("/map-config", response_model=MapConfigOut, dependencies=[_limited])
+async def map_config() -> MapConfigOut:
+    """The browser key for the interactive map, if there is one."""
+    key = (settings.google_maps_browser_key or "").strip()
+
+    # ⚠️ THE ONE MISCONFIGURATION WORTH REFUSING RATHER THAN SERVING. Pasting
+    # the Places key in here is the obvious mistake — it is the Google key
+    # already in the environment — and it would publish, at an unauthenticated
+    # URL, a credential whose only protection is an IP restriction the browser
+    # can never satisfy. Every Places lookup in the system is then billable by
+    # anybody who opens a tracking link. Falling back to the static map costs a
+    # feature; serving this costs money and cannot be noticed from the page.
+    if key and key == (settings.google_places_api_key or "").strip():
+        log.error(
+            "google_maps_browser_key is the same string as "
+            "google_places_api_key — refusing to serve it. The browser key "
+            "must be a SEPARATE key restricted to HTTP referrers and to the "
+            "Maps JavaScript API; see app/core/config.py."
+        )
+        return MapConfigOut(browser_key=None)
+
+    return MapConfigOut(browser_key=key or None)
+
+
 # ------------------------------------------------------------------ the map
 #
 # ⚠️ PROXIED SO THE KEY STAYS SERVER-SIDE. `google_places_api_key` is a
 # server-side credential (`app/chat/places.py` spends it on Places lookups), and
 # putting it in a page as a `NEXT_PUBLIC_*` value would publish it to every
-# viewer of every tracking link. A rendered image costs one request per poll and
-# leaks nothing.
+# viewer of every tracking link. A rendered image leaks nothing.
 #
-# ⚠️ AND SO THE POSITION IS FILTERED THE SAME WAY THE JSON IS. If the browser
-# built its own map URL from `rider_lat`/`rider_lng`, the rule that a rider's
-# position stops being served when the trip ends would live in two places. Here
-# there is one gate, and it is `tracking.position_of`.
+# ⚠️ AND IT IS NOW A BASEMAP WITH NOTHING DRAWN ON IT. Markers used to be baked
+# in here, which meant the rider only moved when a whole new image finished
+# loading — a visible flash, a jump of a hundred metres, and one Google request
+# per poll per open tab. The page draws its own markers now, over a frame this
+# route renders and `app/self_delivery/mapframe.py` chooses; an unchanged frame
+# is an unchanged URL and therefore no request at all.
+#
+# ⚠️ REMOVING THE MARKERS DID NOT MOVE THE PRIVACY RULE. It was here because a
+# rider's position had to be filtered in exactly one place; it still is, and the
+# place is still `tracking.fix_of`. What this route renders no longer depends on
+# where anybody is — an empty street is an empty street.
 
-#: Static Maps caps at 640×640 on the free tier; 2x scale renders that sharply
-#: on a phone without asking for a size the API refuses.
-_MAP_SIZE = "600x320"
+#: Rendered at twice the requested size, which Static Maps calls `scale`. It
+#: doubles the pixels, not the area: the frame is identical and the picture is
+#: sharp on a phone that has been retina for fifteen years.
+_MAP_SCALE = "2"
+
+#: Restraint, not decoration. The markers this page draws on top are the
+#: subject; Google's default pins for every dentist along the route are visual
+#: noise competing with them at the same size and saturation.
+_QUIET = (
+    "feature:poi|element:labels|visibility:off",
+    "feature:transit|visibility:off",
+    "feature:administrative|element:labels|visibility:off",
+)
+
+#: The same map at night. The page runs on a warm-charcoal ground in dark mode
+#: and a bright white rectangle in the middle of it is the single ugliest thing
+#: a dark layout can contain.
+_NIGHT = (
+    "element:geometry|color:0x242021",
+    "element:labels.text.fill|color:0x9a9086",
+    "element:labels.text.stroke|color:0x242021",
+    "feature:road|element:geometry|color:0x332e2c",
+    "feature:road.arterial|element:geometry|color:0x3d3734",
+    "feature:road.highway|element:geometry|color:0x4a423d",
+    "feature:water|element:geometry|color:0x1a1718",
+    "feature:landscape|element:geometry|color:0x2b2725",
+)
+
+#: And by day. Google's default is a cool blue-grey; everything else on this
+#: page is warm paper, and a map that belongs to a different design system is
+#: the thing that reads as "bad UI" before anybody can say why.
+_DAY = (
+    "element:geometry|color:0xf4efe6",
+    "element:labels.text.fill|color:0x7b7166",
+    "element:labels.text.stroke|color:0xf7f3eb",
+    "feature:road|element:geometry|color:0xffffff",
+    "feature:road.arterial|element:geometry|color:0xfdf8ef",
+    "feature:road.highway|element:geometry|color:0xf6e6c8",
+    "feature:water|element:geometry|color:0xd9e3e0",
+    "feature:landscape|element:geometry|color:0xeee8dc",
+)
 
 
 @router.get("/order/{token}/map.png", dependencies=[_limited])
-async def tracking_map(token: str, db: SessionDep):
-    """A map of the door and, while the trip is live, the rider.
+async def tracking_map(
+    token: str,
+    db: SessionDep,
+    c: Annotated[str | None, Query(description="centre as lat,lng")] = None,
+    z: Annotated[int | None, Query(description="zoom")] = None,
+    s: Annotated[str | None, Query(description="size as WxH")] = None,
+    theme: Annotated[str, Query(pattern="^(light|dark)$")] = "light",
+):
+    """The streets under the markers, for the frame the page is holding.
 
-    404 rather than a placeholder image when there is nothing to draw: a page
-    that has no map should render no map, and a grey square that looks like a
-    failed tile is worse than an absence the layout accounts for.
+    The frame arrives in the query string so that a page which has not changed
+    frame asks for a byte-identical URL and the browser answers it from cache.
+    An absent or unparseable frame falls back to the one this order would be
+    given anyway, so a hand-typed link still renders a map.
+
+    404 rather than a placeholder image when the order has no coordinates at
+    all: a page with no map should render no map, and a grey rectangle that
+    looks like a failed tile is worse than an absence the layout accounts for.
     """
     import httpx
     from fastapi.responses import Response
@@ -325,31 +630,42 @@ async def tracking_map(token: str, db: SessionDep):
         )
 
     order = await _order_or_404(db, token)
+    restaurant = await db.get(Restaurant, order.restaurant_id)
     position = await tracking.position_of(
         db, await tracking.live_run(db, order.id)
     )
 
-    markers = []
-    if order.delivery_lat is not None and order.delivery_lng is not None:
-        markers.append(
-            f"color:0x111827|label:D|{order.delivery_lat},{order.delivery_lng}"
-        )
-    if position is not None:
-        markers.append(f"color:0x059669|label:R|{position[0]},{position[1]}")
+    origin = (
+        (restaurant.latitude, restaurant.longitude) if restaurant else (None, None)
+    )
+    door = (order.delivery_lat, order.delivery_lng)
+    anchors = [door, origin, position or (None, None)]
 
-    if not markers:
+    frame = mapframe.parse(c, z, s)
+    # ⚠️ VALIDATED, NEVER TRUSTED. Without `accepts` this is an open Static Maps
+    # proxy billed to us: anyone holding one tracking token could name any
+    # centre on Earth and fetch images at our expense. A frame that is not near
+    # this order is not refused with a 400 — it is quietly replaced by the right
+    # one, because the only caller that can send a wrong frame is a stale tab.
+    if frame is None or not mapframe.accepts(frame, anchors):
+        frame = mapframe.frame_for(
+            [position, door] if position else [door, origin],  # type: ignore[list-item]
+            width=_DEFAULT_MAP_W,
+            height=_DEFAULT_MAP_H,
+        )
+
+    if frame is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Nothing to show yet.")
 
     params: list[tuple[str, str]] = [
-        ("size", _MAP_SIZE),
-        ("scale", "2"),
+        ("center", f"{frame.center_lat},{frame.center_lng}"),
+        ("zoom", str(frame.zoom)),
+        ("size", f"{frame.width}x{frame.height}"),
+        ("scale", _MAP_SCALE),
         ("key", settings.google_places_api_key),
     ]
-    params.extend(("markers", marker) for marker in markers)
-    # With one marker Google needs to be told how far to zoom out; with two it
-    # frames them itself, and forcing a zoom would crop one of them off.
-    if len(markers) == 1:
-        params.append(("zoom", "15"))
+    palette = _NIGHT if theme == "dark" else _DAY
+    params.extend(("style", rule) for rule in (*_QUIET, *palette))
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as http:
@@ -378,7 +694,10 @@ async def tracking_map(token: str, db: SessionDep):
     return Response(
         content=rendered.content,
         media_type="image/png",
-        # Short: the rider moves. Long enough that a page polling every fifteen
-        # seconds does not spend a Google request on every one of them.
-        headers={"Cache-Control": "private, max-age=15"},
+        # ⚠️ LONG, WHICH IT COULD NOT BE BEFORE. The rider used to be part of
+        # this image, so it went stale in seconds; now it is streets, and
+        # streets do not move. The URL changes when the frame changes, so a
+        # cached copy is never the wrong picture — it is the same picture the
+        # markers were already sitting on.
+        headers={"Cache-Control": "private, max-age=600"},
     )

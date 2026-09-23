@@ -1335,14 +1335,75 @@ export type Tracking = {
   /** "Pidge", "Uber". Null unless there is a link to open or a rider to
    *  expect, so a dispatch nobody has accepted renders no card. */
   courier_label: string | null;
+  /** When the position above was measured, ISO-8601. ⚠️ AS LOAD-BEARING AS THE
+   *  COORDINATES: a dot drawn with no age on it looks equally confident about a
+   *  four-second fix and a four-minute one. */
+  rider_reported_at: string | null;
+  /** What the handset claimed, in metres — drawn as the halo. */
+  rider_accuracy_m: number | null;
+  /** The last few minutes of the path, oldest first. Bounded server-side. */
+  rider_trail: TrackPoint[];
+
+  /** The door. Null for an address nobody geocoded, which is the ordinary case
+   *  for an address a diner typed. */
+  dest_lat: number | null;
+  dest_lng: number | null;
+  /** The kitchen. What makes the map legible before a rider exists. */
+  origin_lat: number | null;
+  origin_lng: number | null;
+
+  /** Which piece of the world to draw on, or null when this order has no
+   *  coordinates anywhere and therefore no map. */
+  map: MapFrame | null;
+
   /** Only once the food arrived: a rating collected mid-cook rates the wait. */
   can_review: boolean;
   my_rating: number | null;
   my_comment: string | null;
 };
 
-export const getTracking = (token: string) =>
-  publicRequest<Tracking>(`/api/track/order/${encodeURIComponent(token)}`);
+export type TrackPoint = {
+  lat: number;
+  lng: number;
+  /** ISO-8601. */
+  at: string;
+  accuracy_m: number | null;
+};
+
+/** The frame the basemap shows. Markers are placed on it in the browser with
+ *  the projection in `lib/track/mercator.ts`, which must stay identical to
+ *  `backend/app/self_delivery/mapframe.py`. */
+export type MapFrame = {
+  center_lat: number;
+  center_lng: number;
+  zoom: number;
+  width: number;
+  height: number;
+  /** Identity of this exact frame — the basemap's cache key. */
+  key: string;
+};
+
+/** How big a map the page has room for, in CSS pixels. Sent because the frame
+ *  the server picks depends on it — a tall map fits a longer journey at the
+ *  same zoom — and clamped server-side either way. */
+export type MapSize = { width: number; height: number };
+
+const sized = (size?: MapSize) =>
+  size ? `?w=${Math.round(size.width)}&h=${Math.round(size.height)}` : "";
+
+export const getTracking = (token: string, size?: MapSize) =>
+  publicRequest<Tracking>(
+    `/api/track/order/${encodeURIComponent(token)}${sized(size)}`,
+  );
+
+/** The live stream of the same object, for `EventSource`.
+ *
+ *  ⚠️ THE STREAM IS THE LIVE ANSWER; `getTracking` IS THE FIRST PAINT AND THE
+ *  FALLBACK. Both exist on purpose — see `useTracking`, which draws from
+ *  whichever is working. A page built only on the stream shows nothing at all
+ *  on a network that strips `text/event-stream`, and some mobile proxies do. */
+export const trackingStreamUrl = (token: string, size?: MapSize) =>
+  `${API_URL}/api/track/order/${encodeURIComponent(token)}/stream${sized(size)}`;
 
 export const leaveFeedback = (
   token: string,
@@ -1353,15 +1414,49 @@ export const leaveFeedback = (
     { method: "POST", body: JSON.stringify(body) },
   );
 
-/** The map image URL.
+/** How the tracking page should draw its map.
+ *
+ *  ⚠️ FETCHED AT RUNTIME RATHER THAN BAKED IN AS `NEXT_PUBLIC_*`. Next inlines
+ *  those at BUILD time (`frontend/Dockerfile` says so in as many words), which
+ *  would mean a Maps key that cannot be added, rotated or revoked without
+ *  rebuilding and redeploying this image. It comes from the backend's
+ *  environment like every other credential in the system.
+ *
+ *  ⚠️ AND IT IS A DIFFERENT KEY FROM THE ONE `trackingMapUrl` SPENDS. That one
+ *  is server-side and IP-restricted and must never reach a browser; this one is
+ *  public by construction — a Maps JavaScript key is fetched by every viewer of
+ *  every page that draws a map — and is protected by an HTTP-referrer
+ *  restriction instead. `backend/app/core/config.py` argues both. */
+export type MapConfig = {
+  /** Null when none is configured, in which case the page draws the
+   *  server-proxied static basemap and the map cannot be panned. */
+  browser_key: string | null;
+};
+
+export const getMapConfig = () =>
+  publicRequest<MapConfig>("/api/track/map-config");
+
+/** The basemap under the markers: streets, and nothing drawn on them.
  *
  *  ⚠️ SERVED BY OUR BACKEND, NOT BY GOOGLE DIRECTLY, and that is not a detour.
  *  The Maps key is a server-side credential — putting it in this bundle as a
  *  `NEXT_PUBLIC_*` value would publish it to every viewer of every tracking
- *  link — and routing the image through the API also means the rule about when
- *  a rider's position may be drawn lives in exactly one place. */
-export const trackingMapUrl = (token: string, cacheBust: number) =>
-  `${API_URL}/api/track/order/${encodeURIComponent(token)}/map.png?t=${cacheBust}`;
+ *  link.
+ *
+ *  ⚠️ AND THE URL IS DERIVED ENTIRELY FROM THE FRAME, WHICH IS THE POINT. The
+ *  old one carried a cache-buster and was refetched on every poll, so the rider
+ *  — who was drawn INTO the image — only moved when a new picture finished
+ *  loading, after a visible flash. Now the frame changes every few hundred
+ *  metres, the same URL is answered from cache in between, and the markers on
+ *  top move continuously. */
+export const trackingMapUrl = (
+  token: string,
+  frame: MapFrame,
+  theme: "light" | "dark",
+) =>
+  `${API_URL}/api/track/order/${encodeURIComponent(token)}/map.png` +
+  `?c=${frame.center_lat},${frame.center_lng}&z=${frame.zoom}` +
+  `&s=${frame.width}x${frame.height}&theme=${theme}`;
 
 /** A freshly minted rider link, returned to the console EXACTLY once.
  *

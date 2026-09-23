@@ -245,8 +245,15 @@ class DeliveryPing(Base):
     whole privacy design and it is enforced in `app/self_delivery/runs.py`, not
     trusted to the browser that stops calling.
 
-    Roughly forty rows per delivery at a thirty-second interval. Append-only:
-    a corrected position is a later ping, never an edit of an earlier one.
+    Append-only: a corrected position is a later ping, never an edit of an
+    earlier one.
+
+    ⚠️ THE ROW COUNT IS DRIVEN BY DISTANCE, NOT BY A TIMER. The rider's page
+    reports once it has covered `MOVED_M`, with a ten-second ceiling behind it,
+    so a delivery costs a few hundred rows while moving and almost none while
+    parked — where a fixed interval spent the same rows on both. That is what
+    makes the diner's map read as live; the trail the diner is actually shown is
+    bounded separately and much more tightly, in `tracking.trail_of`.
     """
 
     __tablename__ = "delivery_pings"

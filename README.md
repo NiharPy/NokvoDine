@@ -19325,3 +19325,359 @@ to eight.
 `llm_daily_token_cap` the front door silently reverts to keyword behaviour.
 That is the right failure, and there is no alert on it — only an ERROR line in
 `app/core/limits.py`.
+
+---
+
+## 158. A tracker that showed a screenshot instead of a rider (2026-09-23)
+
+The diner's page at `/t/<token>` answered "where is my rider" with a Google
+Static Maps PNG that had the rider's pin **baked into it**, re-fetched on a
+fifteen-second timer along with the JSON beside it. Everything wrong with that
+page followed from that one decision.
+
+### What a diner actually saw
+
+The pin could not move without a network round trip, so every fifteen seconds
+the `<img>` blanked, reloaded, and the rider reappeared up to two hundred metres
+away — instantly, with no indication of which direction they had come from or
+were going. Between those jumps the page was a still photograph. A rider stopped
+at a traffic light and a page whose stream had died looked **identical**.
+
+And fifteen seconds was the ceiling, not the floor. The rider's own page
+(`/r/<token>`) reported on a thirty-second timer, so the position the diner was
+shown could be a further half-minute stale before the poll that fetched it. Two
+independent timers, both wrong in the same direction: at 25 km/h the marker was
+routinely two streets behind the bike.
+
+The rest of the page was a column of unstyled Tailwind — a heading, a green
+bordered box, a `<dl>`, five square buttons — with no sense of where the order
+was in its own lifecycle. "Being cooked now" tells a diner what is happening and
+nothing about how much longer.
+
+### The picture is split in two
+
+The one structural change everything else follows from: **the PNG is now streets
+only, and every moving thing is drawn over it in SVG.**
+
+`app/self_delivery/mapframe.py` picks a frame — a centre, a zoom, a size —
+quantised to a grid one eighth of the frame across. Small movements do not cross
+a grid line, so the basemap URL is *stable for minutes at a time* and answered
+from browser cache in between. `frontend/lib/track/mercator.ts` implements the
+same Web Mercator projection and places the markers on it.
+
+Measured on a moving rider over 55 seconds: **2 basemap fetches** (both
+cache-served on repeat) against **194 distinct marker positions**. The old page
+would have made 4 full image fetches and moved the rider 4 times.
+
+⚠️ **THE TWO PROJECTIONS MUST NOT DRIFT.** A disagreement of one line of algebra
+between `mapframe.py` and `mercator.ts` does not fail loudly — it silently puts
+somebody's dinner in the wrong street. Both files carry the warning at the top;
+`test_live_tracking.py:test_the_projection_round_trips` holds the server half.
+
+### ⚠️ Splitting the picture did not split the privacy rule
+
+The markers were drawn server-side so that "a rider's position may only be
+served during the trip" lived in exactly one place. That rule has not moved. It
+is still `tracking.fix_of`, which is now the only accessor — `position_of` is
+written in terms of it, `trail_of` asks the same question first, and a basemap
+with nothing drawn on it discloses nothing whatever.
+
+The new `rider_trail` gets the same gate and a tighter bound of its own: twelve
+points, eight minutes. A trail is the disclosure a single position is, several
+times over, and a rider stuck in traffic must not hand the diner a half-hour
+dossier of their movements. Three tests exist only to hold that line.
+
+### The frame is validated, never trusted
+
+The browser names the frame in the query string so the URL stays byte-identical
+between polls. Without a guard that is **an open Google Static Maps proxy billed
+to us**: anyone holding one tracking token could name any centre on Earth and
+fetch images at our expense. `mapframe.accepts` refuses a frame further than
+60 km from the order, outside zoom 9–17, or larger than Static Maps allows — and
+refuses it by *quietly substituting the right frame*, because the only caller
+that can send a wrong one is a stale tab.
+
+### Live, instead of polled
+
+`GET /api/track/order/{token}/stream` holds a connection open and pushes the
+whole `TrackOut` when it differs, a comment line every twenty seconds when it
+does not. Tick is 2.5s, so the diner is at most that far behind the handset.
+
+⚠️ **THE STREAM TAKES A SESSION FACTORY, NOT A SESSION.** A FastAPI dependency
+that yields is closed when the *response* finishes, and this response finishes
+when the diner closes the tab — forty minutes later. `get_session` there pins one
+pooled connection per open phone and the pool is the first thing to run out.
+`app/core/db.py:get_sessionmaker` exists for this and says so.
+
+**Both transports are kept, and that is not belt-and-braces.** A tracking link is
+opened on the worst networks in the set — some Indian mobile proxies buffer
+`text/event-stream` into uselessness, corporate wifi strips it outright. One
+ordinary fetch paints the page, the stream takes over if it connects, a 10s poll
+takes over if it cannot, and the badge in the corner reports which. A green
+"live" dot that means nothing is worse than no dot: the one moment it matters is
+when the stream has dropped and the position has stopped moving.
+
+### The rider reports on distance, not on a timer
+
+`PING_MS` 30s → 10s, but the ceiling is not what usually fires: the page now
+sends the moment the handset has moved `MOVED_M` (40 m), whatever the timer says.
+
+⚠️ **DISTANCE RATHER THAN A SHORTER TIMER, AND THE DIFFERENCE IS THE BATTERY.**
+A rider waiting at a light produces no movement and therefore no requests; a
+rider on a clear road produces one every few seconds, which is exactly when the
+diner's map has something new to show. A timer alone cannot tell those apart.
+`maximumAge` went 15s → 0 for the same reason: the handset could otherwise
+satisfy a watch with a fix older than the interval meant to bound it.
+
+### What the page says when it does not know
+
+The marker fades and stops pulsing once a fix is older than 90 seconds, and the
+card says when the rider was last seen. A confident green dot over somebody whose
+handset went into a basement six minutes ago is the one genuinely misleading
+thing this page could do.
+
+The accuracy halo is drawn **only when it exceeds the marker's own radius**. A
+halo with a minimum size is a halo on every fix, including the five-metre ones,
+which teaches the diner to ignore it — so the one that matters (a handset
+indoors claiming three hundred metres) reads as decoration.
+
+### It stays the restaurant's page
+
+⚠️ **NO SAFFRON, NO LOCKUP, NO NOKVO AURORA** — the departure `app/h/layout.tsx`
+already named from the other side. A tracking link arrives inside a
+*restaurant's* WhatsApp thread about that restaurant's order. Wrapping it in
+another company's identity would read as having been handed to a third party at
+the exact moment somebody is anxious about their dinner. `track.css` is its own
+neutral register with one semantic accent, and the kitchen's name is the first
+thing on the page.
+
+Two glyphs were deliberately deleted. The rider's bicycle resolved to a smudge
+at twenty pixels and read as a rendering fault; the kitchen's pot resolved to
+three grey specks. The door keeps its house because the door is what the diner
+is looking for — one glyph against one plain marker is a hierarchy, two
+competing glyphs at that size are noise.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `app/self_delivery/mapframe.py` — projection, quantised frames, `accepts` |
+| New | `frontend/lib/track/mercator.ts` — the same projection, in the browser |
+| New | `frontend/lib/track/useTracking.ts` — stream, poll fallback, `ago`/`useNow` |
+| New | `frontend/components/track/LiveMap.tsx` — basemap + animated SVG overlay |
+| New | `frontend/components/track/Progress.tsx` — the five-stop rail |
+| New | `frontend/app/t/layout.tsx`, `frontend/app/t/track.css` — `noindex`, the palette |
+| Rewrote | `frontend/app/t/[token]/page.tsx` |
+| Rewrote | `GET /api/track/order/{token}/map.png` — frame-addressed, markerless, themed |
+| New | `GET /api/track/order/{token}/stream` — SSE |
+| Changed | `tracking.fix_of` / `trail_of`; `position_of` written in terms of `fix_of` |
+| Changed | `TrackOut` — `rider_reported_at`, `rider_accuracy_m`, `rider_trail`, `dest_*`, `origin_*`, `map` |
+| Changed | `app/core/db.py` — `get_sessionmaker` for streaming handlers |
+| Changed | `frontend/app/r/[token]/page.tsx` — distance-triggered pings |
+| Tests | `test_live_tracking.py` (+13) — self_delivery 120 → 133 |
+
+### Still open
+
+**~~The basemap is still Google Static Maps, so the map is still a raster.~~**
+~~It does not pan, it does not zoom.~~ **Closed by §159**, which adds the real
+Maps JavaScript map behind a second, referrer-restricted browser key and keeps
+the static basemap as the fallback for every deployment that has not set one.
+
+**A courier delivery still has no marker, and cannot.** Nothing stores an
+aggregator's coordinates: Uber sends them and `app/api/delivery.py` drops them,
+Pidge's measured API has no location endpoint. Those orders get the rider's
+name, the provider's own link, and a map of the two ends. The live map is for
+the restaurant's own riders only, which is the majority of self-delivery volume
+and none of the aggregator volume.
+
+**The stream's tick is a poll against the database, not a notification.** 2.5s
+per open tracking page is two indexed single-row reads; at a thousand concurrent
+deliveries that is 800 reads a second. It is fine now and it is the first thing
+that will need a LISTEN/NOTIFY or a Redis fan-out, not a shorter tick.
+
+**Nothing measures whether the reframe threshold is right.** `contains`'s 44px
+inset and the eighth-of-a-frame grid were chosen by looking at a moving rider on
+one screen size. A tall phone in landscape may reframe more often than it needs
+to; the cost of being wrong is a cached image fetch, so it was not worth
+instrumenting.
+
+**The trail leads the marker during a glide.** A new ping extends the polyline
+immediately while the dot takes 1.2s to catch up, so for about a second the line
+runs slightly ahead of the rider. It reads as a path rather than as an error,
+and fixing it means holding the trail a point behind — which would be wrong in
+the opposite direction whenever the glide is interrupted.
+
+---
+
+## 159. A real Google map, behind a second key (2026-09-23)
+
+§158 left the basemap a raster: a Google Static Maps PNG, proxied so the key
+stayed server-side, with the markers drawn over it in SVG. It was a correct
+answer to "where is my rider" and it could not be panned, could not be zoomed,
+and did not look like the map anybody recognises. This replaces it with the
+Maps JavaScript API — a real Google map, the diner can move it — and keeps the
+static one as the path every other failure falls down.
+
+### ⚠️ It needs a SECOND key, and that is the whole design
+
+`google_places_api_key` is server-side and restricted by IP to the backend's
+egress. `app/core/config.py` has said so since it was added: *"a key that leaks
+from a browser build is a key that bills you."* That rule has not been relaxed —
+it is why the static proxy exists at all.
+
+A Maps JavaScript key is a different kind of object. It is **public by
+construction**: the browser fetches it, it is visible in the page, and there is
+no version of that API where it is not. What protects it is an HTTP-referrer
+restriction, not secrecy. So the two cannot be the same string, and
+`google_maps_browser_key` is a separate setting:
+
+  * **Application restriction** — HTTP referrers, this deployment's own hosts.
+  * **API restriction** — Maps JavaScript API only. Not Places, not Geocoding,
+    not Static Maps. A referrer-restricted key is still a key.
+
+⚠️ **AND THE BACKEND REFUSES THE OBVIOUS MISTAKE.** Pasting the Places key into
+the browser setting is what somebody will do — it is the Google key already in
+the environment. `GET /api/track/map-config` compares the two and serves null
+with an ERROR line rather than publishing, at an unauthenticated URL, a
+credential whose only protection is an IP restriction a browser can never
+satisfy. Falling back to the static map costs a feature; serving that costs
+money and cannot be noticed from the page.
+
+### ⚠️ The key is served at runtime, not baked into the bundle
+
+`frontend/Dockerfile` already carried the warning: `NEXT_PUBLIC_*` is inlined at
+**build** time. A key delivered that way cannot be added, rotated or revoked
+without rebuilding and redeploying the frontend image. Every other credential in
+this system lives in the backend's environment; this one does too, and turning
+the interactive map on is a backend restart.
+
+### ⚠️ A rejected key does not fail — it draws a broken map
+
+This is the failure mode worth writing code for, because it is the one that
+actually happens: a key that is wrong, expired, unbilled, has the Maps
+JavaScript API disabled, or whose referrer list does not include a new preview
+domain. **Google's script loads with a 200, the map object is created,
+`onerror` never fires** — and then the tiles arrive as a grey slab stamped "For
+development purposes only" under a dialog saying the page cannot load Google
+Maps correctly.
+
+Caught during this work by pointing the page at a deliberately invalid key.
+`gm_authFailure` is Google's documented hook for it, and it now drops the page
+onto the server-proxied static basemap — which needs no browser key and is
+therefore unaffected by whatever is wrong with this one. Verified end to end:
+invalid key in, static map with every marker intact out.
+
+### ⚠️ The rider card was covering Google's logo and Terms link
+
+Found the moment a real key put real tiles under it, and not before — with no
+imagery there is no attribution bar to cover.
+
+Google's logo at the foot left and the "Map data © / Terms / Report a map error"
+links at the foot right are **a condition of the Maps Platform terms**, not
+chrome. §158's rider card spans the full width of the map and floated ten pixels
+from its bottom edge, which put it squarely on top of both. Measured, not
+eyeballed: `LOGO_COVERED: true`, `TERMS_COVERED: true`.
+
+`--track-attrib` now reserves that strip and everything this page floats over a
+map clears it — the rider card and the basemap-failed note. ⚠️ **It is applied on
+the static map too**, where the strip is simply thirty more pixels of map. One
+number, and no chance of the wrong map being the one that breaks the terms.
+
+### Google's own controls are gone, and replaced
+
+Also only visible with real tiles: the default controls are opaque white chips
+with a hard shadow. On a warm-charcoal map in dark mode they are three bright
+slabs sitting on the streets the diner is trying to read, and current versions
+add a camera widget for tilt and rotate — a third of that clutter spent on
+gestures nobody tracking a dinner needs.
+
+`disableDefaultUI: true`, and this page draws its own zoom and fullscreen in its
+own palette. Two details worth keeping:
+
+  * ⚠️ **Fullscreen is feature-detected.** iOS Safari on a phone has no element
+    fullscreen, and iPhones are most of what opens a tracking link. The button
+    is not rendered where it would silently do nothing.
+  * ⚠️ **`keyboardShortcuts: false` is separate from `disableDefaultUI`.** It
+    leaves a "Keyboard shortcuts" chip in the footer otherwise — a control, not
+    attribution, for a keyboard nobody tracking a delivery is holding, crowding
+    the strip the terms actually require.
+
+### Custom overlay, not `google.maps.Marker`
+
+The classic `Marker` is deprecated, and `AdvancedMarkerElement` requires a
+cloud-configured **Map ID** — a second thing to create, name and carry in an
+environment variable before anybody sees a map, and one that would also override
+the inline styling. A DOM overlay needs nothing but the key, and it lets the
+rider keep the same pulsing marker the static map draws, in the same CSS.
+
+`components/track/markers.ts` holds the geometry both maps use. ⚠️ **A diner
+whose interactive map fails mid-delivery drops onto the other one**, and a rider
+who changes shape at that moment reads as a different page having loaded.
+
+⚠️ **THE RIDER IS TWEENED IN DEGREES, NOT IN PIXELS.** The diner can pan and
+zoom while the rider is mid-glide. Tweening a pixel position sends the marker to
+where the rider used to be on a map that has since moved; tweening the
+coordinate and re-projecting every frame is correct under any camera.
+
+### Two smaller decisions
+
+**`gestureHandling: "cooperative"`.** The map is a panel in a page with the
+order details below it. Greedy means a thumb dragged to scroll the page pans the
+map instead and the diner cannot reach their own total. Two fingers pan here;
+the fullscreen control is the way out for anybody who wants to explore.
+
+**The camera stops auto-framing once the diner takes it.** A map that snaps back
+while somebody is looking at their own street is a map fighting its reader, so
+a **Recentre** control appears instead — and only then, because a control that
+is always there says the map moves on its own. `fitBounds` fires the same events
+a pinch does, so which one happened is flagged rather than guessed.
+
+**Neither map is drawn until we know which one.** Rendering the static map first
+and swapping looks better for about eighty milliseconds and costs *a Static Maps
+request on every page load*, thrown away the instant the real map arrives, on
+the highest-traffic surface in the product. The shell measures itself
+immediately, so the order data is already in flight; only the picture waits.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `GET /api/track/map-config` — the browser key, and the refusal |
+| New | `frontend/lib/track/googleMaps.ts` — the loader and `onKeyRejected` |
+| New | `frontend/lib/track/mapStyle.ts` — §158's palette, in JSON |
+| New | `frontend/components/track/GoogleLiveMap.tsx` |
+| New | `frontend/components/track/TrackMap.tsx` — which map, and the shell |
+| New | `frontend/components/track/markers.ts` — geometry both maps share |
+| Changed | `app/core/config.py` — `google_maps_browser_key` |
+| Changed | `LiveMap.tsx` — draws the shared geometry |
+| Changed | `app/t/track.css` — marker paint for both maps, canvas, Recentre, `--track-attrib`, own controls |
+| Config | `GOOGLE_MAPS_BROWSER_KEY` in all three env templates |
+| Deps | `@types/google.maps` (devDependency, types only — ships no code) |
+| Tests | `test_live_tracking.py` (+3) — self_delivery 133 → 136 |
+
+### Still open
+
+**~~The interactive map has not been seen with a valid key.~~** Verified
+2026-09-23 against a real key on `localhost:3009`: real Hyderabad tiles, the
+overlay markers on the right streets, both polylines, `fitBounds` framing the
+journey, drag-to-pan, the zoom controls, **Recentre** appearing on a user pan
+and re-framing on press, the day and night palettes both parsing, and a clean
+console. A deliberately invalid key still falls back to the static basemap.
+Un-verified: pinch-zoom and fullscreen on a real handset — both were exercised
+with a mouse on a 430px viewport, which is not the same thing.
+
+**Nothing pins the Maps API bill.** The loader asks for the `quarterly` channel
+and the map loads on every open tracking link. Static Maps was one request per
+frame change; this is a Dynamic Maps session per page load, which is a different
+line on the invoice and a more expensive one. There is no quota alarm and no
+kill switch short of clearing the setting.
+
+**The two palettes are written twice.** `mapStyle.ts` is JSON for the JavaScript
+API and `self_delivery.py` holds pipe-delimited strings for Static Maps, because
+those are the only forms each API takes. They are one design and nothing
+enforces that they stay one.
+
+**`cooperative` gestures are a guess about the reader.** It is the safe choice
+for a map inside a scrolling page and it does mean a diner's first instinct —
+one finger on the map — scrolls past it. No telemetry says whether anybody then
+finds the fullscreen control.

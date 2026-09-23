@@ -99,6 +99,45 @@ class RunLink(BaseModel):
 # ------------------------------------------------------------- the diner's view
 
 
+class TrackPoint(BaseModel):
+    """One position on the rider's recent path.
+
+    ⚠️ THE TIMESTAMP IS AS LOAD-BEARING AS THE COORDINATES. A map that draws a
+    dot with no age on it looks equally confident about a fix from four seconds
+    ago and one from four minutes ago, and on a page whose entire promise is
+    "this is where your rider is right now" that is the exact lie worth not
+    telling. The page dims a stale marker and says how old it is; it can only do
+    that because this is here.
+    """
+
+    lat: float
+    lng: float
+    at: datetime
+    #: What the handset claimed, in metres. Drawn as the halo around the marker,
+    #: so a 5m fix reads as a point and a 300m fix reads as a neighbourhood —
+    #: which is what each of them actually is.
+    accuracy_m: float | None = None
+
+
+class MapFrameOut(BaseModel):
+    """Which piece of the world the basemap shows.
+
+    The browser needs this to place markers, because it is drawing them itself —
+    `app/self_delivery/mapframe.py` argues why the picture is split that way and
+    why splitting it discloses nothing new.
+    """
+
+    center_lat: float
+    center_lng: float
+    zoom: int
+    width: int
+    height: int
+    #: Identity of this exact frame. The page uses it as the basemap's URL key,
+    #: so an unchanged frame is an unchanged URL and therefore a cache hit
+    #: rather than a fetch and a flash of empty image.
+    key: str
+
+
 class TrackOut(BaseModel):
     """What the diner's tracking page shows.
 
@@ -146,6 +185,34 @@ class TrackOut(BaseModel):
     #: Present only when there is a link to open or a rider to expect, so a
     #: dispatch nobody has accepted yet does not render an empty card.
     courier_label: str | None = None
+
+    #: When the position above was reported, and how sure the handset was.
+    #: Null together with the position, and for the same reason.
+    rider_reported_at: datetime | None = None
+    rider_accuracy_m: float | None = None
+
+    #: The last few minutes of the rider's path, oldest first — bounded in
+    #: `tracking.trail_of`, which argues the bound. Drawn as a fading line
+    #: behind the marker so the diner can see the direction of travel rather
+    #: than inferring it from a dot that jumps.
+    rider_trail: list[TrackPoint] = Field(default_factory=list)
+
+    #: The door, as coordinates. ⚠️ THE DINER'S OWN ADDRESS, TOLD BACK TO THE
+    #: DINER — the same fact `address` already carries in words, and the page
+    #: cannot put a pin on a map without it. Null for an address nobody
+    #: geocoded, which `app/models/order.py` records as the ordinary case.
+    dest_lat: float | None = None
+    dest_lng: float | None = None
+
+    #: The kitchen, as coordinates. Public information — it is a restaurant —
+    #: and it is what makes the map legible before a rider exists: "your food is
+    #: here, and it is coming to there".
+    origin_lat: float | None = None
+    origin_lng: float | None = None
+
+    #: The basemap to draw on, or null when the order has no coordinates
+    #: anywhere and therefore no map.
+    map: MapFrameOut | None = None
 
     #: Whether the feedback form should be open — only once the food arrived. A
     #: rating collected mid-cook is a rating of the wait.

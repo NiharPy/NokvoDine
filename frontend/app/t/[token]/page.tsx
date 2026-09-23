@@ -1,14 +1,12 @@
 "use client";
 
-import { use, useCallback, useEffect, useState } from "react";
+import { use, useCallback, useState } from "react";
 
-import {
-  ApiError,
-  getTracking,
-  leaveFeedback,
-  trackingMapUrl,
-  type Tracking,
-} from "@/lib/api";
+import { STALE_AFTER_MS } from "@/components/track/LiveMap";
+import { TrackMap } from "@/components/track/TrackMap";
+import { Progress } from "@/components/track/Progress";
+import { ApiError, leaveFeedback, type MapSize, type Tracking } from "@/lib/api";
+import { ago, useNow, useTracking } from "@/lib/track/useTracking";
 
 /**
  * The diner's tracking page, opened from the "Track your rider" button in their
@@ -26,11 +24,14 @@ import {
  * a named worker's location is shown to a customer for the length of the
  * delivery they agreed to and not a moment after. This page renders the absence;
  * it never fills it in from a stale value it happens to still be holding.
+ *
+ * ⚠️ AND IT IS LIVE RATHER THAN POLLED. The position arrives on a stream the
+ * moment the rider's handset reports it (`useTracking` holds both transports
+ * and argues why there are two), the marker glides to it instead of jumping,
+ * and the map underneath is fetched once per neighbourhood rather than once per
+ * update. What the diner sees is a rider moving; what the old page showed was a
+ * screenshot being replaced every fifteen seconds.
  */
-
-/** How often the page re-reads. Fast enough to feel live, slow enough that a
- *  phone left open on a table is not a load problem. */
-const POLL_MS = 15_000;
 
 function rupees(paise: number): string {
   return `₹${(paise / 100).toLocaleString("en-IN", {
@@ -46,108 +47,97 @@ export default function TrackingPage({
 }) {
   const { token } = use(params);
 
-  const [order, setOrder] = useState<Tracking | null>(null);
-  const [gone, setGone] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [mapKey, setMapKey] = useState(0);
-  const [mapBroken, setMapBroken] = useState(false);
+  const [size, setSize] = useState<MapSize | null>(null);
+  const onResize = useCallback((next: MapSize) => setSize(next), []);
 
-  const load = useCallback(async () => {
-    try {
-      setOrder(await getTracking(token));
-      setError(null);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
-        setGone(true);
-        return;
-      }
-      setError(err instanceof ApiError ? err.message : "Could not load this order.");
-    }
-  }, [token]);
+  const { order, connection, error, receivedAt, setOrder } = useTracking(token, size);
+  const now = useNow();
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // Stop polling once there is nothing left to change. A completed or cancelled
-  // order is a receipt, and a page that keeps asking about one is spending
-  // somebody's battery to be told the same thing.
-  const settled =
-    order !== null && (order.status === "completed" || order.status === "cancelled");
-
-  useEffect(() => {
-    if (settled || gone) return;
-    const timer = setInterval(() => {
-      void load();
-      setMapKey((n) => n + 1);
-    }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [settled, gone, load]);
-
-  if (gone) {
+  if (connection === "gone") {
     return (
       <Shell>
-        <h1 className="text-xl font-semibold">We can&rsquo;t find that order</h1>
-        <p className="mt-3 text-neutral-600 dark:text-neutral-400">
-          Check the link, or message the restaurant on WhatsApp.
-        </p>
-      </Shell>
-    );
-  }
-
-  if (!order) {
-    return (
-      <Shell>
-        <p className="text-neutral-500">Loading your order…</p>
-        {error && (
-          <p role="alert" className="mt-3 text-red-700 dark:text-red-300">
-            {error}
+        <div className="track-card track-card-quiet">
+          <h1 className="track-title">We can&rsquo;t find that order</h1>
+          <p className="track-prose">
+            Check the link, or message the restaurant on WhatsApp.
           </p>
-        )}
+        </div>
       </Shell>
     );
   }
 
-  const riderVisible = order.rider_lat !== null && order.rider_lng !== null;
+  const settled =
+    order?.status === "completed" || order?.status === "cancelled";
+  const reportedAt = order?.rider_reported_at
+    ? Date.parse(order.rider_reported_at)
+    : null;
+  const stale = reportedAt !== null && now - reportedAt > STALE_AFTER_MS;
+
+  const riderVisible =
+    order != null && order.rider_lat !== null && order.rider_lng !== null;
   // ⚠️ A COURIER HAS NO COORDINATES, so the card above cannot speak for one:
   // `riderVisible` is false for every aggregator delivery, and this page showed
   // them no rider at all. The provider's own page is the live answer, and the
   // rider's name is what can be said without one.
   const courierVisible =
+    order != null &&
     !riderVisible &&
     (order.rider_name !== null || order.courier_tracking_url !== null);
-  const mappable = riderVisible || order.address !== null;
 
   return (
     <Shell>
-      <p className="text-sm uppercase tracking-wide text-neutral-500">
-        {order.restaurant_name}
-      </p>
-      <h1 className="mt-1 text-2xl font-semibold">
-        {order.status_label.charAt(0).toUpperCase() + order.status_label.slice(1)}
-      </h1>
-      <p className="mt-1 font-mono text-sm text-neutral-500">{order.code}</p>
-
-      {riderVisible && (
-        <p className="mt-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-base text-emerald-800 dark:text-emerald-300">
-          {order.rider_name ?? "Your rider"} is on the way
-          {order.rider_km_away !== null && (
-            <>
-              {" "}
-              — about{" "}
-              <span className="font-semibold tabular-nums">
-                {order.rider_km_away} km
-              </span>{" "}
-              away
-            </>
+      <header className="track-head">
+        <div className="track-head-line">
+          <p className="track-kitchen">{order?.restaurant_name ?? " "}</p>
+          {order && !settled && (
+            <LiveChip connection={connection} receivedAt={receivedAt} now={now} />
           )}
-          .
-        </p>
-      )}
+        </div>
+        <h1 className="track-title">
+          {order ? sentence(order.status_label) : "Finding your order…"}
+        </h1>
+        {order && <p className="track-code">{order.code}</p>}
+      </header>
 
-      {courierVisible && (
-        <div className="mt-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-base text-emerald-800 dark:text-emerald-300">
-          <p>
+      {order && <Progress status={order.status} />}
+
+      {/* Rendered before the order arrives so it can measure itself — the frame
+          the server picks depends on how much room there is, and asking for one
+          without a size means asking twice. */}
+      <div className="track-stage">
+        <TrackMap token={token} order={order} now={now} onResize={onResize} />
+
+        {riderVisible && order && (
+          <div className={`track-rider-card${stale ? " is-stale" : ""}`}>
+            <span className="track-rider-avatar" aria-hidden="true">
+              {(order.rider_name ?? "R").charAt(0).toUpperCase()}
+            </span>
+            <div className="track-rider-words">
+              <p className="track-rider-who">
+                {order.rider_name ?? "Your rider"}{" "}
+                <span className="track-rider-verb">
+                  {stale ? "is on the way" : "is moving"}
+                </span>
+              </p>
+              <p className="track-rider-detail">
+                {order.rider_km_away !== null && (
+                  <>
+                    <strong className="tabular">{order.rider_km_away} km</strong> away
+                    <span className="track-dot" aria-hidden="true" />
+                  </>
+                )}
+                <span className={stale ? "track-warn" : undefined}>
+                  {ago(order.rider_reported_at, now) ?? "position updating"}
+                </span>
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {courierVisible && order && (
+        <div className="track-card track-card-courier">
+          <p className="track-prose">
             {order.rider_name
               ? `${order.rider_name} is on the way.`
               : `${order.courier_label ?? "A courier"} is bringing your order.`}
@@ -157,47 +147,95 @@ export default function TrackingPage({
               href={order.courier_tracking_url}
               target="_blank"
               rel="noreferrer noopener"
-              className="mt-2 inline-block font-medium underline underline-offset-4"
+              className="track-link"
             >
               Track live{order.courier_label ? ` with ${order.courier_label}` : ""}
+              <span aria-hidden="true"> ↗</span>
             </a>
           )}
         </div>
       )}
 
-      {mappable && !mapBroken && (
-        // eslint-disable-next-line @next/next/no-img-element -- served by our
-        // own API as a proxied PNG, not a known-dimension asset next/image can
-        // optimise, and it is re-fetched on every poll by design.
-        <img
-          src={trackingMapUrl(token, mapKey)}
-          alt={riderVisible ? "Where your rider is" : "Where your order is going"}
-          onError={() => setMapBroken(true)}
-          className="mt-5 w-full rounded-xl border border-black/10 dark:border-white/10"
-        />
+      {order && (
+        <dl className="track-facts">
+          {order.address && (
+            <div className="track-fact">
+              <dt>Going to</dt>
+              <dd>{order.address}</dd>
+            </div>
+          )}
+          <div className="track-fact">
+            <dt>Total</dt>
+            <dd className="tabular">{rupees(order.total_paise)}</dd>
+          </div>
+        </dl>
       )}
 
-      <dl className="mt-6 space-y-1 border-t border-black/10 pt-4 text-base dark:border-white/10">
-        {order.address && (
-          <div className="flex justify-between gap-4">
-            <dt className="shrink-0 text-neutral-500">Going to</dt>
-            <dd className="text-right">{order.address}</dd>
-          </div>
-        )}
-        <div className="flex justify-between">
-          <dt className="text-neutral-500">Total</dt>
-          <dd className="tabular-nums font-medium">{rupees(order.total_paise)}</dd>
-        </div>
-      </dl>
+      {order?.can_review && (
+        <Feedback token={token} order={order} onSaved={setOrder} />
+      )}
 
-      {order.can_review && <Feedback token={token} order={order} onSaved={setOrder} />}
-
-      {error && (
-        <p role="alert" className="mt-4 text-red-700 dark:text-red-300">
+      {error && connection === "offline" && (
+        <p role="alert" className="track-alert">
           {error}
         </p>
       )}
     </Shell>
+  );
+}
+
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * The small badge that says the page is actually live.
+ *
+ * ⚠️ IT REPORTS THE TRANSPORT, NOT A DECORATION. A green "live" dot that means
+ * nothing is worse than no dot: the one moment it matters is when the stream
+ * has dropped and the diner is looking at a position that has stopped moving,
+ * and that is precisely when a purely cosmetic badge would still be green.
+ */
+function LiveChip({
+  connection,
+  receivedAt,
+  now,
+}: {
+  connection: string;
+  receivedAt: number | null;
+  now: number;
+}) {
+  if (connection === "connecting") {
+    return (
+      <span className="track-chip is-waiting">
+        <span className="track-chip-dot" aria-hidden="true" />
+        Connecting
+      </span>
+    );
+  }
+
+  if (connection === "offline") {
+    return (
+      <span className="track-chip is-offline">
+        <span className="track-chip-dot" aria-hidden="true" />
+        No signal
+      </span>
+    );
+  }
+
+  const checked =
+    receivedAt !== null
+      ? ago(new Date(receivedAt).toISOString(), now)
+      : null;
+
+  return (
+    <span className={`track-chip ${connection === "live" ? "is-live" : "is-polling"}`}>
+      <span className="track-chip-dot" aria-hidden="true" />
+      {connection === "live" ? "Live" : "Updating"}
+      {checked && connection !== "live" && (
+        <span className="track-chip-age"> · {checked}</span>
+      )}
+    </span>
   );
 }
 
@@ -217,11 +255,13 @@ function Feedback({
   onSaved: (next: Tracking) => void;
 }) {
   const [rating, setRating] = useState(order.my_rating ?? 0);
+  const [hovered, setHovered] = useState(0);
   const [comment, setComment] = useState(order.my_comment ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const already = order.my_rating !== null;
+  const lit = hovered || rating;
 
   async function submit() {
     if (rating === 0) return;
@@ -242,25 +282,27 @@ function Feedback({
   }
 
   return (
-    <section className="mt-8 rounded-xl border border-black/10 p-4 dark:border-white/10">
-      <h2 className="text-base font-medium">
+    <section className="track-card track-feedback">
+      <h2 className="track-subtitle">
         {already ? "Thanks for the feedback" : "How was it?"}
       </h2>
 
-      <div className="mt-3 flex gap-2">
+      <div className="track-stars" onMouseLeave={() => setHovered(0)}>
         {[1, 2, 3, 4, 5].map((value) => (
           <button
             key={value}
+            type="button"
             onClick={() => setRating(value)}
+            onMouseEnter={() => setHovered(value)}
+            onFocus={() => setHovered(value)}
+            onBlur={() => setHovered(0)}
             aria-label={`${value} out of 5`}
             aria-pressed={rating === value}
-            className={`h-12 w-12 rounded-xl border text-lg transition ${
-              value <= rating
-                ? "border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                : "border-black/15 text-neutral-400 dark:border-white/15"
-            }`}
+            className={`track-star${value <= lit ? " is-lit" : ""}`}
           >
-            ★
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 2.6l2.83 5.73 6.32.92-4.57 4.46 1.08 6.3L12 17.03l-5.66 2.98 1.08-6.3-4.57-4.46 6.32-.92z" />
+            </svg>
           </button>
         ))}
       </div>
@@ -271,19 +313,20 @@ function Feedback({
         rows={3}
         maxLength={1000}
         placeholder="Anything you'd like the kitchen to know? (optional)"
-        className="mt-3 w-full rounded-xl border border-black/15 bg-white px-3 py-2 text-base dark:border-white/15 dark:bg-neutral-900"
+        className="track-textarea"
       />
 
       <button
+        type="button"
         onClick={submit}
         disabled={rating === 0 || busy}
-        className="mt-3 w-full rounded-xl bg-neutral-900 px-4 py-3 text-base font-medium text-white transition hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-900"
+        className="track-submit"
       >
         {busy ? "Sending…" : already ? "Update" : "Send"}
       </button>
 
       {error && (
-        <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+        <p role="alert" className="track-alert">
           {error}
         </p>
       )}
@@ -291,6 +334,17 @@ function Feedback({
   );
 }
 
+/**
+ * ⚠️ NEUTRAL ON PURPOSE — NO SAFFRON, NO LOCKUP, NO NOKVO AURORA.
+ * `app/h/layout.tsx` records the reasoning from the other direction: the diner's
+ * order history is opened from the NOKVO Dine bot and should look like NOKVO,
+ * and this page is the deliberate departure. A tracking link arrives in a
+ * restaurant's own WhatsApp thread, mid-delivery, and belongs to that order;
+ * wrapping it in another company's identity would read as having been handed
+ * off to a third party at exactly the moment somebody is anxious about where
+ * their dinner is. The restaurant's name is the first thing on the page, and
+ * the design carries nobody else's.
+ */
 function Shell({ children }: { children: React.ReactNode }) {
-  return <main className="mx-auto w-full max-w-md px-5 py-8">{children}</main>;
+  return <main className="track-page">{children}</main>;
 }

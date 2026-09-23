@@ -19,13 +19,21 @@ order with no rider it never exists at all.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db import as_utc
 from app.core.geo import distance_km
 from app.models.delivery import LIVE, CourierProvider, Delivery, DeliveryStatus
 from app.models.order import Order, OrderStatus
-from app.models.self_delivery import LIVE_RUN, DeliveryRun, OrderFeedback
+from app.models.self_delivery import (
+    LIVE_RUN,
+    DeliveryPing,
+    DeliveryRun,
+    OrderFeedback,
+)
 from app.self_delivery import runs, tokens
 
 
@@ -90,10 +98,8 @@ async def live_run(db: AsyncSession, order_id: int) -> DeliveryRun | None:
     ).scalars().first()
 
 
-async def position_of(
-    db: AsyncSession, run: DeliveryRun | None
-) -> tuple[float, float] | None:
-    """Where the rider is, IF the trip is live.
+async def fix_of(db: AsyncSession, run: DeliveryRun | None) -> DeliveryPing | None:
+    """The rider's last reported position, IF the trip is live.
 
     ⚠️ THE GATE IS `started`, NOT "a ping exists". This is a named worker's
     location being shown to a customer, and the boundary a rider agreed to is
@@ -101,11 +107,72 @@ async def position_of(
     Serving the last known position after that would keep showing where somebody
     was long after they stopped delivering — most likely their next stop, or
     home.
+
+    ⚠️ AND IT IS THE ONLY GATE, WHICH IS WHY IT RETURNS THE WHOLE ROW. The page
+    now needs more than two numbers — how old the fix is, and how sure the
+    handset was — and a second accessor reading pings directly would be a second
+    place for the rule above to be forgotten. Everything diner-facing that knows
+    where a rider is comes through here or through `trail_of` below, and both
+    ask this one question first.
     """
     if run is None or not run.live() or run.started_at is None:
         return None
-    ping = await runs.last_ping(db, run.id)
+    return await runs.last_ping(db, run.id)
+
+
+async def position_of(
+    db: AsyncSession, run: DeliveryRun | None
+) -> tuple[float, float] | None:
+    """Where the rider is, IF the trip is live. `fix_of` holds the rule."""
+    ping = await fix_of(db, run)
     return (ping.lat, ping.lng) if ping else None
+
+
+#: How much of the rider's path the diner is shown behind the marker. Enough to
+#: read as motion — "they came from that direction, they are still moving" —
+#: and far short of the whole trip, which is a worker's movements for the last
+#: forty minutes rendered as a line somebody can screenshot.
+TRAIL_POINTS = 12
+TRAIL_MINUTES = 8
+
+
+async def trail_of(
+    db: AsyncSession, run: DeliveryRun | None
+) -> list[DeliveryPing]:
+    """The last few minutes of the rider's path, oldest first.
+
+    ⚠️ SAME GATE AS `fix_of`, AND A TIGHTER WINDOW ON TOP. A live position
+    answers "where is my food"; a trail answers "is it actually coming this
+    way", which is worth something real on a map and is why this exists at all.
+    Neither question needs the beginning of the trip, so the query is bounded by
+    `TRAIL_MINUTES` as well as by `TRAIL_POINTS` — a rider stuck in traffic for
+    half an hour should not hand the diner a half-hour dossier.
+    """
+    if run is None or not run.live() or run.started_at is None:
+        return []
+
+    recent = (
+        await db.execute(
+            select(DeliveryPing)
+            .where(DeliveryPing.run_id == run.id)
+            .order_by(DeliveryPing.recorded_at.desc(), DeliveryPing.id.desc())
+            .limit(TRAIL_POINTS)
+        )
+    ).scalars().all()
+
+    # ⚠️ THE AGE FILTER IS IN PYTHON, NOT IN THE `WHERE`. `app/core/db.py:as_utc`
+    # records what happens otherwise: `DateTime(timezone=True)` describes the
+    # column, not the driver, and SQLite hands back naive values it then
+    # compares as strings against an aware bind. The row limit is already doing
+    # the work that has to happen in SQL; the window is cheap to apply here and
+    # behaves identically under both drivers.
+    since = datetime.now(UTC) - timedelta(minutes=TRAIL_MINUTES)
+    fresh = [
+        ping
+        for ping in recent
+        if (at := as_utc(ping.recorded_at)) is not None and at >= since
+    ]
+    return list(reversed(fresh))
 
 
 # ------------------------------------------------------- somebody else's rider

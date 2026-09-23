@@ -855,6 +855,33 @@ class Settings(BaseSettings):
     # Server-side key. Restrict it by IP to the backend's egress and by API to
     # Places — a key that leaks from a browser build is a key that bills you.
     google_places_api_key: str = ""
+
+    # The Maps JavaScript API key the DINER'S BROWSER loads the tracking map
+    # with. Read by `GET /api/track/map-config` and by nothing else.
+    #
+    # ⚠️ THIS MUST BE A SECOND, DIFFERENT KEY FROM `google_places_api_key`, and
+    # that is the whole reason it is a separate setting rather than a reuse.
+    # This one is PUBLIC by construction: a Maps JS key is fetched by every
+    # viewer of every tracking link and is visible in the page, which is how the
+    # API is designed to work. The Places key above is restricted by IP to the
+    # backend's egress; handing that same string to a browser makes the IP
+    # restriction meaningless and puts Places billing behind a public URL.
+    #
+    # Restrict this one in Google Cloud Console by:
+    #   * Application restriction — HTTP referrers, the deployment's own hosts
+    #     (`https://dine.nokvo.org/*` and any preview domain). This is what
+    #     stops somebody else's site spending the quota.
+    #   * API restriction — Maps JavaScript API ONLY. Not Places, not Geocoding,
+    #     not Static Maps: a referrer-restricted key is still a key, and it
+    #     should be able to draw a map and do nothing else.
+    #
+    # UNSET IS A SUPPORTED STATE. The page falls back to the server-proxied
+    # static basemap (`GET /api/track/order/{token}/map.png`), which needs no
+    # browser key at all because the credential never leaves the server. That
+    # is the behaviour every tracking link had before this existed, so shipping
+    # ahead of the key changes nothing for anyone — the map is simply a picture
+    # rather than something you can pan.
+    google_maps_browser_key: str = ""
     # The deliberate local-development escape hatch. Loud at startup, and must
     # never be set anywhere a provider can reach.
     allow_unsigned_webhooks: bool = False

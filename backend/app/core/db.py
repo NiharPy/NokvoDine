@@ -92,6 +92,24 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+def get_sessionmaker() -> "async_sessionmaker[AsyncSession]":
+    """The factory itself, for a handler that must NOT hold one session open.
+
+    ⚠️ FOR LONG-LIVED RESPONSES ONLY, AND IT IS NOT A STYLE CHOICE. A dependency
+    that yields (`get_session` above) is closed when the response FINISHES, and
+    a Server-Sent Events stream finishes when the diner closes the tab — which
+    for a tracking page is forty minutes later. Taking `get_session` there pins
+    one pooled connection per open phone, and the pool is the first thing to run
+    out. Handlers that stream take this instead and open a session per tick,
+    holding a connection for the milliseconds a query needs.
+
+    It is a dependency rather than a direct `SessionLocal` import so that tests
+    can still substitute a database: overriding `get_session` alone would leave
+    a streaming route talking to the real engine.
+    """
+    return SessionLocal
+
+
 # There is deliberately no create_all() here any more. The schema is owned by
 # Alembic (`alembic upgrade head`). Letting the app create tables on boot means
 # two sources of truth, and the one that runs first silently wins.

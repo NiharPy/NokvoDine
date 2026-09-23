@@ -1,0 +1,884 @@
+/* ============================================================================
+   THE TRACKING PAGE — /t/<token>
+
+   ⚠️ ITS OWN REGISTER, AND DELIBERATELY NOT THE DINE ONE. `app/h/layout.tsx`
+   argues the other half of this: the diner's order history is opened from the
+   NOKVO Dine bot and wears the NOKVO identity, and this page is the departure.
+   A tracking link arrives inside a RESTAURANT's WhatsApp thread, about that
+   restaurant's order, and dressing it in saffron would read as having been
+   handed to a third party at the exact moment somebody is anxious about their
+   dinner. So: neutral surfaces, one accent, and the restaurant's name at the
+   top.
+
+   ⚠️ ADDITIVE ONLY, LIKE THE DINE BLOCK IN `globals.css`. Every token and class
+   here is new and `--track-*` / `.track-*` prefixed, so nothing that does not
+   name one can be affected by any of it.
+
+   The palette is a cool near-neutral rather than the console's flat grey: this
+   is read one-handed, outdoors, on a phone that may be in sunlight, so the
+   contrast between the map and everything around it has to be deliberate
+   instead of accidental.
+   ============================================================================ */
+
+.track-page {
+  --track-bg: oklch(0.975 0.004 250);
+  --track-panel: oklch(1 0 0);
+  --track-raised: oklch(0.985 0.003 250);
+  --track-line: oklch(0.905 0.006 250);
+  --track-hairline: oklch(0.92 0.006 250 / 0.9);
+
+  --track-ink: oklch(0.225 0.012 250);
+  --track-ink-2: oklch(0.505 0.011 250);
+  --track-ink-3: oklch(0.645 0.010 250);
+
+  /* The one accent, and it is semantic: it means "moving". Nothing decorative
+     is allowed to use it, or the live state stops meaning anything. */
+  --track-live: oklch(0.585 0.135 158);
+  --track-live-soft: oklch(0.585 0.135 158 / 0.12);
+  --track-live-ink: oklch(0.385 0.095 158);
+
+  --track-route: oklch(0.545 0.125 255);
+  --track-door: oklch(0.255 0.020 250);
+  --track-kitchen: oklch(0.615 0.135 55);
+  --track-warn: oklch(0.545 0.150 55);
+  --track-danger: oklch(0.525 0.185 25);
+  --track-star: oklch(0.745 0.155 78);
+
+  --track-radius: 18px;
+  --track-radius-sm: 12px;
+  --track-shadow: 0 1px 2px oklch(0.25 0.02 250 / 0.06),
+                  0 8px 24px -10px oklch(0.25 0.02 250 / 0.18);
+  --track-shadow-float: 0 2px 6px oklch(0.25 0.02 250 / 0.12),
+                        0 16px 34px -14px oklch(0.25 0.02 250 / 0.32);
+
+  --track-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  min-height: 100dvh;
+  background: var(--track-bg);
+  color: var(--track-ink);
+  /* `dvh` plus the safe-area inset: this opens inside the WhatsApp in-app
+     browser as often as in Chrome, and that one has chrome at both ends. */
+  padding: clamp(18px, 5vw, 32px) clamp(16px, 5vw, 24px)
+           calc(40px + env(safe-area-inset-bottom));
+  margin-inline: auto;
+  max-width: 34rem;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  .track-page {
+    --track-bg: oklch(0.165 0.008 250);
+    --track-panel: oklch(0.215 0.010 250);
+    --track-raised: oklch(0.245 0.011 250);
+    --track-line: oklch(0.320 0.012 250);
+    --track-hairline: oklch(0.375 0.012 250 / 0.7);
+
+    --track-ink: oklch(0.955 0.005 250);
+    --track-ink-2: oklch(0.775 0.008 250);
+    --track-ink-3: oklch(0.625 0.009 250);
+
+    --track-live: oklch(0.755 0.145 158);
+    --track-live-soft: oklch(0.755 0.145 158 / 0.16);
+    --track-live-ink: oklch(0.845 0.110 158);
+
+    --track-route: oklch(0.715 0.115 255);
+    --track-door: oklch(0.955 0.005 250);
+    --track-kitchen: oklch(0.775 0.135 60);
+    --track-warn: oklch(0.795 0.130 70);
+    --track-danger: oklch(0.715 0.155 25);
+    --track-star: oklch(0.815 0.150 80);
+
+    --track-shadow: 0 1px 2px oklch(0 0 0 / 0.4),
+                    0 8px 24px -10px oklch(0 0 0 / 0.55);
+    --track-shadow-float: 0 2px 6px oklch(0 0 0 / 0.45),
+                          0 18px 38px -14px oklch(0 0 0 / 0.7);
+  }
+}
+
+/* -------------------------------------------------------------------- head */
+
+.track-head {
+  margin-bottom: 20px;
+}
+
+.track-head-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 24px;
+}
+
+.track-kitchen {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--track-ink-3);
+  /* The restaurant's name is the identity of this page and must not wrap into
+     two lines beside a badge; a long one truncates rather than reflows. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-title {
+  margin-top: 8px;
+  font-size: clamp(1.6rem, 6.5vw, 2.05rem);
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.021em;
+  /* The status sentence is the single most important thing on the page and it
+     changes length dramatically — "Cooking" against "Ready, waiting to be
+     picked up" — so it is balanced rather than ragged. */
+  text-wrap: balance;
+}
+
+.track-code {
+  margin-top: 6px;
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+  color: var(--track-ink-3);
+}
+
+/* ---------------------------------------------------------------- the badge */
+
+.track-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 4px 10px 4px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.track-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.track-chip-age {
+  font-weight: 500;
+  opacity: 0.75;
+}
+
+.track-chip.is-live {
+  color: var(--track-live-ink);
+  background: var(--track-live-soft);
+  border-color: color-mix(in oklch, var(--track-live) 28%, transparent);
+}
+
+/* The heartbeat is the badge's whole job: a still green dot says "this page
+   loaded once", a beating one says "this page is being told things". */
+.track-chip.is-live .track-chip-dot {
+  background: var(--track-live);
+  animation: track-beat 2.4s var(--track-ease) infinite;
+}
+
+.track-chip.is-polling,
+.track-chip.is-waiting {
+  color: var(--track-ink-2);
+  background: color-mix(in oklch, var(--track-ink-3) 12%, transparent);
+  border-color: var(--track-hairline);
+}
+
+.track-chip.is-waiting .track-chip-dot {
+  animation: track-beat 1.1s var(--track-ease) infinite;
+}
+
+.track-chip.is-offline {
+  color: var(--track-danger);
+  background: color-mix(in oklch, var(--track-danger) 12%, transparent);
+  border-color: color-mix(in oklch, var(--track-danger) 30%, transparent);
+}
+
+@keyframes track-beat {
+  0%, 62%, 100% { opacity: 1; transform: scale(1); }
+  78%           { opacity: 0.45; transform: scale(0.72); }
+}
+
+/* --------------------------------------------------------------- the rail */
+
+.track-rail {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  margin-bottom: 18px;
+  padding: 0;
+  list-style: none;
+}
+
+.track-stop {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The connector, drawn from each stop back to the one before it. As a
+   pseudo-element rather than a separate track so that a stop being "done"
+   colours its own approach — the filled length is then exactly as long as the
+   progress it describes, with no second element to keep in step. */
+.track-stop::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 50%;
+  left: -50%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--track-line);
+  transition: background 420ms var(--track-ease);
+}
+
+.track-stop:first-child::before {
+  display: none;
+}
+
+.track-stop.is-done::before,
+.track-stop.is-now::before {
+  background: var(--track-live);
+}
+
+.track-stop-mark {
+  position: relative;
+  z-index: 1;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--track-bg);
+  box-shadow: inset 0 0 0 2px var(--track-line);
+  transition: box-shadow 420ms var(--track-ease), background 420ms var(--track-ease);
+}
+
+.track-stop.is-done .track-stop-mark {
+  background: var(--track-live);
+  box-shadow: inset 0 0 0 2px var(--track-live);
+}
+
+.track-stop.is-now .track-stop-mark {
+  background: var(--track-live);
+  box-shadow: inset 0 0 0 2px var(--track-live),
+              0 0 0 4px var(--track-live-soft);
+}
+
+.track-stop-pulse {
+  position: absolute;
+  inset: -3px;
+  border-radius: 999px;
+  border: 2px solid var(--track-live);
+  animation: track-ripple 2.2s var(--track-ease) infinite;
+}
+
+@keyframes track-ripple {
+  0%   { opacity: 0.7; transform: scale(0.8); }
+  70%  { opacity: 0;   transform: scale(2.1); }
+  100% { opacity: 0;   transform: scale(2.1); }
+}
+
+.track-stop-label {
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: center;
+  color: var(--track-ink-3);
+  transition: color 420ms var(--track-ease);
+  /* Five labels across a 320px screen is 60px each. Truncating is better than
+     wrapping "On the way" into three lines and shoving the rail out of line. */
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-stop.is-done .track-stop-label { color: var(--track-ink-2); }
+.track-stop.is-now .track-stop-label {
+  color: var(--track-ink);
+  font-weight: 700;
+}
+
+/* ---------------------------------------------------------------- the map */
+
+.track-stage {
+  position: relative;
+}
+
+.track-map {
+  position: relative;
+  /* Tall enough to hold a journey, short enough that the rider card floating at
+     its foot does not push the order details off a small screen. */
+  height: clamp(240px, 44vh, 360px);
+  border-radius: var(--track-radius);
+  overflow: hidden;
+  background: var(--track-raised);
+  box-shadow: var(--track-shadow);
+  /* An inset hairline rather than a border: a border at this radius against a
+     photographic basemap shows the join, an inset ring sits on top of it. */
+  outline: 1px solid var(--track-hairline);
+  outline-offset: -1px;
+  isolation: isolate;
+}
+
+.track-map-base,
+.track-map-ink {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.track-map-base {
+  object-fit: cover;
+  /* Matches the SVG's `xMidYMid slice`. The frame is quantised to 40px steps,
+     so the element and the image can differ by up to half a step; cropping both
+     the same way from the same centre is what keeps the markers over the right
+     streets. */
+  object-position: center;
+}
+
+.track-map-ink {
+  pointer-events: none;
+}
+
+.track-map-empty {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    135deg,
+    var(--track-raised) 0%,
+    var(--track-panel) 50%,
+    var(--track-raised) 100%
+  );
+}
+
+.track-map-shimmer {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    color-mix(in oklch, var(--track-ink-3) 10%, transparent) 50%,
+    transparent 80%
+  );
+  background-size: 220% 100%;
+  animation: track-sweep 1.6s linear infinite;
+}
+
+@keyframes track-sweep {
+  from { background-position: 180% 0; }
+  to   { background-position: -80% 0; }
+}
+
+.track-map-note {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(12px + var(--track-attrib));
+  padding: 8px 10px;
+  border-radius: var(--track-radius-sm);
+  background: color-mix(in oklch, var(--track-panel) 88%, transparent);
+  backdrop-filter: blur(8px);
+  font-size: 0.75rem;
+  color: var(--track-ink-2);
+}
+
+/* ------------------------------------------------------- what is on the map */
+
+.track-asthecrow {
+  stroke: var(--track-route);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 1 7;
+  opacity: 0.5;
+}
+
+.track-trail {
+  fill: none;
+  stroke: var(--track-route);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.55;
+}
+
+/* ⚠️ THESE RULES SERVE BOTH MAPS. The interactive Google map builds the same
+   markers as DOM inside an overlay; the static fallback renders them as JSX
+   over a proxied PNG. `components/track/markers.ts` holds the geometry and this
+   holds the paint, so a diner who drops from one map to the other mid-delivery
+   does not watch the rider change shape. */
+.track-pin-disc { fill: var(--track-panel); }
+.track-pin-glyph {
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.track-pin-door .track-pin-disc  { fill: var(--track-door); }
+.track-pin-door .track-pin-glyph { stroke: var(--track-panel); }
+
+/* Ringed rather than glyphed — `LiveMap.tsx` argues why at this size. */
+.track-pin-kitchen .track-pin-disc {
+  fill: var(--track-kitchen);
+  stroke: var(--track-panel);
+  stroke-width: 2.5;
+}
+
+/* ------------------------------------------------- the interactive map */
+
+.track-map-canvas {
+  position: absolute;
+  inset: 0;
+}
+
+/* ⚠️ THE GOOGLE MAP HAS ITS OWN GROUND AND IT IS NOT OURS. Until tiles arrive
+   the container paints Google's default grey, which under the dark palette is
+   a bright slab where the map should be. */
+.track-map-canvas > div {
+  background: var(--track-raised) !important;
+}
+
+/* ⚠️ GOOGLE'S ATTRIBUTION IS NOT OURS TO MOVE OR COVER. The logo at the foot
+   left and the "Map data © / Terms" links at the foot right are a condition of
+   the Maps Platform terms, and the rider card was sitting on top of both — it
+   spans the full width and floated ten pixels from the bottom. `--track-attrib`
+   is the strip reserved for them; anything this page floats over the map clears
+   it. Kept on the static map too, where the strip is simply more map: one
+   number, and no chance of the wrong map being the one that breaks the terms. */
+.track-page { --track-attrib: 30px; }
+
+/* This page's own map controls. Google's defaults are opaque white chips with a
+   hard shadow — three bright slabs over a warm-charcoal map, plus a camera
+   widget for tilt and rotate that nobody tracking a dinner needs. Turned off in
+   `GoogleLiveMap`, and these are what replaced them. */
+.track-map-tools {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.track-map-tools button {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--track-hairline);
+  background: color-mix(in oklch, var(--track-panel) 88%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--track-shadow);
+  color: var(--track-ink-2);
+  transition: color 140ms var(--track-ease), background 140ms var(--track-ease);
+}
+
+.track-map-tools button:hover { color: var(--track-ink); }
+.track-map-tools button:active { transform: scale(0.94); }
+.track-map-tools button:focus-visible {
+  outline: 2px solid var(--track-live);
+  outline-offset: 2px;
+}
+
+.track-map-tools svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Full screen makes the map the whole device, so the panel's rounding and its
+   inset hairline have nothing left to sit against. */
+.track-map:fullscreen {
+  height: 100dvh;
+  border-radius: 0;
+  outline: none;
+}
+
+/* A marker inside the overlay. Positioned by `GoogleLiveMap.paint`, which
+   writes the transform; everything else about it is here. */
+.track-marker-holder {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  will-change: transform;
+}
+
+.track-marker {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  /* The 48px box is centred on its own point by the transform the painter
+     writes; this puts the SVG's origin at the holder's origin so that the
+     translate lands on the marker's middle. */
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+/* The way back, once the diner has panned somewhere of their own. Shown only
+   after they take the camera — a control that is always there is a control
+   that says the map moves on its own. */
+.track-recentre {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px 7px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--track-hairline);
+  background: color-mix(in oklch, var(--track-panel) 92%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--track-shadow-float);
+  color: var(--track-ink);
+  font-size: 0.78rem;
+  font-weight: 600;
+  animation: track-rise 260ms var(--track-ease) both;
+}
+
+.track-recentre svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: var(--track-live);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.track-recentre:active { transform: scale(0.97); }
+.track-recentre:focus-visible {
+  outline: 2px solid var(--track-live);
+  outline-offset: 2px;
+}
+
+.track-rider-dot {
+  fill: var(--track-live);
+  stroke: var(--track-panel);
+  stroke-width: 2.5;
+}
+
+/* The bright centre. Without it the marker is a flat green coin; with it there
+   is a highlight to fix the eye on, which is what makes a small dot on a busy
+   map read as a position rather than as part of the map. */
+.track-rider-core {
+  fill: var(--track-panel);
+  opacity: 0.92;
+}
+
+/* Outlined in the panel colour so it separates from the disc it sits on
+   instead of merging into one lozenge. */
+.track-rider-heading {
+  fill: var(--track-live);
+  stroke: var(--track-panel);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+
+.track-rider-accuracy {
+  fill: var(--track-live);
+  opacity: 0.1;
+  stroke: var(--track-live);
+  stroke-opacity: 0.22;
+  stroke-width: 1;
+}
+
+/* The outward ripple. This is the only thing on the page that says "right now"
+   without words, and it is the reason a rider stopped at a light still reads as
+   present rather than as a frozen screenshot. */
+.track-rider-pulse {
+  fill: var(--track-live);
+  transform-origin: center;
+  transform-box: fill-box;
+  animation: track-ripple 2.6s var(--track-ease) infinite;
+}
+
+/* ⚠️ A STALE FIX LOOKS DIFFERENT, AND MUST. The marker stops pulsing and fades
+   the moment the position is older than the page is willing to vouch for — a
+   confident green dot over a rider whose handset went into a basement six
+   minutes ago is the one genuinely misleading thing this component could do. */
+.track-rider.is-stale { opacity: 0.55; }
+.track-rider.is-stale .track-rider-dot { fill: var(--track-ink-3); }
+
+@media (prefers-reduced-motion: reduce) {
+  .track-rider-pulse,
+  .track-stop-pulse,
+  .track-chip-dot,
+  .track-map-shimmer {
+    animation: none;
+  }
+  .track-rider-pulse { opacity: 0.18; }
+}
+
+/* ------------------------------------------------------------ the rider card */
+
+/* Floated over the foot of the map rather than placed under it: the two are one
+   answer to one question, and separating them makes the reader join "Ramesh is
+   2 km away" to a dot themselves. */
+.track-rider-card {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  /* Clear of Google's logo and Terms links — see `--track-attrib`. */
+  bottom: calc(10px + var(--track-attrib));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: var(--track-radius-sm);
+  background: color-mix(in oklch, var(--track-panel) 90%, transparent);
+  backdrop-filter: blur(14px) saturate(1.3);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  box-shadow: var(--track-shadow-float);
+  border: 1px solid var(--track-hairline);
+  animation: track-rise 420ms var(--track-ease) both;
+}
+
+@keyframes track-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: none; }
+}
+
+.track-rider-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  background: var(--track-live-soft);
+  color: var(--track-live-ink);
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
+.track-rider-card.is-stale .track-rider-avatar {
+  background: color-mix(in oklch, var(--track-ink-3) 16%, transparent);
+  color: var(--track-ink-2);
+}
+
+.track-rider-words { min-width: 0; }
+
+.track-rider-who {
+  font-size: 0.95rem;
+  font-weight: 650;
+  letter-spacing: -0.006em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-rider-verb {
+  font-weight: 500;
+  color: var(--track-ink-2);
+}
+
+.track-rider-detail {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--track-ink-2);
+}
+
+.track-rider-detail strong {
+  font-weight: 650;
+  color: var(--track-ink);
+}
+
+.track-warn { color: var(--track-warn); }
+
+.track-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.5;
+}
+
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* -------------------------------------------------------------- everything else */
+
+.track-card {
+  margin-top: 16px;
+  padding: 16px;
+  border-radius: var(--track-radius);
+  background: var(--track-panel);
+  border: 1px solid var(--track-hairline);
+  box-shadow: var(--track-shadow);
+}
+
+.track-card-quiet {
+  margin-top: 0;
+  text-align: center;
+  padding: 32px 20px;
+}
+
+.track-card-courier {
+  border-color: color-mix(in oklch, var(--track-live) 32%, transparent);
+  background: linear-gradient(
+    var(--track-live-soft),
+    var(--track-live-soft)
+  ), var(--track-panel);
+}
+
+.track-subtitle {
+  font-size: 0.98rem;
+  font-weight: 650;
+  letter-spacing: -0.008em;
+}
+
+.track-prose {
+  font-size: 0.95rem;
+  line-height: 1.5;
+  color: var(--track-ink-2);
+}
+
+.track-link {
+  display: inline-block;
+  margin-top: 8px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--track-live-ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.5px;
+}
+
+.track-facts {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--track-hairline);
+}
+
+.track-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 7px 0;
+}
+
+.track-fact dt {
+  flex: none;
+  font-size: 0.85rem;
+  color: var(--track-ink-3);
+}
+
+.track-fact dd {
+  text-align: right;
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
+.track-alert {
+  margin-top: 12px;
+  font-size: 0.85rem;
+  color: var(--track-danger);
+}
+
+/* ------------------------------------------------------------------ feedback */
+
+.track-stars {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+/* 44px is the smallest target a thumb reliably hits, and this form is filled in
+   at a doorway with one hand and a bag of food in the other. */
+.track-star {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--track-radius-sm);
+  border: 1px solid var(--track-hairline);
+  background: var(--track-raised);
+  color: var(--track-ink-3);
+  transition: transform 160ms var(--track-ease), color 160ms var(--track-ease),
+              border-color 160ms var(--track-ease), background 160ms var(--track-ease);
+}
+
+.track-star svg { width: 22px; height: 22px; fill: currentColor; }
+
+.track-star.is-lit {
+  color: var(--track-star);
+  border-color: color-mix(in oklch, var(--track-star) 45%, transparent);
+  background: color-mix(in oklch, var(--track-star) 14%, transparent);
+}
+
+.track-star:active { transform: scale(0.94); }
+
+.track-textarea {
+  margin-top: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--track-radius-sm);
+  border: 1px solid var(--track-line);
+  background: var(--track-raised);
+  color: inherit;
+  /* 16px exactly. Anything smaller and iOS Safari zooms the whole page in when
+     the field is focused, and the diner is left panning a zoomed layout. */
+  font-size: 16px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.track-textarea:focus-visible,
+.track-star:focus-visible,
+.track-submit:focus-visible {
+  outline: 2px solid var(--track-live);
+  outline-offset: 2px;
+}
+
+.track-submit {
+  margin-top: 12px;
+  width: 100%;
+  padding: 13px 16px;
+  border-radius: var(--track-radius-sm);
+  border: none;
+  background: var(--track-ink);
+  color: var(--track-bg);
+  font-size: 0.98rem;
+  font-weight: 650;
+  transition: opacity 160ms var(--track-ease), transform 160ms var(--track-ease);
+}
+
+.track-submit:disabled { opacity: 0.45; }
+.track-submit:not(:disabled):active { transform: scale(0.985); }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
