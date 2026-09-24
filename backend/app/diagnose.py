@@ -1304,6 +1304,48 @@ async def _riders() -> int:
             )
         ).scalar_one()
         print(f"  invited / still waiting  {invited} / {uninvited}")
+
+        # ⚠️ META'S ANSWER, NOT OURS. A template name in the environment proves
+        # only that somebody typed one; whether Meta approved it — and which
+        # CATEGORY it ended up in, since a re-categorisation to MARKETING costs
+        # more per send and carries per-user limits — is a different fact, and
+        # it is the one that decides whether a rider ever gets the app.
+        if template and settings.platform_access_token and settings.platform_waba_id:
+            import httpx
+
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as http:
+                    reply = await http.get(
+                        "https://graph.facebook.com/v23.0/"
+                        f"{settings.platform_waba_id}/message_templates",
+                        params={
+                            "name": template,
+                            "access_token": settings.platform_access_token,
+                        },
+                    )
+                found = (reply.json().get("data") or []) if reply.status_code == 200 else []
+                if not found:
+                    print(f"  {template}: NOT ON THE WABA — nothing will send")
+                    problems.append(
+                        f"RIDER_APP_TEMPLATE names {template}, which does not "
+                        "exist on the platform WABA. Run: gh workflow run "
+                        "Repair -f task=rider-app-template"
+                    )
+                for item in found:
+                    print(
+                        f"  {item.get('name')}: {item.get('status')} "
+                        f"({item.get('category')}, {item.get('language')})"
+                    )
+                    if item.get("status") != "APPROVED":
+                        print("    no invite sends until Meta approves it")
+                    if item.get("category") not in (None, "UTILITY"):
+                        print(
+                            f"    submitted as UTILITY, Meta made it "
+                            f"{item.get('category')} — costs more per send"
+                        )
+            except Exception as unreachable:  # noqa: BLE001
+                print(f"  could not read the template back: {unreachable}")
+
         if template and uninvited:
             print("    the inviter loop sends these on its next tick")
 
