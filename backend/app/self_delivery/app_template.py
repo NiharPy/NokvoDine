@@ -3,6 +3,7 @@
     python -m app.self_delivery.app_template show      # what would be submitted
     python -m app.self_delivery.app_template submit    # create it on the WABA
     python -m app.self_delivery.app_template status    # read it back
+    python -m app.self_delivery.app_template whoami    # what the token can see
 
 ⚠️ **README §42 SAID NOTHING IN CODE CAN CREATE A TEMPLATE, AND THAT WAS ABOUT
 A CUSTOMER'S WABA.** `self_delivery_template` is registered by hand because it
@@ -150,6 +151,66 @@ async def _waba_id(http: httpx.AsyncClient, token: str) -> str:
     )
 
 
+async def _whoami(http: httpx.AsyncClient, token: str) -> int:
+    """What the platform token actually is, and which WABAs it can reach.
+
+    ⚠️ WRITTEN BECAUSE DISCOVERY FAILED TWICE AND SAID ALMOST NOTHING. The first
+    attempt passed the wrong access token and got a bare 400; the second got a
+    clean answer whose `granular_scopes` named no WhatsApp Business Account at
+    all. Guessing a third time is worse than asking the token to describe
+    itself — and the answer is needed exactly once, to fill in
+    `PLATFORM_WABA_ID`.
+
+    Read-only, and prints identifiers rather than credentials.
+    """
+    if settings.whatsapp_app_id and settings.whatsapp_app_secret:
+        inspector = f"{settings.whatsapp_app_id}|{settings.whatsapp_app_secret}"
+    else:
+        inspector = token
+
+    response = await http.get(
+        f"{GRAPH}/debug_token",
+        params={"input_token": token, "access_token": inspector},
+    )
+    data = (response.json().get("data") or {}) if response.status_code == 200 else {}
+    print(f"debug_token: HTTP {response.status_code}")
+    print(f"  type       {data.get('type')}")
+    print(f"  app_id     {data.get('app_id')}")
+    print(f"  user_id    {data.get('user_id')}")
+    print(f"  expires_at {data.get('expires_at')}")
+    print(f"  scopes     {', '.join(data.get('scopes') or []) or '(none)'}")
+    print("  granular_scopes:")
+    for scope in data.get("granular_scopes") or []:
+        print(f"    {scope.get('scope')}: {scope.get('target_ids') or '(no targets)'}")
+
+    # The businesses this token acts for, and the WABAs each owns. This is the
+    # route that does not depend on granular scopes being populated.
+    for path, label in (
+        ("me/businesses", "businesses"),
+        ("me/accounts", "accounts"),
+    ):
+        r = await http.get(f"{GRAPH}/{path}", params={"access_token": token})
+        print(f"\n{label}: HTTP {r.status_code}")
+        if r.status_code != 200:
+            print(f"  {(r.json().get('error') or {}).get('message', '')[:160]}")
+            continue
+        for item in (r.json().get("data") or [])[:10]:
+            print(f"  {item.get('id')}  {item.get('name')}")
+            if label != "businesses":
+                continue
+            owned = await http.get(
+                f"{GRAPH}/{item.get('id')}/owned_whatsapp_business_accounts",
+                params={"access_token": token},
+            )
+            if owned.status_code == 200:
+                for waba in (owned.json().get("data") or []):
+                    print(f"    WABA {waba.get('id')}  {waba.get('name')}")
+            else:
+                msg = (owned.json().get("error") or {}).get("message", "")
+                print(f"    (cannot list WABAs: {msg[:120]})")
+    return 0
+
+
 async def _run(action: str) -> int:
     if action == "show":
         print(json.dumps(definition(), indent=2))
@@ -162,8 +223,14 @@ async def _run(action: str) -> int:
         return 2
 
     async with httpx.AsyncClient(timeout=TIMEOUT) as http:
+        if action == "whoami":
+            return await _whoami(http, token)
+
         waba = await _waba_id(http, token)
         print(f"platform WABA: {waba}")
+
+        if action == "whoami":
+            return await _whoami(http, token)
 
         if action == "status":
             response = await http.get(
@@ -218,7 +285,7 @@ async def _run(action: str) -> int:
 
 def main(argv: list[str]) -> int:
     action = argv[1] if len(argv) > 1 else "show"
-    if action not in ("show", "submit", "status"):
+    if action not in ("show", "submit", "status", "whoami"):
         print(__doc__)
         return 2
     return asyncio.run(_run(action))
