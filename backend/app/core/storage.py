@@ -169,6 +169,17 @@ def _public_url(blob_name: str) -> str:
     )
 
 
+def public_url(blob_name: str) -> str:
+    """The URL a public-read object is served from.
+
+    ⚠️ ONLY EVER FOR OBJECTS WRITTEN WITH `ACL="public-read"`. Everything under
+    the document prefix is deliberately written without an ACL and is private —
+    handing one of those out through here would produce a link that 403s, or
+    worse, one that does not. `document_url` is the signed path for those.
+    """
+    return _public_url(blob_name)
+
+
 async def upload_image(upload: UploadFile, prefix: str) -> tuple[str, str]:
     """Store a processed image. Returns (public_url, blob_name)."""
     raw = await _read_capped(upload)

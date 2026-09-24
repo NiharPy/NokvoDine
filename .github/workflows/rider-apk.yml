@@ -99,3 +99,48 @@ jobs:
           # Long enough to pilot with, short enough that old builds do not
           # accumulate as installable artefacts nobody is tracking.
           retention-days: 30
+
+  # ⚠️ A SEPARATE JOB, AND `environment: production` IS THE POINT. The Spaces
+  # credentials can write to the bucket that serves every restaurant's menu
+  # photographs, so they live where the deploy's Azure credentials already live
+  # — the production environment — rather than as repository secrets any
+  # workflow on any branch could reach.
+  #
+  # ⚠️ AND `main` ONLY. A pull request must be able to prove the app still
+  # compiles without replacing the APK that riders are downloading.
+  publish:
+    needs: apk
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nokvo-rider-apk
+
+      - name: Put it where a rider can reach it
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SPACES_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET }}
+          BUCKET: ${{ secrets.SPACES_BUCKET }}
+          REGION: ${{ secrets.SPACES_REGION }}
+        run: |
+          set -euo pipefail
+          apk="$(ls nokvo-rider-*.apk | head -1)"
+          endpoint="https://${REGION}.digitaloceanspaces.com"
+
+          # ⚠️ TWO OBJECTS, AND BOTH MATTER. The `-<sha>` copy is what makes a
+          # bad release recoverable — the stable key can be re-pointed at any
+          # previous build without a rebuild. The stable key is what makes a
+          # link sent to a rider three months ago still fetch today's app,
+          # which is the whole reason the invite carries a link and not a file.
+          aws s3 cp "$apk" "s3://${BUCKET}/rider/nokvo-rider-${GITHUB_SHA::7}.apk" \
+            --endpoint-url "$endpoint" --acl public-read \
+            --content-type application/vnd.android.package-archive
+
+          aws s3 cp "$apk" "s3://${BUCKET}/rider/nokvo-rider.apk" \
+            --endpoint-url "$endpoint" --acl public-read \
+            --content-type application/vnd.android.package-archive \
+            --cache-control "public, max-age=300"
+
+          echo "published: https://${BUCKET}.${REGION}.digitaloceanspaces.com/rider/nokvo-rider.apk"

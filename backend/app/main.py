@@ -35,6 +35,7 @@ from app.api import (
     billing,
     documents,
     places,
+    rider_app,
     self_delivery,
     settlement,
     terms,
@@ -390,6 +391,7 @@ app.include_router(partners.public_router)
 app.include_router(partners.router)
 # Public and unauthenticated: a rider holds a link, not a session. Registered
 # beside the courier webhook because both are reached by a token in the path.
+app.include_router(rider_app.router)
 app.include_router(self_delivery.router)
 # The restaurant's own wallet, tenant-scoped; and Razorpay's webhook, which is
 # authenticated by a path token and a body signature rather than a session.
