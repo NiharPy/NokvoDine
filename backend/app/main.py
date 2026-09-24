@@ -57,6 +57,7 @@ from app.messaging.notifier import Notifier
 from app.catalog.syncer import CatalogSyncer
 from app.delivery.dispatcher import DeliveryDispatcher
 from app.delivery.wallet import PidgeWalletMonitor
+from app.self_delivery.invite import RiderInviter
 from app.self_delivery.notify import RiderNotifier
 from app.billing.reconciler import BillingReconciler
 from app.wallet.warn import WalletWarner
@@ -260,12 +261,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # tick finds nothing. It logs once per tick and sends nothing at all while
     # `SELF_DELIVERY_TEMPLATE` is unset, which is the honest state of the
     # deployment rather than a fault.
+    rider_inviter = RiderInviter(SessionLocal)
     rider_notifier = RiderNotifier(SessionLocal)
     app.state.rider_notifier = rider_notifier
     try:
         await rider_notifier.start()
     except Exception:  # noqa: BLE001
         log.exception("rider notifier failed to start; no rider will get a link")
+
+    # The tenth loop of the shape, and the quietest: it sends a rider the
+    # Android app once and then has nothing to do until somebody hires again.
+    # Sends nothing at all while `RIDER_APP_TEMPLATE` is unset — riders keep
+    # the web page, which is what every rider had before the app existed.
+    app.state.rider_inviter = rider_inviter
+    try:
+        await rider_inviter.start()
+    except Exception:  # noqa: BLE001
+        log.exception("rider inviter failed to start; no rider will get the app")
 
     # Low delivery wallets -> the restaurant's owner. The eighth loop of this
     # shape, and the slowest: a wallet crossing the threshold is not urgent to
@@ -327,6 +339,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await pidge_wallet_monitor.stop()
         await wallet_warner.stop()
         await rider_notifier.stop()
+        await rider_inviter.stop()
         # Reverse start order, and the two loops that WRITE ORDERS first: the
         # dispatcher (a pickup advances an order) and the sweeper. Stopping
         # them before the notifier means no message is queued with nothing left

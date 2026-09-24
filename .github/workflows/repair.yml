@@ -31,6 +31,7 @@ on:
           - templates      # submit/re-read the marketing templates (§128) on a live WABA
           - flow-exchange  # drive a real checkout exchange and print every screen
           - restart-api    # bounce the api container when a background loop has wedged
+          - rider-app-template  # create the rider app invite template on NOKVO's own WABA
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
@@ -73,6 +74,11 @@ jobs:
             # the same boundary that kept publishing out of this file.
             flow-exchange) CMD="python -m app.diagnose flow-exchange" ;;
             restart-api) CMD="" ;;
+            # ⚠️ HERE AND NOT IN `diagnose.yml` BECAUSE IT WRITES TO META. It
+            # creates a template on NOKVO's own WABA the first time it runs;
+            # re-running is a read that reports what is already there, which is
+            # what makes it safe to use afterwards as a status check.
+            rider-app-template) CMD="python -m app.self_delivery.app_template submit" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
 

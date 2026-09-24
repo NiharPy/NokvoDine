@@ -89,3 +89,9 @@ class RiderOut(BaseModel):
     phone: str
     active: bool
     created_at: datetime
+
+    #: When NOKVO's own number sent them the Android app, or null when it has
+    #: not yet. The console shows "app sent" against a rider so an owner can
+    #: tell "they never got it" from "they got it and did not install it" —
+    #: which are the two support calls this feature creates.
+    app_invited_at: datetime | None = None

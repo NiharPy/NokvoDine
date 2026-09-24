@@ -1275,6 +1275,38 @@ async def _riders() -> int:
             )
         ).scalars().all()
 
+        # ---- the Android app: is anybody actually getting it?
+        #
+        # ⚠️ A RIDER ON THE WEB PAGE IS THE FAILURE THIS WHOLE APP EXISTS TO
+        # END, and it is invisible from the tracking numbers alone — a rider who
+        # never installed it produces exactly the gappy trail that a rider whose
+        # phone locked does. This separates the two.
+        from app.models.self_delivery import DeliveryPartner as _Partner
+
+        print("\nthe Android app:")
+        template = settings.rider_app_template
+        print(f"  RIDER_APP_TEMPLATE       {template or 'UNSET'}")
+        if not template:
+            print("    no rider is invited; every rider stays on the web page,")
+            print("    which cannot report a position from a locked phone")
+        uninvited = (
+            await db.execute(
+                select(func.count())
+                .select_from(_Partner)
+                .where(_Partner.app_invited_at.is_(None), _Partner.active.is_(True))
+            )
+        ).scalar_one()
+        invited = (
+            await db.execute(
+                select(func.count())
+                .select_from(_Partner)
+                .where(_Partner.app_invited_at.is_not(None))
+            )
+        ).scalar_one()
+        print(f"  invited / still waiting  {invited} / {uninvited}")
+        if template and uninvited:
+            print("    the inviter loop sends these on its next tick")
+
         print("\nthe last 10 trips that started, and whether they were tracked:")
         if not started:
             print("  NONE — no rider has tapped Start delivery")

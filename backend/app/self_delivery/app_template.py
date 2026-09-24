@@ -1,0 +1,207 @@
+"""The template that invites a rider to install the Android app.
+
+    python -m app.self_delivery.app_template show      # what would be submitted
+    python -m app.self_delivery.app_template submit    # create it on the WABA
+    python -m app.self_delivery.app_template status    # read it back
+
+⚠️ **README §42 SAID NOTHING IN CODE CAN CREATE A TEMPLATE, AND THAT WAS ABOUT
+A CUSTOMER'S WABA.** `self_delivery_template` is registered by hand because it
+lives on whichever WABA a restaurant brought with them, and NOKVO has no
+standing to write there. This one lives on NOKVO's OWN platform WABA, which
+NOKVO's own token administers — so the submission is automatable, and a template
+that has to be re-created by hand after every change is a template nobody
+changes.
+
+⚠️ **THE WABA ID IS DISCOVERED, NOT CONFIGURED.** Sending needs only the phone
+number id; creating a template needs the account behind it, and adding a fourth
+Meta identifier to the environment is a fourth thing to get wrong — README §65
+records what the third one cost. A system user token carries its own
+`granular_scopes`, each listing the WABAs it may act on, so the token answers
+the question itself. `platform_waba_id` overrides it when that is wrong.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+
+import httpx
+
+from app.core.config import settings
+
+GRAPH = "https://graph.facebook.com/v23.0"
+TIMEOUT = 30.0
+
+#: The name used when `RIDER_APP_TEMPLATE` is unset, so `submit` has something
+#: to create before anything is configured to send with it.
+DEFAULT_NAME = "nokvo_rider_app"
+
+
+def name() -> str:
+    return settings.rider_app_template or DEFAULT_NAME
+
+
+def download_url() -> str:
+    """Where the button points. ⚠️ THIS ENDPOINT, NEVER OBJECT STORAGE.
+
+    A template's button URL is frozen until Meta approves a new version, so it
+    must name something this codebase can re-point. `/api/rider/app` is a 302
+    for exactly that reason — the bucket, the region and the object key can all
+    move without a review cycle.
+    """
+    return f"{settings.public_base_url.rstrip('/')}/api/rider/app"
+
+
+def definition() -> dict:
+    """What `POST /{waba}/message_templates` is sent.
+
+    ⚠️ CATEGORY IS A REQUEST, NOT A DECISION. Meta re-categorises on review and
+    may call this MARKETING, which costs more per conversation and is subject to
+    per-user marketing limits. It is submitted as UTILITY because it is sent
+    once, to a named worker, about an account somebody just created for them —
+    but `status` prints what Meta actually decided, and that is the number that
+    matters.
+
+    ⚠️ THE BODY PARAMETERS ARE POSITIONAL: rider first, restaurant second. Meta
+    matches `{{1}}`, `{{2}}` by position with no names involved, so editing this
+    template in the dashboard to reorder them silently reassigns them — the same
+    warning `payloads.url_button_template` carries, and the same reason it is
+    worth repeating here.
+    """
+    return {
+        "name": name(),
+        "language": settings.rider_app_template_language or "en",
+        "category": "UTILITY",
+        "components": [
+            {
+                "type": "BODY",
+                "text": (
+                    "Hi {{1}}, {{2}} has added you as a delivery rider on NOKVO.\n\n"
+                    "Install the NOKVO Rider app to get your deliveries and to "
+                    "share your location while you ride, so the customer can see "
+                    "you on the way."
+                ),
+                "example": {"body_text": [["Ravi", "Paradise Biryani"]]},
+            },
+            {
+                "type": "FOOTER",
+                # ⚠️ SAID ON THE MESSAGE ITSELF, because the alternative is an
+                # iPhone rider tapping a download that cannot work and deciding
+                # the product is broken. They keep the web page, which works.
+                "text": "Android only. On iPhone, use the delivery link as usual.",
+            },
+            {
+                "type": "BUTTONS",
+                "buttons": [
+                    {"type": "URL", "text": "Install the app", "url": download_url()}
+                ],
+            },
+        ],
+    }
+
+
+async def _waba_id(http: httpx.AsyncClient, token: str) -> str:
+    """Which WhatsApp Business Account this token administers."""
+    if settings.platform_waba_id:
+        return settings.platform_waba_id
+
+    response = await http.get(
+        f"{GRAPH}/debug_token",
+        params={"input_token": token, "access_token": token},
+    )
+    if response.status_code != 200:
+        raise SystemExit(
+            f"could not inspect the platform token: HTTP {response.status_code}"
+        )
+    scopes = (response.json().get("data") or {}).get("granular_scopes") or []
+    for scope in scopes:
+        if scope.get("scope") in (
+            "whatsapp_business_messaging",
+            "whatsapp_business_management",
+        ):
+            targets = scope.get("target_ids") or []
+            if targets:
+                return str(targets[0])
+    raise SystemExit(
+        "the platform token names no WhatsApp Business Account. Set "
+        "PLATFORM_WABA_ID explicitly."
+    )
+
+
+async def _run(action: str) -> int:
+    if action == "show":
+        print(json.dumps(definition(), indent=2))
+        print(f"\nbutton -> {download_url()}")
+        return 0
+
+    token = settings.platform_access_token
+    if not token:
+        print("refused: PLATFORM_ACCESS_TOKEN is unset", file=sys.stderr)
+        return 2
+
+    async with httpx.AsyncClient(timeout=TIMEOUT) as http:
+        waba = await _waba_id(http, token)
+        print(f"platform WABA: {waba}")
+
+        if action == "status":
+            response = await http.get(
+                f"{GRAPH}/{waba}/message_templates",
+                params={"name": name(), "access_token": token},
+            )
+            found = (response.json().get("data") or []) if response.status_code == 200 else []
+            if not found:
+                print(f"  {name()}: NOT SUBMITTED")
+                return 1
+            for item in found:
+                print(
+                    f"  {item.get('name')}  status={item.get('status')}  "
+                    f"category={item.get('category')}  language={item.get('language')}"
+                )
+                # ⚠️ THE CATEGORY META CHOSE, NOT THE ONE REQUESTED. A template
+                # re-categorised to MARKETING costs more and is subject to
+                # per-user marketing limits.
+                if item.get("category") != "UTILITY":
+                    print(
+                        f"    note: submitted as UTILITY, Meta made it "
+                        f"{item.get('category')}"
+                    )
+            return 0
+
+        if action == "submit":
+            response = await http.post(
+                f"{GRAPH}/{waba}/message_templates",
+                params={"access_token": token},
+                json=definition(),
+            )
+            body = response.json()
+            if response.status_code >= 400:
+                # ⚠️ 2388023 IS "ALREADY EXISTS" AND IS NOT A FAILURE. Re-running
+                # this after a rename or a copy-paste should report the template
+                # rather than refuse, exactly as `marketing/provision.py` does.
+                code = ((body.get("error") or {}).get("error_subcode")
+                        or (body.get("error") or {}).get("code"))
+                message = (body.get("error") or {}).get("message", "")
+                if "already exists" in message.lower() or code == 2388023:
+                    print(f"  {name()} already exists — nothing to do")
+                    return 0
+                print(f"refused: HTTP {response.status_code}: {message}", file=sys.stderr)
+                return 1
+            print(f"  submitted {name()}: id={body.get('id')} status={body.get('status')}")
+            print("  Meta reviews this; `status` reads it back.")
+            return 0
+
+    print(f"unknown action: {action}", file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    action = argv[1] if len(argv) > 1 else "show"
+    if action not in ("show", "submit", "status"):
+        print(__doc__)
+        return 2
+    return asyncio.run(_run(action))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

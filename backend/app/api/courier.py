@@ -746,6 +746,55 @@ async def add_rider(
     return rider
 
 
+@router.post("/riders/{rider_id}/app", response_model=RiderOut)
+async def resend_app(
+    rider_id: int,
+    db: SessionDep,
+    restaurant_id: RestaurantId,
+    user: CurrentUser,
+) -> DeliveryPartner:
+    """Send this rider the Android app again.
+
+    ⚠️ IT NULLS A COLUMN RATHER THAN SENDING ANYTHING, and that is the whole
+    design. `app/self_delivery/invite.py` owns the send, so a resend inherits
+    its retries, its rate limiting and its "NOKVO's number, never the
+    restaurant's" rule for free — and a Meta outage cannot fail the button an
+    owner just pressed.
+
+    Idempotent: pressing it twice before the loop ticks sends one message, not
+    two, because the loop claims the row.
+    """
+    rider = (
+        await db.execute(
+            select(DeliveryPartner).where(
+                DeliveryPartner.id == rider_id,
+                DeliveryPartner.restaurant_id == restaurant_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if rider is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such rider.")
+    if not rider.active:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This rider is not active. Bring them back first.",
+        )
+
+    rider.app_invited_at = None
+    record(
+        db,
+        actor=user,
+        action="partner.app_resent",
+        target_type="delivery_partner",
+        target_id=rider.id,
+        detail={"restaurant_id": restaurant_id},
+    )
+    await db.commit()
+    await db.refresh(rider)
+    return rider
+
+
 @router.patch("/riders/{rider_id}", response_model=RiderOut)
 async def update_rider(
     rider_id: int,

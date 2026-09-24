@@ -824,6 +824,25 @@ class Settings(BaseSettings):
     platform_display_number: str = ""
     platform_access_token: str = ""
 
+    # The template NOKVO's own number invites a new rider to install the
+    # Android app with. Separate from `self_delivery_template`, which is the
+    # per-delivery handover and whose body parameters are order-specific.
+    #
+    # UNSET IS A SUPPORTED STATE: no invite is sent, riders keep the web page,
+    # and `diagnose riders` says so. Shipping the app ahead of the template
+    # changes nothing for anyone.
+    rider_app_template: str = ""
+    rider_app_template_language: str = "en"
+
+    # The WhatsApp Business Account behind `platform_phone_number_id`. Needed
+    # only to CREATE a template; sending needs the phone number id alone.
+    #
+    # ⚠️ DISCOVERABLE, AND LEFT UNSET ON PURPOSE. `app/self_delivery/app_template.py`
+    # reads it off the platform token's own granular scopes, so there is no
+    # fourth Meta identifier to keep in step with the other three. Set it only
+    # to override that.
+    platform_waba_id: str = ""
+
     # ⚠️ HOW LONG A DINER'S ORDER-HISTORY LINK LIVES.
     #
     # That link is a bearer credential to EVERY order the phone number has ever

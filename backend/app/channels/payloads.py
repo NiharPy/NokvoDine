@@ -173,6 +173,46 @@ def marketing_template(
     }
 
 
+def static_button_template(
+    to: str,
+    name: str,
+    *,
+    body: list[str],
+    language: str = "en",
+) -> dict:
+    """A utility template whose button URL is fixed at approval time.
+
+    ⚠️ THE DIFFERENCE FROM `url_button_template` IS THAT NOTHING IS APPENDED,
+    and getting it the wrong way round fails in opposite directions. A DYNAMIC
+    button requires exactly one button parameter and errors without it; a STATIC
+    one accepts none and errors if you send one. The rider's app download is
+    static — every rider gets the same link — so the components carry the body
+    and nothing else.
+
+    ⚠️ AND A STATIC URL IS WHY `/api/rider/app` IS A REDIRECT. Whatever is
+    registered here is frozen until Meta approves a new version, so it points at
+    an endpoint this codebase controls rather than at object storage directly.
+    """
+    return {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": name,
+            "language": {"code": language},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": clip_body(value, 1024)}
+                        for value in body
+                    ],
+                }
+            ],
+        },
+    }
+
+
 def url_button_template(
     to: str,
     name: str,

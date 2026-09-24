@@ -78,6 +78,18 @@ class DeliveryPartner(Base):
 
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    #: When NOKVO's own number sent this rider the Android app.
+    #:
+    #: ⚠️ NULL MEANS "OWES AN INVITE", WHICH IS ALSO WHAT RESEND MEANS. Every
+    #: rider who existed before the app did starts null and is invited on the
+    #: next tick, and the console's resend button simply nulls it again —
+    #: which is why there is no attempt counter beside it. A send that fails
+    #: leaves the column null and is retried; a send that succeeds stamps it
+    #: and is never repeated.
+    app_invited_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now
     )
