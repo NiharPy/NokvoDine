@@ -106,13 +106,34 @@ async def _waba_id(http: httpx.AsyncClient, token: str) -> str:
     if settings.platform_waba_id:
         return settings.platform_waba_id
 
+    # ⚠️ `debug_token` WANTS AN *APP* ACCESS TOKEN, NOT THE TOKEN BEING
+    # INSPECTED. Passing the system-user token as both `input_token` and
+    # `access_token` returns a bare 400 — which is what the first run of this
+    # did, and the message said nothing about why. `{app_id}|{app_secret}` is
+    # the documented app token form and needs no extra credential: both halves
+    # are already in the environment for the webhook signature check.
+    if settings.whatsapp_app_id and settings.whatsapp_app_secret:
+        inspector = f"{settings.whatsapp_app_id}|{settings.whatsapp_app_secret}"
+    else:
+        inspector = token
+
     response = await http.get(
         f"{GRAPH}/debug_token",
-        params={"input_token": token, "access_token": token},
+        params={"input_token": token, "access_token": inspector},
     )
     if response.status_code != 200:
+        # The body carries Meta's own explanation and no credential — the
+        # request did, but that is not echoed back. Printing it is the
+        # difference between "HTTP 400" and a fault somebody can act on.
+        detail = ""
+        try:
+            detail = (response.json().get("error") or {}).get("message", "")
+        except Exception:  # noqa: BLE001
+            detail = response.text[:200]
         raise SystemExit(
             f"could not inspect the platform token: HTTP {response.status_code}"
+            f"{': ' + detail if detail else ''}\n"
+            "Set PLATFORM_WABA_ID explicitly to skip this discovery."
         )
     scopes = (response.json().get("data") or {}).get("granular_scopes") or []
     for scope in scopes:
