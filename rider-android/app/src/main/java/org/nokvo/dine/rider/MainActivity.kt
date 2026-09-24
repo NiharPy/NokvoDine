@@ -174,15 +174,28 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------- the bridge
 
-    fun beginTracking(token: String, code: String?) {
+    /**
+     * ⚠️ `runOnUiThread` IS NOT DEFENSIVE CLUTTER — WITHOUT IT THIS CRASHES.
+     * `addJavascriptInterface` binds its object on the WebView's own private
+     * thread, and every `@JavascriptInterface` method is invoked there rather
+     * than on the main looper. Both things this does are main-thread-only:
+     * `ActivityCompat.requestPermissions` misbehaves off it, and
+     * `AlertDialog.show()` throws `CalledFromWrongThreadException` outright.
+     *
+     * So the first tap of "Start delivery" inside the app would have taken the
+     * app down — and it compiles, installs, launches and passes every
+     * structural check. That is the third time in this app that the thing which
+     * would have failed was invisible to everything except running it.
+     */
+    fun beginTracking(token: String, code: String?) = runOnUiThread {
         pendingToken = token
         pendingCode = code
         if (!hasLocation()) {
             askForLocation()
-            return
+        } else {
+            TrackingService.start(this, token, code)
+            askAboutBattery()
         }
-        TrackingService.start(this, token, code)
-        askAboutBattery()
     }
 
     /**
@@ -206,6 +219,10 @@ class MainActivity : AppCompatActivity() {
         if (asked.getBoolean("battery_asked", false)) return
         asked.edit().putBoolean("battery_asked", true).apply()
 
+        // An activity that is finishing cannot host a dialog; the rider may have
+        // backed out between the tap and this running.
+        if (isFinishing || isDestroyed) return
+
         AlertDialog.Builder(this)
             .setTitle(R.string.battery_title)
             .setMessage(R.string.battery_body)
@@ -226,7 +243,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    fun endTracking() {
+    /** Same thread rule as `beginTracking`. */
+    fun endTracking() = runOnUiThread {
         pendingToken = null
         pendingCode = null
         TrackingService.stop(this)

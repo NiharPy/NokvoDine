@@ -99,8 +99,17 @@ class TrackingService : Service() {
         override fun onLocationResult(result: LocationResult) {
             val fix = result.lastLocation ?: return
             val live = token ?: return
-            queue.add(live, fix.latitude, fix.longitude, fix.accuracy)
-            network.execute { drain() }
+            // ⚠️ THE WRITE GOES ON THE EXECUTOR TOO, NOT JUST THE SEND. This
+            // callback is delivered on the main looper, so enqueuing here put a
+            // SQLite insert and a trim on the main thread every ten seconds for
+            // the length of a delivery — the shape of an ANR on a cheap phone
+            // under load, which is most of the fleet. The executor is single
+            // threaded, so moving the write into it preserves the order the
+            // trail has to be drawn in.
+            network.execute {
+                queue.add(live, fix.latitude, fix.longitude, fix.accuracy)
+                drain()
+            }
         }
     }
 
