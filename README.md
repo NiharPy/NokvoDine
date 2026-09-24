@@ -19681,3 +19681,128 @@ enforces that they stay one.
 for a map inside a scrolling page and it does mean a diner's first instinct —
 one finger on the map — scrolls past it. No telemetry says whether anybody then
 finds the fullscreen control.
+
+
+---
+
+## 160. A rider's position that survives a locked screen (2026-09-24)
+
+§158 made the diner's map live and §159 made it a real Google map. Neither
+touched the thing that was actually broken: **the positions were barely
+arriving.**
+
+### What the data said
+
+`diagnose riders`, extended in this work to report gap distribution rather than
+a bare count, against production:
+
+| | run #1 (delivered) | run #2 (live) |
+|---|---|---|
+| Pings | 4 | 9 |
+| Typical gap | 127 s | 0 s — a burst, then nothing |
+| Worst gap | **7.0 min** | 2.6 min |
+| Trip covered | 10 min | 3 min of 60+ |
+
+⚠️ **THE COUNT ALONE READ LIKE SUCCESS AND WAS THE SYMPTOM.** "9 pings" says
+tracking works. The gaps say a nine-minute delivery had a seven-minute hole in
+it, and that run #2's nine pings were one burst while somebody looked at the
+screen, covering three minutes of an hour-long trip. The two failures — "the
+rider declined" and "the rider granted it and then pocketed the phone" — are
+indistinguishable by count and need opposite fixes, which is why the diagnostic
+now prints the distribution and flags any live trip silent for two minutes.
+
+### The cause, and why it was silent
+
+Every mobile browser suspends a backgrounded page. Nothing errors anywhere: the
+permission is granted, the endpoint works, the rows are written. The rider sees
+a page thanking them for sharing and the diner sees a frozen marker.
+
+The web page was also telling the rider something false. "The kitchen can see
+where you are" was true while they looked at it and false from the second the
+screen locked — and having been thanked for the permission, they had no way to
+know it had stopped.
+
+### What shipped first, and its ceiling
+
+A screen wake lock, a position sent the moment the page returns to the
+foreground, `maximumAge` reverted from 0 to 10s (demanding a *fresh* fix means a
+phone that cannot get one sends nothing rather than something slightly old), and
+a status line that says what actually keeps it working.
+
+⚠️ **THAT RAISED THE CEILING AND COULD NOT REMOVE IT.** A web page cannot report
+from a pocketed phone. And the rider page's own **Directions** button opens
+Google Maps, which backgrounds it — the dominant cause was in our own UI.
+
+### Why not WhatsApp, which was the obvious idea
+
+Checked rather than assumed. Meta's onboarding documentation lists live location
+as **disabled** for individual chats on a number onboarded to the Cloud API, and
+the Location templates page states real-time locations are not supported. So it
+is not that live location happens and the webhook cannot see it — putting a
+number on the Cloud API switches the feature off. That also kills the workaround:
+the rider cannot share live location into the business chat either.
+
+What WhatsApp *can* do is the reverse direction — location messages and location
+templates render a real map card, which makes it a good output channel and a
+weak input one.
+
+### The Android shell
+
+A foreground service of type `location` is the platform's own exchange: a
+permanent notification the rider can see, in return for exemption from Doze and
+battery optimisation.
+
+The app is mostly the page that already exists — `/r/<token>` in a WebView with
+one bridge, start and stop. There is no second interface to keep in step.
+
+⚠️ **PLAIN KOTLIN RATHER THAN CAPACITOR, WHICH REVERSED AN EARLIER
+RECOMMENDATION.** Capacitor's value is a native bridge to *bundled* web assets;
+this app points at the live site, so that value is unused — and the foreground
+service is the entire product here, which is better controlled directly than
+through a third-party plugin of variable quality.
+
+⚠️ **`ACCESS_BACKGROUND_LOCATION` IS DELIBERATELY ABSENT.** It is not required
+for a foreground service of type `location` started while the app is in front of
+the rider, and it is the single hardest permission to get past Play review.
+Verified in the built artifact: the permission does not appear in the compiled
+manifest.
+
+⚠️ **THE WEBVIEW IS PINNED TO ONE HOST.** `addJavascriptInterface` exposes the
+bridge to whatever the WebView has loaded, so anything that is not this
+deployment's origin is handed to the system browser. Without that rule any page
+a rider could be navigated to could start a location service on their phone.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `rider-android/` — Gradle project, ~600 lines of Kotlin |
+| New | `TrackingService.kt` — foreground service, fused location, 10s/20m |
+| New | `PingQueue.kt` — SQLite, 500 rows, oldest dropped; a dead zone is a delay, not a hole |
+| New | `MainActivity.kt` / `Bridge.kt` — WebView pinned to one host, two-method bridge |
+| New | `.github/workflows/rider-apk.yml` — its own workflow, so an Android toolchain cannot block a backend release |
+| Changed | `frontend/app/r/[token]/page.tsx` — wake lock, catch-up ping, honest status, stands down for the bridge |
+| Changed | `app/diagnose.py` — ping cadence and a gap alarm on the `riders` task |
+
+### Still open
+
+**Nobody has ridden with it.** The locked-screen claim is the entire purpose of
+this app and it is unproven until a phone goes in a pocket and the diner's
+marker keeps moving. Everything verified so far is structural: it compiles, it
+is signed, the permissions are in the artifact, the classes are in the dex.
+
+**`assetlinks.json` is not published.** Until
+`https://dine.nokvo.org/.well-known/assetlinks.json` carries the signing
+fingerprint, Android shows an app chooser rather than opening silently.
+
+**Debug signing only.** Moving to a release key later means riders uninstall
+first, so a pilot fleet should be small or the key decided before it grows.
+
+**iOS riders are unchanged.** They keep the wake-locked web page. The same
+design works on iOS with a background-location entitlement, but Apple forbids
+sideloading, so it means TestFlight or the App Store.
+
+**Nothing alerts on silence yet.** The diagnostic will now *tell* you a trip
+went quiet, but only when somebody runs it. The original sin was not that
+tracking broke — it was that it broke silently for days, and that is still true
+until the gap check becomes an alert to the restaurant.
