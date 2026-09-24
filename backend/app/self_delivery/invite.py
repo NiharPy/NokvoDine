@@ -139,7 +139,13 @@ class RiderInviter:
                                 rider.name.split()[0] if rider.name else "there",
                                 restaurant.name if restaurant else "your restaurant",
                             ],
-                            language=settings.rider_app_template_language,
+                            # ⚠️ `or "en"` BECAUSE A BLANK IS NOT THE
+                            # DEFAULT. The templates ship
+                            # `RIDER_APP_TEMPLATE_LANGUAGE=` and pydantic reads
+                            # that as "" — which overrides the field default
+                            # rather than falling back to it, and Meta refuses
+                            # a template send with an empty language code.
+                            language=settings.rider_app_template_language or "en",
                         )
                     )
                 except Exception as refused:  # noqa: BLE001
