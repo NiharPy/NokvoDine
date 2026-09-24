@@ -19806,3 +19806,113 @@ sideloading, so it means TestFlight or the App Store.
 went quiet, but only when somebody runs it. The original sin was not that
 tracking broke — it was that it broke silently for days, and that is still true
 until the gap check becomes an alert to the restaurant.
+
+---
+
+## 161. Ten hours of unsent campaigns, and the alert that went nowhere (2026-09-24)
+
+Merging §160 failed its deploy. The failure was unrelated to the change and the
+investigation found two faults, the second of which is much worse than the
+first.
+
+### The deploy was red; the release was not
+
+Step order matters here. `Ship the code` ✅, `Build and migrate` ✅,
+`Restart and verify` ❌, `Roll back` ✅. `up -d` had already started the new
+containers before the readiness gate ran, so the code was live throughout —
+confirmed against the deployed bundle, which carries `NokvoRider` and
+`wakeLock` and no longer carries the string §158 removed.
+
+⚠️ **A RED DEPLOY THAT SHIPPED IS ITS OWN HAZARD.** Nothing about the workflow's
+status says which side of the release the failure fell on, and "the deploy
+failed" reads as "the change is not out there" — which would have been exactly
+the wrong thing to believe.
+
+### What the gate was actually refusing
+
+```
+{"status":"degraded","checks":{"database":"ok","secret_key":"ok",
+ "loops":{"stale_seconds":{"campaign-sender":38169.5}}}}
+```
+
+`campaign-sender` had not ticked for ten and a half hours — since about 18:24
+the previous evening, hours before anything was merged. The api image was
+untouched by §160, so `up -d` correctly did not recreate that container and the
+hung loop simply carried on being hung.
+
+Two consecutive probes returned 3,979s and 38,169s. That is not flapping: it is
+`--workers 2` answering in turn, each worker with its own hung copy of the loop.
+
+### The hang, and why the fix does not name it
+
+**Not found.** Ruled out, in order: every `httpx.AsyncClient` on the send path
+carries a timeout; every advisory lock in the codebase is
+`pg_try_advisory_xact_lock`, never the blocking form; the one `asyncio.Lock` in
+the path is held by `async with` and releases on exception; and every other loop
+kept beating throughout, so the event loop was never blocked and `drain_once`
+was awaiting something that simply never completed.
+
+⚠️ **SO THE FIX BOUNDS THE TICK RATHER THAN CHASING THE AWAIT.** A loop with a
+dozen awaits that can each hang needs a bound more than it needs a diagnosis of
+which one it was — and the next hang will be a different await anyway.
+`_run` now wraps `drain_once` in `asyncio.timeout(90s)`; an overrun is logged,
+counted as a loop error, and retried, which is the treatment every other
+exception already got. Ninety seconds is longer than a full batch with its own
+client timeouts and shorter than the three-interval window that fails readiness.
+
+⚠️ **THE HEARTBEAT IS RECORDED AFTER THE TICK, WHICH IS WHY A HANG WAS INVISIBLE.**
+A hung tick and a dead process are indistinguishable from outside. That is the
+property that turned one stuck await into a ten-hour outage.
+
+### ⚠️ The alert fired for ten hours and reached nobody
+
+This is the fault worth remembering. `deploy/prometheus/alerts.yml` has carried
+a `LoopStalled` rule the whole time, on exactly this expression:
+
+```
+time() - nokvo_loop_heartbeat_seconds > 3 * nokvo_loop_interval_seconds
+```
+
+It fired. It was correct. And the deploy log says where it went:
+
+```
+ALERT_EMAIL_TO is unset — writing a blackhole config. Alerts will evaluate
+and route, and reach nobody.
+```
+
+**The monitoring worked and its delivery did not.** RUNBOOK §0 already lists
+`ALERT_EMAIL_TO` set *and one watchdog email received* as a per-deployment
+prerequisite, and §151 already argued that an unproven alert chain is worse than
+none because it buys the confidence without the cover. The vault holds no
+`smtp-*` or `alert-*` secret at all, so this has never been configured on this
+deployment.
+
+Detection was never the missing piece. Delivery was.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Changed | `app/marketing/sender.py` — `TICK_BUDGET_SECONDS`, a bounded tick, a named `TimeoutError` arm |
+| Changed | `.github/workflows/repair.yml` — `restart-api`, the only task that acts on the container rather than inside it |
+
+### Still open
+
+**`ALERT_EMAIL_TO` and the three `SMTP_*` values are unset**, so every alert
+this system raises still goes to a blackhole. Four vault secrets tagged
+`nokvo-environment=production` and one deploy would close it;
+`scripts/set-smtp.sh` exists to enter the password without it passing through
+scrollback. **Nothing else in this section matters as much as this one line.**
+
+**The hang itself is undiagnosed.** The bound makes it survivable and visible,
+not understood. If `campaign sender tick exceeded 90s` starts appearing in the
+logs, that is the same fault recurring — and now it says so.
+
+**No other loop is bounded.** Eight more run in this process with the same
+shape: heartbeat after the tick, no ceiling on the tick. `campaign-sender` was
+fixed because it is the one that broke; the argument applies to all nine.
+
+**A red deploy cannot be told from a failed release.** The readiness gate runs
+after `up -d`, so a gate failure leaves new code running under a red workflow.
+Either the gate should roll the images back or the failure should say plainly
+that the release shipped.
