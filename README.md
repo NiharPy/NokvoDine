@@ -19897,10 +19897,20 @@ Detection was never the missing piece. Delivery was.
 ### Still open
 
 **`ALERT_EMAIL_TO` and the three `SMTP_*` values are unset**, so every alert
-this system raises still goes to a blackhole. Four vault secrets tagged
-`nokvo-environment=production` and one deploy would close it;
-`scripts/set-smtp.sh` exists to enter the password without it passing through
-scrollback. **Nothing else in this section matters as much as this one line.**
+this system raises still goes to a blackhole. `scripts/set-alerts.sh` now does
+the whole thing in one command — it prompts with the password echoed off and
+writes six vault secrets tagged `nokvo-environment=production`, which the next
+deploy syncs into `/opt/nokvo/.env.prod`.
+
+⚠️ **IT NEEDS A HUMAN, AND THAT IS NOT A GAP IN THE TOOLING.** An SMTP password
+is a credential nobody but the operator holds, and guessing a host or a username
+would produce an alert chain that renders green and still delivers nothing —
+which is the exact failure being fixed. **Nothing else in this section matters
+as much as this one line.**
+
+The proof is a mail, not a config. `Watchdog` fires permanently and
+`alertmanager.yml.template` routes it to a daily "alerting is alive" message;
+its ABSENCE is the signal. Until one arrives the chain is unproven.
 
 **The hang itself is undiagnosed.** The bound makes it survivable and visible,
 not understood. If `campaign sender tick exceeded 90s` starts appearing in the

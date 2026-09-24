@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+#
+# Turn on alert delivery, by putting the four values Alertmanager needs into
+# Key Vault. README §161 and §162.
+#
+#   scripts/set-alerts.sh
+#
+# ⚠️ WHY THIS EXISTS. On 2026-09-24 a background loop was dead for ten and a
+# half hours. The `LoopStalled` rule fired correctly for every one of them and
+# reached nobody, because `ALERT_EMAIL_TO` was unset and
+# `render-alertmanager.py` writes a blackhole receiver when it is. Detection was
+# never the missing piece; delivery was.
+#
+# ⚠️ KEY VAULT, NOT `/opt/nokvo/.env.prod`. `scripts/set-smtp.sh` edits the env
+# file directly, which needs a shell on the droplet — and port 22 admits one
+# address that is usually not the operator's. Vault secrets tagged
+# `nokvo-environment=production` are discovered by `pull-secrets.py
+# --discover-vault` and written into that file by the next deploy, which is the
+# route `GOOGLE_MAPS_BROWSER_KEY` already takes.
+#
+# ⚠️ THE PASSWORD NEVER BECOMES AN ARGUMENT. `app/promote.py` and
+# `scripts/set-spaces.sh` both state the rule: a value on a command line is in
+# the shell history and visible in `ps` to every process on the machine for as
+# long as the command runs. It is read with echo off and handed to `az` through
+# a file that is created with `umask 077` and removed on exit.
+
+set -euo pipefail
+
+VAULT="${NOKVO_KEY_VAULT:-nokvo-dine-kv-82cdcc}"
+
+command -v az >/dev/null || { echo "refused: the Azure CLI is not installed" >&2; exit 1; }
+az account show >/dev/null 2>&1 || {
+    echo "refused: not signed in to Azure. Run: az login" >&2
+    exit 1
+}
+az keyvault secret list --vault-name "$VAULT" --maxresults 1 >/dev/null 2>&1 || {
+    echo "refused: cannot read vault '$VAULT'" >&2
+    exit 1
+}
+
+echo "Alert delivery -> Key Vault $VAULT"
+echo
+
+read -r -p "SMTP host       [smtp.gmail.com] : " HOST
+HOST="${HOST:-smtp.gmail.com}"
+read -r -p "SMTP port       [587]            : " PORT
+PORT="${PORT:-587}"
+read -r -p "Username (full email address)    : " USERNAME
+read -r -p "From address    [$USERNAME]      : " FROM_EMAIL
+FROM_EMAIL="${FROM_EMAIL:-$USERNAME}"
+read -r -p "Send alerts to  [$USERNAME]      : " ALERT_TO
+ALERT_TO="${ALERT_TO:-$USERNAME}"
+
+printf 'App password (not echoed)        : '
+read -rs PASSWORD; echo
+printf 'Confirm password                 : '
+read -rs PASSWORD2; echo
+[ "$PASSWORD" = "$PASSWORD2" ] || { echo "refused: the two passwords differ" >&2; exit 1; }
+
+# ⚠️ GOOGLE DISPLAYS AN APP PASSWORD AS FOUR GROUPS OF FOUR and the credential
+# is the sixteen characters. A 535 from a password pasted as displayed reads
+# exactly like a wrong password — README §89. Stripped here, as
+# `set-smtp.sh` and `app/messaging/mailer.py` both do.
+PASSWORD="$(printf '%s' "$PASSWORD" | tr -d '[:space:]')"
+
+[ -n "$HOST" ] && [ -n "$USERNAME" ] && [ -n "$PASSWORD" ] && [ -n "$ALERT_TO" ] || {
+    echo "refused: host, username, password and destination are all required" >&2
+    exit 1
+}
+
+umask 077
+SECRET_FILE="$(mktemp)"
+trap 'rm -f "$SECRET_FILE"' EXIT
+
+put() {
+    # $1 vault secret name, $2 value
+    printf '%s' "$2" > "$SECRET_FILE"
+    az keyvault secret set \
+        --vault-name "$VAULT" --name "$1" --file "$SECRET_FILE" \
+        --tags nokvo-environment=production \
+        --output none
+    echo "  set $1"
+}
+
+# The names are the environment variable lowercased with '-' for '_', which is
+# what `pull-secrets.py:vault_mapping` converts back on the way out.
+put smtp-host       "$HOST"
+put smtp-port       "$PORT"
+put smtp-username   "$USERNAME"
+put smtp-from-email "$FROM_EMAIL"
+put smtp-password   "$PASSWORD"
+put alert-email-to  "$ALERT_TO"
+
+echo
+echo "Stored. They reach the droplet on the NEXT DEPLOY — the vault is read by"
+echo "scripts/sync-secrets.sh during it, and Alertmanager is rendered after."
+echo
+echo "    gh workflow run CI    # or push anything to main"
+echo
+echo "Then confirm the render step no longer says 'blackhole', and watch for the"
+echo "first mail. Until one actually arrives the chain is unproven — RUNBOOK §0."
