@@ -20019,3 +20019,127 @@ matters more than any client fix.
 
 **Alerts still go to a blackhole.** §161's open item, unchanged, and still the
 single highest-value line in this file.
+
+---
+
+## 163. The rider gets the app from NOKVO's own number (2026-09-24)
+
+§160–162 built an Android app and made a delivery link open it. This is how a
+rider comes to have it at all: added in the console, invited by NOKVO's own
+number, installed once, and every delivery link afterwards opens the app.
+
+### ⚠️ WhatsApp cannot carry the APK
+
+Checked rather than assumed. The Cloud API's document types are a closed list —
+`.txt`, `.doc/.docx`, `.xls/.xlsx`, `.ppt/.pptx`, `.pdf` — and
+`application/vnd.android.package-archive` is not on it. The consumer app
+forwards APKs happily; the Business API refuses.
+
+So the invite carries a link. Which is better anyway: the link always fetches
+the current build, so a message sent three months ago is never stale.
+
+### `/api/rider/app` is a redirect, and that is the load-bearing part
+
+⚠️ **A TEMPLATE'S BUTTON URL IS FROZEN AT APPROVAL TIME.** Changing it is
+another review cycle. So the button names an endpoint this codebase controls,
+and the bucket, the region, the object key and the CDN host can all move without
+asking Meta again. 302 rather than 301 for the same reason — a permanent
+redirect is cached on the handset forever.
+
+CI publishes two objects: `rider/nokvo-rider-<sha>.apk`, so a bad release is
+recovered by re-pointing the stable key at a previous build, and
+`rider/nokvo-rider.apk`, which is what the endpoint serves.
+
+⚠️ **THE PUBLISH JOB CARRIES `environment: production`.** The Spaces credentials
+can write to the bucket serving every restaurant's menu photographs, so they sit
+where the deploy's Azure credentials already sit rather than as repository
+secrets any workflow on any branch could reach. And `main` only: a pull request
+must prove the app compiles without replacing the APK riders are downloading.
+
+### A column and a loop, not a line in the create endpoint
+
+A WhatsApp send inside the console's request has two failure modes and both are
+bad: swallow the error and the invite is lost silently, or raise it and adding a
+rider fails because Meta was briefly slow.
+
+`delivery_partners.app_invited_at` null means owed. The loop claims rows with
+`skip_locked` — the api runs two workers, and without it a rider is messaged
+twice and NOKVO pays for both. ⚠️ **A refused send leaves the column null and is
+retried**: the realistic failures are a template still in review and a number
+typed wrong, and stamping either would silently deny a working rider the app
+forever. Resend nulls the column rather than sending anything, so it inherits
+the loop's retries and cannot fail the button an owner just pressed.
+
+The tick is bounded at 60s. Every loop written after §161 gets a ceiling.
+
+### ⚠️ This template can be created from code, and §42's rule still holds
+
+README §42 said nothing in code can create a template. That was about a
+**customer's** WABA, where NOKVO has no standing to write. This one lives on
+NOKVO's own platform WABA, which NOKVO's own token administers — so
+`app/self_delivery/app_template.py` submits it, and a template that has to be
+re-created by hand after every change is a template nobody changes.
+
+### What the WABA discovery cost, and what it found
+
+Three attempts, and the first two failed almost silently:
+
+1. `debug_token` with the system-user token as both `input_token` and
+   `access_token` → bare `HTTP 400`. **It wants an *app* access token**;
+   `{app_id}|{app_secret}` is the documented form and both halves were already
+   in the environment for the webhook signature check.
+2. With that fixed, a clean 200 whose `granular_scopes` named no WhatsApp
+   Business Account at all.
+3. So `whoami` was written to stop guessing, and it answered:
+
+```
+type SYSTEM_USER   app_id 1380264684311808
+scopes whatsapp_business_management, whatsapp_business_messaging, public_profile
+  whatsapp_business_management:  (no targets)
+  whatsapp_business_messaging:   (no targets)
+businesses: HTTP 400  (#100) Missing Permission
+```
+
+⚠️ **THE TOKEN CANNOT NAME ITS OWN WABA.** Its WhatsApp scopes carry no target
+ids, and it lacks `business_management`, so `/me/businesses` is refused. That is
+not a bug to fix in code — it is a property of how the system user was created,
+and the answer is one identifier read out of WhatsApp Manager into
+`PLATFORM_WABA_ID`.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `app/api/rider_app.py` — `GET /api/rider/app`, a 302 to the current build |
+| New | `app/self_delivery/invite.py` — `RiderInviter`, the tenth loop of the shape |
+| New | `app/self_delivery/app_template.py` — `show` / `submit` / `status` / `whoami` |
+| New | `alembic … b4e17c9a2f30` — `delivery_partners.app_invited_at` |
+| New | `POST /api/delivery/riders/{id}/app` — resend, which nulls the column |
+| Changed | `rider-apk.yml` — a `publish` job, `environment: production`, `main` only |
+| Changed | `repair.yml` — `rider-app-template`, `rider-app-waba` |
+| Changed | `diagnose.py` — invited vs waiting on the `riders` task |
+| Changed | `payloads.py` — `static_button_template` |
+| Tests | `test_download.py` (+4), `test_rider_invite.py` (+5) |
+
+### Still open
+
+**`PLATFORM_WABA_ID` is unset and the template is unsubmitted.** Everything
+downstream is built and waiting on one identifier. Until then no rider is
+invited, which is a supported state: they keep the web page.
+
+**`RIDER_APP_TEMPLATE` is unset**, deliberately, until the template is approved.
+Setting it early is harmless — sends fail, the column stays null, and the loop
+retries — so it can go in the vault the moment the name is known.
+
+**Two guard tests caught this work, and both were right.**
+`test_every_tenant_route_is_authenticated` refused `/api/rider/app` until it was
+argued for on the public list, and `test_the_tracked_templates_hold_no_values`
+refused a language code shipped filled in. Blanking that exposed the pydantic
+trap the allowlist's own comment records: `KEY=` is the empty string, which
+overrides a field default rather than falling back to it.
+
+**A rider on an iPhone gets a link that cannot work.** The template's footer
+says Android; nothing enforces it, because device is not knowable at add-time.
+
+**Nothing has been sent to a real rider.** As with §162, everything verified is
+structural.
