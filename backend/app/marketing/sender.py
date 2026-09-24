@@ -50,6 +50,12 @@ WORKING = (CampaignStatus.paid, CampaignStatus.sending)
 MAX_CAMPAIGNS_PER_TICK = 5
 
 
+#: The longest one tick may take before it is abandoned. See `_run` — this
+#: exists because a tick that never returns is indistinguishable from a
+#: dead process, and cost ten hours of unsent campaigns on 2026-09-23.
+TICK_BUDGET_SECONDS = 90.0
+
+
 class CampaignSender:
     def __init__(
         self,
@@ -93,9 +99,42 @@ class CampaignSender:
     async def _run(self) -> None:
         while not self._stopping.is_set():
             try:
-                done = await self.drain_once()
+                # ⚠️ A TICK IS BOUNDED, AND THIS IS THE LESSON FROM AN OUTAGE.
+                # On 2026-09-23 this loop stopped beating for ten hours: no
+                # exception, no log line, no alert — `drain_once` simply never
+                # returned, and because the heartbeat is recorded AFTER the
+                # tick, a hang and a dead process are indistinguishable from
+                # outside. Campaigns stopped sending and the only symptom was
+                # `/ready` going 503, which nobody reads until a deploy fails
+                # on it.
+                #
+                # The root cause was never found, and that is exactly why this
+                # is here: a loop that can hang forever on any one of a dozen
+                # awaits needs a bound more than it needs a diagnosis of which
+                # await it was. A tick that overruns is now a logged error, a
+                # counted loop failure and a retry — the same treatment any
+                # other exception gets — instead of permanent silence.
+                #
+                # Ninety seconds: comfortably longer than a full batch of sends
+                # with their own client timeouts, and comfortably shorter than
+                # the three-interval staleness window that fails readiness.
+                async with asyncio.timeout(TICK_BUDGET_SECONDS):
+                    done = await self.drain_once()
             except asyncio.CancelledError:
                 raise
+            except TimeoutError:
+                # ⚠️ NAMED SEPARATELY FROM THE CATCH-ALL BELOW so it reads as
+                # what it is in the log. A tick that overran is a different
+                # fault from a tick that raised, and the two want different
+                # investigations.
+                log.error(
+                    "campaign sender tick exceeded %ss and was abandoned; "
+                    "the batch it was mid-way through stays claimed until the "
+                    "next tick re-reads it",
+                    TICK_BUDGET_SECONDS,
+                )
+                capture_loop_error("campaign-sender")
+                done = 0
             except Exception:  # noqa: BLE001 — outlive any error
                 log.exception("campaign sender tick failed")
                 capture_loop_error("campaign-sender")

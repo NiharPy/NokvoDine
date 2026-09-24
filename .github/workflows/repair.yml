@@ -30,6 +30,7 @@ on:
           - flows          # provision any Flow, endpoint token or key a live tenant is missing
           - templates      # submit/re-read the marketing templates (§128) on a live WABA
           - flow-exchange  # drive a real checkout exchange and print every screen
+          - restart-api    # bounce the api container when a background loop has wedged
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
@@ -71,8 +72,44 @@ jobs:
             # read-only. A task that writes belongs where writes are expected —
             # the same boundary that kept publishing out of this file.
             flow-exchange) CMD="python -m app.diagnose flow-exchange" ;;
+            restart-api) CMD="" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
+
+          # ⚠️ THE ONE TASK THAT IS NOT RUN *INSIDE* THE CONTAINER, because it
+          # is the container it acts on. It exists because there was no way to
+          # bounce the api without SSH, and port 22 is open to one address that
+          # is not always the operator's — so a wedged background loop meant a
+          # ten-hour outage nobody could end. `app/marketing/sender.py` now
+          # bounds its own tick, which should make this unnecessary; it is kept
+          # because the next loop to wedge will not be that one.
+          #
+          # `restart`, not `up -d --force-recreate`: the image has not changed,
+          # the process has. Restarting keeps the blast radius to this service
+          # and takes about a second behind Caddy.
+          if [ "${{ inputs.task }}" = "restart-api" ]; then
+            echo "::group::restart-api"
+            $COMPOSE restart api
+
+            # ⚠️ `/ready`, NOT `/health`, FOR THE REASON `deploy.yml` GIVES:
+            # `/health` answers the instant uvicorn binds and would call this a
+            # success with every background loop still dead — which is the exact
+            # failure this task exists to end.
+            for i in $(seq 1 18); do
+              if $COMPOSE exec -T api python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/ready',timeout=5).status==200 else 1)" 2>/dev/null; then
+                echo "ready after ${i}0s"
+                $COMPOSE exec -T api python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/ready',timeout=5).read().decode())"
+                echo "::endgroup::"
+                exit 0
+              fi
+              sleep 10
+            done
+
+            echo "::error::api restarted but /ready is still degraded after 3 minutes" >&2
+            $COMPOSE exec -T api python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/ready',timeout=5).read().decode())" || true
+            echo "::endgroup::"
+            exit 1
+          fi
           echo "::group::${{ inputs.task }}"
           # ⚠️ THE EXIT CODE IS KEPT, unlike `diagnose.yml`'s. A diagnostic exits
           # non-zero when it FINDS something, which is its normal case; a repair
