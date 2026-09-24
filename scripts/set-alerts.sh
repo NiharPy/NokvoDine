@@ -38,6 +38,50 @@ az keyvault secret list --vault-name "$VAULT" --maxresults 1 >/dev/null 2>&1 || 
     exit 1
 }
 
+# ⚠️ AND A NON-INTERACTIVE PATH, BECAUSE SOME SHELLS HAVE NO TERMINAL AT ALL.
+# An agent session, a CI step, an editor's task runner: `/dev/tty` cannot be
+# opened in any of them, so prompting is not merely awkward, it is impossible.
+# `--from-env <file>` reads the six values from an env file instead — the same
+# file local development already keeps them in, and one that .gitignore has
+# always covered.
+if [ "${1:-}" = "--from-env" ]; then
+    FROM_ENV="${2:-}"
+    [ -n "$FROM_ENV" ] || { echo "usage: $0 --from-env <env-file>" >&2; exit 1; }
+    [ -f "$FROM_ENV" ] || { echo "refused: $FROM_ENV does not exist" >&2; exit 1; }
+
+    # ⚠️ GREPPED, NOT SOURCED. Sourcing an env file executes whatever is in it,
+    # and this one holds a password somebody pasted from a browser.
+    read_env() {
+        local line
+        line="$(grep -m1 -E "^[[:space:]]*$1=" "$2" 2>/dev/null || true)"
+        line="${line#*=}"
+        line="${line%\"}"; line="${line#\"}"
+        line="${line%\'}"; line="${line#\'}"
+        printf '%s' "$line"
+    }
+
+    HOST="$(read_env SMTP_HOST "$FROM_ENV")";           HOST="${HOST:-smtp.gmail.com}"
+    PORT="$(read_env SMTP_PORT "$FROM_ENV")";           PORT="${PORT:-587}"
+    USERNAME="$(read_env SMTP_USERNAME "$FROM_ENV")"
+    FROM_EMAIL="$(read_env SMTP_FROM_EMAIL "$FROM_ENV")"; FROM_EMAIL="${FROM_EMAIL:-$USERNAME}"
+    ALERT_TO="$(read_env ALERT_EMAIL_TO "$FROM_ENV")";  ALERT_TO="${ALERT_TO:-$USERNAME}"
+    PASSWORD="$(read_env SMTP_PASSWORD "$FROM_ENV")"
+    PASSWORD="$(printf '%s' "$PASSWORD" | tr -d '[:space:]')"
+
+    missing=""
+    [ -n "$USERNAME" ] || missing="$missing SMTP_USERNAME"
+    [ -n "$PASSWORD" ] || missing="$missing SMTP_PASSWORD"
+    [ -n "$ALERT_TO" ] || missing="$missing ALERT_EMAIL_TO"
+    if [ -n "$missing" ]; then
+        echo "refused: $FROM_ENV is missing:$missing" >&2
+        echo "         Add them as KEY=value lines, then run this again." >&2
+        exit 1
+    fi
+    echo "Reading from $FROM_ENV (values not printed)"
+    store_them
+    exit 0
+fi
+
 # ⚠️ READ FROM THE TERMINAL, NOT FROM stdin — the rule `scripts/with-db.sh`
 # already states and this script was written without. Run through a wrapper
 # that does not attach a TTY, every `read` returns EOF instantly, every value
@@ -96,6 +140,8 @@ PASSWORD="$(printf '%s' "$PASSWORD" | tr -d '[:space:]')"
     exit 1
 }
 
+store_them() {
+
 umask 077
 SECRET_FILE="$(mktemp)"
 trap 'rm -f "$SECRET_FILE"' EXIT
@@ -118,6 +164,11 @@ put smtp-username   "$USERNAME"
 put smtp-from-email "$FROM_EMAIL"
 put smtp-password   "$PASSWORD"
 put alert-email-to  "$ALERT_TO"
+
+}
+
+# The interactive path falls through to here.
+store_them
 
 echo
 echo "Stored. They reach the droplet on the NEXT DEPLOY — the vault is read by"
