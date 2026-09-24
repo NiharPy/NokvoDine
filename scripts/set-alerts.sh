@@ -38,23 +38,51 @@ az keyvault secret list --vault-name "$VAULT" --maxresults 1 >/dev/null 2>&1 || 
     exit 1
 }
 
+# ⚠️ READ FROM THE TERMINAL, NOT FROM stdin — the rule `scripts/with-db.sh`
+# already states and this script was written without. Run through a wrapper
+# that does not attach a TTY, every `read` returns EOF instantly, every value
+# is empty, and the script exits on the "all required" check below having
+# prompted for nothing and written nothing. That looks from the outside exactly
+# like a script that ran and did its job, which is the worst possible failure
+# for a tool whose whole purpose is proving a silent channel works.
+# ⚠️ OPENABILITY, NOT EXISTENCE. `[ -e /dev/tty ]` passes even where the device
+# cannot be opened — it is a node on the filesystem either way — so the first
+# version of this guard let the script straight through to fail on the prompts.
+# Writing to it is the only test that answers the question being asked.
+if ! : > /dev/tty 2>/dev/null; then
+    echo "refused: this needs a terminal to prompt on, and there is none here." >&2
+    echo >&2
+    echo "  Run it directly in your own shell:" >&2
+    echo >&2
+    echo "      cd $(pwd)" >&2
+    echo "      ./scripts/set-alerts.sh" >&2
+    echo >&2
+    echo "  (It refuses rather than continuing because every prompt would read" >&2
+    echo "   EOF, every value would be empty, and it would look like it ran.)" >&2
+    exit 1
+fi
+
+ask() {
+    # $1 prompt, $2 default (optional). Answer on stdout.
+    local reply
+    printf '%s' "$1" > /dev/tty
+    read -r reply < /dev/tty
+    printf '%s' "${reply:-${2:-}}"
+}
+
 echo "Alert delivery -> Key Vault $VAULT"
 echo
 
-read -r -p "SMTP host       [smtp.gmail.com] : " HOST
-HOST="${HOST:-smtp.gmail.com}"
-read -r -p "SMTP port       [587]            : " PORT
-PORT="${PORT:-587}"
-read -r -p "Username (full email address)    : " USERNAME
-read -r -p "From address    [$USERNAME]      : " FROM_EMAIL
-FROM_EMAIL="${FROM_EMAIL:-$USERNAME}"
-read -r -p "Send alerts to  [$USERNAME]      : " ALERT_TO
-ALERT_TO="${ALERT_TO:-$USERNAME}"
+HOST="$(ask "SMTP host       [smtp.gmail.com] : " "smtp.gmail.com")"
+PORT="$(ask "SMTP port       [587]            : " "587")"
+USERNAME="$(ask "Username (full email address)    : ")"
+FROM_EMAIL="$(ask "From address    [$USERNAME]      : " "$USERNAME")"
+ALERT_TO="$(ask "Send alerts to  [$USERNAME]      : " "$USERNAME")"
 
-printf 'App password (not echoed)        : '
-read -rs PASSWORD; echo
-printf 'Confirm password                 : '
-read -rs PASSWORD2; echo
+printf 'App password (not echoed)        : ' > /dev/tty
+read -rs PASSWORD < /dev/tty; echo > /dev/tty
+printf 'Confirm password                 : ' > /dev/tty
+read -rs PASSWORD2 < /dev/tty; echo > /dev/tty
 [ "$PASSWORD" = "$PASSWORD2" ] || { echo "refused: the two passwords differ" >&2; exit 1; }
 
 # ⚠️ GOOGLE DISPLAYS AN APP PASSWORD AS FOUR GROUPS OF FOUR and the credential
