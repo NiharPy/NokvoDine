@@ -257,6 +257,33 @@ async def _run(action: str) -> int:
             return 0
 
         if action == "submit":
+            # ⚠️ PROVE IT IS A WABA BEFORE WRITING TO IT. `PLATFORM_WABA_ID` is
+            # typed in by a human from a dashboard that shows the phone number
+            # id one line above it — the two are the same shape and the wrong
+            # one was supplied first time. Listing templates is the same
+            # permission the POST needs and touches nothing, so a wrong id
+            # fails here, read-only, instead of posting a template at whatever
+            # object it happens to name.
+            check = await http.get(
+                f"{GRAPH}/{waba}/message_templates",
+                params={"limit": 1, "access_token": token},
+            )
+            if check.status_code != 200:
+                message = ""
+                try:
+                    message = (check.json().get("error") or {}).get("message", "")
+                except Exception:  # noqa: BLE001
+                    message = check.text[:200]
+                print(
+                    f"refused: {waba} does not answer as a WhatsApp Business "
+                    f"Account ({check.status_code}: {message}).\n"
+                    "Nothing was created. Check PLATFORM_WABA_ID — the phone "
+                    "number id sits one line above it on the dashboard.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"  verified {waba} answers as a WABA; submitting")
+
             response = await http.post(
                 f"{GRAPH}/{waba}/message_templates",
                 params={"access_token": token},
