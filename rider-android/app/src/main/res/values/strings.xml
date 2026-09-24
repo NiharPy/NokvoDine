@@ -6,5 +6,12 @@
     <string name="tracking_title">Sharing your location</string>
     <string name="tracking_body">Order %1$s · the customer can see where you are</string>
     <string name="no_link_title">Open your delivery link</string>
-    <string name="no_link_body">Tap the link the restaurant sent you on WhatsApp. It opens here and starts sharing your location once you tap Start delivery.</string>
+    <string name="no_link_body">Tap the delivery link the restaurant sent you on WhatsApp — it opens here. If it opened your browser instead, copy the link and paste it below.</string>
+    <string name="paste_hint">https://dine.nokvo.org/r/…</string>
+    <string name="paste_open">Open delivery</string>
+    <string name="paste_bad">That does not look like a delivery link. It should start with https://dine.nokvo.org/r/</string>
+    <string name="battery_title">Let it keep running</string>
+    <string name="battery_body">Android may stop sharing your location to save battery. Allowing it to run in the background keeps the customer\'s map moving.</string>
+    <string name="battery_allow">Allow</string>
+    <string name="battery_later">Not now</string>
 </resources>

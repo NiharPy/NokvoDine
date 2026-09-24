@@ -64,10 +64,18 @@
               gets the wake-locked web fallback. Nothing regresses for anyone
               who has not installed this.
 
-              `autoVerify` makes it open silently rather than showing a
-              disambiguation dialog — which needs assetlinks.json served from
-              https://dine.nokvo.org/.well-known/. Until that is published the
-              link still works; Android just asks the rider which app to use.
+              ⚠️ `autoVerify` IS NOT OPTIONAL POLISH — IT IS THE ONLY WAY IN.
+              This was written here as "until assetlinks.json is published,
+              Android just asks the rider which app to use", which is the
+              PRE-ANDROID-12 behaviour and wrong for anything current. Since
+              Android 12 an unverified app link gets NO chooser: the link opens
+              in the browser and the app is never offered. With no way to enter
+              a link by hand, that made the app unreachable — install it, tap
+              the link you always tap, land in Chrome.
+
+              Served now from `frontend/app/.well-known/assetlinks.json`, keyed
+              to the release signing certificate. The paste box on the launcher
+              screen is the fallback for when verification still fails.
             -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />

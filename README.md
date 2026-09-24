@@ -19791,12 +19791,10 @@ this app and it is unproven until a phone goes in a pocket and the diner's
 marker keeps moving. Everything verified so far is structural: it compiles, it
 is signed, the permissions are in the artifact, the classes are in the dex.
 
-**`assetlinks.json` is not published.** Until
-`https://dine.nokvo.org/.well-known/assetlinks.json` carries the signing
-fingerprint, Android shows an app chooser rather than opening silently.
-
-**Debug signing only.** Moving to a release key later means riders uninstall
-first, so a pilot fleet should be small or the key decided before it grows.
+**~~`assetlinks.json` is not published.~~ ~~Debug signing only.~~** Both closed
+by §162 — and the claim made here, that an unverified link "shows an app
+chooser", was **wrong**. Since Android 12 it shows nothing at all and the app
+was unreachable. §162 records what that cost.
 
 **iOS riders are unchanged.** They keep the wake-locked web page. The same
 design works on iOS with a background-location entitlement, but Apple forbids
@@ -19916,3 +19914,98 @@ fixed because it is the one that broke; the argument applies to all nine.
 after `up -d`, so a gate failure leaves new code running under a red workflow.
 Either the gate should roll the images back or the failure should say plainly
 that the release shipped.
+
+---
+
+## 162. The APK installed, and no rider could have opened it (2026-09-24)
+
+§160 shipped an Android app that compiles, signs, and installs. Asked whether it
+would actually work, the honest answer turned out to be no — and the reason was
+a sentence written from memory rather than checked.
+
+### ⚠️ The claim that was wrong, three times over
+
+The manifest, the pull request and README §160 all said that until
+`assetlinks.json` is published, "Android just asks the rider which app to use."
+
+**That is the pre-Android-12 behaviour.** Since Android 12 an unverified app
+link gets no disambiguation dialog at all: the link opens in the browser and the
+app is never offered. Combined with a launcher screen that said "tap the link
+the restaurant sent you" and gave no way to enter one, the app had **no path
+into it**. A rider would install it, tap the link they always tap, land in
+Chrome, and reasonably conclude it did nothing.
+
+Nothing would have caught this. It compiles, it installs, it launches. Every
+structural check §160 ran passed, and all of them were checks of the wrong
+thing.
+
+### The signing key was regenerated on every build
+
+Worse than it sounds, because it defeats the fix. With no `signingConfig`, AGP
+falls back to `~/.android/debug.keystore` — which an ephemeral CI runner
+**generates per run**. So:
+
+  * the certificate fingerprint changed every build, and `assetlinks.json` has
+    to be pinned to one;
+  * an App Link therefore could never verify, even with the file published;
+  * and build N+1 would refuse to install over build N with "signatures do not
+    match", so no pilot could ever be updated.
+
+Confirmed against the artifact: subject `CN=Android Debug`.
+
+### What closed it
+
+**A stable key.** Generated as PKCS12 — there is no JDK on the machine that
+built it, and AGP accepts PKCS12, which is what modern keytool produces anyway.
+Valid to 2056. Held as `ANDROID_KEYSTORE_BASE64` and backed up in Key Vault as
+`rider-signing-keystore-p12`, **untagged**, so `--discover-vault` never pulls a
+signing key into `/opt/nokvo/.env.prod`.
+
+**`assetlinks.json`, served by the Next app** at
+`frontend/app/.well-known/assetlinks.json`. A route handler rather than a static
+file under `public/`: Android requires `application/json`, and whether a server
+serves dot-prefixed directories is not a thing to discover in production from a
+rider who cannot open a link.
+
+**A paste box on the launcher screen**, validated against the same host the
+WebView is pinned to. Belt to `assetlinks.json`'s braces — it removes App Link
+verification as a single point of failure, which is what it had become.
+
+**⚠️ A battery-optimisation prompt, because a foreground service is not actually
+unkillable in this market.** Android's contract says Doze will not touch it;
+MIUI, ColorOS, FuntouchOS and Realme UI make their own rules and kill it anyway
+unless the app is exempted. Those ROMs are most of what an Indian delivery rider
+carries. Asked once, after the first trip starts, and never again if declined —
+and it opens the standard settings screen rather than firing
+`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, which Play restricts to a short list of
+app types that a delivery app is not clearly on.
+
+**Minify stays off, explicitly.** `Bridge` is reached by name from JavaScript
+and `TrackingService` by name from the manifest. A shrinker that gets either
+wrong produces an APK that installs, launches, and silently never tracks — this
+app's own failure mode, reintroduced by a build flag.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `frontend/app/.well-known/assetlinks.json/route.ts` |
+| Changed | `rider-android/app/build.gradle.kts` — release signing, debug fallback |
+| Changed | `.github/workflows/rider-apk.yml` — `assembleRelease`, key decoded to `RUNNER_TEMP`, shredded after |
+| Changed | `MainActivity.kt` — paste-a-link fallback, battery prompt |
+| Changed | `activity_main.xml`, `strings.xml` |
+| Fixed | The wrong Android-12 claim in the manifest, README §160 and `rider-android/README.md` |
+
+### Still open
+
+**Nobody has ridden with it.** Unchanged from §160 and still the only thing that
+matters. Everything verified is structural, and §162 exists because structural
+checks passed on an app nobody could open.
+
+**The OEM problem is mitigated, not solved.** A rider who declines the battery
+prompt, or whose ROM ignores the exemption, still goes silent. That is a known
+limit of doing this on Android at all, and it is why the server-side gap alarm
+matters more than any client fix.
+
+**Alerts still go to a blackhole.** §161's open item, unchanged, and still the
+single highest-value line in this file.

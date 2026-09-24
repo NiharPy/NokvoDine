@@ -28,13 +28,47 @@ android {
         buildConfig = true
     }
 
+    // ⚠️ A STABLE KEY, AND THE REASON IS NOT CEREMONY. With no signingConfig
+    // at all, AGP falls back to `~/.android/debug.keystore` — which a fresh CI
+    // runner GENERATES PER RUN. Three consequences, all of which make a pilot
+    // impossible: the fingerprint changes every build so `assetlinks.json`
+    // cannot be pinned to it, an App Link therefore never verifies, and build
+    // N+1 refuses to install over build N with "signatures do not match".
+    //
+    // The keystore arrives base64 in an environment variable rather than living
+    // in the repository, for the obvious reason. Absent, the build falls back
+    // to debug signing so that somebody without the secrets can still compile.
+    signingConfigs {
+        create("release") {
+            val store = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (!store.isNullOrBlank() && file(store).exists()) {
+                storeFile = file(store)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                storeType = "PKCS12"
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // ⚠️ MINIFY STAYS OFF. `Bridge` is reached by name from JavaScript
+            // and `TrackingService` by name from the manifest; a shrinker that
+            // gets either wrong produces an APK that installs, launches, and
+            // silently never tracks — the exact failure this whole app exists
+            // to end, reintroduced by a build flag.
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            val store = System.getenv("ANDROID_KEYSTORE_PATH")
+            signingConfig = if (!store.isNullOrBlank() && file(store).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

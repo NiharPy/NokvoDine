@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,9 +14,12 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.LinearLayout
+import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
@@ -37,7 +41,9 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var web: WebView
-    private lateinit var noLink: LinearLayout
+    private lateinit var noLink: View
+    private lateinit var linkInput: EditText
+    private lateinit var linkError: TextView
 
     /** Remembered so the permission result can resume what the page asked for. */
     private var pendingToken: String? = null
@@ -58,6 +64,9 @@ class MainActivity : AppCompatActivity() {
 
         web = findViewById(R.id.web)
         noLink = findViewById(R.id.noLink)
+        linkInput = findViewById(R.id.linkInput)
+        linkError = findViewById(R.id.linkError)
+        findViewById<Button>(R.id.openLink).setOnClickListener { openPastedLink() }
 
         web.settings.apply {
             javaScriptEnabled = true
@@ -116,16 +125,44 @@ class MainActivity : AppCompatActivity() {
         open(intent)
     }
 
+    /**
+     * A link the rider pasted, because Android would not hand one over.
+     *
+     * ⚠️ VALIDATED AGAINST THE SAME HOST THE WEBVIEW IS PINNED TO. This is a
+     * text box that decides what gets loaded into a WebView holding a native
+     * bridge, so anything that is not this deployment's own `/r/` link is
+     * refused rather than "tried".
+     */
+    private fun openPastedLink() {
+        val typed = linkInput.text.toString().trim()
+        val parsed = runCatching { Uri.parse(typed) }.getOrNull()
+        if (parsed == null || !isDeliveryLink(parsed)) {
+            linkError.setText(R.string.paste_bad)
+            linkError.visibility = View.VISIBLE
+            return
+        }
+        linkError.visibility = View.GONE
+        show(parsed)
+    }
+
+    private fun isDeliveryLink(link: Uri): Boolean {
+        val path = link.path
+        return link.scheme == "https" &&
+            link.host == BuildConfig.NOKVO_HOST &&
+            path != null && path.startsWith("/r/") && path.length > 3
+    }
+
+    private fun show(link: Uri) {
+        noLink.visibility = View.GONE
+        web.visibility = View.VISIBLE
+        web.loadUrl(link.toString())
+    }
+
     /** The delivery link, or the instruction screen when there is not one. */
     private fun open(intent: Intent?) {
         val link = intent?.data
-        val path = link?.path
-        if (link != null && link.host == BuildConfig.NOKVO_HOST &&
-            path != null && path.startsWith("/r/") && path.length > 3
-        ) {
-            noLink.visibility = View.GONE
-            web.visibility = View.VISIBLE
-            web.loadUrl(link.toString())
+        if (link != null && isDeliveryLink(link)) {
+            show(link)
             return
         }
 
@@ -145,6 +182,48 @@ class MainActivity : AppCompatActivity() {
             return
         }
         TrackingService.start(this, token, code)
+        askAboutBattery()
+    }
+
+    /**
+     * ⚠️ A FOREGROUND SERVICE IS NOT ACTUALLY UNKILLABLE IN THIS MARKET.
+     * Android's contract says Doze will not touch it; MIUI, ColorOS, FuntouchOS
+     * and Realme UI make their own rules and kill it anyway unless the app is
+     * exempted. Those ROMs are most of what an Indian delivery rider carries,
+     * which makes this the difference between the design working and the design
+     * being right on paper.
+     *
+     * Asked once, after the trip has started, so the prompt lands when it is
+     * obviously about the thing the rider just did — and never again if they
+     * decline, because a permission dialog on every delivery is how an app gets
+     * uninstalled.
+     */
+    private fun askAboutBattery() {
+        val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        if (power.isIgnoringBatteryOptimizations(packageName)) return
+
+        val asked = getSharedPreferences("rider", MODE_PRIVATE)
+        if (asked.getBoolean("battery_asked", false)) return
+        asked.edit().putBoolean("battery_asked", true).apply()
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.battery_title)
+            .setMessage(R.string.battery_body)
+            .setPositiveButton(R.string.battery_allow) { _, _ ->
+                // ⚠️ THE SETTINGS SCREEN, NOT THE DIRECT-ASK INTENT. Play bans
+                // `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` for all but a short
+                // list of app types, and a location-sharing delivery app is not
+                // clearly on it. Sending the rider to the standard settings
+                // screen asks for exactly the same exemption with none of that
+                // risk.
+                runCatching {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    )
+                }
+            }
+            .setNegativeButton(R.string.battery_later, null)
+            .show()
     }
 
     fun endTracking() {

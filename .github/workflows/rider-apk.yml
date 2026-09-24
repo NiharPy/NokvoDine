@@ -50,21 +50,47 @@ jobs:
           echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
           ls "${ANDROID_HOME}/platforms" 2>/dev/null || echo "(AGP will fetch the platform)"
 
+      - name: Unlock the signing key
+        # ⚠️ WITHOUT THIS THE BUILD IS USELESS BEYOND ONE THROWAWAY INSTALL.
+        # A CI runner generates its own debug keystore per run, so every build
+        # would carry a different signing certificate: `assetlinks.json` could
+        # never be pinned, App Links would never verify, and no build would
+        # install over the last one. Written outside the workspace so it cannot
+        # be picked up by anything that archives the checkout.
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is unset — falling back to debug signing."
+            echo "This APK will not upgrade in place and its App Links will not verify."
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rider.p12"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/rider.p12" >> "$GITHUB_ENV"
+
       - name: Build
         working-directory: rider-android
-        # `assembleDebug`, which is signed with the SDK's own debug key. That is
-        # installable by sideload and is all a pilot needs; a release build wants
-        # a keystore this repository deliberately does not hold.
-        run: gradle --no-daemon assembleDebug
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: gradle --no-daemon assembleRelease
 
       - name: Name it something a rider can recognise
         working-directory: rider-android
         run: |
           set -euo pipefail
-          built=app/build/outputs/apk/debug/app-debug.apk
+          built=app/build/outputs/apk/release/app-release.apk
           test -f "$built"
           cp "$built" "nokvo-rider-${GITHUB_SHA::7}.apk"
           ls -lh nokvo-rider-*.apk
+
+      - name: Shred the key
+        # The runner is ephemeral, but a signing key should not outlive the step
+        # that needed it even by one job.
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rider.p12"
 
       - uses: actions/upload-artifact@v4
         with:

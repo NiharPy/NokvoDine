@@ -65,9 +65,11 @@ gh workflow run "Rider APK"          # or push anything under rider-android/
 gh run download <run-id>             # the APK lands in nokvo-rider-apk/
 ```
 
-It is built `assembleDebug`, signed with the SDK's debug key — installable by
-sideload, which is all a pilot needs. A release build wants a keystore this
-repository deliberately does not hold.
+It is built `assembleRelease` and signed with the stable key from
+`ANDROID_KEYSTORE_BASE64` (backed up in Key Vault as
+`rider-signing-keystore-p12`). Without that secret the build still succeeds and
+falls back to debug signing — with a warning, because such a build cannot
+upgrade in place and its App Links will not verify.
 
 Locally, if you do have the SDK: `gradle assembleDebug` from this directory.
 
@@ -81,11 +83,13 @@ no store review is involved.
 
 - **Not run on a physical device.** The locked-screen claim is the whole point
   of this app and it is unproven until somebody rides with it.
-- **`assetlinks.json` is not published.** Until
-  `https://dine.nokvo.org/.well-known/assetlinks.json` carries this app's
-  signing-certificate fingerprint, Android shows a chooser instead of opening
-  the app silently. The link works either way.
-- **Debug signing only**, so builds are not upgradeable in place by a release
-  key later without uninstalling first.
+- ~~`assetlinks.json` is not published.~~ Published, keyed to the release
+  certificate. ⚠️ The note that used to be here — that an unverified link shows
+  a chooser — was wrong: **since Android 12 it shows nothing**, the link goes
+  straight to the browser, and the app was unreachable.
+- ~~Debug signing only.~~ Signed with a stable key from
+  `ANDROID_KEYSTORE_BASE64`, backed up in Key Vault as
+  `rider-signing-keystore-p12`. A CI runner mints a fresh debug keystore per
+  run, so before this no two builds shared a certificate.
 - **Android only.** iOS riders keep the wake-locked web page; Apple forbids
   sideloading, so an iOS build means TestFlight or the App Store.
