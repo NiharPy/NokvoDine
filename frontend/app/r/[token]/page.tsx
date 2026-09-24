@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useCallback, useEffect, useRef, useState } from "react";
+import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { metresBetween } from "@/lib/track/mercator";
 import {
@@ -66,6 +66,39 @@ function rupees(paise: number): string {
 
 type LocationState = "idle" | "watching" | "denied" | "unavailable";
 
+/**
+ * The Android app, when this page is running inside it.
+ *
+ * ⚠️ THE SAME LINK OPENS BOTH, AND THAT IS THE POINT. A rider with the app
+ * installed gets this page in a WebView with `NokvoRider` attached; a rider
+ * without it gets the same page in a browser and the wake-locked fallback
+ * below. Nothing here is conditional on which one they are — except who does
+ * the reporting.
+ */
+type RiderBridge = {
+  isNative: () => boolean;
+  version: () => string;
+  startTracking: (token: string, code: string | null) => void;
+  stopTracking: () => void;
+};
+
+declare global {
+  interface Window {
+    NokvoRider?: RiderBridge;
+  }
+}
+
+function bridge(): RiderBridge | null {
+  if (typeof window === "undefined") return null;
+  const found = window.NokvoRider;
+  // A bridge that does not answer `isNative` is not ours.
+  try {
+    return found && found.isNative() ? found : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function RiderPage({
   params,
 }: {
@@ -108,8 +141,33 @@ export default function RiderPage({
   const lastPlace = useRef<{ lat: number; lng: number } | null>(null);
   const started = run?.status === "started";
 
+  // ⚠️ THE APP OWNS THE STREAM WHEN THERE IS ONE, AND THIS PAGE STANDS DOWN.
+  // Both reporting at once would double every position and halve the battery
+  // for nothing — and the service keeps going when this page is gone, which is
+  // the entire reason it exists. The browser path below is what a rider without
+  // the app still gets.
+  const native = useMemo(() => bridge(), []);
+
+  useEffect(() => {
+    if (!native || !run) return;
+
+    if (run.status === "started") {
+      native.startTracking(token, run.code);
+      setLocation("watching");
+      return;
+    }
+
+    // Delivered, cancelled, or handed to somebody else: the trip is over and a
+    // foreground service must not outlive it.
+    if (run.status === "delivered" || run.status === "cancelled") {
+      native.stopTracking();
+    }
+  }, [native, run, token]);
+
   useEffect(() => {
     if (!started) return;
+    // Handled natively; nothing for the browser to do.
+    if (native) return;
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       setLocation("unavailable");
       return;
@@ -168,7 +226,7 @@ export default function RiderPage({
       // of the last one's distance bookkeeping.
       lastPlace.current = null;
     };
-  }, [started, token]);
+  }, [started, token, native]);
 
   // ------------------------------------------------------- keeping it alive
   //
@@ -189,6 +247,9 @@ export default function RiderPage({
 
   useEffect(() => {
     if (!started) return;
+    // Pointless inside the app: the service does not care whether the screen
+    // is on, and holding a wake lock would burn the battery to no purpose.
+    if (native) return;
     // `navigator.wakeLock` is absent on older iOS; the feature check is the
     // support matrix.
     const api = navigator.wakeLock;
@@ -231,7 +292,7 @@ export default function RiderPage({
       void sentinel?.release().catch(() => {});
       setAwake(false);
     };
-  }, [started]);
+  }, [started, native]);
 
   // ⚠️ AND A POSITION THE MOMENT THE PAGE COMES BACK. However long the phone
   // was asleep, the first thing the diner should get is where the rider is NOW
@@ -240,6 +301,7 @@ export default function RiderPage({
   // reason to stay silent, because the diner has been looking at a stale dot.
   useEffect(() => {
     if (!started) return;
+    if (native) return;
     if (typeof navigator === "undefined" || !navigator.geolocation) return;
 
     const catchUp = () => {
@@ -264,7 +326,7 @@ export default function RiderPage({
 
     document.addEventListener("visibilitychange", catchUp);
     return () => document.removeEventListener("visibilitychange", catchUp);
-  }, [started, token]);
+  }, [started, token, native]);
 
   async function advance() {
     if (!run) return;
@@ -430,9 +492,11 @@ export default function RiderPage({
                 Sharing your location
               </p>
               <p className="mt-1 text-sm text-emerald-800/80 dark:text-emerald-200/80">
-                {awake
-                  ? "This screen will stay on until you mark the order delivered. Leave the phone on the mount, or keep this page open."
-                  : "Keep this page open — sharing stops when the phone locks or you switch apps, and the customer's map freezes where you were."}
+                {native
+                  ? "Keeps working with the screen off and the phone in your pocket. Stops when you mark the order delivered."
+                  : awake
+                    ? "This screen will stay on until you mark the order delivered. Leave the phone on the mount, or keep this page open."
+                    : "Keep this page open — sharing stops when the phone locks or you switch apps, and the customer's map freezes where you were."}
               </p>
             </div>
           ) : (

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NOKVO Rider</string>
+    <string name="channel_name">Delivery in progress</string>
+    <string name="channel_description">Shows while your location is being shared with the customer.</string>
+    <string name="tracking_title">Sharing your location</string>
+    <string name="tracking_body">Order %1$s · the customer can see where you are</string>
+    <string name="no_link_title">Open your delivery link</string>
+    <string name="no_link_body">Tap the link the restaurant sent you on WhatsApp. It opens here and starts sharing your location once you tap Start delivery.</string>
+</resources>
