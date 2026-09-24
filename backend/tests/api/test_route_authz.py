@@ -42,6 +42,16 @@ PUBLIC_PREFIXES = (
     # shape as the courier webhook above, reached by a person instead of a
     # provider.
     "/api/track",
+    # ⚠️ PUBLIC AND CARRYING NO TOKEN AT ALL, WHICH IS WEAKER THAN EVERYTHING
+    # ELSE ON THIS LIST AND IS SAID PLAINLY RATHER THAN GLOSSED. `/api/rider/app`
+    # is a redirect to an APK that is already world-readable in object storage;
+    # the link is sent to riders over WhatsApp and must survive being forwarded
+    # to a second phone, so there is nothing to authenticate against. What it
+    # discloses is a build of the app, which anyone who installs it has anyway.
+    #
+    # It must never grow a second route that reads anything about a rider, an
+    # order or a restaurant — this prefix would make it public by inheritance.
+    "/api/rider",
     # ⚠️ THE WIDEST PUBLIC TOKEN IN THE SYSTEM, AND LISTED HERE DELIBERATELY
     # RATHER THAN QUIETLY PASSING. A diner reading their own order history has
     # no console account either, and the signed token in the path is the whole
