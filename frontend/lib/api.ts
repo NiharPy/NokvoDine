@@ -1079,6 +1079,8 @@ export type AdminRestaurantInput = {
    *  are cross-checked; a mismatch is a 422 rather than two numbers on one
    *  tax invoice. */
   business_pan?: string | null;
+  /** Declared, not computed — the owner answers it. Null until they have. */
+  turnover_above_threshold?: boolean | null;
   legal_name?: string | null;
   registered_address?: string | null;
   whatsapp_phone?: string | null;

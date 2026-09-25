@@ -78,17 +78,60 @@ async def test_the_pan_is_returned_to_the_console(staff, db):
     assert response.json()["restaurant"]["business_pan"] == PAN
 
 
-async def test_a_restaurant_without_a_pan_still_onboards(staff, db):
-    """⚠️ THE COLUMN IS NULLABLE AND MUST STAY REACHABLE WITHOUT IT.
+async def test_a_restaurant_cannot_onboard_without_a_pan(staff, db):
+    """⚠️ THIS REVERSES A DELIBERATE EARLIER DECISION, AND THE REASONING THEN
+    WAS NOT WRONG — IT WAS ANSWERING A DIFFERENT QUESTION.
 
-    Every restaurant onboarded before this field existed has none. The
-    compulsory thing has always been the DOCUMENT — enforced by the gate in
-    `test_onboarding_gate.py` — and making the number compulsory too would
-    refuse a visit over a card that is already in the bucket.
+    The test here used to assert the opposite, on the grounds that the
+    compulsory thing had always been the PAN *document* and refusing a visit
+    over a number, when the card was already in the bucket, helped nobody.
+
+    What changed is what the number is FOR. It is not filing; it is the
+    identity a settlement account is registered against, and a restaurant
+    onboarded without one cannot be paid past a threshold nobody discovers
+    until money is owed. A refusal at the form is cheap. A restaurant that has
+    been trading for a month and cannot be settled is not.
+
+    ⚠️ ON CREATE ONLY. `RestaurantUpdate` is untouched, so the back catalogue
+    that has no PAN stays editable — see `_tax_identity_is_complete`.
     """
     client, _ = staff
-    assert (await _onboard(client, db)).status_code == 201
-    assert (await _only(db)).business_pan is None
+    refused = await _onboard(client, db, business_pan=None)
+    assert refused.status_code == 422
+    assert "PAN" in refused.text
+
+
+async def test_turnover_above_the_threshold_requires_a_gstin(staff, db):
+    """A restaurant registered for GST must invoice under it.
+
+    ⚠️ THE DECLARATION IS ASKED, NOT COMPUTED. NOKVO cannot see a restaurant's
+    books, and the threshold is ₹20 lakh for services but ₹10 lakh in the
+    special category states — so a number NOKVO derived would be a guess
+    dressed as a fact. What can be held is the answer somebody gave.
+    """
+    client, _ = staff
+    refused = await _onboard(
+        client, db, turnover_above_threshold=True, gstin=None
+    )
+    assert refused.status_code == 422
+    assert "GSTIN" in refused.text
+
+
+async def test_below_the_threshold_a_gstin_is_not_required(staff, db):
+    client, _ = staff
+    created = await _onboard(client, db, turnover_above_threshold=False, gstin=None)
+    assert created.status_code == 201
+    assert (await _only(db)).gstin is None
+
+
+async def test_the_declaration_itself_cannot_be_skipped(staff, db):
+    """Silence is not "below the threshold". It is an unanswered question, and
+    answering it for somebody is how a restaurant ends up trading without a
+    GSTIN it was legally required to hold."""
+    client, _ = staff
+    refused = await _onboard(client, db, turnover_above_threshold=None)
+    assert refused.status_code == 422
+    assert "turnover" in refused.text.lower()
 
 
 # ------------------------------------------------------------- the cross-check
@@ -137,13 +180,18 @@ async def test_a_malformed_pan_is_refused(staff, db):
     assert "10 characters" in response.text
 
 
-async def test_either_number_alone_is_fine(staff, db):
-    """The cross-check is about a PAIR. One number cannot contradict a number
-    that was never given."""
+async def test_a_gstin_without_a_pan_is_now_refused(staff, db):
+    """⚠️ THIS ALSO REVERSES, AND FOR THE SAME REASON AS THE PAN RULE ABOVE.
+
+    It used to read "either number alone is fine", because the cross-check is
+    about a PAIR and one number cannot contradict a number that was never
+    given. That is still true of the cross-check — and no longer decides the
+    outcome, because the PAN is now required on its own account.
+    """
     client, _ = staff
-    assert (await _onboard(client, db, gstin=GSTIN)).status_code == 201
-    restaurant = await _only(db)
-    assert restaurant.gstin == GSTIN and restaurant.business_pan is None
+    refused = await _onboard(client, db, gstin=GSTIN, business_pan=None)
+    assert refused.status_code == 422
+    assert "PAN" in refused.text
 
 
 # ------------------------------------------------------------------- on update

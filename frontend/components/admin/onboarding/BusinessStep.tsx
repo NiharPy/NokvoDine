@@ -82,21 +82,53 @@ export default function BusinessStep({
       <Text
         mono
         upper
-        label="Business PAN"
+        label="Business PAN (required)"
         value={draft.business_pan}
         onChange={(value) => set("business_pan", value)}
         placeholder="AAACA0000A"
-        hint="Ten characters off the card. A sole proprietor's personal PAN is the business's — that is normal here, not a mistake."
+        hint="Required. Ten characters off the card — it is what the settlement account is registered against. A sole proprietor's personal PAN is the business's, which is normal here, not a mistake."
+      />
+
+      {/* ⚠️ ASKED, NOT COMPUTED, AND ASKED BEFORE THE GSTIN BOX FOR A REASON.
+          NOKVO cannot see a restaurant's books, and the threshold is ₹20 lakh
+          for a supply of services but ₹10 lakh in the special category states
+          — a number derived here would be a guess dressed as a fact. What can
+          be held is the answer somebody gave, and it is what decides whether
+          the field below is optional or required. */}
+      <Choice
+        label="Annual turnover"
+        value={draft.turnover_above_threshold}
+        onChange={(value) => set("turnover_above_threshold", value)}
+        options={[
+          {
+            value: "no",
+            title: "Below the GST threshold",
+            detail:
+              "Under ₹20 lakh a year — ₹10 lakh in the special category states. A GSTIN is optional; their diners get order receipts.",
+          },
+          {
+            value: "yes",
+            title: "Above the GST threshold",
+            detail:
+              "They must be registered for GST, so a GSTIN is required below and their diners get tax invoices.",
+          },
+        ]}
       />
 
       <Text
         mono
         upper
-        label="GSTIN"
+        label={
+          draft.turnover_above_threshold === "yes" ? "GSTIN (required)" : "GSTIN"
+        }
         value={draft.gstin}
         onChange={(value) => set("gstin", value)}
         placeholder="36AAAAA0000A1Z5"
-        hint="Leave empty if they aren't registered — their diners then get order receipts instead of tax invoices, which is a supported case."
+        hint={
+          draft.turnover_above_threshold === "yes"
+            ? "Required: they declared turnover above the threshold, so they are registered for GST."
+            : "Leave empty if they aren't registered — their diners then get order receipts instead of tax invoices, which is a supported case."
+        }
       />
 
       <Text

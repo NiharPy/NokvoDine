@@ -182,6 +182,10 @@ async def test_the_admin_schema_completes_a_national_number():
     from app.schemas.admin import RestaurantCreate
 
     body = RestaurantCreate(
+        # Required at create since the tax-identity rule; this test is about
+        # the phone number, not about them.
+        business_pan="AAACA0000A",
+        turnover_above_threshold=False,
         slug="tiffin-room", name="Tiffin Room", owner_phone="7569672503"
     )
 
@@ -192,6 +196,10 @@ async def test_the_admin_schema_leaves_a_full_number_alone():
     from app.schemas.admin import RestaurantCreate
 
     body = RestaurantCreate(
+        # Required at create since the tax-identity rule; this test is about
+        # the phone number, not about them.
+        business_pan="AAACA0000A",
+        turnover_above_threshold=False,
         slug="tiffin-room", name="Tiffin Room", owner_phone="917569672503"
     )
 

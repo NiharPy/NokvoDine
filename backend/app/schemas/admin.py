@@ -154,6 +154,17 @@ class _RestaurantFields(BankDetailsIn):
     #: below.
     business_pan: str | None = Field(default=None, max_length=10)
 
+    #: Whether the restaurant declares annual turnover above the GST
+    #: registration threshold — ₹20 lakh for a supply of services, which is
+    #: what a kitchen selling prepared food is.
+    #:
+    #: ⚠️ ASKED RATHER THAN COMPUTED, and stored as the declaration it is.
+    #: NOKVO cannot see a restaurant's books, and the threshold is ₹10 lakh in
+    #: the special category states — so a number would be a guess dressed as a
+    #: fact. A yes/no the owner answers is honest and is what the GSTIN rule on
+    #: `RestaurantCreate` keys off.
+    turnover_above_threshold: bool | None = Field(default=None)
+
     #: The photograph the kitchen is shown by on the `/dine` marketplace.
     #:
     #: A URL rather than an upload, because the console already has an upload
@@ -490,6 +501,41 @@ class RestaurantCreate(_RestaurantFields):
     # owner can type one field and press save.
     slug: str | None = Field(default=None, min_length=1, max_length=64,
                              pattern=SLUG_PATTERN)
+
+    @model_validator(mode="after")
+    def _tax_identity_is_complete(self) -> "RestaurantCreate":
+        """A restaurant cannot be created without the numbers it will be paid on.
+
+        ⚠️ **ON CREATE ONLY, AND `RestaurantUpdate` IS DELIBERATELY UNTOUCHED.**
+        Every restaurant onboarded before this rule existed has no declaration
+        and may have no PAN; enforcing it on update would make that back
+        catalogue un-editable — a rep could not fix a phone number without
+        first chasing a PAN. New restaurants are held to it; old ones are
+        migrated deliberately, not by being locked out of their own record.
+
+        ⚠️ **AND THIS IS WHY THE WIZARD'S CLIENT-SIDE CHECK IS NOT THE RULE.**
+        `validateStep` refuses the same things, which is where an operator
+        should meet them — but a form is a convenience and this is the
+        boundary. The staff restaurant page posts here too.
+        """
+        if not (self.business_pan or "").strip():
+            raise ValueError(
+                "A business PAN is required. It is what the settlement account "
+                "is registered against, and a restaurant cannot be paid without one."
+            )
+
+        if self.turnover_above_threshold is None:
+            raise ValueError(
+                "Say whether annual turnover is above the GST registration "
+                "threshold. It decides whether a GSTIN is required."
+            )
+
+        if self.turnover_above_threshold and not (self.gstin or "").strip():
+            raise ValueError(
+                "Turnover above the GST threshold requires a GSTIN. A "
+                "restaurant registered for GST must invoice under it."
+            )
+        return self
 
 
 class RestaurantUpdate(_RestaurantFields):

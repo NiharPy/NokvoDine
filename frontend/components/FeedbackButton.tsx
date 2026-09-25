@@ -2,6 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import {
   ApiError,
@@ -92,7 +93,7 @@ export default function FeedbackButton() {
         Feedback
       </button>
 
-      {open && (
+      {open && createPortal(
         <div
           className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/35 px-4 py-6"
           onMouseDown={(event) => {
@@ -107,7 +108,7 @@ export default function FeedbackButton() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="feedback-title"
-            className="w-full max-w-lg rounded-lg border border-black/10 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-neutral-950"
+            className="max-h-[calc(100dvh-3rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-black/10 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-neutral-950"
           >
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -190,7 +191,8 @@ export default function FeedbackButton() {
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );

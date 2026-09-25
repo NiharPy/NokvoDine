@@ -10,6 +10,19 @@ from app.models.audit import AdminAuditEvent
 from tests.api.test_bank_onboarding import BANK
 
 
+# ⚠️ SPLIT IS OPTED INTO HERE BECAUSE IT IS NO LONGER THE DEFAULT. Production
+# has had `diner_payments_split_enabled` false throughout; the CODE defaulted to
+# true, so these tests were exercising the split path by accident rather than by
+# choice. Now the default is off — registering a Cashfree vendor sends money
+# outward and must never be what happens when nobody chose — and every test that
+# wants the split says so.
+@pytest.fixture(autouse=True)
+def _split_on(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "diner_payments_split_enabled", True)
+
+
 @pytest.fixture
 async def owner(client, restaurant, make_user, sign_in, monkeypatch):
     sign_in(client, await make_user("settlement-owner", restaurant=restaurant))

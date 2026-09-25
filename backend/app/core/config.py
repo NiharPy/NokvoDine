@@ -75,7 +75,18 @@ class Settings(BaseSettings):
     #: arrangement §132 avoided by having Cashfree do the allocating. It is a
     #: deliberate temporary trade, not the design. Flip this true the day Easy
     #: Split is enabled and the manual ledger empties itself.
-    diner_payments_split_enabled: bool = True
+    # ⚠️ DEFAULT OFF, AND THE DEFAULT IS THE POINT. Production has had this
+    # `false` since before the flag was noticed here, so nothing changes there
+    # — but the code defaulted to ON, which meant any new deployment, any
+    # developer machine and every test created Cashfree Easy Split vendors by
+    # accident. Registering a settlement destination is the one thing in this
+    # system that sends money outward; it should never be what happens when
+    # nobody chose.
+    #
+    # With it off, `api/settlement.py` registers no vendor and
+    # `app/orders/settlements.py` is the stopgap: a human transfers the
+    # restaurant's share against the ledger and stamps `split_at`.
+    diner_payments_split_enabled: bool = False
     # Minutes of diner silence after which an in-progress order is forgotten
     # and the next message starts fresh — see `app/chat/idle.py`. A setting
     # rather than a constant because it is a judgement about diners, not about

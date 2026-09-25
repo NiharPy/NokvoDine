@@ -629,9 +629,31 @@ def onboard_body(**over) -> dict:
     Every onboarding test goes through here so that adding a required field to
     the gate is one edit rather than one per call site — and so that a test
     which deliberately omits something says so, by overriding it.
+
+    ⚠️ **`restaurant` IS MERGED, NOT REPLACED, AND THAT IS WHAT KEEPS THE
+    PROMISE ABOVE.** Dozens of call sites pass `restaurant={"name": ...}` to
+    change one thing; under replace semantics every one of them silently
+    dropped the required identity fields, so adding a rule to the gate broke
+    them all and the "one edit" was a fiction. Merging means a caller names
+    only what it cares about — and a test that deliberately omits a required
+    field still says so, by passing it as `None`.
     """
+    restaurant = {
+            "name": "Paradise Biryani",
+            "owner_phone": "919000000001",
+            # ⚠️ REQUIRED AT CREATE SINCE THE TAX-IDENTITY RULE. A PAN is what
+            # the settlement account is registered against, and the turnover
+            # declaration decides whether a GSTIN is required alongside it —
+            # `RestaurantCreate._tax_identity_is_complete`. Set here, once, so
+            # a test that wants to prove the rule overrides it rather than
+            # every other test carrying two fields it does not care about.
+            "business_pan": "AAACA0000A",
+            "turnover_above_threshold": False,
+    }
+    restaurant.update(over.pop("restaurant", {}))
+
     body = {
-        "restaurant": {"name": "Paradise Biryani", "owner_phone": "919000000001"},
+        "restaurant": restaurant,
         "code": "the-code",
         "plan_code": "basic_1",
         "documents": staged_documents(),

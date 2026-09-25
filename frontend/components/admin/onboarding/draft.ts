@@ -23,6 +23,10 @@ export type Draft = BankDetails & {
   registered_address: string;
   gstin: string;
   business_pan: string;
+  /** Whether the owner declares annual turnover above the GST registration
+   *  threshold. "" until answered — it is a question, and an unanswered one
+   *  must not read as "no". */
+  turnover_above_threshold: "" | "yes" | "no";
   cuisine: string;
   tags: string[];
 
@@ -105,6 +109,7 @@ export const EMPTY_DRAFT: Draft = {
   registered_address: "",
   gstin: "",
   business_pan: "",
+  turnover_above_threshold: "",
   cuisine: "",
   tags: [],
   latitude: "",
@@ -194,6 +199,21 @@ function limit(value: string, max: number): string {
 export function validateStep(step: StepId, draft: Draft): string | null {
   if (step === "business") {
     if (!draft.name.trim()) return "The restaurant needs a name.";
+
+    // ⚠️ THE SERVER IS THE RULE; THIS IS WHERE SOMEBODY MEETS IT.
+    // `RestaurantCreate._tax_identity_is_complete` refuses the same three
+    // things, and must, because the staff restaurant page posts to the same
+    // route. Repeating them here is what turns a 422 at the end of a visit
+    // into a sentence on the step that asks.
+    if (!draft.business_pan.trim()) {
+      return "A business PAN is required — it is what the settlement account is registered against.";
+    }
+    if (!draft.turnover_above_threshold) {
+      return "Say whether annual turnover is above the GST threshold. It decides whether a GSTIN is required.";
+    }
+    if (draft.turnover_above_threshold === "yes" && !draft.gstin.trim()) {
+      return "Turnover above the GST threshold requires a GSTIN.";
+    }
     // Shape only, so the message arrives while the card is still in the rep's
     // hand. The API re-checks it, and also cross-checks it against the GSTIN —
     // a check this cannot do because it needs both numbers to be valid first.
@@ -331,6 +351,10 @@ export function draftToInput(
   input.registered_address = text(draft.registered_address);
   input.gstin = draft.gstin.trim().toUpperCase() || null;
   input.business_pan = draft.business_pan.trim().toUpperCase() || null;
+  input.turnover_above_threshold =
+    draft.turnover_above_threshold === ""
+      ? null
+      : draft.turnover_above_threshold === "yes";
   input.delivery_area = generatedDeliveryArea;
   input.hours = generatedHours;
   input.support_name = text(draft.support_name);

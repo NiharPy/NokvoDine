@@ -21,6 +21,19 @@ from app.orders import payments
 from app.orders.service import OrderService
 from app.billing import cashfree
 
+
+# ⚠️ SPLIT IS OPTED INTO HERE BECAUSE IT IS NO LONGER THE DEFAULT. Production
+# has had `diner_payments_split_enabled` false throughout; the CODE defaulted to
+# true, so these tests were exercising the split path by accident rather than by
+# choice. Now the default is off — registering a Cashfree vendor sends money
+# outward and must never be what happens when nobody chose — and every test that
+# wants the split says so.
+@pytest.fixture(autouse=True)
+def _split_on(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "diner_payments_split_enabled", True)
+
 pytestmark = pytest.mark.asyncio
 
 

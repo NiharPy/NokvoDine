@@ -10,6 +10,17 @@ from app.models.audit import AdminAuditEvent
 from app.orders import payments
 from tests.api.conftest import onboard_body
 
+
+# ⚠️ THIS FILE IS ABOUT REGISTERING A CASHFREE VENDOR, so it opts into the
+# split explicitly. `diner_payments_split_enabled` now defaults to OFF —
+# registering a settlement destination sends money outward and must never be
+# what happens when nobody chose.
+@pytest.fixture(autouse=True)
+def _split_on(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "diner_payments_split_enabled", True)
+
 BANK = {"bank_account_number": "000123456789", "bank_ifsc": "YESB0000262",
         "bank_account_holder": "Kitchen Owner"}
 

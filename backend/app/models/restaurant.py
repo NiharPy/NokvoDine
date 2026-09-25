@@ -311,6 +311,24 @@ class Restaurant(Base):
     #: it can be stated to a human who can go and fetch the document.
     business_pan: Mapped[str | None] = mapped_column(String(10))
 
+    #: Whether the restaurant declares annual turnover above the GST
+    #: registration threshold.
+    #:
+    #: ⚠️ A DECLARATION, NOT A MEASUREMENT, and it is stored as one. NOKVO
+    #: cannot see a restaurant's books; what it can do is ask, record the
+    #: answer, and refuse to onboard somebody who says "yes" without a GSTIN.
+    #: The threshold is ₹20 lakh for a supply of services, which is what a
+    #: kitchen selling prepared food is — and ₹10 lakh in the special category
+    #: states, which is why the question is asked rather than computed from a
+    #: number.
+    #:
+    #: Null on every restaurant onboarded before the question existed. It is
+    #: required at CREATE and left alone on update, so a back catalogue is not
+    #: made un-editable by a field nobody was asked for.
+    turnover_above_threshold: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True
+    )
+
     #: The name on the registration, which is frequently NOT the trading name.
     #: "NOKVO AI LLP" and "Spice Route Kitchen" are the same business; only the
     #: first belongs on a tax invoice.

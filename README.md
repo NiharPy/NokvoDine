@@ -20350,3 +20350,103 @@ shorter than a diner's patience, and no data says where the real number is.
 
 **Nothing has been sent to a real owner.** As with every section since §160,
 what is verified is structural.
+
+---
+
+## 166. No vendor by default, and a tax identity that cannot be skipped (2026-09-25)
+
+Three instructions, and the first one was already half-true in production.
+
+### ⚠️ Production had already stopped creating vendors; the code had not
+
+`diner_payments_split_enabled` has been **false** in production throughout — no
+Cashfree Easy Split vendor is registered and `app/orders/settlements.py` is the
+path, a human transferring the restaurant's share against the ledger. But the
+**code default was `True`**, so every new deployment, every developer machine
+and a dozen tests created vendors by accident.
+
+The default is now off. Registering a settlement destination is the one thing in
+this system that sends money outward; it must never be what happens because
+nobody chose. Nothing changes in production, which is the point — the flag and
+the code now agree about what this product does.
+
+⚠️ **AND A DOZEN TESTS WERE EXERCISING THE SPLIT BY ACCIDENT.** Flipping the
+default failed them, correctly: they were relying on a default rather than
+choosing a path. The ones that are genuinely about the split now say so with an
+autouse fixture; the rest never wanted it.
+
+### PAN is required, and this reverses a documented decision
+
+`test_a_restaurant_without_a_pan_still_onboards` asserted the opposite, with
+reasoning that was not wrong — the compulsory thing had always been the PAN
+*document*, and refusing a visit over a number whose card is already in the
+bucket helps nobody.
+
+**What changed is what the number is for.** It is not filing; it is the identity
+a settlement account is registered against. Cashfree's own documentation
+requires a PAN for all settlement limits. A restaurant onboarded without one
+cannot be paid past a threshold that nobody discovers until money is owed — and
+a refusal at the form is cheap where a restaurant trading for a month that
+cannot be settled is not.
+
+### GSTIN above the threshold, from a declaration
+
+⚠️ **ASKED, NEVER COMPUTED.** NOKVO cannot see a restaurant's books, and the
+threshold is ₹20 lakh for a supply of services but ₹10 lakh in the special
+category states. A number derived here would be a guess dressed as a fact. What
+can be held is the answer somebody gave, so `turnover_above_threshold` is a
+declaration and the GSTIN rule keys off it.
+
+⚠️ **AND SILENCE IS NOT "NO".** The declaration is required in its own right.
+Defaulting an unanswered question to "below the threshold" is how a restaurant
+ends up trading without a GSTIN it was legally required to hold.
+
+### ⚠️ On create only
+
+`RestaurantUpdate` is deliberately untouched. Every restaurant onboarded before
+these rules has no declaration and may have no PAN; enforcing on update would
+make that back catalogue un-editable — a rep could not fix a phone number
+without first chasing a PAN. New restaurants are held to it; old ones are
+migrated deliberately rather than locked out of their own record.
+
+The wizard repeats all three checks, and the server is still the rule: the staff
+restaurant page posts to the same route. Repeating them client-side is what
+turns a 422 at the end of a visit into a sentence on the step that asks.
+
+### ⚠️ A test helper that promised one edit and could not keep it
+
+`onboard_body`'s docstring said adding a required field to the gate should be
+"one edit rather than one per call site". It could not be: dozens of call sites
+pass `restaurant={"name": …}` to change one thing, and under **replace**
+semantics every one of them silently dropped the new required fields. The
+promise was a fiction the moment a second required field existed.
+
+It merges now. A caller names only what it cares about, and a test that
+deliberately omits a required field still says so — by passing it as `None`.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Changed | `config.py` — `diner_payments_split_enabled` defaults **off** |
+| Changed | `schemas/admin.py` — `turnover_above_threshold`; `_tax_identity_is_complete` on create |
+| New | `alembic … d6a93f24c81b` — `restaurants.turnover_above_threshold` |
+| Changed | `BusinessStep.tsx` — the turnover question, PAN and GSTIN marked required |
+| Changed | `draft.ts` — the field, the payload, and three client-side rules |
+| Changed | `tests/api/conftest.py` — `onboard_body` merges rather than replaces |
+| Tests | identity tests reversed and extended (+3); split-path tests opt in |
+
+### Still open
+
+**Existing restaurants are unmigrated.** Nothing has a turnover declaration and
+some have no PAN. They keep trading and stay editable; nothing chases them. A
+console banner naming what is missing would be the honest next step.
+
+**The declaration is unverifiable.** A restaurant that says "below" and is not
+gets no GSTIN check from us. The GSTIN/PAN cross-check catches a contradiction
+between two numbers, not a false answer to a question.
+
+**Easy Split is now off by default but not removed.** If Embedded Payments
+happens (§165's discussion), this whole path is replaced rather than
+re-enabled — each restaurant becomes its own merchant and NOKVO leaves the money
+flow. The flag is the seam.
