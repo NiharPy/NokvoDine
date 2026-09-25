@@ -144,8 +144,13 @@ def new_order_template() -> dict:
         "components": [
             {
                 "type": "BODY",
+                # ⚠️ IT MUST NOT BEGIN WITH A VARIABLE. Meta refuses a body
+                # that opens or closes on a placeholder, and says only
+                # "Invalid parameter" when it does. The first attempt read
+                # "{{1}} — order {{2}} …" and was rejected; the rider's
+                # template passed because it opens with "Hi".
                 "text": (
-                    "{{1}} — order {{2}} for {{3}} has been waiting {{4}} "
+                    "Order {{2}} at {{1}} for {{3}} has been waiting {{4}} "
                     "minutes and nobody has accepted it yet.\n\n"
                     "Open the board to accept or reject it."
                 ),
@@ -364,7 +369,24 @@ async def _run(action: str, key: str) -> int:
                 if "already exists" in message.lower() or code == 2388023:
                     print(f"  {name(key)} already exists — nothing to do")
                     return 0
-                print(f"refused: HTTP {response.status_code}: {message}", file=sys.stderr)
+                # ⚠️ `message` ALONE IS USELESS — IT SAYS "Invalid parameter".
+                # Meta puts the actionable reason in `error_user_title` and
+                # `error_user_msg`, which is where "templates cannot begin with
+                # a variable" actually appears. Printing only the generic field
+                # cost a round trip that said nothing.
+                error = body.get("error") or {}
+                detail = " / ".join(
+                    part for part in (
+                        error.get("error_user_title"),
+                        error.get("error_user_msg"),
+                        error.get("error_subcode") and f"subcode {error['error_subcode']}",
+                    ) if part
+                )
+                print(
+                    f"refused: HTTP {response.status_code}: {message}"
+                    f"{chr(10) + '         ' + detail if detail else ''}",
+                    file=sys.stderr,
+                )
                 return 1
             print(f"  submitted {name(key)}: id={body.get('id')} status={body.get('status')}")
             print("  Meta reviews this; `status` reads it back.")
