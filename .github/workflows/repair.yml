@@ -33,6 +33,7 @@ on:
           - restart-api    # bounce the api container when a background loop has wedged
           - rider-app-template  # create the rider app invite template on NOKVO's own WABA
           - rider-app-waba      # read-only: what the platform token is and which WABAs it can reach
+          - new-order-template  # create the owner's "an order is waiting" template
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
@@ -79,10 +80,11 @@ jobs:
             # creates a template on NOKVO's own WABA the first time it runs;
             # re-running is a read that reports what is already there, which is
             # what makes it safe to use afterwards as a status check.
-            rider-app-template) CMD="python -m app.self_delivery.app_template submit" ;;
+            rider-app-template) CMD="python -m app.messaging.platform_templates submit rider-app" ;;
+            new-order-template) CMD="python -m app.messaging.platform_templates submit new-order" ;;
             # Read-only, and here rather than in diagnose.yml only because it
             # is the probe for the task above and belongs beside it.
-            rider-app-waba) CMD="python -m app.self_delivery.app_template whoami" ;;
+            rider-app-waba) CMD="python -m app.messaging.platform_templates whoami" ;;
             *) echo "unknown task"; exit 2 ;;
           esac
 

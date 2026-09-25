@@ -371,6 +371,16 @@ class Order(Base):
     # because "when were they warned" is the question asked after a complaint.
     sla_warned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+
+    #: When the owner was told this order was sitting unaccepted.
+    #:
+    #: ⚠️ EXACTLY-ONCE, AND THAT IS THE WHOLE POINT OF THE COLUMN. The sweeper
+    #: runs forever; without a stamp an order left at `new` overnight costs a
+    #: WhatsApp conversation per tick and teaches an owner to mute NOKVO. Null
+    #: means "not yet chased", never "chase again".
+    owner_alerted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan"
     )

@@ -834,10 +834,30 @@ class Settings(BaseSettings):
     rider_app_template: str = ""
     rider_app_template_language: str = "en"
 
+    # The template that tells a restaurant owner an order is sitting
+    # unaccepted. README §165.
+    #
+    # ⚠️ THE ONLY LAYER THAT REACHES A POCKETED PHONE. The console's chime needs
+    # the tab open and the screen on; Web Push needs the console installed to a
+    # home screen on iOS. A WhatsApp message reaches a locked phone on any
+    # handset, which is where an owner's phone actually is.
+    new_order_template: str = ""
+    new_order_template_language: str = "en"
+
+    # ⚠️ A GRACE PERIOD, BECAUSE THIS IS A BACKSTOP AND NOT A RECEIPT. A kitchen
+    # watching the board accepts in seconds and must never be messaged; alerting
+    # on every order would cost a conversation each and train an owner to ignore
+    # the one that matters. Only an order still unaccepted after this is worth
+    # interrupting somebody for.
+    #
+    # Ninety seconds: longer than it takes to glance at a board that is already
+    # chiming, shorter than a diner's patience.
+    owner_alert_after_seconds: int = 90
+
     # The WhatsApp Business Account behind `platform_phone_number_id`. Needed
     # only to CREATE a template; sending needs the phone number id alone.
     #
-    # ⚠️ DISCOVERABLE, AND LEFT UNSET ON PURPOSE. `app/self_delivery/app_template.py`
+    # ⚠️ DISCOVERABLE, AND LEFT UNSET ON PURPOSE. `app/messaging/platform_templates.py`
     # reads it off the platform token's own granular scopes, so there is no
     # fourth Meta identifier to keep in step with the other three. Set it only
     # to override that.

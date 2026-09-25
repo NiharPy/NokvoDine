@@ -20077,7 +20077,7 @@ The tick is bounded at 60s. Every loop written after §161 gets a ceiling.
 README §42 said nothing in code can create a template. That was about a
 **customer's** WABA, where NOKVO has no standing to write. This one lives on
 NOKVO's own platform WABA, which NOKVO's own token administers — so
-`app/self_delivery/app_template.py` submits it, and a template that has to be
+`app/messaging/platform_templates.py` submits it, and a template that has to be
 re-created by hand after every change is a template nobody changes.
 
 ### What the WABA discovery cost, and what it found
@@ -20112,7 +20112,7 @@ and the answer is one identifier read out of WhatsApp Manager into
 | --- | --- |
 | New | `app/api/rider_app.py` — `GET /api/rider/app`, a 302 to the current build |
 | New | `app/self_delivery/invite.py` — `RiderInviter`, the tenth loop of the shape |
-| New | `app/self_delivery/app_template.py` — `show` / `submit` / `status` / `whoami` |
+| New | `app/messaging/platform_templates.py` — `show` / `submit` / `status` / `whoami` (was `app/self_delivery/app_template.py`; generalised in §165) |
 | New | `alembic … b4e17c9a2f30` — `delivery_partners.app_invited_at` |
 | New | `POST /api/delivery/riders/{id}/app` — resend, which nulls the column |
 | Changed | `rider-apk.yml` — a `publish` job, `environment: production`, `main` only |
@@ -20254,3 +20254,99 @@ cuts through a noisy kitchen needs the page open, or a native app.
 **None of this is tested with a real order.** The alarm's audio path is measured
 in a browser; the arrival path is not — it needs an order placed against a
 console somebody is watching.
+
+---
+
+## 165. The layer that reaches a pocketed phone (2026-09-25)
+
+§164 made the console chime. Asked whether that works with the screen off, the
+answer is no, and it cannot be made to: **a phone with the screen off runs no
+JavaScript**, so the sound, the banner and the browser notification are equally
+silent. Not throttled — stopped.
+
+Measured while working on it: on a desktop with the browser open, a hidden tab
+kept polling at exactly 5s for 90 seconds, every gap 5s. So a counter tablet
+with the console behind another app still works. A locked phone is a different
+situation and this is the layer for it.
+
+### Why WhatsApp rather than Web Push
+
+Web Push closes part of the gap and was the obvious answer. Two things make it
+the second choice rather than the first:
+
+  * ⚠️ **On iOS it requires the console installed to the home screen.** Safari
+    gives a normal tab no push at all, ever. That is an onboarding step for
+    every restaurant, not a detail.
+  * **It gives one system notification sound, not a repeating alarm.** A service
+    worker cannot loop custom audio.
+
+A WhatsApp message reaches a locked phone in a pocket on any handset, and the
+platform sender, the template tooling and an owner-facing precedent
+(`WalletWarner`) all already existed. Web Push remains worth building; it is not
+the first thing to build.
+
+### ⚠️ A backstop, not a receipt
+
+The design decision that matters. `OwnerAlerter` sends only for an order still
+unaccepted after `owner_alert_after_seconds` (90 by default). A kitchen watching
+the board accepts in seconds and **is never messaged at all**.
+
+Alerting on every order would cost a WhatsApp conversation each and train an
+owner to ignore the one that matters — which is the same failure as an alarm
+nobody hears, bought at a per-message price.
+
+`orders.owner_alerted_at` makes it exactly-once. Without the stamp an order left
+at `new` overnight costs a conversation every thirty seconds.
+
+`accepted_at IS NULL` is checked as well as the status — the same belt the SLA
+sweeper wears, so an order a kitchen ever took responsibility for is unreachable
+from here whatever its status says now.
+
+### One module for NOKVO's own templates
+
+This began as one file for the rider's app invite. The owner's alert needs the
+same WABA discovery, the same submit, the same read-back and the same
+"already exists is not a failure" handling, so
+`app/self_delivery/app_template.py` became
+`app/messaging/platform_templates.py` with a registry keyed by a short name. A
+second copy of all that is two places for Meta's contract to be remembered
+differently.
+
+### Two things the tests caught
+
+**`expire_all()` is the wrong tool in async SQLAlchemy.** The loop commits in
+its own session, so a test holding the row as it was read before that sees a
+stale value. Expiring marks the attributes stale and the next access attempts
+lazy IO outside the greenlet — `MissingGreenlet`, not a stale read.
+`execution_options(populate_existing=True)` is the one that re-reads.
+
+**The age filter is in Python, not the `WHERE`.** `app/core/db.py:as_utc`
+records why for the fourth time: SQLite hands back naive datetimes and compares
+them as strings against an aware bind, so the same query works in production and
+silently matches nothing in the suite.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `app/orders/owner_alert.py` — `OwnerAlerter`, the eleventh loop of the shape |
+| New | `alembic … c5f28d1b7a94` — `orders.owner_alerted_at` |
+| Renamed | `self_delivery/app_template.py` → `messaging/platform_templates.py`, now a registry |
+| Changed | `repair.yml` — `new-order-template`; the rider tasks moved to the new module |
+| Config | `NEW_ORDER_TEMPLATE`, `NEW_ORDER_TEMPLATE_LANGUAGE`, `OWNER_ALERT_AFTER_SECONDS` |
+| Tests | `test_owner_alert.py` (+7) |
+
+### Still open
+
+**The template is not submitted.** `gh workflow run Repair -f task=new-order-template`
+creates it; nothing sends until Meta approves and `NEW_ORDER_TEMPLATE` is set.
+Unset is a supported state — the console still chimes.
+
+**Web Push is still not built**, so a closed browser on a counter tablet still
+reaches nobody. The WhatsApp path covers the owner's phone, not the tablet.
+
+**Ninety seconds is a guess.** It is longer than a glance at a chiming board and
+shorter than a diner's patience, and no data says where the real number is.
+
+**Nothing has been sent to a real owner.** As with every section since §160,
+what is verified is structural.

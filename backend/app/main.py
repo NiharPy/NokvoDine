@@ -57,6 +57,7 @@ from app.messaging.notifier import Notifier
 from app.catalog.syncer import CatalogSyncer
 from app.delivery.dispatcher import DeliveryDispatcher
 from app.delivery.wallet import PidgeWalletMonitor
+from app.orders.owner_alert import OwnerAlerter
 from app.self_delivery.invite import RiderInviter
 from app.self_delivery.notify import RiderNotifier
 from app.billing.reconciler import BillingReconciler
@@ -279,6 +280,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001
         log.exception("rider inviter failed to start; no rider will get the app")
 
+    # ⚠️ THE ONLY LAYER THAT REACHES A POCKETED PHONE. The console's chime needs
+    # its tab open and the screen on; this reaches a locked handset. It is a
+    # backstop, not a receipt — only an order still unaccepted after
+    # `owner_alert_after_seconds` is worth interrupting somebody for, and a
+    # kitchen watching the board is never messaged at all.
+    owner_alerter = OwnerAlerter(SessionLocal)
+    app.state.owner_alerter = owner_alerter
+    try:
+        await owner_alerter.start()
+    except Exception:  # noqa: BLE001
+        log.exception("owner alerter failed to start; no owner will be chased")
+
     # Low delivery wallets -> the restaurant's owner. The eighth loop of this
     # shape, and the slowest: a wallet crossing the threshold is not urgent to
     # the minute, and it sends nothing at all while `WALLET_LOW_TEMPLATE` is
@@ -340,6 +353,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await wallet_warner.stop()
         await rider_notifier.stop()
         await rider_inviter.stop()
+        await owner_alerter.stop()
         # Reverse start order, and the two loops that WRITE ORDERS first: the
         # dispatcher (a pickup advances an order) and the sweeper. Stopping
         # them before the notifier means no message is queued with nothing left

@@ -1,9 +1,15 @@
-"""The template that invites a rider to install the Android app.
+"""The templates NOKVO sends from its OWN number, and how they get created.
 
-    python -m app.self_delivery.app_template show      # what would be submitted
-    python -m app.self_delivery.app_template submit    # create it on the WABA
-    python -m app.self_delivery.app_template status    # read it back
-    python -m app.self_delivery.app_template whoami    # what the token can see
+    python -m app.messaging.platform_templates show   rider-app
+    python -m app.messaging.platform_templates submit rider-app
+    python -m app.messaging.platform_templates status new-order
+    python -m app.messaging.platform_templates whoami
+
+⚠️ A REGISTRY RATHER THAN A MODULE PER TEMPLATE. This began as one file for the
+rider's app invite; the owner's new-order alert needs the same WABA discovery,
+the same submit, the same read-back and the same "already exists is not a
+failure" handling. A second copy of all that is two places for Meta's contract
+to be remembered differently.
 
 ⚠️ **README §42 SAID NOTHING IN CODE CAN CREATE A TEMPLATE, AND THAT WAS ABOUT
 A CUSTOMER'S WABA.** `self_delivery_template` is registered by hand because it
@@ -34,13 +40,33 @@ from app.core.config import settings
 GRAPH = "https://graph.facebook.com/v23.0"
 TIMEOUT = 30.0
 
-#: The name used when `RIDER_APP_TEMPLATE` is unset, so `submit` has something
-#: to create before anything is configured to send with it.
-DEFAULT_NAME = "nokvo_rider_app"
+#: Names used when the matching setting is unset, so `submit` has something to
+#: create before anything is configured to send with it.
+DEFAULTS = {
+    "rider-app": "nokvo_rider_app",
+    "new-order": "nokvo_new_order",
+}
 
 
-def name() -> str:
-    return settings.rider_app_template or DEFAULT_NAME
+def name(key: str) -> str:
+    configured = {
+        "rider-app": settings.rider_app_template,
+        "new-order": settings.new_order_template,
+    }.get(key) or ""
+    return configured or DEFAULTS[key]
+
+
+def language(key: str) -> str:
+    configured = {
+        "rider-app": settings.rider_app_template_language,
+        "new-order": settings.new_order_template_language,
+    }.get(key) or ""
+    return configured or "en"
+
+
+def console_url() -> str:
+    """Where the owner's alert button lands: the order board."""
+    return f"{settings.public_base_url.rstrip('/')}/orders"
 
 
 def download_url() -> str:
@@ -54,25 +80,20 @@ def download_url() -> str:
     return f"{settings.public_base_url.rstrip('/')}/api/rider/app"
 
 
-def definition() -> dict:
-    """What `POST /{waba}/message_templates` is sent.
+def rider_app_template() -> dict:
+    """The rider's app invite.
 
     ⚠️ CATEGORY IS A REQUEST, NOT A DECISION. Meta re-categorises on review and
-    may call this MARKETING, which costs more per conversation and is subject to
-    per-user marketing limits. It is submitted as UTILITY because it is sent
-    once, to a named worker, about an account somebody just created for them —
-    but `status` prints what Meta actually decided, and that is the number that
-    matters.
+    may call this MARKETING, which costs more per conversation and carries
+    per-user marketing limits. `status` prints what Meta actually decided.
 
-    ⚠️ THE BODY PARAMETERS ARE POSITIONAL: rider first, restaurant second. Meta
-    matches `{{1}}`, `{{2}}` by position with no names involved, so editing this
-    template in the dashboard to reorder them silently reassigns them — the same
-    warning `payloads.url_button_template` carries, and the same reason it is
-    worth repeating here.
+    ⚠️ THE BODY PARAMETERS ARE POSITIONAL: rider first, restaurant second.
+    Editing this template in the dashboard to reorder them silently reassigns
+    them.
     """
     return {
-        "name": name(),
-        "language": settings.rider_app_template_language or "en",
+        "name": name("rider-app"),
+        "language": language("rider-app"),
         "category": "UTILITY",
         "components": [
             {
@@ -87,9 +108,6 @@ def definition() -> dict:
             },
             {
                 "type": "FOOTER",
-                # ⚠️ SAID ON THE MESSAGE ITSELF, because the alternative is an
-                # iPhone rider tapping a download that cannot work and deciding
-                # the product is broken. They keep the web page, which works.
                 "text": "Android only. On iPhone, use the delivery link as usual.",
             },
             {
@@ -100,6 +118,53 @@ def definition() -> dict:
             },
         ],
     }
+
+
+def new_order_template() -> dict:
+    """The owner's "an order is waiting" alert.
+
+    ⚠️ THIS IS THE ONLY LAYER THAT REACHES A POCKETED PHONE. The console's
+    chime needs the tab open and the screen on; Web Push needs the console
+    installed to a home screen on iOS. A WhatsApp message reaches a locked
+    phone in a pocket on any handset, which is where a restaurant owner's
+    phone actually is.
+
+    ⚠️ AND IT IS A BACKSTOP, NOT A RECEIPT. `app/orders/owner_alert.py` sends
+    it only for an order still unaccepted after a grace period — a kitchen
+    watching the console accepts in seconds and is never messaged. Alerting on
+    every order would cost a conversation each and train an owner to ignore it,
+    which is the same failure as an alarm nobody hears.
+
+    Positional: restaurant, order code, total, minutes waiting.
+    """
+    return {
+        "name": name("new-order"),
+        "language": language("new-order"),
+        "category": "UTILITY",
+        "components": [
+            {
+                "type": "BODY",
+                "text": (
+                    "{{1}} — order {{2}} for {{3}} has been waiting {{4}} "
+                    "minutes and nobody has accepted it yet.\n\n"
+                    "Open the board to accept or reject it."
+                ),
+                "example": {"body_text": [["Paradise Biryani", "NDW7QK2P1", "₹785", "2"]]},
+            },
+            {
+                "type": "BUTTONS",
+                "buttons": [
+                    {"type": "URL", "text": "Open orders", "url": console_url()}
+                ],
+            },
+        ],
+    }
+
+
+REGISTRY = {
+    "rider-app": rider_app_template,
+    "new-order": new_order_template,
+}
 
 
 async def _waba_id(http: httpx.AsyncClient, token: str) -> str:
@@ -211,10 +276,9 @@ async def _whoami(http: httpx.AsyncClient, token: str) -> int:
     return 0
 
 
-async def _run(action: str) -> int:
+async def _run(action: str, key: str) -> int:
     if action == "show":
-        print(json.dumps(definition(), indent=2))
-        print(f"\nbutton -> {download_url()}")
+        print(json.dumps(REGISTRY[key](), indent=2))
         return 0
 
     token = settings.platform_access_token
@@ -235,11 +299,11 @@ async def _run(action: str) -> int:
         if action == "status":
             response = await http.get(
                 f"{GRAPH}/{waba}/message_templates",
-                params={"name": name(), "access_token": token},
+                params={"name": name(key), "access_token": token},
             )
             found = (response.json().get("data") or []) if response.status_code == 200 else []
             if not found:
-                print(f"  {name()}: NOT SUBMITTED")
+                print(f"  {name(key)}: NOT SUBMITTED")
                 return 1
             for item in found:
                 print(
@@ -287,7 +351,7 @@ async def _run(action: str) -> int:
             response = await http.post(
                 f"{GRAPH}/{waba}/message_templates",
                 params={"access_token": token},
-                json=definition(),
+                json=REGISTRY[key](),
             )
             body = response.json()
             if response.status_code >= 400:
@@ -298,11 +362,11 @@ async def _run(action: str) -> int:
                         or (body.get("error") or {}).get("code"))
                 message = (body.get("error") or {}).get("message", "")
                 if "already exists" in message.lower() or code == 2388023:
-                    print(f"  {name()} already exists — nothing to do")
+                    print(f"  {name(key)} already exists — nothing to do")
                     return 0
                 print(f"refused: HTTP {response.status_code}: {message}", file=sys.stderr)
                 return 1
-            print(f"  submitted {name()}: id={body.get('id')} status={body.get('status')}")
+            print(f"  submitted {name(key)}: id={body.get('id')} status={body.get('status')}")
             print("  Meta reviews this; `status` reads it back.")
             return 0
 
@@ -312,10 +376,17 @@ async def _run(action: str) -> int:
 
 def main(argv: list[str]) -> int:
     action = argv[1] if len(argv) > 1 else "show"
+    key = argv[2] if len(argv) > 2 else "rider-app"
     if action not in ("show", "submit", "status", "whoami"):
         print(__doc__)
         return 2
-    return asyncio.run(_run(action))
+    if action != "whoami" and key not in REGISTRY:
+        print(
+            f"unknown template '{key}'. Known: {', '.join(sorted(REGISTRY))}",
+            file=sys.stderr,
+        )
+        return 2
+    return asyncio.run(_run(action, key))
 
 
 if __name__ == "__main__":
