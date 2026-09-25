@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
 import {
@@ -8,7 +8,6 @@ import {
   ORDER_ADVANCE_LABELS,
   ORDER_LIFECYCLE,
   ORDER_STATUS_LABELS,
-  getOrders,
   isCancellable,
   mintRiderLink,
   nextStatus,
@@ -21,6 +20,7 @@ import {
   type RiderLink,
   type RunStatus,
 } from "@/lib/api";
+import { useLiveOrders } from "@/lib/console/useLiveOrders";
 import { formatPaise, timeAgo } from "@/lib/money";
 
 /**
@@ -472,8 +472,16 @@ const EMPTY_TEXT: Record<OrderStatus, string> = {
 };
 
 export default function OrdersPage() {
-  const [orders, setOrders] = useState<Order[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // ⚠️ THE BOARD USED TO LOAD ONCE AND NEVER AGAIN. An order placed while
+  // somebody was looking straight at this screen did not appear until they
+  // reloaded the page — see `lib/console/useLiveOrders.tsx`, which now polls
+  // for the whole console so the alarm has something true to announce.
+  const { orders, error: liveError, replace, refresh } = useLiveOrders();
+  // ⚠️ TWO ERROR CHANNELS, AND THE ACTION'S WINS. A poll failing every five
+  // seconds must not overwrite "that order could not be rejected" before the
+  // operator has read it — the poll recovers by itself, the action does not.
+  const [actionError, setActionError] = useState<string | null>(null);
+  const error = actionError ?? liveError;
   const [busyId, setBusyId] = useState<number | null>(null);
   // ⚠️ `new` RATHER THAN "the first stage with something in it". A stage that
   // moves under the operator between renders is worse than an empty one: the
@@ -481,41 +489,17 @@ export default function OrdersPage() {
   // somebody is tapping is how the wrong order gets advanced.
   const [stage, setStage] = useState<OrderStatus>("new");
 
-  useEffect(() => {
-    let active = true;
-
-    // One request for every column; splitting happens client-side so the lists
-    // can never be read at different moments.
-    //
-    // Written as a promise chain rather than `void loadAsync()` so that every
-    // setState is plainly inside a callback — React Compiler's
-    // set-state-in-effect rule rejects the latter.
-    getOrders()
-      .then((data) => {
-        if (!active) return;
-        setOrders(data);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof ApiError ? err.message : "Could not load orders.");
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
-
   async function move(order: Order, to: OrderStatus, reason?: RejectionReason) {
     setBusyId(order.id);
     try {
       const updated = await setOrderStatus(order.id, to, reason);
-      setOrders((prev) =>
-        (prev ?? []).map((o) => (o.id === updated.id ? updated : o)),
-      );
-      setError(null);
+      // Optimistic, then the poll confirms. Advancing an order also clears it
+      // from the arrivals banner — pressing the button IS the acknowledgement.
+      replace(updated);
+      setActionError(null);
+      void refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not update the order.");
+      setActionError(err instanceof ApiError ? err.message : "Could not update the order.");
     } finally {
       setBusyId(null);
     }

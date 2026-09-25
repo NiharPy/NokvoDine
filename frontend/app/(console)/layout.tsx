@@ -3,6 +3,8 @@ import type { ReactNode } from "react";
 import { AuthProvider } from "@/components/AuthContext";
 import BotOffBanner from "@/components/BotOffBanner";
 import NavBar from "@/components/NavBar";
+import { NewOrderAlert } from "@/components/console/NewOrderAlert";
+import { LiveOrdersProvider } from "@/lib/console/useLiveOrders";
 
 /**
  * Shell for every signed-in page.
@@ -16,7 +18,13 @@ import NavBar from "@/components/NavBar";
 export default function ConsoleLayout({ children }: { children: ReactNode }) {
   return (
     <AuthProvider>
+      <LiveOrdersProvider>
       <NavBar />
+      {/* ⚠️ ABOVE EVERYTHING AND ON EVERY CONSOLE PAGE, for the reason the bot
+          banner below is: an order that arrives while somebody is editing the
+          menu is exactly the one that gets missed. It renders nothing until
+          something has actually arrived. */}
+      <NewOrderAlert />
       {/* ⚠️ ABOVE THE CONTENT AND BELOW THE NAV, ON EVERY CONSOLE PAGE. A bot
           that has been switched off answers nobody, and twice now that state
           was only discovered when a customer complained days later — see
@@ -29,6 +37,7 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
       <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:py-8">
         {children}
       </div>
+      </LiveOrdersProvider>
     </AuthProvider>
   );
 }

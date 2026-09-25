@@ -20143,3 +20143,114 @@ says Android; nothing enforces it, because device is not knowable at add-time.
 
 **Nothing has been sent to a real rider.** As with §162, everything verified is
 structural.
+
+---
+
+## 164. The order board did not refresh, and nothing made a sound (2026-09-25)
+
+Asked whether the console could alert a phone when an order arrives. The
+investigation found something worse than a missing feature: **the board never
+refreshed at all.** `orders/page.tsx` loaded once on mount and never again, so
+an order placed while somebody was looking straight at the screen did not appear
+until they reloaded the page. An alarm bolted onto that would have announced
+nothing.
+
+### What "even when the phone is switched off" can and cannot mean
+
+Three states get conflated, and they have different answers:
+
+| State | Possible |
+| --- | --- |
+| Screen locked, console not open, phone pocketed | yes, with Web Push |
+| Browser fully closed | yes, same mechanism |
+| Phone powered **off** | **no** — nothing receives anything, and no native app changes that |
+
+This section builds the layer that works today on the tablet a kitchen actually
+has on the counter. Web Push is the next layer and is not built.
+
+### Three layers, because each fails somewhere else
+
+  * **the sound** — carries across a kitchen, but only while the tab is open
+  * **a banner** — survives the sound being muted, but needs eyes on the screen
+  * **an OS notice** — reaches a backgrounded tab, but not a closed browser
+
+⚠️ **THE ALARM IS SYNTHESISED, NOT AN AUDIO FILE.** A kitchen tablet is on
+patchy wifi behind a fryer; an `<audio src>` that fails to fetch is an alarm
+that does not sound, and it fails silently by definition. Two oscillators and a
+gain envelope need no network and no asset pipeline. It repeats every four
+seconds until acknowledged, because a single chime is missed over an extractor
+fan — and a notification nobody heard is indistinguishable from one never sent.
+
+### ⚠️ `AudioContext.resume()` does not reject when autoplay is blocked — it never settles
+
+The bug this work nearly shipped, found by pointing a browser at a harness
+rather than reasoning about it.
+
+A kitchen tablet left open since breakfast has had no user gesture for hours, so
+autoplay is blocked. The obvious code is `await ctx.resume()` — and verified in
+Chrome, a context created without a gesture stays `suspended` and **the promise
+sits pending indefinitely.** It does not throw. It does not resolve.
+
+So the caller's `.then` never runs, the "Turn on sound" button never appears,
+and the alarm is mute with no affordance and no error — the precise shape of
+silent failure this whole feature exists to end, reintroduced inside the fix
+for it.
+
+`unlock()` now races `resume()` against a 400 ms timeout and then asks the
+context what actually happened rather than trusting the promise to say.
+Measured after the fix: blocked returns `false` in 400 ms; after a gesture the
+context reaches `running` and chimes fire at t=0.006 and t=4.011 — the repeat
+interval, working.
+
+⚠️ **AND THE RE-READ NEEDS A CAST, WHICH IS HONEST RATHER THAN SILENCED.**
+TypeScript narrows `state` to "not running" at the early return and cannot know
+`resume()` mutates it — that being the entire purpose of the call.
+
+### Smaller decisions
+
+**The first read seeds the "seen" set rather than starting empty.** Otherwise
+every order already on the board sounds the alarm the moment the console opens
+— the one time a kitchen is definitely already looking at it, and the fastest
+way to teach somebody to ignore the sound.
+
+**Only `new` counts as an arrival.** An order moving to `preparing` because
+somebody in the kitchen pressed a button is not news to them.
+
+**A failed poll does not clear the board.** A kitchen staring at an empty screen
+because the wifi blinked is worse than one looking at orders a few seconds old.
+
+**Two error channels, and the action's wins.** A poll failing every five seconds
+must not overwrite "that order could not be rejected" before the operator has
+read it — the poll recovers by itself, the action does not.
+
+**It lives in the console layout, not on the orders page**, because an order
+arriving while the owner is editing the menu is exactly the one that gets
+missed. One poller for the whole console, so two cannot disagree about what is
+new.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `lib/console/alarm.ts` — synthesised chime, bounded unlock |
+| New | `lib/console/useLiveOrders.tsx` — the poll, and what counts as an arrival |
+| New | `components/console/NewOrderAlert.tsx` — banner, sound, OS notice |
+| Changed | `app/(console)/layout.tsx` — provider and alert above every page |
+| Changed | `app/(console)/orders/page.tsx` — reads the live source; no longer load-once |
+
+### Still open
+
+**Web Push is not built.** Nothing here reaches a phone with the browser closed.
+⚠️ And on iOS it will need the console installed to the home screen first —
+Safari supports push only for installed PWAs, so a console open in a normal
+Safari tab on an iPad gets nothing. That is an onboarding step, not a footnote.
+
+**Push is best-effort.** FCM and APNs delay and drop. The open tab with a
+looping alarm is the primary; push is the backstop for when nobody is looking.
+
+**A custom sound is not really available on the web.** A distinctive chime that
+cuts through a noisy kitchen needs the page open, or a native app.
+
+**None of this is tested with a real order.** The alarm's audio path is measured
+in a browser; the arrival path is not — it needs an order placed against a
+console somebody is watching.
