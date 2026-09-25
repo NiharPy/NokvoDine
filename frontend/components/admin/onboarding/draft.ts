@@ -19,7 +19,6 @@ export type Draft = BankDetails & {
   // ---------------------------------------------------------- 1. the business
   name: string;
   business_type: BusinessType;
-  slug: string;
   legal_name: string;
   registered_address: string;
   gstin: string;
@@ -47,9 +46,15 @@ export type Draft = BankDetails & {
   pincode: string;
   delivery_area: string;
   delivery_radius_km: string;
+  // ⚠️ THERE IS DELIBERATELY NO `hours` FIELD BESIDE THESE, and re-adding one
+  // is the mistake this note exists to stop. `restaurants.hours` is a
+  // diner-facing SENTENCE and `toInput` builds it from the two times below —
+  // a draft field would always be "" and would be shadowed at the only point
+  // it could matter, so setting it would look like it worked and change
+  // nothing. If a kitchen ever needs split shifts ("11–3, 7–11"), that is a
+  // change to the two pickers, not a free-text box smuggled back in.
   opens_at: string;
   closes_at: string;
-  hours: string;
   timezone: string;
   prep_time_minutes: string;
 
@@ -96,7 +101,6 @@ export const EMPTY_DRAFT: Draft = {
   ...EMPTY_BANK,
   name: "",
   business_type: "company",
-  slug: "",
   legal_name: "",
   registered_address: "",
   gstin: "",
@@ -113,7 +117,6 @@ export const EMPTY_DRAFT: Draft = {
   delivery_radius_km: "",
   opens_at: "",
   closes_at: "",
-  hours: "",
   timezone: "Asia/Kolkata",
   prep_time_minutes: "",
   delivery_mode: "in_house",
@@ -138,6 +141,9 @@ export const SELF_DELIVERY_PER_KM_CAP_RUPEES = 10;
 
 /** Mirrors the backend's `derive_slug`, for the live preview only. The server
  *  derives the real one — this never becomes the value that is sent. */
+// ⚠️ AND NO `slug` ON THE DRAFT EITHER. The server derives the real one from
+// the name; a draft field was there, was never read by anything, and looked
+// like something a rep could set. This preview is for display only.
 export function previewSlug(name: string): string {
   return (
     name
