@@ -43,7 +43,7 @@ from app.core.money import rupees
 from app.core.observability import ADDRESS_VERIFICATION_RETRIES
 from app.models.menu import MenuCategory, MenuItem
 from app.models.order import FulfilmentMode
-from app.models.restaurant import Restaurant
+from app.models.restaurant import FulfilmentModes, Restaurant
 
 log = logging.getLogger("nokvo.chat.navigation")
 
@@ -63,8 +63,66 @@ async def categories_of(db: AsyncSession, restaurant_id: int) -> list[MenuCatego
     )
 
 
-async def welcome(db: AsyncSession, restaurant: Restaurant) -> list[dict]:
-    return render.welcome(restaurant, await categories_of(db, restaurant.id))
+async def welcome(
+    db: AsyncSession, restaurant: Restaurant, diner_wa_id: str | None = None
+) -> list[dict]:
+    """The greeting, asking how the food should be handed over when it can.
+
+    ⚠️ **ASKED HERE BECAUSE THIS IS THE MESSAGE THAT WAS BEING SENT ANYWAY.**
+    §169 put the choice on the cart's buttons and gave the reason: a question as
+    its own message costs every diner a turn. The greeting is also a message
+    already going out, and it is the first one — so the answer is known before
+    the first dish is added, and the bill is right the first time the diner sees
+    it rather than re-pricing itself at checkout.
+
+    `diner_wa_id` is optional so that a caller with no diner in hand still gets
+    a greeting; without it there is no cart to read, so nothing is asked.
+    """
+    return render.welcome(
+        restaurant,
+        await categories_of(db, restaurant.id),
+        ask_mode=await unanswered_fulfilment(db, restaurant, diner_wa_id),
+    )
+
+
+async def unanswered_fulfilment(
+    db: AsyncSession, restaurant: Restaurant, diner_wa_id: str | None
+) -> bool:
+    """Whether this diner still owes this kitchen an answer about fulfilment.
+
+    False for every `delivery_only` and `takeaway_only` kitchen — there is no
+    question — which is what keeps the greeting on all of them exactly the
+    message it has always been.
+    """
+    if diner_wa_id is None or not restaurant.fulfilment_modes.asks():
+        return False
+    # ⚠️ READ, NOT CREATED. A greeting must not write a cart row — and a diner
+    # with no cart has plainly not answered, which is the same answer.
+    cart = await CartService(db).get_cart(restaurant.id, diner_wa_id)
+    return cart is None or not cart.fulfilment_chosen
+
+
+async def greeting(
+    db: AsyncSession, restaurant: Restaurant, diner_wa_id: str
+) -> list[dict]:
+    """Everything a greeting answers with: who this is, the question, the menu.
+
+    ⚠️ **ONE PLACE, BECAUSE THE ADD-ITEMS FLOW USED TO REPLACE THE GREETING
+    ENTIRELY.** `webhooks._rich_reply` tried the Flow first and returned it
+    alone, so a restaurant in the batch pilot greeted nobody — and since §170
+    would also never have asked how the food is handed over, because the message
+    carrying that question is the one the Flow displaced. The welcome goes out
+    either way now; what the Flow replaces is the category LIST beneath it.
+    """
+    from app.chat.menu_picker import offer
+
+    offered = await offer(db, restaurant, diner_wa_id)
+    if offered is None:
+        return await welcome(db, restaurant, diner_wa_id)
+    ask = await unanswered_fulfilment(db, restaurant, diner_wa_id)
+    # No categories: the Flow IS the menu here, so `render.welcome` returns its
+    # text message alone rather than a list nobody needs twice.
+    return [*render.welcome(restaurant, [], ask_mode=ask), *offered]
 
 
 async def menu(db: AsyncSession, restaurant: Restaurant, page: int = 0) -> list[dict]:
@@ -74,6 +132,21 @@ async def menu(db: AsyncSession, restaurant: Restaurant, page: int = 0) -> list[
     if listed is None:
         return [payloads.text("", "Our menu isn't set up yet — sorry about that.")]
     return [listed]
+
+
+async def order_from(
+    db: AsyncSession, restaurant: Restaurant, diner_wa_id: str
+) -> list[dict]:
+    """Something to order from: the add-items Flow, or the category list.
+
+    ONE LADDER, in one place. A diner who answers the greeting's fulfilment
+    question has to land where a greeting itself would have left them — not on a
+    poorer menu because a second function forgot the Flow existed.
+    """
+    from app.chat.menu_picker import offer
+
+    offered = await offer(db, restaurant, diner_wa_id)
+    return offered if offered is not None else await menu(db, restaurant)
 
 
 class MenuNavigation:
@@ -275,12 +348,16 @@ async def add_items(db, restaurant, diner_wa_id: str) -> list[dict]:
 
 
 async def addition_summary(db, restaurant, diner_wa_id: str) -> list[dict]:
-    """The order, then the menu — two messages, no turn between them."""
-    lines, totals = await CartNavigation(db)._view(restaurant.id, diner_wa_id)
-    # An empty cart's "summary" is a plain nudge to order something, and the
-    # menu is the useful half of that — so the list goes either way.
-    summary = render.cart_summary(lines, totals, modes=restaurant.fulfilment_modes)
-    return [summary, *await add_items(db, restaurant, diner_wa_id)]
+    """The order, then the menu — two messages, no turn between them.
+
+    ⚠️ **A THIN WRAPPER SINCE §170, AND THAT IS THE POINT.** It built the pair
+    by hand, which made it a SECOND way the cart is shown — and
+    `CartNavigation.summary` claims in its own docstring to be the only one. The
+    two drifted the moment the summary's buttons started depending on a column
+    only one of them read: this one would have asked "delivery or collection?"
+    again, one message after the diner answered.
+    """
+    return await CartNavigation(db).summary(restaurant.id, diner_wa_id)
 
 
 #: How long a quoted delivery fee is held while the diner decides. Couriers
@@ -333,10 +410,16 @@ class CartNavigation:
         restaurant = await self._db.get(Restaurant, restaurant_id)
         # Read BEFORE the summary is built: the offer decides the buttons, and
         # a kitchen we could not load offers no choice rather than guessing.
+        #
+        # `chosen` is the diner's half of the same question — whether they have
+        # already answered it, at the greeting or on an earlier cart message.
+        # Without it this message re-asks the diner who just answered.
+        cart = await self._carts.get_cart(restaurant_id, diner_wa_id)
         summary = render.cart_summary(
             lines,
             totals,
             modes=restaurant.fulfilment_modes if restaurant is not None else None,
+            chosen=cart is not None and cart.fulfilment_chosen,
         )
         if restaurant is None:
             return [summary]
@@ -368,6 +451,9 @@ class CartNavigation:
 
         if action == render.TAKEAWAY:
             return await self._collect(restaurant, diner_wa_id)
+
+        if action == render.MODE and args:
+            return await self._choose_mode(restaurant, diner_wa_id, args[0])
 
         if action == render.CLEAR:
             return await self.clear(restaurant, diner_wa_id)
@@ -473,6 +559,54 @@ class CartNavigation:
             "add a little more and I'll send it through.",
         )
 
+    async def _choose_mode(
+        self, restaurant: Restaurant, diner_wa_id: str, value: str
+    ) -> list[dict]:
+        """Record how the food is handed over. PLACES NOTHING.
+
+        Reached from the greeting's two buttons and from the switch on the cart,
+        and it does the same thing either way: write the answer to the cart,
+        then show whatever the diner is in the middle of. An empty cart means
+        they are still choosing dishes, so the menu follows the confirmation; a
+        cart with lines in it means they came from the cart, so the cart comes
+        back — repriced, because the delivery line has just changed.
+
+        ⚠️ **THE ANSWER GOES ON THE CART, WHICH IS WHY THIS CREATES ONE.**
+        `calculate_totals` reads the mode off the cart and every screen the
+        diner sees is rendered from that, so an answer parked anywhere else is
+        an answer six surfaces would each have to remember to look up. An empty
+        active cart is an ordinary object here — `summary` renders one, `clear`
+        makes one, and `idle.py` closes one without a word to the diner.
+        """
+        mode = _mode(value)
+        if mode is None or not _offers(restaurant.fulfilment_modes, mode):
+            # A reply id is diner-supplied by the time it returns through the
+            # webhook, and a button this kitchen never offered is not an error
+            # to report — it is a tap to ignore. Show the cart, which is true
+            # whatever was tapped.
+            log.info(
+                "ignored fulfilment mode %r for restaurant %s",
+                value, restaurant.id,
+            )
+            return await self.summary(restaurant.id, diner_wa_id)
+
+        cart = await self._carts.get_cart(
+            restaurant.id, diner_wa_id, create=True
+        )
+        assert cart is not None  # create=True either returns or raises
+        cart.fulfilment_mode = mode
+        cart.fulfilment_chosen = True
+        await self._db.commit()
+
+        if cart.items:
+            return await self.summary(restaurant.id, diner_wa_id)
+
+        takeaway = mode is FulfilmentMode.takeaway
+        return [
+            render.mode_confirmed(restaurant, takeaway),
+            *await order_from(self._db, restaurant, diner_wa_id),
+        ]
+
     async def _collect(self, restaurant: Restaurant, diner_wa_id: str) -> list[dict]:
         """Place it for collection. No address, so nothing to ask.
 
@@ -497,6 +631,11 @@ class CartNavigation:
         cart = await CartService(self._db).get_cart(restaurant.id, diner_wa_id)
         if cart is not None:
             cart.fulfilment_mode = FulfilmentMode.takeaway
+            # Tapping this IS the answer, so the cart records that it was given
+            # and not merely defaulted to. It matters on the one path where this
+            # cart survives the tap: a placement that fails leaves the diner
+            # back on a cart summary, which must not re-ask.
+            cart.fulfilment_chosen = True
             await self._db.commit()
 
         # `place` has been addressless-safe since it was written — every
@@ -528,8 +667,12 @@ class CartNavigation:
         # cart, and their bill would silently keep no delivery line. The cart
         # outlives the tap, so the tap has to say what it meant.
         cart = await CartService(self._db).get_cart(restaurant.id, diner_wa_id)
-        if cart is not None and cart.fulfilment_mode is not FulfilmentMode.delivery:
+        if cart is not None and not (
+            cart.fulfilment_mode is FulfilmentMode.delivery
+            and cart.fulfilment_chosen
+        ):
             cart.fulfilment_mode = FulfilmentMode.delivery
+            cart.fulfilment_chosen = True
             await self._db.commit()
 
         saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
@@ -1169,6 +1312,35 @@ def _drop_slot(session, name: str) -> None:
     remaining = _slots(session)
     remaining.pop(name, None)
     session.pending_flow = remaining or None
+
+
+def _mode(value: str) -> FulfilmentMode | None:
+    """`"takeaway"` -> the enum. None for anything else.
+
+    Never raises: the string arrives inside a reply id the diner's phone sent
+    back, so an unrecognised one has to read as "not a mode" rather than as a
+    500 — the same contract `render.order_cancel_code` holds.
+    """
+    if value == render.DELIVERY:
+        return FulfilmentMode.delivery
+    if value == render.TAKEAWAY_MODE:
+        return FulfilmentMode.takeaway
+    return None
+
+
+def _offers(modes: FulfilmentModes, mode: FulfilmentMode) -> bool:
+    """Whether this kitchen hands food over that way at all.
+
+    ⚠️ CHECKED EVEN THOUGH WE MINTED THE BUTTON. A `mode:delivery` tap can
+    arrive after the kitchen has switched to `takeaway_only` — from a message
+    still sitting in the diner's chat, or from a retried delivery — and taking
+    it would put "Place order" on a cart whose delivery nobody will do.
+    """
+    if modes is FulfilmentModes.both:
+        return True
+    if modes is FulfilmentModes.takeaway_only:
+        return mode is FulfilmentMode.takeaway
+    return mode is FulfilmentMode.delivery
 
 
 FLOW_STAGE = "cart_flow"

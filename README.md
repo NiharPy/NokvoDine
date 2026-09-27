@@ -20826,3 +20826,141 @@ page control calls either, so enabling it today is an API call.
 
 **Nothing has been exercised with a real order**, takeaway or otherwise — §160
 through §168 say the same thing, and this adds a second order path to that.
+
+---
+
+## 170. The greeting asks: delivery or takeaway (2026-09-28)
+
+§169 gave the diner the choice and put it on the CART, as two buttons where one
+said "Place order". This moves the question to the FRONT — the welcome message
+now carries **Delivery** and **Takeaway** — and makes the answer follow the
+diner through the rest of the order.
+
+### Why the front is the right place, when §169 argued for the cart
+
+§169's rule was *"a fork any later is one the checkout Flows walk straight
+past"* — `webhooks._send_address` picks a Flow the moment `CHECKOUT` is tapped,
+and every one of those Flows asks for an address. That rules out anything AFTER
+the cart. It never ruled out anything before it.
+
+And the cart is late for a reason that shows up in the money. `calculate_totals`
+reads the mode off the cart, so a diner who was going to collect their food is
+quoted **"Delivery ₹10/km — added once you share your address"** on every cart
+screen up to the moment they say otherwise. Asking first means the first bill
+they ever see is already the right one, rather than one that corrects itself at
+checkout.
+
+### ⚠️ It rides on the greeting, and the menu still rides with it
+
+§169's other argument was about cost: a question as its own message *"costs
+every diner a turn to answer something they can answer by tapping what they
+already wanted to tap"*. Moving the question earlier must not smuggle that cost
+back in — so the greeting's own text carries the buttons, and the category list
+still goes out beside it. **Nothing is gated.** A diner who ignores both buttons
+and types "two biryanis" is exactly where they were before, and the cart asks
+them there, exactly as it has since §169.
+
+`test_the_menu_still_travels_with_the_question` is what holds that line.
+
+### ⚠️ `carts.fulfilment_chosen`, and why a new column rather than a guess
+
+§169 made `carts.fulfilment_mode` NOT NULL with a server default of `delivery`,
+and said why: a null would have meant "written before takeaway existed" and
+forced a fourth state into every branch. The consequence is that `delivery` on a
+cart is now two different facts — *the diner chose delivery* and *nobody has
+been asked* — and the cart summary has to tell them apart. Without that, the one
+diner who has already answered is the one asked a second time, which reads as
+"your tap did not register".
+
+⚠️ **AND IT LIVES ON THE CART, NOT THE SESSION.** `app/models/messaging.py` is
+explicit: `DinerSession` is conversation memory and *"deliberately not cart
+state"*. Putting it there would also have made the lifetime wrong in a way that
+bills people — a placed, cleared or abandoned cart is replaced by a fresh one,
+so the next order asks again rather than inheriting an answer about the last
+one. On the cart, that is free.
+
+Every existing row gets `false`, which is the truth about them: nobody was asked
+before their cart was full, so no cart in flight carries an answer.
+
+### The cart confirms instead of re-asking
+
+| On the cart | Before | After, once the diner has answered |
+| --- | --- | --- |
+| Chose collection | Deliver to me · I'll collect · Refresh | **Place order** · Deliver instead · Refresh |
+| Chose delivery | Deliver to me · I'll collect · Refresh | **Place order** · Collect instead · Refresh |
+| Answered nothing | Deliver to me · I'll collect · Refresh | *unchanged* |
+
+"Place order" routes by the mode that was chosen: `TAKEAWAY` for a collection,
+which places it with no address, and `CHECKOUT` for a delivery, which opens the
+checkout Flow. The switch is the second button rather than nothing, because a
+choice made while browsing has to be undoable without emptying the cart — §108's
+argument for an Undo over a confirmation, applied to a question asked three taps
+earlier. It changes the mode and re-prices; **it places nothing.**
+
+⚠️ `mode:takeaway` IS NOT `takeaway`. They spell the same word and they are an
+ANSWER and an ACT: one writes a column and shows a bill, the other sends food to
+a kitchen. §169 already named the offer/answer distinction (`FulfilmentModes` vs
+`FulfilmentMode`); this is the third member of that family.
+
+### ⚠️ Two things found on the way, both of which would have shipped silently
+
+**`addition_summary` was a second renderer of the cart.**
+`CartNavigation.summary` claims in its own docstring to be *"THE ONLY WAY THE
+CART IS SHOWN"* — and `addition_summary` built the same cart-plus-menu pair by
+hand. The two agreed until the buttons started depending on a column only one of
+them read: the message shown after every single add would have re-asked the
+question, one message after the diner answered it. It is now a one-line delegate.
+
+**The add-items Flow swallowed the greeting entirely.**
+`_rich_reply` tried `menu_picker.offer` first and RETURNED IT ALONE, so a
+restaurant in the batch pilot greeted nobody — and would never have asked about
+fulfilment either, because the message carrying that question is the one the Flow
+displaced. `navigation.greeting` now composes the whole greeting in one place:
+the welcome always goes out, and the Flow stands in for the category list beneath
+it. (`ordering_batch_enabled` is off in production, so nobody was affected yet.)
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `alembic … b3d7f1a52c94` — `carts.fulfilment_chosen`, NOT NULL, `false` |
+| New | `tests/cart/test_fulfilment_greeting.py` — 18 tests |
+| Changed | `models/cart.py` — `fulfilment_chosen` |
+| Changed | `render.py` — `welcome(ask_mode=…)`, `fulfilment_question`, `mode_confirmed`, the `MODE` reply ids, `cart_summary(chosen=…)` |
+| Changed | `navigation.py` — `greeting`, `unanswered_fulfilment`, `_choose_mode`, `_menu`, `_mode`, `_offers`; `summary` reads the column; `_collect` / `_checkout` record the answer; `addition_summary` delegates |
+| Changed | `webhooks.py` — one greeting call site instead of a Flow-first ladder |
+
+### Verified
+
+Full suite: **4279 passed, 21 skipped**. §169's own assertions pass unchanged —
+`test_a_delivery_only_kitchen_offers_no_choice` (one button, worded exactly as
+before) and `test_a_kitchen_offering_both_asks_on_the_cart` (the two-button cart,
+for a diner who never answered) are the compatibility evidence, and neither was
+touched.
+
+⚠️ **AND ONE TEST DRIVES THE REAL INBOUND HANDLER**, because everything else
+drives `CartNavigation` directly and so cannot prove the button is wired.
+`mode:` is a new reply-id grammar, and the webhook routes taps by
+`render.is_cart_action` BEFORE the router — a head left out of `_CART_ACTIONS`
+would reach the classifier as the word "Takeaway" and come back as a sentence
+about biryani. Same argument `tests/catalog/test_webhook_order.py` makes for its
+own envelope.
+
+The migration is rendered for both dialects rather than assumed:
+`ALTER TABLE carts ADD COLUMN fulfilment_chosen BOOLEAN DEFAULT false NOT NULL`
+on Postgres, `DEFAULT 0` on SQLite.
+
+### Still open
+
+**An answer on an empty cart outlives the conversation.** `idle.py` deliberately
+does not touch a cart it is not dropping — *"silence with nothing in progress is
+just a returning diner"* — so a diner who taps "Takeaway" and vanishes for a
+week is still collecting when they come back, and is not asked again. Left
+alone: it is visible (the bill says *"Collect from the restaurant"*) and one tap
+to switch, and re-asking a regular who always collects is the worse of the two.
+
+**A TYPED "takeaway" is not an answer.** Only the buttons are. The router has no
+intent for it, which was equally true of §169's cart buttons — a diner who types
+it gets the ordinary menu reply and the question stays open.
+
+**Still nothing exercised with a real order**, which §160 through §169 all say.

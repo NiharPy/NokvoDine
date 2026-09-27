@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum,
@@ -41,6 +42,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -115,6 +117,25 @@ class Cart(Base):
         Enum(FulfilmentMode, name="fulfilment_mode", native_enum=False),
         default=FulfilmentMode.delivery,
         server_default=text("'delivery'"),
+    )
+
+    #: Whether the mode above is the DINER'S ANSWER or merely the default.
+    #:
+    #: ⚠️ **A SEPARATE COLUMN BECAUSE `fulfilment_mode` CANNOT CARRY THIS.** It
+    #: is NOT NULL with a server default of `delivery` — deliberately, so that
+    #: no branch has to interpret a null — which means `delivery` on a cart is
+    #: two different facts: "the diner chose delivery" and "nobody has said".
+    #: The greeting now asks, so something has to tell the cart screen whether
+    #: the question is still open; without this it would ask a second time
+    #: exactly the diner who has already answered.
+    #:
+    #: ⚠️ AND IT LIVES ON THE CART, NOT THE SESSION, for the reason
+    #: `app/models/messaging.py` states: the cart tables are authoritative for
+    #: the cart. That also makes the lifetime right for free — a placed,
+    #: abandoned or cleared cart is replaced by a fresh one, and the next order
+    #: is asked again rather than inheriting an answer about the last one.
+    fulfilment_chosen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
     )
 
     created_at: Mapped[datetime] = mapped_column(

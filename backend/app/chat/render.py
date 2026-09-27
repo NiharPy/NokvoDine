@@ -64,11 +64,20 @@ def parse(reply_id: str) -> tuple[str, list[str]]:
 # ------------------------------------------------------------------ greeting
 
 
-def welcome(restaurant: Restaurant, categories: list[MenuCategory]) -> list[dict]:
+def welcome(
+    restaurant: Restaurant,
+    categories: list[MenuCategory],
+    *,
+    ask_mode: bool = False,
+) -> list[dict]:
     """The opening: who this is, then something to tap.
 
     Two messages rather than one because a list message's body is capped and a
     welcome that spends it on introductions has none left for instructions.
+
+    `ask_mode` puts "Delivery" and "Takeaway" on the first of those two
+    messages. See `fulfilment_question` below for why it rides here rather than
+    arriving as a message of its own.
     """
     line = " · ".join(
         part for part in (restaurant.cuisine, _hours(restaurant)) if part
@@ -78,14 +87,61 @@ def welcome(restaurant: Restaurant, categories: list[MenuCategory]) -> list[dict
         body += f"\n\n{line}"
     body += (
         "\n\nI can show you the menu, recommend dishes, and take your order "
-        "right here.\n\nWhat are you in the mood for?"
+        "right here."
+    )
+    body += (
+        "\n\nAre you having it delivered, or collecting it yourself?"
+        if ask_mode
+        else "\n\nWhat are you in the mood for?"
     )
 
-    out = [payloads.text("", body)]
+    out = [fulfilment_question(body) if ask_mode else payloads.text("", body)]
     listed = category_list(restaurant, categories)
     if listed:
         out.append(listed)
     return out
+
+
+def fulfilment_question(body: str) -> dict:
+    """The fulfilment question, on a message that was being sent anyway.
+
+    ⚠️ **NOT A MESSAGE OF ITS OWN, AND NOT A GATE.** README §169 settled the
+    first half of this — asking as a separate message "costs every diner a turn
+    to answer something they can answer by tapping what they already wanted to
+    tap" — and moving the question to the greeting must not quietly reintroduce
+    that cost. So the greeting's own text carries the buttons, and the menu list
+    still travels with it: a diner who ignores both buttons and types "two
+    biryanis" is exactly where they were before, and the cart asks them then.
+
+    ⚠️ AND IT IS ASKED **EARLIER**, NOT LATER — which is the one direction §169
+    left open. Its rule is that a fork after `CHECKOUT` is one the checkout
+    Flows walk straight past; the greeting is before everything.
+    """
+    return payloads.buttons(
+        "", body,
+        [
+            {"id": f"{MODE}:{DELIVERY}", "title": "Delivery"},
+            {"id": f"{MODE}:{TAKEAWAY_MODE}", "title": "Takeaway"},
+        ],
+    )
+
+
+def mode_confirmed(restaurant: Restaurant, takeaway: bool) -> dict:
+    """Say the choice back, because a tap with no answer reads as a dropped tap.
+
+    One short line rather than a re-introduction: the menu is the message after
+    this one, and this exists so the diner can see WHICH button landed.
+    """
+    if takeaway:
+        return payloads.text(
+            "",
+            f"Collection it is — you'll pick this up from *{restaurant.name}*, "
+            "and there's no delivery charge.",
+        )
+    return payloads.text(
+        "",
+        "Delivery it is — I'll ask where to send it once your order is ready.",
+    )
 
 
 def _hours(restaurant: Restaurant) -> str:
@@ -262,7 +318,31 @@ TAKEAWAY = "takeaway"
 CLEAR = "clear"
 UNDO = "undo"
 
-_CART_ACTIONS = (CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, TAKEAWAY, CLEAR, UNDO)
+#: Choose — or change — how the food is handed over: `mode:delivery`,
+#: `mode:takeaway`. Sent by the greeting and by the cart, and it PLACES NOTHING.
+#:
+#: ⚠️ **NOT `CHECKOUT` OR `TAKEAWAY` WITH AN ARGUMENT.** Those two are the same
+#: act — place this order — down two routes, and each one is final. This is the
+#: question they used to carry, asked before there is anything to place: it
+#: writes the answer to the cart and shows what the cart now costs. A diner who
+#: taps "Takeaway" while browsing has not ordered anything.
+MODE = "mode"
+#: The values a `MODE` id may carry. They are `FulfilmentMode`'s own names
+#: spelled out, and `app/chat/navigation.py:_mode` is where they are turned back
+#: into the enum — a reply id is diner-supplied by the time it returns through
+#: the webhook, so it is parsed rather than trusted.
+#:
+#: ⚠️ `TAKEAWAY_MODE` IS NOT `TAKEAWAY`, one line above, and they spell the same
+#: word. `TAKEAWAY` is an ACTION — place this order for collection.
+#: `mode:takeaway` is an ANSWER about a cart. The `FulfilmentMode` /
+#: `FulfilmentModes` pair is named one letter apart for the same reason, and
+#: §169 says why: an offer, an answer and an act are three things.
+DELIVERY = "delivery"
+TAKEAWAY_MODE = "takeaway"
+
+_CART_ACTIONS = (
+    CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, TAKEAWAY, MODE, CLEAR, UNDO
+)
 
 #: Cancel a PLACED order, from the button on its payment confirmation.
 #:
@@ -313,7 +393,7 @@ def order_cancel_button(order_code: str, body: str) -> dict:
     )
 
 
-def cart_summary(lines: list, totals, *, modes=None) -> dict:
+def cart_summary(lines: list, totals, *, modes=None, chosen: bool = False) -> dict:
     """The cart, with the three things anyone wants to do next.
 
     `lines` are `LineOut`-shaped: `.name`, `.quantity`, `.line_total_paise`,
@@ -322,6 +402,11 @@ def cart_summary(lines: list, totals, *, modes=None) -> dict:
     `modes` is the restaurant's `FulfilmentModes`. None means "do not offer a
     choice", which is what every caller that has no restaurant in hand wants
     and what a `delivery_only` kitchen gets anyway.
+
+    `chosen` is `Cart.fulfilment_chosen` — whether the diner has ALREADY
+    answered, at the greeting or here. It only ever matters alongside
+    `FulfilmentModes.both`, and it is what stops this message asking a question
+    the diner answered two taps ago. `totals.takeaway` says which way.
     """
     if not lines:
         return payloads.text(
@@ -390,16 +475,40 @@ def cart_summary(lines: list, totals, *, modes=None) -> dict:
         # the thing they already wanted to tap. Two labelled buttons say it in
         # the message that was being sent anyway.
         #
-        # ⚠️ AND THAT IS WHY THIS IS THE ONLY PLACE IT CAN BE ASKED. `webhooks.
-        # _send_address` picks a checkout Flow the moment `CHECKOUT` is tapped,
-        # so a fork any later is a fork the Flow surfaces walk straight past.
+        # ⚠️ AND NOTHING LATER THAN THIS CAN ASK IT. `webhooks._send_address`
+        # picks a checkout Flow the moment `CHECKOUT` is tapped, so a fork any
+        # later is a fork the Flow surfaces walk straight past. EARLIER is
+        # fine, and since §170 the greeting asks too — `chosen` below is how
+        # this message knows the answer is already in.
         #
         # Three buttons is WhatsApp's ceiling, and "Refresh order" below takes
         # the third — so a kitchen offering both modes has room for exactly
         # these two and nothing else.
         from app.models.restaurant import FulfilmentModes
 
-        if modes is FulfilmentModes.both:
+        if modes is FulfilmentModes.both and chosen:
+            # ⚠️ ANSWERED ALREADY — SO THIS CONFIRMS IT, IT DOES NOT RE-ASK.
+            # The diner chose at the greeting (or on an earlier cart), the bill
+            # above is already priced that way, and two mode buttons here would
+            # read as though the choice had not registered.
+            #
+            # The switch is the second button rather than nothing, because a
+            # choice made while browsing is one a diner must be able to undo
+            # without emptying their cart — the same argument §108 makes for
+            # offering Undo instead of a confirmation. It changes the mode and
+            # re-prices; it does not place anything.
+            buttons = (
+                [
+                    {"id": TAKEAWAY, "title": "Place order"},
+                    {"id": f"{MODE}:{DELIVERY}", "title": "Deliver instead"},
+                ]
+                if totals.takeaway
+                else [
+                    {"id": CHECKOUT, "title": "Place order"},
+                    {"id": f"{MODE}:{TAKEAWAY_MODE}", "title": "Collect instead"},
+                ]
+            )
+        elif modes is FulfilmentModes.both:
             buttons = [
                 {"id": CHECKOUT, "title": "Deliver to me"},
                 {"id": TAKEAWAY, "title": "I'll collect"},

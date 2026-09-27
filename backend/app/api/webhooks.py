@@ -1726,14 +1726,19 @@ async def _rich_reply(db, restaurant, diner_wa_id: str, outcome) -> list[dict] |
                 account, restaurant, diner_wa_id, outcome
             )
 
-        if intent in (GREETING, MENU_LOOKUP):
+        # ⚠️ THE WHOLE GREETING IS COMPOSED IN ONE PLACE, and the add-items
+        # Flow no longer replaces it. It used to be tried first and returned
+        # alone, so a restaurant in the batch pilot greeted nobody — and since
+        # §170 the greeting is also the message that asks how the food is handed
+        # over, which that Flow would have displaced. `navigation.greeting`
+        # keeps the welcome and lets the Flow stand in for the category list.
+        if intent == GREETING:
+            return await navigation.greeting(db, restaurant, diner_wa_id)
+        if intent == MENU_LOOKUP:
             from app.chat.menu_picker import offer
             offered = await offer(db, restaurant, diner_wa_id)
             if offered is not None:
                 return offered
-        if intent == GREETING:
-            return await navigation.welcome(db, restaurant)
-        if intent == MENU_LOOKUP:
             return await navigation.menu(db, restaurant)
 
     except Exception:  # noqa: BLE001 — a rendering failure must not eat the reply
