@@ -56,6 +56,41 @@ async def test_the_share_is_the_total_minus_nokvos_fee(db, restaurant):
     assert row["restaurant_id"] == restaurant.id
 
 
+async def test_the_ledger_carries_the_arithmetic_and_not_only_its_answer(
+    db, restaurant
+):
+    """⚠️ GROSS AND FEE, BECAUSE THE SETTLER TAB IS READ AND NOT TRUSTED.
+
+    A screen showing the net alone cannot answer a restaurant asking why the
+    orders say one number and the transfer was another. The three figures must
+    also agree with each other, which is what makes the row reconcilable.
+    """
+    await order(db, restaurant)
+    (row,) = await owed_by_restaurant(db)
+    assert row["gross_paise"] == 46650
+    assert row["fee_paise"] == 750
+    assert row["gross_paise"] - row["fee_paise"] == row["owed_paise"]
+
+
+async def test_the_fee_is_the_orders_own_and_never_the_constant(db, restaurant):
+    """⚠️ AN ORDER THAT TOOK NO CHARGE MUST NOT SHOW ONE DEDUCTED.
+
+    `settlements._FEE` reads the row rather than `SERVICE_CHARGE_PAISE`, the
+    same rule `payments.refundable_paise` follows. Multiplying the order count
+    by today's constant would make the ledger's own columns disagree, and the
+    net — which is what somebody types into a bank — is the one that would be
+    wrong.
+    """
+    free = await order(db, restaurant)
+    free.service_paise = 0
+    free.total_paise = 45900
+    await db.commit()
+
+    (row,) = await owed_by_restaurant(db)
+    assert row["fee_paise"] == 0
+    assert row["owed_paise"] == 45900
+
+
 async def test_an_order_the_kitchen_never_accepted_is_not_owed(db, restaurant):
     """⚠️ THE MISTAKE EASY SPLIT MADE IMPOSSIBLE AND THIS MAKES EASY.
 
@@ -106,6 +141,8 @@ async def test_balances_accumulate_across_orders(db, restaurant):
     (row,) = await owed_by_restaurant(db)
     assert row["orders"] == 3
     assert row["owed_paise"] == 45900 * 3
+    assert row["gross_paise"] == 46650 * 3
+    assert row["fee_paise"] == 750 * 3
 
 
 # --------------------------------------------------------------- settling

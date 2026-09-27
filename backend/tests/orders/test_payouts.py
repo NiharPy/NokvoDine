@@ -121,16 +121,121 @@ async def test_a_minimum_holds_a_small_balance_back(db, restaurant):
 # ------------------------------------------------- queued is not owed twice
 
 
-async def test_a_queued_order_leaves_the_owed_report(db, restaurant):
-    """⚠️ OTHERWISE EVERY SURFACE DOUBLE-COUNTS IT. `split_at` is stamped on
-    success, so a queued order is still `split_at IS NULL` — the Settler tab
-    would offer it again and the next build would queue it twice."""
+async def test_a_queued_batch_does_not_hide_the_payable(db, restaurant):
+    """⚠️ **THIS TEST ASSERTED THE OPPOSITE, AND THE REVERSAL IS THE FIX.**
+
+    It used to require that a queued order left the owed report, on the
+    reasoning that otherwise the Settler tab offers it and the next build queues
+    it twice. That reasoning assumed somebody eventually RELEASES. With Cashfree
+    Payouts unused, nobody ever does, and the measured consequence was that
+    fifteen minutes after an order became owed it was invisible to the only
+    screen showing the payable AND refused by `mark_settled` — not settled, not
+    payable, not shown to anybody.
+
+    A queued batch is a PROPOSAL. It must not hide a debt. The double-queue it
+    was guarding against is now `build_batches`' job, asserted directly below.
+    """
     await banked(db, restaurant)
     await order(db, restaurant)
 
     await service.build_batches(db)
 
+    (row,) = await owed_by_restaurant(db)
+    assert row["owed_paise"] == 45900
+
+
+async def test_a_batch_somebody_already_tried_to_send_does_hide_it(
+    db, restaurant
+):
+    """⚠️ **THE CASE THE REVERSAL ABOVE MUST NOT TAKE WITH IT.**
+
+    `release()` calls this "the most dangerous case in this file": a
+    `CashfreeError` with no status code means the call never landed, so the
+    transfer MAY YET BE IN FLIGHT. The batch stays `queued` so the same
+    `transfer_id` can be retried, and `last_error` is stamped on the way past.
+
+    Those orders must stay hidden. Showing them would let somebody settle by
+    hand while Cashfree completes the transfer anyway.
+    """
+    await banked(db, restaurant)
+    await order(db, restaurant)
+    (payout,) = await service.build_batches(db)
+
+    payout.last_error = "could not reach Cashfree Payouts"
+    await db.commit()
+
+    assert payout.status is PayoutStatus.queued
     assert await owed_by_restaurant(db) == []
+
+
+async def test_settling_by_hand_cancels_the_queued_batch(db, restaurant):
+    """⚠️ A PROPOSAL TO PAY FOR ORDERS THAT WERE JUST PAID FOR IS A DOUBLE
+    PAYMENT ONE CLICK AWAY. So the batch is voided as its orders are taken —
+    `cancelled`, never `failed`: the gateway was never asked and nothing went
+    wrong."""
+    from app.orders.settlements import mark_settled
+
+    await banked(db, restaurant)
+    row = await order(db, restaurant)
+    (payout,) = await service.build_batches(db)
+
+    result = await mark_settled(db, restaurant.id, [row.code])
+
+    assert result["settled"] == 1
+    await db.refresh(payout)
+    assert payout.status is PayoutStatus.cancelled
+    assert all(not item.live for item in payout.items)
+    # And the debt is gone for the right reason, not because it was hidden.
+    assert await owed_by_restaurant(db) == []
+
+
+async def test_a_cancelled_batch_frees_the_order_for_a_later_build(
+    db, restaurant
+):
+    """⚠️ CLEARING `live` IS WHAT MAKES THE UNIQUE INDEX USABLE AGAIN. Leaving it
+    set would refuse every future batch for an order that is long settled."""
+    from app.orders.settlements import mark_settled
+
+    await banked(db, restaurant)
+    first = await order(db, restaurant)
+    await service.build_batches(db)
+    await mark_settled(db, restaurant.id, [first.code])
+
+    # A fresh order for the same restaurant still batches cleanly.
+    await order(db, restaurant)
+    built = await service.build_batches(db)
+    assert len(built) == 1
+
+
+async def test_a_hand_settlement_voids_the_whole_batch_not_part_of_it(
+    db, restaurant
+):
+    """⚠️ **`amount_paise` IS FROZEN AT QUEUE TIME AND NEVER RECOMPUTED**, so a
+    batch that loses one order to a hand transfer cannot be trimmed — its total
+    would no longer equal its items, which `build_batches` calls a
+    reconciliation nobody can finish. The proposal is thrown away whole and the
+    orders it still held go back on the ledger for the next build."""
+    from app.orders.settlements import mark_settled
+
+    await banked(db, restaurant)
+    one = await order(db, restaurant)
+    await order(db, restaurant)
+    (payout,) = await service.build_batches(db)
+    assert payout.order_count == 2
+
+    await mark_settled(db, restaurant.id, [one.code])
+
+    await db.refresh(payout)
+    assert payout.status is PayoutStatus.cancelled
+    # The untouched order is owed again, on its own.
+    (row,) = await owed_by_restaurant(db)
+    assert row["orders"] == 1
+    assert row["owed_paise"] == 45900
+
+    rebuilt = await service.build_batches(db)
+    assert len(rebuilt) == 1
+    assert rebuilt[0].order_count == 1
+    assert rebuilt[0].amount_paise == 45900
 
 
 async def test_building_twice_does_not_queue_an_order_twice(db, restaurant):

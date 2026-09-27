@@ -27,7 +27,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.order import NOT_PLACED, Order, OrderStatus
-from app.models.payout import PayoutItem
+from app.models.payout import Payout, PayoutItem, PayoutStatus, claim_is_binding
 from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.orders.settlements")
@@ -50,19 +50,42 @@ def _owed(query):
         Order.status != OrderStatus.cancelled,
         Order.status.not_in(tuple(NOT_PLACED)),
         Order.is_demo.is_(False),
-        # ⚠️ **AND NOT ALREADY SPOKEN FOR BY A PAYOUT BATCH.** `split_at` is
-        # stamped when a transfer SUCCEEDS, never when one is queued — a queued
-        # batch that fails has to leave its orders owed. That correct choice
-        # leaves a window where an order is both `split_at IS NULL` and already
-        # counted in a batch somebody is about to release, and without this
-        # clause every surface built on `_owed` would show it a second time:
-        # the Settler tab would offer it, and the next build would queue it into
-        # a second batch. `payout_items.live` is the one flag that says "spoken
-        # for", and it is cleared when a batch fails.
+        # ⚠️ **AND NOT INSIDE A BATCH WHOSE MONEY HAS ALREADY MOVED.** `split_at`
+        # is stamped when a transfer SUCCEEDS, never when one is queued, so an
+        # order can be `split_at IS NULL` and simultaneously inside a batch that
+        # is in flight. Showing that as owed invites a second transfer for money
+        # that has already left — the one mistake here that cannot be undone by
+        # editing a row.
+        #
+        # ⚠️ **`queued` IS DELIBERATELY NOT IN `SENT_PAYOUT`, AND THIS CLAUSE USED
+        # TO EXCLUDE IT.** The original read `PayoutItem.live IS TRUE`, which is
+        # true for a queued batch too, on the reasoning that otherwise "the
+        # Settler tab would offer it and the next build would queue it twice".
+        # That reasoning assumed somebody would eventually RELEASE. On a
+        # deployment not using Cashfree Payouts nobody ever does, and the
+        # consequence was found by measurement, not argument:
+        #
+        #     ledger before the builder ran     1 order, ₹459 owed
+        #     PayoutBuilder queues a batch      every 900s, unconditionally
+        #     ledger after                      []
+        #     manual settle of that order       refused as "skipped"
+        #
+        # Fifteen minutes after an order became owed it was invisible to the only
+        # screen that shows the payable AND unreachable by `mark_settled` — not
+        # settled, not payable, not shown to anybody, which is the exact state
+        # `mark_failed` calls "the worst of the three". A proposal nobody has
+        # acted on must not hide a debt.
+        #
+        # The double-queue it was guarding against is handled where it belongs:
+        # `build_batches` skips orders a live item already claims, and
+        # `mark_settled` cancels a queued batch whose orders it takes.
         ~exists(
-            select(PayoutItem.id).where(
+            select(PayoutItem.id)
+            .join(Payout, Payout.id == PayoutItem.payout_id)
+            .where(
                 PayoutItem.order_id == Order.id,
                 PayoutItem.live.is_(True),
+                claim_is_binding(),
             )
         ),
     )
@@ -76,9 +99,25 @@ def _owed(query):
 #: acts on.
 _SHARE = Order.total_paise - func.coalesce(Order.service_paise, 0)
 
+#: NOKVO's cut of one order — the ₹7.50 flat charge, read off the order.
+#:
+#: ⚠️ **THE ORDER'S OWN FEE, NEVER `SERVICE_CHARGE_PAISE`.** `payments.py` makes
+#: this point for the refund rule and it holds harder for a ledger somebody
+#: reads before typing a number into a bank: the constant is what a cart costs
+#: TODAY. An order placed when the charge was different, or one carrying no
+#: charge at all, must show the deduction it actually took — a ledger whose
+#: subtraction column is a constant is a ledger whose rows do not add up.
+_FEE = func.coalesce(Order.service_paise, 0)
+
 
 async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
-    """Every restaurant NOKVO owes money to, and how much. Newest debt last."""
+    """Every restaurant NOKVO owes money to, and how much. Newest debt last.
+
+    ⚠️ **THE ARITHMETIC IS RETURNED, NOT JUST ITS ANSWER.** `owed_paise` alone
+    is a number a person has to trust; gross and fee beside it are a number
+    they can check against the orders below and against their own records,
+    which is the whole job of a payable nobody else is auditing.
+    """
     rows = (
         await db.execute(
             _owed(
@@ -86,6 +125,8 @@ async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
                     Order.restaurant_id,
                     Restaurant.name,
                     func.count(Order.id),
+                    func.sum(Order.total_paise),
+                    func.sum(_FEE),
                     func.sum(_SHARE),
                     func.min(Order.paid_at),
                 ).join(Restaurant, Restaurant.id == Order.restaurant_id)
@@ -99,10 +140,12 @@ async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
             "restaurant_id": restaurant_id,
             "restaurant_name": name,
             "orders": int(count or 0),
+            "gross_paise": int(gross or 0),
+            "fee_paise": int(fee or 0),
             "owed_paise": int(total or 0),
             "oldest_paid_at": oldest,
         }
-        for restaurant_id, name, count, total, oldest in rows
+        for restaurant_id, name, count, gross, fee, total, oldest in rows
     ]
 
 
@@ -124,6 +167,67 @@ async def owed_orders(db: AsyncSession, restaurant_id: int) -> list[Order]:
     )
 
 
+async def _cancel_queued_claims(db: AsyncSession, order_ids: list[int]) -> None:
+    """Void every queued batch that claims one of these orders.
+
+    ⚠️ **WHOLE BATCHES, EVEN WHEN ONLY ONE OF THEIR ORDERS WAS SETTLED.**
+    `payouts.amount_paise` is FROZEN at queue time and deliberately never
+    recomputed — §140's rule, so that what was sent keeps meaning what it meant.
+    A batch that loses one order to a hand transfer therefore cannot be trimmed:
+    its own total no longer equals its own items, and `build_batches` says a
+    batch like that "is a reconciliation nobody can finish". So the proposal is
+    thrown away whole and the orders it still held go back on the ledger, where
+    the next build re-queues them at a total that is correct.
+
+    ⚠️ **AND `live` IS CLEARED HERE, WHICH IS A SECOND WRITER TO A FLAG THAT SAID
+    IT HAD ONE.** `payout_items.live` documents itself as "written in exactly one
+    place — `payouts.service.mark_failed`". That is now false and the alternative
+    was worse: leaving `live` set would keep the partial unique index refusing a
+    future batch for an order that is long settled, forever. The invariant the
+    flag protects is "at most one live claim per order"; both writers only ever
+    RELEASE a claim, so neither can break it.
+
+    Never cancels a batch whose claim is binding — released, paid, or queued with
+    a `last_error` from a release that may yet have landed. See
+    `payout.claim_is_binding`.
+    """
+    if not order_ids:
+        return
+
+    batches = (
+        (
+            await db.execute(
+                select(Payout)
+                .join(PayoutItem, PayoutItem.payout_id == Payout.id)
+                .where(
+                    PayoutItem.order_id.in_(order_ids),
+                    PayoutItem.live.is_(True),
+                    Payout.status == PayoutStatus.queued,
+                    # ⚠️ NEVER A BATCH SOMEBODY ALREADY TRIED TO SEND. Belt and
+                    # braces: `_owed` does not offer those orders, so this
+                    # should match nothing — but the two queries are the only
+                    # things standing between a timed-out transfer and a second
+                    # payment, and they must not be able to disagree.
+                    ~claim_is_binding(),
+                )
+                .distinct()
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    for payout in batches:
+        payout.status = PayoutStatus.cancelled
+        for item in payout.items:
+            item.live = False
+        log.info(
+            "cancelled queued payout %s (%d order(s), %d paise): its orders were "
+            "settled by hand",
+            payout.id, payout.order_count, payout.amount_paise,
+        )
+
+
 async def mark_settled(
     db: AsyncSession, restaurant_id: int, codes: list[str]
 ) -> dict:
@@ -138,6 +242,13 @@ async def mark_settled(
     ⚠️ AND IT ONLY EVER STAMPS ORDERS THAT ARE GENUINELY OWED. A code that has
     already been settled, refunded, or never accepted is skipped and reported
     back rather than stamped, so a double-paste cannot pay twice.
+
+    ⚠️ **A QUEUED BATCH HOLDING ONE OF THESE ORDERS IS CANCELLED, NOT WORKED
+    AROUND.** The hand transfer and the batch are two claims on the same money
+    and only one of them happened. Leaving the batch `queued` would leave a
+    proposal to pay for orders that have just been paid for, sitting on the
+    Payouts list behind a Release button — the double payment this function
+    exists to prevent, one click away.
     """
     if not codes:
         return {"settled": 0, "settled_paise": 0, "skipped": []}
@@ -154,6 +265,11 @@ async def mark_settled(
         order.split_at = now
         settled.append(code)
         total += int(order.total_paise) - int(order.service_paise or 0)
+
+    if settled:
+        await _cancel_queued_claims(
+            db, [owed[code].id for code in settled]
+        )
 
     await db.commit()
     skipped = sorted(wanted - set(settled))

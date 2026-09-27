@@ -70,6 +70,7 @@ from app.models.notification import (
 )
 from app.models.payout import (  # noqa: F401
     LIVE_PAYOUT,
+    SENT_PAYOUT,
     Payout,
     PayoutItem,
     PayoutStatus,

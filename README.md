@@ -20450,3 +20450,220 @@ between two numbers, not a false answer to a question.
 happens (§165's discussion), this whole path is replaced rather than
 re-enabled — each restaurant becomes its own merchant and NOKVO leaves the money
 flow. The flag is the seam.
+
+---
+
+## 167. The Settler tab shows its arithmetic (2026-09-27)
+
+The ₹7.50 was always being subtracted. `settlements._SHARE` is
+`total_paise - service_paise` and has been since `7b7e473`; §140 lists it as one
+of the pieces that "already existed". What did not exist was any way to SEE it.
+
+The Settler tab printed one number per restaurant — "Owed ₹4,182" — and, behind
+an expander, one number per order. Both were the net. Nothing on the screen said
+what the diners had actually paid, what NOKVO had kept, or that a ₹7.50 charge
+per order was the difference between the two.
+
+### ⚠️ The figure that matters is the one nobody could answer for
+
+A payable that a person reads off a screen and types into a bank has a second
+job beyond being right: it has to be **explicable**. The question this tab
+existed to answer eventually arrives from the other side — a restaurant asking
+why ₹46,650 of orders became ₹45,900 in their account — and it could not be
+answered from the screen that produced the transfer. Somebody had to open a
+database to reconcile NOKVO's own payable.
+
+So the subtraction is shown rather than applied silently, at both levels:
+
+    per restaurant   Collected   −  NOKVO fee  =  To be settled
+    per order        Order total −  NOKVO fee  =  To settle
+
+The expander stopped being a pick list and became a ledger: a real table, one
+line per order, with a footer that totals the lines that are ticked.
+
+### ⚠️ The fee column reads the order, never the constant
+
+`SERVICE_CHARGE_PAISE` is what a cart costs **today**. `settlements._FEE` is
+`coalesce(orders.service_paise, 0)`, which is what THIS order actually took —
+the same rule `payments.refundable_paise` already follows for a refund, and it
+matters more here, because a ledger whose deduction column is a constant is a
+ledger whose rows do not add up. An order placed when the charge was different,
+or one that carried none, shows what it took.
+
+⚠️ **AND NO SECOND COPY OF ₹7.50 REACHES THE FRONTEND.** `cart/service.py` keeps
+one definition and calls a duplicate *"a second number to keep in step with a
+printed pricing sheet"*. The blurb above the ledger therefore says "NOKVO's
+charge" and lets the column supply the amount, rather than hardcoding 750 into a
+React component where nothing would ever catch it drifting.
+
+### ⚠️ The footer is the sum of the rows, not a second calculation
+
+`selectedGross`, `selectedFees` and `selectedPaise` all reduce over the same
+filtered array of rows on screen. A total that disagrees with the lines above it
+is what makes somebody stop trusting the screen and go and count by hand — which
+is the state this whole tab was built to end.
+
+Settling still travels NAMED ORDER CODES. Nothing about the display changes
+that, and §140's reasoning is untouched: a balance would absorb an order paid
+between the report being read and the button being pressed.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Changed | `orders/settlements.py` — `_FEE`; `owed_by_restaurant` returns `gross_paise` and `fee_paise` |
+| Changed | `api/ultra.py` — `SettlementRow` +2 fields, `SettlementOrderRow` +2 fields |
+| Changed | `lib/api.ts` — both types, with what each figure is for |
+| Changed | `SettlerTable.tsx` — Collected / NOKVO fee / To be settled columns; the expander is a ledger table with a totalled footer |
+| Tests | +3 in `tests/orders/test_settlements.py` — the three figures agree, and a zero-fee order shows no deduction |
+
+### Verified
+
+Three new tests: gross minus fee equals owed on a single order, the same across
+three, and an order whose `service_paise` is 0 reports `fee_paise == 0` rather
+than today's constant. `tsc --noEmit` and `eslint` clean on both changed
+frontend files.
+
+Full suite: 4211 passed, 21 skipped.
+
+### Still open
+
+**The Payouts section above it does not show the arithmetic.** A queued batch
+renders `order_count` and `amount_paise` — the net — because that is what
+`payouts` freezes at queue time, and freezing is correct (§140). Showing gross
+there needs the gross frozen alongside it, which is a schema change and a
+migration rather than a display one.
+
+---
+
+## 168. A loop nobody uses was hiding the payable (2026-09-27)
+
+Payouts and Easy Split are both unused. §167 had just turned the Settler tab into
+the ledger somebody works from, and a check of what that means in a
+Payouts-less deployment found the ledger empties itself. Measured, not argued:
+
+    ledger before the builder ran     1 order, ₹459 owed
+    PayoutBuilder queues a batch      every 900s, unconditionally
+    ledger after                      []
+    manual settle of that order       skipped: ['NP009000']
+
+### ⚠️ Fifteen minutes to invisible
+
+`PayoutBuilder` starts unconditionally and `build_batches` gates on nothing but
+bank details — `payout_minimum_paise` defaults to 0, and neither
+`payouts_enabled` nor gateway configuration is consulted. So any restaurant with
+all three bank fields on file got a `queued` batch, `payout_items.live` claimed
+its orders, and `settlements._owed` excluded them.
+
+Nobody releases, because Payouts is not in use. The orders were then **not
+settled, not payable, and not shown to anybody** — the exact state `mark_failed`
+calls *"the worst of the three, because nothing would ever raise it again"* —
+and `mark_settled` reported them to the operator as *"already settled, refunded
+or never accepted"*, which is none of the three.
+
+### ⚠️ §140's own reasoning inverted, and that is why this was easy to miss
+
+That section justified building batches without credentials: *"A deployment with
+no Payouts credentials still builds the queue, which is the report that must
+never go dark."* The queue **was** the report then. §167 made the ledger the
+report, and from that moment building an unreleasable batch is what makes the
+report go dark. Same goal, opposite conclusion — nothing was wrong when it was
+written.
+
+### The fix: the manual path wins
+
+**`_owed` now excludes only a claim that BINDS**, not any live claim. A queued
+batch is a proposal; it must not hide a debt.
+
+⚠️ **AND ONE QUEUED CASE STILL BINDS, WHICH IS THE PART THAT MUST NOT BE LOST.**
+`release()` calls it *"the most dangerous case in this file"*: a `CashfreeError`
+with no status code means the call never landed and the transfer may yet be in
+flight, so the batch stays `queued` for a retry — and `last_error` is stamped and
+committed on the way past. That makes *"somebody attempted this and we do not
+know how it ended"* a question the database can answer, and
+`payout.claim_is_binding()` is the one definition of it. Un-hiding queued batches
+without that arm would let a person settle by hand while Cashfree completes the
+transfer anyway.
+
+**`mark_settled` cancels the queued batch whose orders it takes.** Otherwise a
+proposal to pay for orders that were just paid for sits on the Payouts list
+behind a Release button — the double payment the function exists to prevent, one
+click away.
+
+⚠️ **WHOLE BATCHES, NEVER TRIMMED.** `amount_paise` is frozen at queue time by
+§140's rule. A batch that loses one order to a hand transfer would have a total
+that no longer equals its items, which `build_batches` itself calls *"a
+reconciliation nobody can finish"*. So the proposal is thrown away whole and the
+orders it still held go back on the ledger for the next build.
+
+**`PayoutStatus.cancelled` is new, and is not `failed`.** `failed` means the
+gateway was asked and refused; it carries a `last_error` somebody must act on.
+This batch was never sent and nothing went wrong. Recording it as a failure would
+manufacture an incident per manual settlement — which, here, is every settlement
+there is. No migration: `payouts.status` is a plain `String(16)` and SQLAlchemy
+2.0's `Enum(native_enum=False)` creates no CHECK constraint.
+
+**The double-queue guard moved to where it belongs.** `_owed` used to make
+duplicates impossible by hiding claimed orders; `build_batches` now drops what a
+live item already holds, so a second batch for one order is a clean skip rather
+than an `IntegrityError` on `uq_live_payout_per_order` mid-tick.
+
+⚠️ **`live` NOW HAS TWO WRITERS, AND ITS OWN COMMENT SAID IT HAD ONE.** That
+comment is corrected rather than defended. The alternative — leaving `live` set
+on a settled order — would make the partial unique index refuse every future
+batch for that order forever. The invariant the flag protects is "at most one
+live claim per order", and both writers only ever RELEASE a claim, so neither can
+break it.
+
+### The screen says the money is in two places
+
+A queued batch's orders now appear in the Payouts list *and* on the ledger below
+it. That is honest and it is also alarming, so the section says it outright:
+nothing here has been sent, and either route closes the other. Seeing one amount
+twice with no explanation is what makes somebody do both.
+
+The skipped-codes message gained its fourth reason — "inside a transfer that has
+already gone". Naming three when there are four is how somebody concludes the
+screen is broken and transfers again.
+
+### Clearing what production already built
+
+`python -m app.payouts.batches report | cancel`, run through
+`scripts/with-db.sh`. Read-only by default and destructive only when typed.
+
+    scripts/with-db.sh nokvo_prod .venv/bin/python -m app.payouts.batches report
+
+⚠️ **THE QUEUED BATCHES ARE NO LONGER HIDING ANYTHING**, so this is tidying
+rather than rescue — the `_owed` change returns those orders to the ledger on
+its own. What the tool removes is clutter with a Release button beside it.
+
+⚠️ **AND `cancel` REFUSES ANY BATCH SOMEBODY EVER TRIED TO SEND**, listing it
+instead. That is the only row on the page that could cost a double payment.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `payouts/batches.py` — the `report` / `cancel` CLI |
+| Changed | `models/payout.py` — `PayoutStatus.cancelled`, `SENT_PAYOUT`, `claim_is_binding()` |
+| Changed | `orders/settlements.py` — `_owed` binds on `claim_is_binding()`; `_cancel_queued_claims` |
+| Changed | `payouts/service.py` — `build_batches` skips live claims via `_live_claims` |
+| Changed | `SettlerTable.tsx` — the two-places explanation, the fourth skip reason |
+| Tests | +5 `test_payout_batches.py`; +5 in `test_payouts.py`; one test REVERSED |
+
+### Verified
+
+`test_a_queued_order_leaves_the_owed_report` asserted the old behaviour and is
+reversed to `test_a_queued_batch_does_not_hide_the_payable`. Its dangerous
+sibling — the unreachable gateway whose orders must stay hidden — passes
+unchanged, which is the evidence the guard survived the reversal.
+
+Full suite: 4220 passed, 21 skipped. Frontend `tsc`, `eslint` and `next build`
+clean.
+
+### Still open
+
+**`PayoutBuilder` still builds batches nobody can release.** Left deliberately:
+the loop is now harmless, and gating it on `payouts_enabled` would mean the day
+Payouts is switched on, the first build has a backlog to reason about. It runs,
+it proposes, and the ledger no longer cares.

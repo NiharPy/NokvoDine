@@ -98,7 +98,21 @@ async def build_batches(
             continue
 
         orders = await owed_orders(db, restaurant.id)
-        if not orders:  # pragma: no cover — the aggregate said otherwise
+        # ⚠️ **WHAT A QUEUED BATCH ALREADY HOLDS IS DROPPED HERE, AND THIS IS THE
+        # CLAUSE `settlements._owed` GAVE UP.** That query used to hide every
+        # order a live item claimed, which meant this list could never contain a
+        # duplicate — and which also hid the payable from the Settler ledger
+        # forever on a deployment where nothing releases. The exclusion moved to
+        # "money has actually moved" and the double-queue guard moved HERE,
+        # where a second batch for one order would otherwise hit
+        # `uq_live_payout_per_order` as an IntegrityError mid-tick rather than
+        # as a clean skip.
+        claimed = await _live_claims(db, [o.id for o in orders])
+        orders = [o for o in orders if o.id not in claimed]
+        if not orders:
+            # Everything owed is already inside a batch waiting for a human.
+            # Not an error and not a gap — the proposal exists, and the ledger
+            # shows the orders because nobody has paid them yet.
             continue
 
         payout = Payout(
@@ -123,6 +137,29 @@ async def build_batches(
     if built:
         await db.commit()
     return built
+
+
+async def _live_claims(db: AsyncSession, order_ids: list[int]) -> set[int]:
+    """Which of these orders a live payout item already claims.
+
+    Any live claim counts, not just a queued one: a `released` batch's orders
+    are excluded by `_owed` anyway, and re-deriving that rule here is how the
+    two would eventually disagree.
+    """
+    if not order_ids:
+        return set()
+    return set(
+        (
+            await db.execute(
+                select(PayoutItem.order_id).where(
+                    PayoutItem.order_id.in_(order_ids),
+                    PayoutItem.live.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
 
 
 def _share(order: Order) -> int:

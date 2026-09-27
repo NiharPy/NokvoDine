@@ -136,9 +136,14 @@ export default function SettlerTable() {
     });
   }
 
-  const selectedPaise = (orders ?? [])
-    .filter((o) => picked.has(o.code))
-    .reduce((sum, o) => sum + o.share_paise, 0);
+  // ⚠️ ALL THREE SUMMED THE SAME WAY, FROM THE ROWS ON SCREEN. The ledger's
+  // footer must be the sum of the lines above it and not a second calculation
+  // — a total that disagrees with its own rows is what makes somebody stop
+  // trusting the screen and go and count by hand.
+  const chosen = (orders ?? []).filter((o) => picked.has(o.code));
+  const selectedGross = chosen.reduce((sum, o) => sum + o.total_paise, 0);
+  const selectedFees = chosen.reduce((sum, o) => sum + o.fee_paise, 0);
+  const selectedPaise = chosen.reduce((sum, o) => sum + o.share_paise, 0);
 
   async function settle(restaurantId: number) {
     setBusy(true);
@@ -167,6 +172,9 @@ export default function SettlerTable() {
   }
 
   const total = rows.reduce((sum, r) => sum + r.owed_paise, 0);
+  const grossTotal = rows.reduce((sum, r) => sum + r.gross_paise, 0);
+  const feeTotal = rows.reduce((sum, r) => sum + r.fee_paise, 0);
+  const orderTotal = rows.reduce((sum, r) => sum + r.orders, 0);
 
   const queued = (page?.payouts ?? []).filter((p) => p.status === "queued");
   const recent = (page?.payouts ?? []).filter((p) => p.status !== "queued").slice(0, 10);
@@ -206,6 +214,18 @@ export default function SettlerTable() {
         {queued.length === 0 ? (
           <p className="mt-3 text-sm text-neutral-500">Nothing queued.</p>
         ) : (
+          /* ⚠️ THE SAME MONEY APPEARS TWICE ON THIS PAGE, AND SAYING SO IS THE
+             FIX. A queued batch is a PROPOSAL — nothing has been sent — so its
+             orders are still owed and still on the ledger below. Either route
+             closes the other: releasing stamps `split_at`, and settling by hand
+             cancels the batch. Seeing one amount in two places with no
+             explanation is what makes somebody do both. */
+          <>
+            <p className="mt-3 text-sm text-neutral-500">
+              Nothing here has been sent. These orders are still on the ledger
+              below — release a batch, or settle it by hand there and the batch
+              is cancelled. Doing one closes the other.
+            </p>
           <ul className="mt-3 space-y-2">
             {queued.map((p) => (
               <li
@@ -246,7 +266,8 @@ export default function SettlerTable() {
                 )}
               </li>
             ))}
-          </ul>
+            </ul>
+          </>
         )}
 
         {recent.length > 0 && (
@@ -290,14 +311,27 @@ export default function SettlerTable() {
         )}
       </section>
 
-      <div className="mb-4 flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="text-sm text-neutral-500">Outstanding across all restaurants</span>
-        <span className="text-xl font-semibold tabular-nums">{formatPaise(total)}</span>
-        <span className="text-sm text-neutral-500">
-          {rows.length === 0
-            ? "nothing owed"
-            : `${rows.length} restaurant${rows.length === 1 ? "" : "s"}`}
-        </span>
+      {/* ⚠️ THE SUBTRACTION IS SHOWN, NOT APPLIED SILENTLY. Gross minus NOKVO's
+          ₹7.50 an order is the whole commercial arrangement, and a screen that
+          prints only the answer is one nobody can reconcile against a bank
+          statement or against a restaurant asking why they got less than the
+          orders say. Three figures, one of which is the one to transfer. */}
+      <div className="mb-4">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="text-sm text-neutral-500">To be settled across all restaurants</span>
+          <span className="text-xl font-semibold tabular-nums">{formatPaise(total)}</span>
+          <span className="text-sm text-neutral-500">
+            {rows.length === 0
+              ? "nothing owed"
+              : `${rows.length} restaurant${rows.length === 1 ? "" : "s"}`}
+          </span>
+        </div>
+        {rows.length > 0 && (
+          <p className="mt-1 text-sm text-neutral-500 tabular-nums">
+            {formatPaise(grossTotal)} collected − {formatPaise(feeTotal)} NOKVO
+            fee on {orderTotal} order{orderTotal === 1 ? "" : "s"}
+          </p>
+        )}
       </div>
 
       {rows.length === 0 ? (
@@ -306,12 +340,14 @@ export default function SettlerTable() {
         </p>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[40rem] text-sm">
+          <table className="w-full min-w-[52rem] text-sm">
             <thead className="text-left text-neutral-500">
               <tr className="border-b border-black/10 dark:border-white/10">
                 <th className="py-2 font-medium">Restaurant</th>
-                <th className="py-2 font-medium">Orders</th>
-                <th className="py-2 text-right font-medium">Owed</th>
+                <th className="py-2 text-right font-medium">Orders</th>
+                <th className="py-2 text-right font-medium">Collected</th>
+                <th className="py-2 text-right font-medium">NOKVO fee</th>
+                <th className="py-2 text-right font-medium">To be settled</th>
                 <th className="py-2 font-medium">Oldest</th>
                 <th className="py-2" />
               </tr>
@@ -323,7 +359,15 @@ export default function SettlerTable() {
                   className="border-b border-black/5 align-top dark:border-white/5"
                 >
                   <td className="py-2 pr-3">{row.restaurant_name}</td>
-                  <td className="py-2 pr-3 tabular-nums">{row.orders}</td>
+                  <td className="py-2 pr-3 text-right tabular-nums">{row.orders}</td>
+                  <td className="py-2 pr-3 text-right tabular-nums text-neutral-500">
+                    {formatPaise(row.gross_paise)}
+                  </td>
+                  {/* Negative and in the fee colour, so the eye reads the row
+                      as arithmetic rather than as three unrelated amounts. */}
+                  <td className="py-2 pr-3 text-right tabular-nums text-neutral-500">
+                    −{formatPaise(row.fee_paise)}
+                  </td>
                   <td className="py-2 pr-3 text-right font-medium tabular-nums">
                     {formatPaise(row.owed_paise)}
                   </td>
@@ -356,35 +400,90 @@ export default function SettlerTable() {
           ) : (
             <>
               <p className="text-sm text-neutral-600 dark:text-neutral-400">
-                Tick what a single bank transfer covered. The share is the order
-                total minus NOKVO&apos;s service charge — never what the diner paid.
+                Tick what a single bank transfer covered. Every line is one order:
+                what the diner paid, NOKVO&apos;s charge on it, and what is left to
+                settle — which is what to transfer, never what the diner paid.
               </p>
 
-              <ul className="mt-3 max-h-72 space-y-1 overflow-y-auto">
-                {orders.map((o) => (
-                  <li key={o.code} className="flex items-center gap-3 text-sm">
-                    <input
-                      type="checkbox"
-                      id={`code-${o.code}`}
-                      checked={picked.has(o.code)}
-                      onChange={() => toggle(o.code)}
-                    />
-                    <label htmlFor={`code-${o.code}`} className="font-mono">
-                      {o.code}
-                    </label>
-                    <span className="text-neutral-500">
-                      {o.paid_at ? new Date(o.paid_at).toLocaleDateString() : "—"}
-                    </span>
-                    <span className="ml-auto tabular-nums">
-                      {formatPaise(o.share_paise)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              {/* ⚠️ A LEDGER, NOT A PICK LIST. It used to show the net share
+                  alone, which is the only figure needed to make a transfer and
+                  the wrong one to ANSWER FOR: a restaurant asking why ₹466 of
+                  orders became ₹458.50 could not be answered from this screen.
+                  Each line now carries its own arithmetic, and the footer is
+                  the sum of the lines that are ticked. */}
+              <div className="mt-3 max-h-80 overflow-auto">
+                <table className="w-full min-w-[34rem] text-sm">
+                  <thead className="sticky top-0 bg-white text-left text-neutral-500 dark:bg-neutral-950">
+                    <tr className="border-b border-black/10 dark:border-white/10">
+                      <th className="py-1.5 font-medium">
+                        <span className="sr-only">Include in this transfer</span>
+                      </th>
+                      <th className="py-1.5 font-medium">Order</th>
+                      <th className="py-1.5 font-medium">Paid</th>
+                      <th className="py-1.5 text-right font-medium">Order total</th>
+                      <th className="py-1.5 text-right font-medium">NOKVO fee</th>
+                      <th className="py-1.5 text-right font-medium">To settle</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {orders.map((o) => (
+                      <tr
+                        key={o.code}
+                        className="border-b border-black/5 last:border-0 dark:border-white/5"
+                      >
+                        <td className="py-1.5 pr-2">
+                          <input
+                            type="checkbox"
+                            id={`code-${o.code}`}
+                            checked={picked.has(o.code)}
+                            onChange={() => toggle(o.code)}
+                          />
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          <label htmlFor={`code-${o.code}`} className="font-mono">
+                            {o.code}
+                          </label>
+                        </td>
+                        <td className="py-1.5 pr-3 text-neutral-500">
+                          {o.paid_at
+                            ? new Date(o.paid_at).toLocaleDateString()
+                            : "—"}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums text-neutral-500">
+                          {formatPaise(o.total_paise)}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums text-neutral-500">
+                          −{formatPaise(o.fee_paise)}
+                        </td>
+                        <td className="py-1.5 text-right font-medium tabular-nums">
+                          {formatPaise(o.share_paise)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-black/15 dark:border-white/15">
+                      <td className="py-2" />
+                      <td className="py-2 pr-3 text-neutral-500" colSpan={2}>
+                        {picked.size} of {orders.length} selected
+                      </td>
+                      <td className="py-2 pr-3 text-right tabular-nums text-neutral-500">
+                        {formatPaise(selectedGross)}
+                      </td>
+                      <td className="py-2 pr-3 text-right tabular-nums text-neutral-500">
+                        −{formatPaise(selectedFees)}
+                      </td>
+                      <td className="py-2 text-right font-semibold tabular-nums">
+                        {formatPaise(selectedPaise)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
 
               <div className="mt-4 flex flex-wrap items-center gap-3">
                 <span className="text-sm">
-                  {picked.size} selected ·{" "}
+                  To be settled:{" "}
                   <span className="font-semibold tabular-nums">
                     {formatPaise(selectedPaise)}
                   </span>
@@ -434,8 +533,13 @@ export default function SettlerTable() {
               {result.skipped.length > 0 && (
                 <>
                   {" "}
-                  — {result.skipped.length} skipped (already settled, refunded or
-                  never accepted): {result.skipped.join(", ")}
+                  {/* ⚠️ "IN A TRANSFER ALREADY SENT" IS THE NEW FOURTH REASON
+                      AND THE ONLY ALARMING ONE. Naming three when there are
+                      four is how somebody concludes the screen is broken and
+                      transfers again. */}
+                  — {result.skipped.length} skipped (already settled, refunded,
+                  never accepted, or inside a transfer that has already gone):{" "}
+                  {result.skipped.join(", ")}
                 </>
               )}
             </p>

@@ -2662,6 +2662,11 @@ export type SettlementRow = {
   restaurant_id: number;
   restaurant_name: string;
   orders: number;
+  /** What the diners paid across those orders, before NOKVO's cut. */
+  gross_paise: number;
+  /** NOKVO's charge across them — ₹7.50 an order, summed from the rows. */
+  fee_paise: number;
+  /** `gross_paise - fee_paise`. The one figure that goes into a bank. */
   owed_paise: number;
   /** The oldest unsettled order. How late this payable is, in one field. */
   oldest_paid_at: string | null;
@@ -2670,6 +2675,11 @@ export type SettlementRow = {
 export type SettlementOrderRow = {
   code: string;
   paid_at: string | null;
+  /** What the diner paid for this order. */
+  total_paise: number;
+  /** NOKVO's charge on it — normally ₹7.50, read off the order rather than
+   *  assumed, so a row that took a different charge still adds up. */
+  fee_paise: number;
   /** The restaurant's SHARE — the order total minus NOKVO's service charge.
    *  What to transfer, never what the diner paid. */
   share_paise: number;

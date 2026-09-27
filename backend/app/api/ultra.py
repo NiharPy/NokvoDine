@@ -1036,13 +1036,33 @@ class SettlementRow(BaseModel):
     restaurant_id: int
     restaurant_name: str
     orders: int
+    #: What the diners paid, before NOKVO's cut. Not what to transfer.
+    gross_paise: int
+    #: NOKVO's charge across those orders — ₹7.50 each, summed from the rows.
+    fee_paise: int
+    #: `gross_paise - fee_paise`. THE ONE FIGURE THAT GOES INTO A BANK.
     owed_paise: int
     oldest_paid_at: datetime | None
 
 
 class SettlementOrderRow(BaseModel):
+    """One line of the ledger, with its subtraction shown rather than applied.
+
+    ⚠️ **ALL THREE FIGURES, BECAUSE A LEDGER IS CHECKED AND NOT TRUSTED.** This
+    used to carry `share_paise` alone, which is the only number needed to make
+    a transfer and the wrong number to reconcile one: a restaurant querying a
+    payment asks about the order total they can see, and nobody could tie the
+    two together without opening a database.
+    """
+
     code: str
     paid_at: datetime | None
+    #: What the diner paid for this order.
+    total_paise: int
+    #: NOKVO's charge on it — normally ₹7.50, read off the order and never
+    #: assumed. See `settlements._FEE`: an order that carried a different
+    #: charge, or none, must show what it actually took.
+    fee_paise: int
     #: The restaurant's share, not the order total — what to transfer.
     share_paise: int
 
@@ -1242,6 +1262,8 @@ async def settlement_orders(
         SettlementOrderRow(
             code=o.code,
             paid_at=o.paid_at,
+            total_paise=int(o.total_paise),
+            fee_paise=int(o.service_paise or 0),
             share_paise=int(o.total_paise) - int(o.service_paise or 0),
         )
         for o in await owed_orders(db, restaurant_id)

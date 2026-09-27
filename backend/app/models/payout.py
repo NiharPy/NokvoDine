@@ -70,12 +70,45 @@ class PayoutStatus(str, enum.Enum):
     #: The gateway refused, or the transfer failed after acceptance. The orders
     #: go back into the owed pool; see the partial index.
     failed = "failed"
+    #: Voided before it was ever sent, because the orders it proposed were
+    #: settled by hand instead.
+    #:
+    #: ⚠️ **NOT `failed`, AND THE DISTINCTION IS THE WHOLE POINT OF A SEPARATE
+    #: STATUS.** `failed` means the gateway was asked and said no — it carries a
+    #: `last_error` somebody has to act on, and `refunded_after_payout` and every
+    #: operator reading the log treat it as an incident. This batch was never
+    #: sent, nothing went wrong, and a person simply paid by bank transfer
+    #: instead. Recording that as a failure would manufacture an incident per
+    #: manual settlement, which on a deployment not using Payouts at all is
+    #: every settlement there is.
+    #:
+    #: No migration: `payouts.status` is a plain `String(16)` with no CHECK
+    #: constraint — SQLAlchemy 2.0's `Enum(native_enum=False)` does not create
+    #: one — so a new value is a code change only.
+    cancelled = "cancelled"
 
 
-#: Batches whose orders are spoken for. Anything outside this releases its
-#: orders back to `settlements.owed_*`.
+#: Batches holding a claim on their orders, as the partial unique index counts
+#: it. `payout_items.live` is what the index can actually read; this is the set
+#: of statuses that flag is true for.
+#:
+#: ⚠️ **THIS IS NOT THE SAME QUESTION AS "IS THE ORDER STILL OWED".** A `queued`
+#: batch is a PROPOSAL — no money has moved and nobody has promised any — and
+#: `settlements._owed` therefore keeps showing its orders. See `SENT_PAYOUT`.
 LIVE_PAYOUT: tuple[PayoutStatus, ...] = (
     PayoutStatus.queued,
+    PayoutStatus.released,
+    PayoutStatus.paid,
+)
+
+#: Batches where money is in flight or already gone.
+#:
+#: ⚠️ **AN ORDER IN ONE OF THESE MUST NEVER LOOK SETTLEABLE AGAIN.** Showing it
+#: would invite a second transfer for money that has already left — the one
+#: mistake in this arrangement that cannot be undone by editing a row. `queued`
+#: is deliberately absent; see `claim_is_binding` for the one queued case that
+#: still counts.
+SENT_PAYOUT: tuple[PayoutStatus, ...] = (
     PayoutStatus.released,
     PayoutStatus.paid,
 )
@@ -182,3 +215,40 @@ class PayoutItem(Base):
     live: Mapped[bool] = mapped_column(Boolean, default=True)
 
     payout: Mapped[Payout] = relationship(back_populates="items")
+
+
+def claim_is_binding():
+    """SQL predicate: this batch's hold on its orders may NOT be let go.
+
+    One definition, because two surfaces ask it and a disagreement between them
+    pays an order twice: `settlements._owed` uses it to decide what is still
+    owed, and `settlements._cancel_queued_claims` uses it to decide what a hand
+    transfer is allowed to void.
+
+    Two cases, and the second is the subtle one:
+
+    **Released or paid.** Money has moved or is moving. Obvious.
+
+    ⚠️ **AND A QUEUED BATCH THAT CARRIES A `last_error`.** `release()` calls this
+    out as *"the most dangerous case in this file"*: a `CashfreeError` with no
+    status code means the call never landed, so a transfer MAY YET BE IN FLIGHT.
+    The batch is deliberately left `queued` so the same `transfer_id` can be
+    retried — and `last_error` is stamped and committed on the way past, which
+    makes "somebody attempted this and we do not know what happened" a question
+    the database can answer.
+
+    Without this arm, un-hiding queued batches from the owed report would put
+    those orders back on the Settler ledger where a person could settle them by
+    hand while Cashfree completes the transfer anyway. A pure proposal — queued,
+    never attempted, no error — is safe to show, and hiding it is what made the
+    payable invisible on a deployment that never releases anything.
+    """
+    from sqlalchemy import and_, or_
+
+    return or_(
+        Payout.status.in_(SENT_PAYOUT),
+        and_(
+            Payout.status == PayoutStatus.queued,
+            Payout.last_error.is_not(None),
+        ),
+    )
