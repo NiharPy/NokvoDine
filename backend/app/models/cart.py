@@ -47,6 +47,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base, JSONColumn
 from app.models.menu_option import MAX_GROUPS, MAX_OPTIONS
+from app.models.order import FulfilmentMode
 
 
 class CartStatus(str, enum.Enum):
@@ -102,6 +103,19 @@ class Cart(Base):
     # Stored per cart rather than assumed: the totals shown to a diner must be
     # reproducible later, and "it was always INR" is an assumption, not a record.
     currency: Mapped[str] = mapped_column(String(3), default="INR")
+
+    #: Delivery or takeaway. On the CART and not only on the order, because the
+    #: bill depends on it before an order exists: `calculate_totals` zeroes the
+    #: delivery line and clears the per-kilometre rate from this, and every cart
+    #: screen the diner sees is rendered from that.
+    #:
+    #: Answered once per order, before the address is asked for, and it is what
+    #: decides whether the address is asked for at all.
+    fulfilment_mode: Mapped[FulfilmentMode] = mapped_column(
+        Enum(FulfilmentMode, name="fulfilment_mode", native_enum=False),
+        default=FulfilmentMode.delivery,
+        server_default=text("'delivery'"),
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now

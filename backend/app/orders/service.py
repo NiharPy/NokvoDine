@@ -47,6 +47,7 @@ from app.models.restaurant import Restaurant
 from app.models.order import (
     LIFECYCLE,
     CancelledBy,
+    FulfilmentMode,
     RejectionReason,
     Order,
     OrderItem,
@@ -420,6 +421,20 @@ class OrderService:
             # every time somebody flipped a switch.
             tax_included=totals.tax_included,
             delivery_paise=totals.delivery_paise,
+            #: ⚠️ FROZEN FROM THE TOTALS, WHICH READ IT OFF THE CART. Taking it
+            #: from the cart directly would be a second reader of the same
+            #: answer, and the one that could disagree with the bill: these
+            #: totals are what priced the order, and the mode is what decided
+            #: whether they carried a delivery line. One source, one moment.
+            #:
+            #: ⚠️ AND IT IS STORED RATHER THAN DERIVED FROM THE ADDRESS. A
+            #: delivery nobody could geocode also lands with no address; see
+            #: `FulfilmentMode`.
+            fulfilment_mode=(
+                FulfilmentMode.takeaway
+                if totals.takeaway
+                else FulfilmentMode.delivery
+            ),
             service_paise=totals.service_paise,
             total_paise=totals.total_paise,
             is_demo=False,

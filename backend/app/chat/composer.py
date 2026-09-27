@@ -41,7 +41,7 @@ from app.cart.service import CartService
 from app.chat import language
 from app.chat.dispatcher import DispatchError, Dispatcher
 from app.models.menu import MenuCategory, MenuItem
-from app.models.order import STATUS_LABELS, Order, OrderStatus
+from app.models.order import Order, OrderStatus, status_label
 from app.models.restaurant import Restaurant
 from app.orders.popularity import POPULAR_LIMIT, most_ordered
 from app.core.config import settings
@@ -330,11 +330,19 @@ class ReplyComposer:
             # it, so a per-km kitchen has no delivery figure — handing the model
             # a zero is handing it a free-delivery claim to repeat, and the
             # TOTAL beside it does not include a charge that is still coming.
+            # ⚠️ AND TAKEAWAY IS NEITHER. This string is fed to a MODEL, so an
+            # absent delivery line is an invitation to invent one — while
+            # "delivery ₹0" is a free-delivery claim it will happily repeat to
+            # somebody who is driving over to collect their own dinner.
             delivery = (
-                f"delivery {_rupees(totals.delivery_per_km_paise)}/km "
-                "(not yet added — no address)"
-                if totals.unpriced_delivery
-                else f"delivery {_rupees(totals.delivery_paise)}"
+                "collection — no delivery"
+                if totals.takeaway
+                else (
+                    f"delivery {_rupees(totals.delivery_per_km_paise)}/km "
+                    "(not yet added — no address)"
+                    if totals.unpriced_delivery
+                    else f"delivery {_rupees(totals.delivery_paise)}"
+                )
             )
             lines.append(
                 f"    subtotal {_rupees(totals.subtotal_paise)}, "
@@ -395,7 +403,7 @@ class ReplyComposer:
         lines = ["DINER'S RECENT ORDERS AT THIS RESTAURANT (newest first):"]
         for order in rows:
             lines.append(
-                f"    {order.code} — {STATUS_LABELS[order.status]}"
+                f"    {order.code} — {status_label(order)}"
                 f" — placed {_ago(order.created_at)}"
                 f" — {_rupees(order.total_paise)}"
             )

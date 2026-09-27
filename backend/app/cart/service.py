@@ -46,6 +46,7 @@ from app.cart.options import price_options
 from app.delivery.pricing import journey_km, self_delivery_fee_paise
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.menu import MenuItem
+from app.models.order import FulfilmentMode
 from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.cart")
@@ -95,6 +96,16 @@ class CartTotals:
     #: until you tell us where" are different sentences, and the second one is
     #: the common case on every screen shown before an address.
     delivery_km: float | None = None
+
+    #: Nobody is delivering this — the diner is collecting it.
+    #:
+    #: ⚠️ **THE THIRD MEANING OF A ₹0 DELIVERY LINE.** "Not priced yet" and
+    #: "free" were already two, which is why `delivery_per_km_paise` and
+    #: `delivery_km` exist at all. This is the third, and unlike the other two
+    #: it cannot be derived from the money: a takeaway cart and a free-delivery
+    #: cart have identical numbers. A renderer that reads `delivery_paise == 0`
+    #: and infers anything is now wrong in three ways instead of one.
+    takeaway: bool = False
 
     @property
     def unpriced_delivery(self) -> bool:
@@ -241,6 +252,16 @@ class CartService:
             raise CartNotFound(f"restaurant {restaurant_id} does not exist")
 
         items = list(cart.items) if cart is not None else []
+        # ⚠️ READ OFF THE CART, NOT PASSED IN. The mode is answered before
+        # checkout and stored, so every one of the six surfaces that reaches
+        # these totals gets the same answer without any of them having to
+        # remember to forward it — the same reason `delivery_paise_override`'s
+        # docstring gives for keeping a quote OUT of the cart, applied in the
+        # opposite direction: a quote is a third party's number with a TTL, and
+        # this is the diner's own decision, which belongs on their cart.
+        takeaway = (
+            cart is not None and cart.fulfilment_mode is FulfilmentMode.takeaway
+        )
         # `line_total_paise`, not `unit_price_paise * quantity`. The two stopped
         # being the same thing when options gained a price: the property adds
         # `options_paise`, and computing the subtotal any other way would charge
@@ -287,6 +308,26 @@ class CartService:
         # there is nothing to carry, and the override must not resurrect a fee
         # the flat path would not have charged either.
         if not items:
+            delivery = 0
+        elif takeaway:
+            # ⚠️ **BEFORE `self_delivery`, AND THE ORDER IS THE WHOLE POINT.**
+            # Both branches below are wrong for a collection and neither could
+            # be talked out of it from the outside: the per-km arm IGNORES
+            # `delivery_paise_override` on purpose (see directly below), so a
+            # caller cannot zero the fee by passing one, and the final `else`
+            # bills a flat `delivery_fee_paise` with nothing to check it
+            # against. The only way to charge nothing is to answer first.
+            #
+            # ⚠️ **AND `delivery_per_km` STAYS `None`, WHICH IS THE REAL WORK
+            # HERE.** `unpriced_delivery` is `delivery_per_km_paise is not None
+            # and delivery_km is None` — true of a takeaway cart at any kitchen
+            # with a rate configured, which is every kitchen. Left set, every
+            # renderer prints "Delivery ₹10/km — added once you share your
+            # address" on an order nobody is delivering, and `settled()`
+            # downgrades the pay button to "Place order" on a total that is
+            # exact. Clearing the rate is what makes all of that fall out
+            # correctly, at the source, rather than teaching six renderers a
+            # new case. Same reasoning as the empty cart directly above.
             delivery = 0
         elif restaurant.self_delivery:
             # ⚠️ THE RESTAURANT'S OWN RIDER, SO THE OVERRIDE IS IGNORED ON
@@ -344,6 +385,7 @@ class CartService:
             minimum_paise=minimum,
             delivery_per_km_paise=delivery_per_km,
             delivery_km=delivery_km,
+            takeaway=takeaway,
         )
 
     # ------------------------------------------------------------ write paths

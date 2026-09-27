@@ -4,6 +4,7 @@ Every other row in the console hangs off one of these. Fields mirror the
 top-level keys of `menu.json`, which is what seeds it.
 """
 
+import enum
 from datetime import UTC, datetime, time
 
 from sqlalchemy import (
@@ -11,6 +12,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Enum,
     Float,
     Integer,
     Numeric,
@@ -59,6 +61,26 @@ GST_RATE = 0.05
 #: bill now — a kitchen that delivers 8 km at the cap charges ₹80 — which is
 #: why the console states the radius next to the rate.
 SELF_DELIVERY_PER_KM_CAP_PAISE = 1_000
+
+
+class FulfilmentModes(str, enum.Enum):
+    """Which ways one restaurant will hand food over.
+
+    ⚠️ **NOT THE SAME TYPE AS `FulfilmentMode` ON AN ORDER, AND THE NAMES ARE
+    DELIBERATELY ONE LETTER APART BECAUSE THE IDEAS ARE ONE STEP APART.** This
+    is a restaurant's OFFER — what a diner may be given the choice of. That one
+    is a diner's ANSWER, frozen onto a cart and then an order. Collapsing them
+    into a single enum would make `both` a legal value for an order, which is
+    not a thing an order can be.
+    """
+
+    delivery_only = "delivery_only"
+    takeaway_only = "takeaway_only"
+    both = "both"
+
+    def asks(self) -> bool:
+        """Whether a diner here has a choice worth being asked about."""
+        return self is FulfilmentModes.both
 
 
 class Restaurant(Base):
@@ -253,6 +275,28 @@ class Restaurant(Base):
     # described as near or far. Inventing a distance is worse than omitting one.
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
+
+    #: Which ways this kitchen will hand food over.
+    #:
+    #: ⚠️ **DEFAULTS TO `delivery_only`, WHICH IS WHAT EVERY RESTAURANT ALREADY
+    #: DOES.** The same compatibility story `delivery_radius_km` tells directly
+    #: below: nothing changes for anyone already on the platform until somebody
+    #: sets a value. A default of `both` would silently start asking every
+    #: diner on the platform a question their restaurant never agreed to answer.
+    #:
+    #: ⚠️ **AND IT COULD NOT HANG OFF THE TWO SWITCHES THAT ALREADY EXIST.**
+    #: `self_delivery` means "carries its own food" and `app/api/courier.py:
+    #: set_mode` refuses to set it false; `accepts_orders` shuts the whole shop.
+    #: Neither can express "we do not deliver, but we are open".
+    #:
+    #: It is what decides whether the diner is ASKED. `both` asks; the other two
+    #: set the mode and say nothing, because a question with one possible answer
+    #: is a screen nobody should have to tap through.
+    fulfilment_modes: Mapped["FulfilmentModes"] = mapped_column(
+        Enum(FulfilmentModes, name="fulfilment_modes", native_enum=False),
+        default=FulfilmentModes.delivery_only,
+        server_default=text("'delivery_only'"),
+    )
 
     #: How far this kitchen will deliver, in kilometres.
     #:

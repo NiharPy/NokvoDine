@@ -26,11 +26,20 @@ from app.taste import consent
 # ------------------------------------------------------------- the two ticks
 
 
-def test_the_terms_are_required_and_the_sharing_is_not():
+def test_the_terms_and_the_sharing_are_separate_ticks():
     """⚠️ TWO TICKS, DELIBERATELY NOT ONE. Agreeing to the terms of this order
     and letting other businesses see your tastes are different permissions, and
     DPDP requires consent to be specific and unbundled — a single box meaning
-    both is the exact pattern it forbids."""
+    both is the exact pattern it forbids.
+
+    ⚠️ **THIS TEST USED TO ALSO ASSERT `taste` WAS OPTIONAL, AND THAT HALF WAS
+    REVERSED ON 2026-09-27.** Both are required now. Unbundling survives the
+    change and is what this test is actually about: two boxes, named
+    separately, each stating what it covers. What must NOT be folded in is
+    `promos` — see `test_the_marketing_tick_is_the_only_optional_one` in
+    `tests/cart/test_order_flow_v2.py`, which guards the one tick a diner may
+    still refuse and eat.
+    """
     address = next(
         s for s in flowmod.flow_json()["screens"] if s["id"] == flowmod.ADDRESS
     )
@@ -38,10 +47,9 @@ def test_the_terms_are_required_and_the_sharing_is_not():
     optins = {c["name"]: c for c in form["children"] if c["type"] == "OptIn"}
 
     assert "terms" in optins and "taste" in optins
+    assert optins["terms"] is not optins["taste"], "one box cannot mean both"
     assert optins["terms"].get("required") is True
-    # ⚠️ NOT required, and NOT pre-ticked by the JSON. An affirmative action is
-    # what makes it consent.
-    assert optins["taste"].get("required") is not True
+    assert optins["taste"].get("required") is True
 
 
 def test_the_policy_link_comes_before_the_box():

@@ -252,7 +252,7 @@ async def read_tracking(
     change only which frame is suggested; every other field is the same answer
     at any size.
     """
-    from app.models.order import STATUS_LABELS
+    from app.models.order import status_label as _status_label
     from app.models.self_delivery import DeliveryPartner
 
     order = await _order_or_404(db, token)
@@ -300,7 +300,7 @@ async def read_tracking(
     return TrackOut(
         code=order.code,
         status=order.status,
-        status_label=STATUS_LABELS[order.status],
+        status_label=_status_label(order),
         restaurant_name=restaurant.name if restaurant else "",
         total_paise=order.total_paise,
         address=order.delivery_address_text,

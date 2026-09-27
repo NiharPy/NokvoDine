@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.models.delivery import DeliveryStatus
 from app.models.self_delivery import RunStatus
-from app.models.order import OrderStatus, RejectionReason
+from app.models.order import FulfilmentMode, OrderStatus, RejectionReason
 
 
 class OrderItemOut(BaseModel):
@@ -109,6 +109,12 @@ class OrderOut(BaseModel):
     tax_paise: int
     delivery_paise: int
     total_paise: int
+
+    #: Delivery or takeaway. ⚠️ THE CONSOLE CANNOT WORK THIS OUT FROM THE
+    #: ADDRESS. A delivery nobody could geocode also arrives with
+    #: `delivery_address_text` null, and a board that read the absence as
+    #: "collection" would hide the rider controls on an order that needs one.
+    fulfilment_mode: FulfilmentMode = FulfilmentMode.delivery
 
     # Where it goes. Null on every order placed before 2026-08-29 and on
     # anything the stdlib demo agent still places, so the console renders the

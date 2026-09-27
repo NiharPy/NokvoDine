@@ -174,6 +174,9 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   cancelled: "Cancelled",
 };
 
+/** How the food reaches the diner. Mirrors `app/models/order.py`. */
+export type FulfilmentMode = "delivery" | "takeaway";
+
 /** The wording on the button that moves an order one step forward. */
 export const ORDER_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
   new: "Start cooking",
@@ -182,8 +185,29 @@ export const ORDER_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
   out_for_delivery: "Mark delivered",
 };
 
-/** One step forward, or null at the end of the line or off it. */
-export function nextStatus(current: OrderStatus): OrderStatus | null {
+/** The same button on an order the diner is collecting.
+ *
+ *  ⚠️ `ready` IS THE LAST STEP, NOT THE MIDDLE ONE. "Send out" is a rider
+ *  instruction and there is no rider; the counter hands the bag over and the
+ *  order is done. `out_for_delivery` is unreachable — see `nextStatus` below. */
+export const TAKEAWAY_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
+  new: "Start cooking",
+  preparing: "Food ready",
+  ready: "Collected",
+};
+
+/** One step forward, or null at the end of the line or off it.
+ *
+ *  ⚠️ A COLLECTION SKIPS `out_for_delivery`, AND THE BACKEND ALREADY ALLOWS IT:
+ *  `OrderService._ALLOWED` permits forward skips, so `ready -> completed` is a
+ *  move the service accepts. `tests/orders/test_lifecycle_states.py` asserts
+ *  this function only ever offers transitions the service will take, so the two
+ *  have to keep agreeing — a skip is safe, an invention is not. */
+export function nextStatus(
+  current: OrderStatus,
+  mode: FulfilmentMode = "delivery",
+): OrderStatus | null {
+  if (mode === "takeaway" && current === "ready") return "completed";
   const index = ORDER_LIFECYCLE.indexOf(current);
   if (index === -1 || index + 1 >= ORDER_LIFECYCLE.length) return null;
   return ORDER_LIFECYCLE[index + 1];
@@ -247,6 +271,11 @@ export type Order = {
 
   // Null on every order placed before delivery addresses existed, and on
   // anything the stdlib demo agent places. The card renders the absence.
+  /** Delivery or takeaway. ⚠️ NOT DERIVABLE FROM THE ADDRESS BELOW — a
+   *  delivery nobody could geocode also arrives with a null address, and
+   *  reading the absence as "collection" hides the rider controls on an order
+   *  that needs one. */
+  fulfilment_mode: FulfilmentMode;
   delivery_address_text: string | null;
   delivery_address: Record<string, string> | null;
   delivery_lat: number | null;

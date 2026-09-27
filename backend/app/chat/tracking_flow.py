@@ -332,7 +332,7 @@ async def exchange(db, request) -> dict:
     is the moment the old four-message sequence existed to cover.
     """
     from app.core.money import rupees
-    from app.models.order import STATUS_LABELS
+    from app.models.order import status_label
     from app.self_delivery import tracking
 
     token = request.flow_token or ""
@@ -366,7 +366,7 @@ async def exchange(db, request) -> dict:
     position = await tracking.position_of(db, run)
     distance = tracking.distance_to_door(order, position)
 
-    status = STATUS_LABELS[order.status]
+    status = status_label(order)
     if distance is not None:
         # The one live fact a Flow can express without a map: how far away.
         status = f"{status} \u00b7 about {distance} km away"

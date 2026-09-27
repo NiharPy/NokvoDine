@@ -42,6 +42,7 @@ from app.delivery.pricing import quote_at_checkout
 from app.core.money import rupees
 from app.core.observability import ADDRESS_VERIFICATION_RETRIES
 from app.models.menu import MenuCategory, MenuItem
+from app.models.order import FulfilmentMode
 from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.chat.navigation")
@@ -278,7 +279,7 @@ async def addition_summary(db, restaurant, diner_wa_id: str) -> list[dict]:
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner_wa_id)
     # An empty cart's "summary" is a plain nudge to order something, and the
     # menu is the useful half of that — so the list goes either way.
-    summary = render.cart_summary(lines, totals)
+    summary = render.cart_summary(lines, totals, modes=restaurant.fulfilment_modes)
     return [summary, *await add_items(db, restaurant, diner_wa_id)]
 
 
@@ -329,8 +330,14 @@ class CartNavigation:
         "whenever the order is shown" true rather than aspirational.
         """
         lines, totals = await self._view(restaurant_id, diner_wa_id)
-        summary = render.cart_summary(lines, totals)
         restaurant = await self._db.get(Restaurant, restaurant_id)
+        # Read BEFORE the summary is built: the offer decides the buttons, and
+        # a kitchen we could not load offers no choice rather than guessing.
+        summary = render.cart_summary(
+            lines,
+            totals,
+            modes=restaurant.fulfilment_modes if restaurant is not None else None,
+        )
         if restaurant is None:
             return [summary]
         return [summary, *await add_items(self._db, restaurant, diner_wa_id)]
@@ -358,6 +365,9 @@ class CartNavigation:
 
         if action == render.CHECKOUT:
             return await self._checkout(restaurant, diner_wa_id)
+
+        if action == render.TAKEAWAY:
+            return await self._collect(restaurant, diner_wa_id)
 
         if action == render.CLEAR:
             return await self.clear(restaurant, diner_wa_id)
@@ -463,6 +473,37 @@ class CartNavigation:
             "add a little more and I'll send it through.",
         )
 
+    async def _collect(self, restaurant: Restaurant, diner_wa_id: str) -> list[dict]:
+        """Place it for collection. No address, so nothing to ask.
+
+        ⚠️ **THE MODE IS WRITTEN BEFORE `place` IS CALLED, NOT PASSED TO IT.**
+        `calculate_totals` reads it off the cart, and `place` calls that to
+        price the order — so a mode handed to `place` as an argument would
+        arrive one step after the bill had already been worked out with the old
+        one. The cart is the single place this answer lives.
+
+        ⚠️ AND IT SKIPS `ADDRESS_STAGE` ENTIRELY. That stage exists so a typed
+        line like "Flat 402, Sai Residency" is read as an address rather than
+        reaching the classifier; a diner who has just said they are collecting
+        is not about to type one, and leaving the stage set would swallow their
+        next ordinary message.
+        """
+        lines, totals = await self._view(restaurant.id, diner_wa_id)
+        if not lines:
+            return [self._empty_cart()]
+        if not totals.meets_minimum:
+            return [self._below_minimum(totals.minimum_paise - totals.subtotal_paise)]
+
+        cart = await CartService(self._db).get_cart(restaurant.id, diner_wa_id)
+        if cart is not None:
+            cart.fulfilment_mode = FulfilmentMode.takeaway
+            await self._db.commit()
+
+        # `place` has been addressless-safe since it was written — every
+        # address-dependent step inside it is already guarded, and two of the
+        # three placement paths never had one.
+        return await self.place(restaurant, diner_wa_id, None)
+
     async def _checkout(self, restaurant: Restaurant, diner_wa_id: str) -> list[dict]:
         """Ask where it goes. Placing happens in `place`, once we know.
 
@@ -481,6 +522,15 @@ class CartNavigation:
             return [self._empty_cart()]
         if not totals.meets_minimum:
             return [self._below_minimum(totals.minimum_paise - totals.subtotal_paise)]
+
+        # ⚠️ SET, NOT ASSUMED. A diner who tapped "I'll collect", changed their
+        # mind and came back to "Deliver to me" still has `takeaway` on the
+        # cart, and their bill would silently keep no delivery line. The cart
+        # outlives the tap, so the tap has to say what it meant.
+        cart = await CartService(self._db).get_cart(restaurant.id, diner_wa_id)
+        if cart is not None and cart.fulfilment_mode is not FulfilmentMode.delivery:
+            cart.fulfilment_mode = FulfilmentMode.delivery
+            await self._db.commit()
 
         saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
 

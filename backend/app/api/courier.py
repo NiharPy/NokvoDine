@@ -46,6 +46,7 @@ from app.schemas.courier import (
     DeliveryWalletHold,
     DeliverySettingsOut,
     LocationIn,
+    FulfilmentModesIn,
     ModeIn,
     PartnerConnectIn,
     PartnerEnableIn,
@@ -181,6 +182,7 @@ async def _settings_out(
     return DeliverySettingsOut(
         topup_url=settings.pidge_topup_url or None,
         self_delivery=restaurant.self_delivery,
+        fulfilment_modes=restaurant.fulfilment_modes,
         self_delivery_per_km_paise=restaurant.self_delivery_per_km_paise,
         partner=partner_out(
             account,
@@ -208,6 +210,34 @@ async def get_settings(db: SessionDep, restaurant_id: RestaurantId) -> DeliveryS
         await db.commit()
         await db.refresh(account)
     return await _settings_out(db, restaurant, account)
+
+
+@router.patch("/fulfilment", response_model=DeliverySettingsOut)
+async def set_fulfilment_modes(
+    body: FulfilmentModesIn,
+    db: SessionDep,
+    restaurant_id: RestaurantId,
+    user: CurrentUser,
+) -> DeliverySettingsOut:
+    """Whether this kitchen delivers, does collection, or both.
+
+    ⚠️ **NO REFUSAL HERE, AND THAT IS DELIBERATE.** `set_mode` below refuses to
+    turn self-delivery off because there is no third party left to carry the
+    food — an order in that state is cooked with nobody assigned. Collection
+    has no such hole: `takeaway_only` means nobody carries it because nobody is
+    meant to, and the diner is told so before they pay.
+
+    ⚠️ AND SWITCHING TO `takeaway_only` LEAVES CARTS ALONE. A diner halfway
+    through a delivery order keeps the mode their cart already holds; the offer
+    governs what is OFFERED next, not what was already answered. Re-pricing a
+    cart underneath somebody is how a total changes between the screen they
+    read and the button they press.
+    """
+    restaurant = await _restaurant(db, restaurant_id)
+    restaurant.fulfilment_modes = body.fulfilment_modes
+    await db.commit()
+    await db.refresh(restaurant)
+    return await _settings_out(db, restaurant)
 
 
 @router.patch("/mode", response_model=DeliverySettingsOut)

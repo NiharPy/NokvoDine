@@ -149,6 +149,14 @@ class TotalsOut(BaseModel):
     delivery_per_km_paise: int | None = None
     #: The distance `delivery_paise` was worked out over, when there was one.
     delivery_km: float | None = None
+    #: Nobody is delivering this — the diner is collecting it.
+    #:
+    #: ⚠️ PART OF THE MIRROR THIS SCHEMA PROMISES BELOW, AND IT CANNOT BE
+    #: DERIVED. "Not priced yet" and "free" are both readable from the two
+    #: fields above; a collection and a free delivery carry identical figures,
+    #: so leaving this off would make the API unable to say which one it meant
+    #: — and `render.cart_summary` reads this object as readily as `CartTotals`.
+    takeaway: bool = False
 
     @property
     def unpriced_delivery(self) -> bool:

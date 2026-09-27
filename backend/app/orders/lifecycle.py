@@ -41,7 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.menu import MenuItem
-from app.models.order import IN_FLIGHT, STATUS_LABELS, Order, OrderStatus
+from app.models.order import IN_FLIGHT, Order, OrderStatus, status_label
 
 log = logging.getLogger("nokvo.orders.lifecycle")
 
@@ -185,7 +185,7 @@ class OrderLifecycle:
                 # ("being cooked now"), and "is already being cooked now" reads
                 # like a machine. This is text a diner reads on their phone.
                 message=(
-                    f"Order {order.code} is {STATUS_LABELS[order.status]}, so I "
+                    f"Order {order.code} is {status_label(order)}, so I "
                     f"can't cancel it from here. I'll ask the restaurant to "
                     f"call you."
                 ),

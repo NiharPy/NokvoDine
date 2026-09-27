@@ -6,6 +6,7 @@ import { PageHeader } from "@/components/PageHeader";
 import {
   ApiError,
   ORDER_ADVANCE_LABELS,
+  TAKEAWAY_ADVANCE_LABELS,
   ORDER_LIFECYCLE,
   ORDER_STATUS_LABELS,
   isCancellable,
@@ -286,7 +287,11 @@ function OrderCard({
   onMove: (order: Order, to: OrderStatus, reason?: RejectionReason) => void;
   busy: boolean;
 }) {
-  const advance = nextStatus(order.status);
+  const takeaway = order.fulfilment_mode === "takeaway";
+  // ⚠️ THE MODE GOES IN, BECAUSE A COLLECTION SKIPS `out_for_delivery`. Without
+  // it the counter is asked to "Send out" a bag somebody is standing there to
+  // collect, and then to "Mark delivered" it.
+  const advance = nextStatus(order.status, order.fulfilment_mode);
   // Armed, not fired. Rejecting is irreversible and refunds a paid order, so
   // the first tap asks why rather than doing it.
   const [rejecting, setRejecting] = useState(false);
@@ -301,6 +306,14 @@ function OrderCard({
           </p>
         </div>
         <div className="flex items-center gap-1.5">
+          {/* ⚠️ A COLLECTION LOOKS EXACTLY LIKE A DELIVERY WITHOUT THIS. The
+              only other tell is an ABSENT address line, and an absence is not
+              a signal — a delivery nobody could geocode shows the same gap. */}
+          {order.fulfilment_mode === "takeaway" && (
+            <span className="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-400">
+              Takeaway
+            </span>
+          )}
           {order.is_demo && (
             <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-400">
               demo
@@ -313,7 +326,11 @@ function OrderCard({
       {/* Where it goes, directly under who it is for — this is the line a
           rider gets read out, so it sits above the food rather than below the
           bill where it would be scrolled past. */}
-      {order.delivery_address_text && (
+      {order.fulfilment_mode === "takeaway" ? (
+        <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
+          <span className="text-neutral-500">Customer collects</span>
+        </p>
+      ) : order.delivery_address_text && (
         <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
           <span className="text-neutral-500">Deliver to </span>
           {order.delivery_address_text}
@@ -331,8 +348,15 @@ function OrderCard({
           here rather than an empty row. */}
       {order.delivery && <CourierRow delivery={order.delivery} />}
 
-      {/* The restaurant's own rider, where a courier would be. Never both. */}
-      <RiderRow order={order} />
+      {/* The restaurant's own rider, where a courier would be. Never both.
+
+          ⚠️ SUPPRESSED AT THE CALL SITE FOR A COLLECTION, NOT BY A FLAG INSIDE
+          `RiderRow`. Its own comment sets the precedent — courier and rider are
+          "two components for two worlds rather than one with a flag in it", and
+          a collection is a third world with nobody in it. The server no longer
+          writes a run for these orders either, so this is the second of two
+          locks rather than the only one. */}
+      {order.fulfilment_mode !== "takeaway" && <RiderRow order={order} />}
 
       <ul className="mt-4 space-y-1.5 border-t border-black/5 pt-3 text-sm dark:border-white/5">
         {order.items.map((item) => (
@@ -374,7 +398,11 @@ function OrderCard({
           disabled={busy}
           className="mt-4 w-full rounded-lg bg-neutral-900 px-3 py-2 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
         >
-          {busy ? "Saving…" : (ORDER_ADVANCE_LABELS[order.status] ?? "Advance")}
+          {busy
+            ? "Saving…"
+            : ((takeaway ? TAKEAWAY_ADVANCE_LABELS : ORDER_ADVANCE_LABELS)[
+                order.status
+              ] ?? "Advance")}
         </button>
       )}
 
@@ -385,7 +413,12 @@ function OrderCard({
               Why? The diner is told, in their own message.
             </p>
             <div className="space-y-1">
-              {REJECTION_REASONS.map(({ reason, label }) => (
+              {/* ⚠️ "Can't deliver to that address" IS NONSENSE ON A
+                  COLLECTION, and the reason reaches the DINER verbatim — the
+                  whole argument for a fixed list rather than free text. */}
+              {REJECTION_REASONS.filter(
+                ({ reason }) => !takeaway || reason !== "cannot_deliver",
+              ).map(({ reason, label }) => (
                 <button
                   key={reason}
                   onClick={() => {

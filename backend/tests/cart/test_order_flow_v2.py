@@ -166,9 +166,16 @@ def test_a_data_source_is_never_empty_behind_a_visible_component():
     assert confirmed["has_candidates"] is False
 
 
-def test_terms_is_required_and_save_is_not(screens):
-    """Fail closed for a consent, open for a convenience — the split
-    `flow.read_address` already makes."""
+def test_saving_the_address_is_required(screens):
+    """⚠️ THIS ASSERTED THE OPPOSITE UNTIL 2026-09-27, and the reversal is a
+    product decision rather than a bug fix.
+
+    `save` used to fail open as "a convenience", on the same reasoning that
+    kept every optional tick optional. Retaining the diner's own address for
+    their own next order is a term of using the product, not permission to
+    contact anybody — so it is now asked for and required, and the one tick
+    that genuinely is permission-to-contact is the one left alone.
+    """
     by_name = {
         node.get("name"): node
         for node in _components(screens[v2.ADDRESS])
@@ -176,7 +183,7 @@ def test_terms_is_required_and_save_is_not(screens):
     }
 
     assert by_name["terms"]["required"] is True
-    assert by_name["save"]["required"] is False
+    assert by_name["save"]["required"] is True
 
 
 # ============ the ladder, and what the callback is allowed to trust ============
@@ -395,15 +402,30 @@ def test_the_consent_ticks_exist_and_are_separate(screens):
     assert {"terms", "taste", "promos", "save"} <= set(opt_ins)
 
 
-def test_only_the_terms_tick_is_required(screens):
-    """⚠️ THE ONE THAT MATTERS LEGALLY. Marketing consent required to place an
-    order is not consent."""
+def test_the_marketing_tick_is_the_only_optional_one(screens):
+    """⚠️ **THE ONE THAT MATTERS LEGALLY, AND IT SURVIVED THE OTHERS BEING
+    TIGHTENED.**
+
+    `terms`, `taste` and `save` are all required as of 2026-09-27. `promos` is
+    not, and must not become so: marketing consent required to place an order
+    is not consent — DPDP s6 calls that not-free, and Meta treats a coerced
+    opt-in as no opt-in, with block reports landing on the WhatsApp integration
+    the whole product runs on.
+
+    This test is the guard on that line. If it ever fails because somebody
+    added `required` to `promos`, the fix is to remove it, not to update the
+    assertion.
+    """
     form = screens[v2.ADDRESS]["layout"]["children"][0]["children"]
     opt_ins = {c["name"]: c for c in form if c["type"] == "OptIn"}
 
-    assert opt_ins["terms"].get("required") is True
-    assert opt_ins["taste"].get("required") is not True
     assert opt_ins["promos"].get("required") is not True
+
+    # And everything else on the form IS required, so "optional" is a
+    # deliberate, singular exception rather than a default nobody revisited.
+    assert opt_ins["terms"].get("required") is True
+    assert opt_ins["taste"].get("required") is True
+    assert opt_ins["save"].get("required") is True
 
 
 def test_the_marketing_tick_names_the_restaurant(screens):

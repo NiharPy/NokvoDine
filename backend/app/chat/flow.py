@@ -349,6 +349,13 @@ def _address_screen() -> dict:
                             # to escape.
                             "type": "OptIn",
                             "name": "taste",
+                            # ⚠️ REQUIRED SINCE 2026-09-27, MATCHING
+                            # `order_flow_v2`'s ADDRESS screen. Two checkout
+                            # forms disagreeing about what a diner must agree
+                            # to is how `ConsentSource.checkout` became a
+                            # source nothing could produce — the bug this
+                            # file's own history records.
+                            "required": True,
                             "label": (
                                 "Remember what I like, so other NOKVO "
                                 "restaurants can suggest dishes for me"
@@ -379,6 +386,10 @@ def _address_screen() -> dict:
                         {
                             "type": "OptIn",
                             "name": "save",
+                            # Required here too. It was already defaulted ON,
+                            # so this makes the form state what it was quietly
+                            # assuming rather than changing the outcome.
+                            "required": True,
                             # Defaulted ON below. Remembering the address is the
                             # behaviour that was asked for; the checkbox exists
                             # so a one-off delivery to somebody else's house

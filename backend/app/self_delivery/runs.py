@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.order import Order, OrderStatus
+from app.models.order import FulfilmentMode, Order, OrderStatus
 from app.models.restaurant import Restaurant
 from app.models.self_delivery import (
     LIVE_RUN,
@@ -89,6 +89,24 @@ async def offer(db: AsyncSession, order: Order) -> DeliveryRun | None:
     every restaurant on the day this shipped, and raising would break marking an
     order ready for all of them.
     """
+    # ⚠️ **NOBODY CARRIES A TAKEAWAY ORDER, AND THIS GUARD HAD NO COUNTERPART
+    # UNTIL TAKEAWAY EXISTED.** `OrderService._queue_delivery` has refused an
+    # addressless order since it was written — "Two of the three placement
+    # paths never ask for an address" — but that check lives in the COURIER
+    # hook, and the two hooks are documented as mutually exclusive, so it never
+    # propagated here. Since README §145 every restaurant is `self_delivery`,
+    # so without this line marking a takeaway order `ready` would offer it to
+    # the kitchen's own rider, put a delivery link on their phone and light up
+    # "Send to rider" on the board — for food somebody is standing at the
+    # counter waiting to collect.
+    #
+    # ⚠️ AND IT READS THE MODE, NOT THE ADDRESS. A delivery order whose address
+    # nobody could geocode still needs a rider; `app/chat/places.py` insists a
+    # deployment with no Places key must keep taking orders, so a null address
+    # is a normal delivery, not a collection. See `FulfilmentMode`.
+    if order.fulfilment_mode is FulfilmentMode.takeaway:
+        return None
+
     restaurant = await db.get(Restaurant, order.restaurant_id)
     if restaurant is None or not restaurant.self_delivery:
         return None

@@ -20,7 +20,10 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.delivery import CourierAccount, CourierProvider
-from app.models.restaurant import SELF_DELIVERY_PER_KM_CAP_PAISE
+from app.models.restaurant import (
+    SELF_DELIVERY_PER_KM_CAP_PAISE,
+    FulfilmentModes,
+)
 
 
 class LocationIn(BaseModel):
@@ -49,6 +52,21 @@ class LocationIn(BaseModel):
     city: str | None = Field(default=None, max_length=80)
     state: str | None = Field(default=None, max_length=80)
     postal_code: str | None = Field(default=None, max_length=12)
+
+
+class FulfilmentModesIn(BaseModel):
+    """Whether this kitchen delivers, does collection, or both.
+
+    ⚠️ ITS OWN ENDPOINT RATHER THAN A FIELD ON `ModeIn`, because that switch
+    answers "who carries the food" and refuses anything but the kitchen's own
+    rider. This answers "does anybody carry it at all", which is a different
+    question with a different refusal — and folding them together would put
+    two unrelated 400s behind one PATCH.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    fulfilment_modes: FulfilmentModes
 
 
 class ModeIn(BaseModel):
@@ -156,6 +174,10 @@ class DeliverySettingsOut(BaseModel):
     #: single URL on screen.
     topup_url: str | None = None
     self_delivery: bool
+    #: Which ways this kitchen will hand food over. Served here rather than on
+    #: its own endpoint because the console's delivery settings page is already
+    #: where an owner goes to say how food leaves the building.
+    fulfilment_modes: FulfilmentModes = FulfilmentModes.delivery_only
     #: Paise per kilometre, not per delivery (README §146). The console reads
     #: `delivery_radius_km` beside it, because the rate alone does not tell an
     #: owner what their diners will actually pay.

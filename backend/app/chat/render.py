@@ -245,6 +245,12 @@ INC = "inc"
 DEC = "dec"
 DEL = "del"
 CHECKOUT = "checkout"
+#: Place the order for collection. A SEPARATE ACTION FROM `CHECKOUT`, not a
+#: parameter on it, because the two take different routes from here: `CHECKOUT`
+#: opens a checkout Flow that asks for an address, and this one has no address
+#: to ask for. One id carrying a mode would mean every handler of it deciding
+#: which of the two it meant.
+TAKEAWAY = "takeaway"
 #: Empty the whole cart, and put it back.
 #:
 #: ⚠️ CLEARING DOES NOT ASK. `pipeline.py:_clear` refuses to clear without a
@@ -256,7 +262,7 @@ CHECKOUT = "checkout"
 CLEAR = "clear"
 UNDO = "undo"
 
-_CART_ACTIONS = (CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, CLEAR, UNDO)
+_CART_ACTIONS = (CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, TAKEAWAY, CLEAR, UNDO)
 
 #: Cancel a PLACED order, from the button on its payment confirmation.
 #:
@@ -307,11 +313,15 @@ def order_cancel_button(order_code: str, body: str) -> dict:
     )
 
 
-def cart_summary(lines: list, totals) -> dict:
+def cart_summary(lines: list, totals, *, modes=None) -> dict:
     """The cart, with the three things anyone wants to do next.
 
     `lines` are `LineOut`-shaped: `.name`, `.quantity`, `.line_total_paise`,
     `.cart_item_id`, `.customizations`.
+
+    `modes` is the restaurant's `FulfilmentModes`. None means "do not offer a
+    choice", which is what every caller that has no restaurant in hand wants
+    and what a `delivery_only` kitchen gets anyway.
     """
     if not lines:
         return payloads.text(
@@ -335,7 +345,12 @@ def cart_summary(lines: list, totals) -> dict:
             if totals.tax_included
             else f"Tax {rupees(totals.tax_paise)}\n"
         )
-    if totals.delivery_paise:
+    if totals.takeaway:
+        # ⚠️ STATED, NOT OMITTED. A cart with no delivery line at all reads as
+        # a cart that forgot one — and the diner has just chosen collection, so
+        # this is the line that confirms the choice landed.
+        body += "Collect from the restaurant\n"
+    elif totals.delivery_paise:
         body += f"Delivery {rupees(totals.delivery_paise)}\n"
     elif totals.unpriced_delivery:
         # ⚠️ NOT "DELIVERY INCLUDED", AND NOT A SILENT ZERO. The kitchen charges
@@ -369,7 +384,32 @@ def cart_summary(lines: list, totals) -> dict:
         # on its cart screen — so it would be a second door to a room "Place
         # order" already walks through. Quantities, options and the address are
         # all answered in the one form.
-        buttons = [{"id": CHECKOUT, "title": "Place order"}]
+        # ⚠️ **THE CHOICE IS THE BUTTON, NOT A QUESTION BEFORE IT.** Asking
+        # "delivery or collection?" as its own message would cost every diner a
+        # turn and a round trip to answer something they can answer by tapping
+        # the thing they already wanted to tap. Two labelled buttons say it in
+        # the message that was being sent anyway.
+        #
+        # ⚠️ AND THAT IS WHY THIS IS THE ONLY PLACE IT CAN BE ASKED. `webhooks.
+        # _send_address` picks a checkout Flow the moment `CHECKOUT` is tapped,
+        # so a fork any later is a fork the Flow surfaces walk straight past.
+        #
+        # Three buttons is WhatsApp's ceiling, and "Refresh order" below takes
+        # the third — so a kitchen offering both modes has room for exactly
+        # these two and nothing else.
+        from app.models.restaurant import FulfilmentModes
+
+        if modes is FulfilmentModes.both:
+            buttons = [
+                {"id": CHECKOUT, "title": "Deliver to me"},
+                {"id": TAKEAWAY, "title": "I'll collect"},
+            ]
+        elif modes is FulfilmentModes.takeaway_only:
+            # No choice to offer, so it reads exactly as it did before — the
+            # difference is where the tap goes, not what the diner sees.
+            buttons = [{"id": TAKEAWAY, "title": "Place order"}]
+        else:
+            buttons = [{"id": CHECKOUT, "title": "Place order"}]
 
     # ⚠️ ALWAYS PRESENT, INCLUDING BELOW THE MINIMUM — which is precisely where
     # a diner is most likely to want it. Starting over is the one action whose

@@ -21,6 +21,7 @@ from app.core.money import rupees
 from app.models.notification import Notification, NotificationKind
 from app.models.order import (
     NO_RESPONSE_WORDING,
+    FulfilmentMode,
     REJECTION_WORDING,
     CancelledBy,
     Order,
@@ -99,10 +100,16 @@ def _cancellation_body(order: Order, restaurant_name: str) -> str:
         )
 
     if order.cancelled_by is CancelledBy.diner:
-        return (
-            f"Order {order.code} is cancelled as you asked. Nothing will be "
-            f"delivered{money}"
+        # ⚠️ "NOTHING WILL BE DELIVERED" IS THE WRONG SENTENCE FOR A COLLECTION,
+        # and it is the kind of wrong that reads as a system talking past you:
+        # somebody who was going to drive over is told about a delivery that was
+        # never going to happen. One clause, chosen from the mode.
+        nothing = (
+            "There is nothing to collect"
+            if order.fulfilment_mode is FulfilmentMode.takeaway
+            else "Nothing will be delivered"
         )
+        return f"Order {order.code} is cancelled as you asked. {nothing}{money}"
 
     if order.cancelled_by is CancelledBy.system:
         return (
@@ -185,6 +192,39 @@ def for_status_change(
     order: Order, restaurant_name: str, prep_time_minutes: int
 ) -> Notification | None:
     """The message for this order's CURRENT status, or None if it needs none."""
+    # ⚠️ **`ready` EARNS A MESSAGE FOR A COLLECTION AND NOT FOR A DELIVERY, AND
+    # THAT IS THIS MODULE'S OWN TEST APPLIED, NOT AN EXCEPTION TO IT.** The
+    # note above `_KINDS` says a status is worth a message only when the diner
+    # "cannot otherwise learn" it, because the tracker is a live flow they can
+    # open. That argument retired `ready` for deliveries: a rider is coming
+    # either way and nothing is asked of the diner.
+    #
+    # For a collection `ready` is the one moment the diner must ACT — get up,
+    # get in the car, go. A flow is PULL, and somebody who does not know their
+    # food is waiting has no reason to open anything. Same test, opposite
+    # answer, for the same reason `order_undeliverable` was added.
+    #
+    # ⚠️ AND `NotificationKind.order_ready` ALREADY EXISTED, emitted by nothing
+    # since the tracker took over. It is reused rather than replaced: the kind
+    # is right, it simply had no case left until collections existed.
+    if (
+        order.fulfilment_mode is FulfilmentMode.takeaway
+        and order.status is OrderStatus.ready
+    ):
+        return Notification(
+            event_key=Notification.key_for(
+                order.code, NotificationKind.order_ready
+            ),
+            diner_wa_id=order.diner_wa_id,
+            restaurant_id=order.restaurant_id,
+            order_code=order.code,
+            kind=NotificationKind.order_ready,
+            body=(
+                f"🍽️ Order *{order.code}* is ready to collect at "
+                f"{restaurant_name}. See you shortly!"
+            ),
+        )
+
     kind = _KINDS.get(order.status)
     if kind is None:
         return None

@@ -21,6 +21,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -136,6 +137,34 @@ STATUS_LABELS: dict[OrderStatus, str] = {
 }
 
 
+class FulfilmentMode(str, enum.Enum):
+    """How the food reaches the diner.
+
+    ⚠️ **READ, NEVER INFERRED.** A takeaway order and a delivery order whose
+    address nobody could geocode both end up with a null
+    `delivery_address_text` — `app/chat/places.py` insists a deployment with no
+    Places key must still take orders. Deriving the mode from "is the address
+    null" would therefore read a failure as a choice, and would tell a diner
+    waiting at home to come and collect their dinner. The column says which was
+    decided; nothing works it out.
+
+    ⚠️ **AND IT IS THE DISCRIMINATOR FOR A ₹0 DELIVERY LINE, WHICH NOW HAS THREE
+    MEANINGS.** "not priced yet" (no address, rate known), "free" (rate is 0)
+    and "nobody is delivering this" all carry `delivery_paise == 0`.
+    `CartTotals.unpriced_delivery` already separated the first two; any surface
+    that reads the zero alone now has three cases and no way to tell them apart.
+
+    Defaults to `delivery` everywhere it is stored, so every row written before
+    takeaway existed means what it always meant.
+    """
+
+    delivery = "delivery"
+    #: The diner collects from the restaurant. No address, no rider, no
+    #: delivery charge — and `out_for_delivery` is never reached, because
+    #: nothing goes out.
+    takeaway = "takeaway"
+
+
 class CancelledBy(str, enum.Enum):
     """Who ended the order.
 
@@ -193,6 +222,54 @@ def next_status(current: OrderStatus) -> OrderStatus | None:
     return LIFECYCLE[index + 1] if index + 1 < len(LIFECYCLE) else None
 
 
+#: The same statuses, for an order the diner is collecting.
+#:
+#: ⚠️ **A SECOND MAP, NOT A `.replace()` ON THE FIRST.** Three of the seven
+#: differ and two of them differ in ways no substitution would reach: `ready`
+#: reads "waiting to be picked up", which is true of a RIDER today and reads
+#: almost-right for a collection while meaning the wrong thing, and `completed`
+#: reads "delivered" for food nobody delivered. Wording that is nearly correct
+#: is the kind a reviewer skims past.
+#:
+#: ⚠️ `out_for_delivery` IS STILL HERE AND IS NOT REACHABLE. Takeaway skips it —
+#: `new → preparing → ready → completed`, and `_ALLOWED` permits the forward
+#: skip. It carries wording anyway because the completeness assert below demands
+#: every status have some, and because an order dragged there by a console bug
+#: must still say something a diner can read rather than raising a KeyError at
+#: them.
+TAKEAWAY_STATUS_LABELS: dict[OrderStatus, str] = {
+    OrderStatus.pending_payment: "waiting for payment",
+    OrderStatus.new: "received, waiting for the kitchen to start",
+    OrderStatus.preparing: "being cooked now",
+    OrderStatus.ready: "ready for you to collect",
+    OrderStatus.out_for_delivery: "on its way",
+    OrderStatus.completed: "collected",
+    OrderStatus.cancelled: "cancelled",
+}
+
+
+def status_label(order) -> str:
+    """What to call this order's state, in the diner's own terms.
+
+    ⚠️ TAKES THE ORDER, NOT THE STATUS, and that is the whole reason it exists.
+    Every caller had `STATUS_LABELS[order.status]` and every one of them had the
+    order in hand — so the mode was always available and only the lookup had to
+    learn about it. A second argument would have been a second thing for each
+    call site to remember.
+    """
+    labels = (
+        TAKEAWAY_STATUS_LABELS
+        if getattr(order, "fulfilment_mode", None) is FulfilmentMode.takeaway
+        else STATUS_LABELS
+    )
+    return labels[order.status]
+
+
+assert set(TAKEAWAY_STATUS_LABELS) == set(OrderStatus), (
+    "every status needs collection wording too: "
+    f"missing {set(OrderStatus) - set(TAKEAWAY_STATUS_LABELS)}"
+)
+
 assert set(STATUS_LABELS) == set(OrderStatus), (
     "every status needs diner-facing wording: "
     f"missing {set(OrderStatus) - set(STATUS_LABELS)}"
@@ -244,6 +321,20 @@ class Order(Base):
     #: `invoices.tax_rate_percent` are frozen copies.
     tax_included: Mapped[bool] = mapped_column(Boolean, default=False)
     delivery_paise: Mapped[int] = mapped_column(BigInteger)
+
+    #: Delivery or takeaway, frozen at placement like every other figure on this
+    #: row. See `FulfilmentMode`: it is read, never inferred from the address.
+    #:
+    #: `server_default` as well as `default`, so the hundreds of rows written
+    #: before takeaway existed read as `delivery` rather than null — the same
+    #: reasoning `service_paise` states directly above, and for the same reason:
+    #: a null here would make every downstream branch three-valued.
+    fulfilment_mode: Mapped[FulfilmentMode] = mapped_column(
+        Enum(FulfilmentMode, name="fulfilment_mode", native_enum=False),
+        default=FulfilmentMode.delivery,
+        server_default=text("'delivery'"),
+        index=True,
+    )
 
     #: ⚠️ NOKVO'S REVENUE, NOT THE RESTAURANT'S. Its own column rather than part
     #: of the total, because §65 issues the tax invoice in the RESTAURANT's name

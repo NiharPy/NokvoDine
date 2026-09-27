@@ -64,7 +64,8 @@ log = logging.getLogger("nokvo.chat.order_flow_v3")
 #: that can never reach a diner.
 #:
 #: Bumped for: consent ticks (§143), inherited from v2's ADDRESS screen.
-NAME = "NOKVO Dine order v3.2"
+#: Bumped again for: the COLLECT screen and `taste`/`save` becoming required.
+NAME = "NOKVO Dine order v3.3"
 SLOT = "order_v3"
 
 FLOW_VERSION = v2.FLOW_VERSION
@@ -73,6 +74,15 @@ DATA_API_VERSION = v2.DATA_API_VERSION
 OPTIONS = "OPTIONS"
 CART = "CART"
 ADDRESS = v2.ADDRESS
+#: ADDRESS with the address taken out — the consent half of that screen, for an
+#: order nobody is delivering.
+#:
+#: ⚠️ **A SCREEN RATHER THAN A SKIP, BECAUSE THE TICKS LIVE ON ADDRESS.**
+#: `terms` is `required` there and refused again in `v2.submitted` — "a consent
+#: fails closed" — and `taste` sits beside it. Routing CART straight to CONFIRM
+#: would have dropped a legally required acceptance on the floor for every
+#: collection, which is the one thing this flow may not do quietly.
+COLLECT = "COLLECT"
 CONFIRM = v2.CONFIRM
 
 EMPTY = v2.EMPTY
@@ -228,18 +238,116 @@ def flow_json() -> dict:
         # It reads better too. Quantities, then "how would you like it", then
         # where it goes — rather than being asked about spice before seeing
         # what is in the order.
+        # ⚠️ EVERY EDGE DECLARED, OR META REFUSES AT UPLOAD. v2's own note on
+        # this structure: "a screen reachable in the layout but absent here
+        # fails at UPLOAD rather than on a phone". COLLECT is reachable from
+        # both CART and OPTIONS for the same reason ADDRESS is — a takeaway
+        # cart may or may not ask a question about a dish.
         "routing_model": {
-            CART: [OPTIONS, ADDRESS],
-            OPTIONS: [ADDRESS],
+            CART: [OPTIONS, ADDRESS, COLLECT],
+            OPTIONS: [ADDRESS, COLLECT],
             ADDRESS: [CONFIRM],
+            COLLECT: [CONFIRM],
             CONFIRM: [],
         },
         "screens": [
             _cart_screen(),
             _options_screen(),
             v2._address_screen(),
+            _collect_screen(),
             v2._confirm_screen(),
         ],
+    }
+
+
+def _collect_screen() -> dict:
+    """The consent half of ADDRESS, with nothing about an address on it.
+
+    ⚠️ **`save` IS ABSENT, NOT OPTIONAL.** It reads "Save this address for next
+    time" and there is no address — a tick that cannot mean anything is worse
+    than one that is merely unticked, and it would be the only required box on
+    the platform a diner could honestly refuse on the grounds that it makes no
+    sense.
+
+    ⚠️ AND `promos` IS STILL THE ONE OPTIONAL TICK, for the reason
+    `order_flow_v2._address_screen` sets out at length: marketing consent
+    conditioned on getting dinner is not consent, and it is the WhatsApp
+    integration that pays for getting that wrong. Collection changes where the
+    food is handed over, not what may be asked of somebody in exchange.
+    """
+    return {
+        "id": COLLECT,
+        "title": "Collect your order",
+        "terminal": False,
+        "data": {
+            "heading": {"type": "string", "__example__": "Collect from Bawarchi"},
+            "total_line": {
+                "type": "string",
+                "__example__": "Total ₹466 including tax and the ₹7.50 service fee",
+            },
+            "policy_url": {"type": "string", "__example__": "https://x/legal"},
+            "restaurant_name": {"type": "string", "__example__": "Bawarchi"},
+            "taste_default": {"type": "boolean", "__example__": False},
+        },
+        "layout": {
+            "type": "SingleColumnLayout",
+            "children": [
+                {
+                    "type": "Form",
+                    "name": "collect",
+                    "children": [
+                        {"type": "TextSubheading", "text": "${data.heading}"},
+                        {"type": "TextBody", "text": "${data.total_line}"},
+                        {"type": "OptIn", "name": "terms", "required": True,
+                         "on-click-action": {
+                             "name": "open_url",
+                             "url": "${data.policy_url}",
+                         },
+                         "label": "I accept the Terms and Privacy Policy"},
+                        {"type": "OptIn", "name": "taste", "required": True,
+                         "label": (
+                             "Remember what I like, so other NOKVO restaurants "
+                             "can suggest dishes for me"
+                         )},
+                        {"type": "OptIn", "name": "promos",
+                         "label": (
+                             "Send me offers and new dishes from "
+                             "${data.restaurant_name}"
+                         )},
+                        {"type": "Footer", "label": "Continue",
+                         "on-click-action": {"name": "data_exchange", "payload": {
+                             "step": "collect",
+                             "terms": "${form.terms}",
+                             "taste": "${form.taste}",
+                             "promos": "${form.promos}",
+                         }}},
+                    ],
+                }
+            ],
+        },
+    }
+
+
+def collect_data(totals, policy_url: str, *, restaurant_name: str,
+                 taste_consented: bool) -> dict:
+    """What the COLLECT screen shows.
+
+    ⚠️ THE TOTAL IS NAMED WITHOUT QUALIFICATION, AND THAT IS THE DIFFERENCE.
+    `v2.address_data` has to hedge — "delivery is added once you choose an
+    address" — because a per-kilometre fee is unknowable until there is a door.
+    There is no door here and no fee, so the number on this screen is the
+    number on the bill.
+    """
+    return {
+        "heading": f"Collect from {restaurant_name}" if restaurant_name
+        else "Collect your order",
+        "total_line": (
+            f"Total {rupees(totals.total_paise)}, including tax and the "
+            f"{rupees(totals.service_paise)} service fee."
+        ),
+        "policy_url": policy_url,
+        "restaurant_name": restaurant_name or EMPTY,
+        "taste_default": bool(taste_consented),
     }
 
 
@@ -529,6 +637,50 @@ async def exchange(db, account, session, request) -> dict:
         await _apply_options(db, account.restaurant_id, diner, stored, answers)
         return await _to_address(db, account.restaurant_id, diner, session, stored)
 
+    if screen == COLLECT:
+        # ⚠️ THE TICKS ARE CARRIED IN THE SLOT, NOT ACTED ON YET. `submitted`
+        # records consent and places the order in one unit of work when CONFIRM
+        # completes; writing a marketing permission here would grant it to
+        # somebody who then abandoned the form on the next screen.
+        from app.chat.navigation import _put_slot
+
+        from app.models.restaurant import Restaurant as _Restaurant
+        from app.orders import payments
+
+        lines, totals = await _view(db, account.restaurant_id, diner)
+        restaurant = await db.get(_Restaurant, account.restaurant_id)
+
+        paying = payments.enabled(restaurant) if restaurant else False
+        _put_slot(
+            session,
+            SLOT,
+            {
+                **stored,
+                "screen": CONFIRM,
+                "slots": {},
+                "takeaway": True,
+                "terms": bool(answers.get("terms")),
+                "taste": bool(answers.get("taste")),
+                "promos": bool(answers.get("promos")),
+            },
+        )
+        await db.commit()
+        # ⚠️ `exact=True` WITHOUT ASKING `settled`. A collection has no address
+        # coming and no fee to move, which is the one case `settled` answers
+        # True for anyway — see `order_flow_v2.settled`.
+        return {
+            "screen": CONFIRM,
+            "data": v2.confirm_data(
+                heading="Confirm your order",
+                resolved=(
+                    f"Collect from {restaurant.name}" if restaurant
+                    else "Collect from the restaurant"
+                ),
+                candidates=[],
+                **v2.money_lines(totals, paying=paying, exact=True),
+            ),
+        }
+
     # An unknown screen is a flow definition that has moved on without this
     # code. Answering with the cart is the honest recovery: it is always true.
     lines, totals = await _view(db, account.restaurant_id, diner)
@@ -638,6 +790,30 @@ async def _to_address(db, restaurant_id: int, diner: str, session, stored) -> di
     from app.models.restaurant import Restaurant
 
     _, totals = await _view(db, restaurant_id, diner)
+
+    # ⚠️ **THE SECOND FORK, AND IT SITS HERE BECAUSE BOTH PATHS ARRIVE HERE.**
+    # CART and OPTIONS each hand off to this function, so a takeaway branch in
+    # either one alone would send half of them to ask for an address anyway.
+    # One funnel, one decision — the same argument `place` makes for being the
+    # only place a delivery is ever quoted.
+    if totals.takeaway:
+        restaurant = await db.get(Restaurant, restaurant_id)
+        _put_slot(
+            session,
+            SLOT,
+            {**(stored or {}), "screen": COLLECT, "slots": {}, "takeaway": True},
+        )
+        await db.commit()
+        return {
+            "screen": COLLECT,
+            "data": collect_data(
+                totals,
+                policy_link(),
+                restaurant_name=restaurant.name if restaurant else "",
+                taste_consented=await v2._taste_consented(db, diner),  # noqa: SLF001
+            ),
+        }
+
     saved = await AddressBook(db).saved(restaurant_id, diner)
     _put_slot(session, SLOT, {**(stored or {}), "screen": ADDRESS, "slots": {}})
     await db.commit()

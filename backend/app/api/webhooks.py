@@ -72,7 +72,7 @@ from app.core.observability import MESSAGES_GATED
 from app.models.messaging import BotSentMessage, MessageStatus
 from app.models.restaurant import Restaurant
 from app.models.menu import MenuItem
-from app.models.order import IN_FLIGHT, STATUS_LABELS, Order
+from app.models.order import IN_FLIGHT, Order, status_label
 from app.models.whatsapp import ChannelProvider, WhatsAppAccount
 from app.router.service import get_router
 
@@ -384,13 +384,13 @@ async def _send_tracking(db, channel, restaurant, diner_wa_id: str, text: str) -
             button="Choose order", sections=[{
                 "title": "Your orders", "rows": [
                     {"id": f"track:{o.code}", "title": o.code,
-                     "description": STATUS_LABELS[o.status]} for o in orders
+                     "description": status_label(o)} for o in orders
                 ],
             }],
         )])
         return
     order = orders[0]
-    body = f"Order {order.code}: {STATUS_LABELS[order.status]}."
+    body = f"Order {order.code}: {status_label(order)}."
     previous_hash = order.tracking_token_hash
     try:
         offered = await tracking_flow.offer(
@@ -1259,6 +1259,12 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 # to fill in and submit. `CartNavigation.handle` answers both
                 # with ordinary buttons and lists, which is also what makes the
                 # add-items list able to travel with them.
+                # ⚠️ `CHECKOUT` ONLY, AND `TAKEAWAY` DELIBERATELY FALLS
+                # THROUGH TO `handle`. `_send_address` exists to pick a
+                # checkout Flow, and every one of those Flows asks for an
+                # address — which is the one question a collection has no
+                # answer to. Routing takeaway here would hand somebody
+                # standing at the counter a form demanding their street.
                 if tapped == render.CHECKOUT:
                     await _send_address(db, channel, restaurant, diner_wa_id)
                     replies = None

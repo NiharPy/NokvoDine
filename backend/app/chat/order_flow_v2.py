@@ -151,23 +151,38 @@ def _address_screen() -> dict:
                 # requires an opt-in that is demonstrable and names what will
                 # arrive. One box meaning three things satisfies neither.
                 #
-                # ⚠️ AND NEITHER IS `required`. Consent conditioned on getting
-                # dinner is not freely given, which is the pattern DPDP forbids
-                # and the reason a coerced opt-in is not an opt-in at Meta
-                # either — and marketing complaints land on the WhatsApp
-                # integration this whole product runs on.
-                {"type": "OptIn", "name": "taste",
+                # ⚠️ **`taste` AND `save` ARE REQUIRED; `promos` IS NOT, AND THE
+                # LINE BETWEEN THEM IS THE WHOLE POINT.** All three used to be
+                # optional on one argument — "consent conditioned on getting
+                # dinner is not freely given" — which is sound for MARKETING and
+                # is why `promos` still carries no `required`. Forcing that one
+                # is the pattern DPDP s6 forbids, and a coerced opt-in is not an
+                # opt-in at Meta either: forced ticks produce block reports,
+                # block rate is what Meta acts on, and marketing complaints land
+                # on the WhatsApp integration this whole product runs on.
+                #
+                # The other two are not marketing. `save` retains an address for
+                # the diner's own next order, and `taste` is what makes the
+                # platform's suggestions work at all — both are terms of using
+                # the product rather than permission to contact somebody, and
+                # both sit under the Privacy Policy the tick above accepts.
+                # Requiring them was a deliberate product decision (2026-09-27).
+                #
+                # ⚠️ IF THIS EVER GROWS TO COVER `promos`, IT IS NOT A TWEAK. It
+                # is the one change on this screen that puts App Review at risk.
+                {"type": "OptIn", "name": "taste", "required": True,
                  "label": (
                      "Remember what I like, so other NOKVO restaurants can "
                      "suggest dishes for me"
                  )},
                 {"type": "OptIn", "name": "promos",
-                 # ⚠️ NOT SEEDED FROM A PREVIOUS ANSWER, unlike `taste`. A
+                 # ⚠️ NOT SEEDED FROM A PREVIOUS ANSWER, AND NOT REQUIRED. A
                  # pre-ticked marketing box is a setting somebody has to notice
                  # to escape; an affirmative action each time is what makes it
-                 # consent.
+                 # consent — and the same sentence is why this is the one box a
+                 # diner may leave alone and still eat.
                  "label": "Send me offers and new dishes from ${data.restaurant_name}"},
-                {"type": "OptIn", "name": "save", "required": False,
+                {"type": "OptIn", "name": "save", "required": True,
                  "label": "Save this address for next time"},
                 # ⚠️ `data_exchange`, NOT `complete`. This is the whole feature:
                 # the answer comes back onto the NEXT SCREEN instead of into the
@@ -373,18 +388,29 @@ def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
             if totals.tax_included
             else f"Items {rupees(totals.subtotal_paise + totals.tax_paise)}"
         ),
-        # ⚠️ THREE CASES, AND THE MIDDLE ONE IS NEW. "Delivery included" is a
-        # promise of free delivery; a kitchen that charges by the kilometre has
-        # made no such promise, it simply has no address yet — so it states the
-        # rate. Reading `delivery_paise` alone would turn every pre-address
-        # screen into an offer of free delivery followed by a charge.
+        # ⚠️ FOUR CASES NOW, AND EVERY ONE OF THEM IS A ₹0 LINE EXCEPT THE
+        # FIRST. "Delivery included" is a promise of free delivery; a kitchen
+        # that charges by the kilometre has made no such promise, it simply has
+        # no address yet — so it states the rate. Reading `delivery_paise`
+        # alone would turn every pre-address screen into an offer of free
+        # delivery followed by a charge.
+        #
+        # ⚠️ TAKEAWAY IS ASKED FIRST, BECAUSE IT IS THE ONE CASE THE MONEY
+        # CANNOT REVEAL. The other three are distinguishable from the figures;
+        # a collection and a free delivery carry identical numbers, and only
+        # `totals.takeaway` separates them. Getting this order wrong tells
+        # somebody standing in a queue that their food is on its way.
         "delivery_line": (
-            f"Delivery {rupees(totals.delivery_paise)}{estimated}"
-            if totals.delivery_paise
+            "Collect from the restaurant"
+            if totals.takeaway
             else (
-                f"Delivery {rupees(totals.delivery_per_km_paise)}/km"
-                if totals.unpriced_delivery
-                else "Delivery included"
+                f"Delivery {rupees(totals.delivery_paise)}{estimated}"
+                if totals.delivery_paise
+                else (
+                    f"Delivery {rupees(totals.delivery_per_km_paise)}/km"
+                    if totals.unpriced_delivery
+                    else "Delivery included"
+                )
             )
         ),
         "fee_line": f"NOKVO fee {rupees(totals.service_paise)}",
@@ -430,7 +456,7 @@ def prices_by_distance(restaurant) -> bool:
     )
 
 
-async def settled(db, restaurant) -> bool:
+async def settled(db, restaurant, *, totals=None) -> bool:
     """Is the delivery fee ALREADY the final number, with no address?
 
     Two ways to be certain: a flat fee the restaurant absorbs the difference on,
@@ -459,6 +485,20 @@ async def settled(db, restaurant) -> bool:
     already made. Asking it twice, differently, is how the screen and `place`
     would come to disagree.
     """
+    # ⚠️ **TAKEAWAY IS THE ONE CASE THAT IS CERTAIN BY CONSTRUCTION, AND IT IS
+    # ASKED FIRST BECAUSE IT OUTRANKS THE KITCHEN'S OWN RATE.** There is no
+    # delivery fee and no address is coming, so nothing can move the total —
+    # `prices_by_distance` directly below would otherwise answer False for
+    # every kitchen on the platform and mark an exact number "(estimated)".
+    #
+    # ⚠️ AND IT TAKES `totals` RATHER THAN READING THE RESTAURANT, because
+    # takeaway is a property of THIS ORDER, not of the kitchen: the same
+    # restaurant answers both ways within a minute. `totals` is `None` for
+    # callers that have no cart in hand, and those are asking about the
+    # restaurant, which is the question the rest of this function answers.
+    if totals is not None and totals.takeaway:
+        return True
+
     # ⚠️ ASKED BEFORE `quotable`, BECAUSE THE OWN-RIDER ANSWER FLIPPED. "Their
     # own rider" used to be the strongest reason a fee was final — one flat
     # number, no third party. Since README §146 it is the one case that is
@@ -640,7 +680,7 @@ async def exchange(db, account, session, request) -> dict:
     # Whether the flat fee is already the answer — own rider, flat fee, or no
     # courier that could be asked. Read once: it is a query, and every branch
     # below needs it.
-    certain = await settled(db, restaurant)
+    certain = await settled(db, restaurant, totals=totals)
     # What every branch that does NOT know the final address falls back to: the
     # flat fee, marked as an estimate only where a courier could still move it.
     lines = money_lines(totals, paying=paying, exact=certain)
@@ -862,6 +902,18 @@ async def submitted(db, restaurant, diner: str, response: dict, session) -> list
     )
 
     nav = AddressNavigation(db)
+
+    # ⚠️ **BEFORE EVERY ADDRESS BRANCH, BECAUSE NONE OF THEM CAN ANSWER THIS.**
+    # A collection has no saved id, no pick and nothing typed, so it would fall
+    # through all four and land on `_checkout` — which asks "where should we
+    # deliver this?" and would loop a diner standing at the counter back into
+    # the one question their order has no answer to.
+    #
+    # `place(address=None)` has been addressless-safe since it was written:
+    # every address-dependent step inside it is guarded, because two of the
+    # three placement paths never had one.
+    if pending.get("takeaway"):
+        return await nav._cart.place(restaurant, diner, None)  # noqa: SLF001
 
     if pending.get("saved_id"):
         address = await AddressBook(db).get(

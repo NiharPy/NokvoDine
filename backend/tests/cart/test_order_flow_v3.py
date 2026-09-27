@@ -56,9 +56,11 @@ def test_every_screen_hands_off_to_the_endpoint_except_the_last():
     definition = v3.flow_json()
     found = screens(definition)
     assert list(definition["routing_model"]) == [
-        v3.CART, v3.OPTIONS, v3.ADDRESS, v3.CONFIRM
+        v3.CART, v3.OPTIONS, v3.ADDRESS, v3.COLLECT, v3.CONFIRM
     ]
-    for name in (v3.OPTIONS, v3.CART):
+    # COLLECT hands off like the rest — it is the consent half of ADDRESS, and
+    # CONFIRM is still the only terminal screen.
+    for name in (v3.OPTIONS, v3.CART, v3.COLLECT):
         footer = found[name]["layout"]["children"][0]["children"][-1]
         assert footer["on-click-action"]["name"] == "data_exchange"
     assert found[v3.CONFIRM].get("terminal") is True

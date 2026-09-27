@@ -20667,3 +20667,162 @@ clean.
 the loop is now harmless, and gating it on `payouts_enabled` would mean the day
 Payouts is switched on, the first build has a backlog to reason about. It runs,
 it proposes, and the ledger no longer cares.
+
+---
+
+## 169. Takeaway: an order nobody delivers (2026-09-27)
+
+The first half of DITA. The diner orders exactly as before, collects the food
+themselves, and is charged no delivery fee. Built first because it is the
+smaller of the two and because the fulfilment type it introduces is what dine-in
+will reuse.
+
+### Most of the machinery already existed, which is what made this cheap
+
+`OrderService._queue_delivery` has refused an addressless order since it was
+written — *"Two of the three placement paths never ask for an address"* — and
+`orders.delivery_address_text` has always been nullable. An order with nobody
+carrying it was already a shape this system could hold. What was missing was a
+way for a diner to ASK for one, and for the bill, the messages and the kitchen's
+screen to say so.
+
+### ⚠️ Two landmines, both found by reading and neither of which would have raised
+
+**`unpriced_delivery` fires on a takeaway cart.** It is
+`delivery_per_km_paise is not None and delivery_km is None` — true of a
+collection at any kitchen with a rate configured, which since §145/§146 is every
+kitchen. Every renderer would have printed *"Delivery ₹10/km — added once you
+share your address"* on an order nobody is delivering.
+
+Fixed at the SOURCE rather than in six renderers: `calculate_totals` leaves the
+rate `None` for a collection, exactly as it already did for an empty cart. The
+takeaway arm sits BEFORE `elif restaurant.self_delivery`, because the two
+branches below it are both wrong and neither could be talked out of it from
+outside — the per-km arm ignores `delivery_paise_override` on purpose, and the
+final `else` bills a flat fee with nothing to check it against.
+
+**`settled()` would have called an exact total an estimate.** It answers False
+for every self-delivering kitchen because a per-km fee needs an address. No
+address is coming for a collection, so nothing can move the number — takeaway
+carts now get a definite **"Pay ₹X"** where delivery carts still say
+"(estimated)". It takes `totals` rather than reading the restaurant, because the
+same kitchen answers both ways within a minute.
+
+### ⚠️ And one real bug that would have shipped
+
+`_queue_delivery` guards on a null address. **`_queue_self_delivery` does not,
+and `runs.offer` never inspected the order at all** — it asked about the
+restaurant and the rider roster. The two hooks are documented as mutually
+exclusive, which is exactly why the guard in one never propagated to the other.
+
+Since §145 every restaurant is `self_delivery`, so the blast radius was every
+kitchen on the platform: mark a takeaway order `ready` and a delivery link lands
+on a rider's phone for food somebody is standing at the counter to collect.
+Verified by removing the new guard and watching two tests fail with a real
+`DeliveryRun` written.
+
+⚠️ THE GUARD READS THE MODE, NOT THE ADDRESS. A delivery nobody could geocode
+also lands with no address — `places.py` insists a deployment with no Places key
+keeps taking orders — so inferring "collection" from a null address would strand
+that diner with the food cooked and nobody sent.
+
+### The shape
+
+`FulfilmentMode` (`delivery` | `takeaway`) on carts and orders; `FulfilmentModes`
+(`delivery_only` | `takeaway_only` | `both`) on restaurants. Two types one letter
+apart because the ideas are one step apart: a restaurant's OFFER versus a diner's
+ANSWER. Collapsing them would make `both` a legal value for an order, which is
+not a thing an order can be.
+
+Every column is `NOT NULL` with a server default. A null would have meant
+"written before takeaway existed" and forced a fourth state into every branch;
+every order ever placed here WAS a delivery, so saying so is a record rather
+than an assumption. `restaurants` defaults to `delivery_only` — `both` would
+have silently started asking every diner on the platform a question their
+kitchen never agreed to offer.
+
+**The choice is the button.** Asking "delivery or collection?" as its own
+message costs every diner a turn to answer something they can answer by tapping
+what they already wanted to tap. It is also the only place it CAN be asked:
+`webhooks._send_address` picks a checkout Flow the moment `CHECKOUT` is tapped,
+so a fork any later is one the Flow surfaces walk straight past. Three buttons is
+WhatsApp's ceiling and "Refresh order" takes the third, so a kitchen offering
+both has room for exactly these two.
+
+### ⚠️ The COLLECT screen, and why it is a screen rather than a skip
+
+`terms` is the one required tick on ADDRESS and is refused a second time in
+`submitted` — *"a consent fails closed"*. Routing CART straight to CONFIRM would
+have been fewer moving parts and would have dropped a legally required
+acceptance on the floor for every collection.
+
+So COLLECT is ADDRESS with the address taken out: `terms`, `taste`, `promos`,
+and nothing else. ⚠️ `save` is ABSENT rather than optional — "Save this address
+for next time" with no address is a required tick a diner could honestly refuse
+on the grounds that it means nothing.
+
+The fork lives in `_to_address`, because CART and OPTIONS both hand off through
+it — a branch in either alone would send half of all takeaway carts to ask for a
+street anyway.
+
+### ⚠️ `taste` and `save` are now required. `promos` is not, and that line is load-bearing
+
+All three optional ticks used to rest on one argument: *"consent conditioned on
+getting dinner is not freely given"*. That is sound for MARKETING and is why
+`promos` still carries no `required`. Forcing it is the pattern DPDP s6 forbids,
+a coerced opt-in is not an opt-in at Meta either, and forced ticks produce block
+reports — block rate is what Meta acts on, and complaints land on the WhatsApp
+integration this whole product runs on.
+
+The other two are not marketing. `save` retains an address for the diner's own
+next order and `taste` is what makes platform suggestions work at all: terms of
+using the product rather than permission to contact somebody, both under the
+Privacy Policy the tick above accepts. Required as a deliberate product decision.
+
+⚠️ **IF THIS EVER GROWS TO COVER `promos`, IT IS NOT A TWEAK.** It is the one
+change on that screen that puts App Review at risk, and
+`test_the_marketing_tick_is_the_only_optional_one` exists to fail loudly if
+somebody tries. The fix, when it fails, is to remove the `required` — not to
+update the assertion.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `alembic … a94f1c7d3e28` — three columns, all NOT NULL with defaults |
+| Changed | `models/order.py` — `FulfilmentMode`, `TAKEAWAY_STATUS_LABELS`, `status_label()` |
+| Changed | `models/restaurant.py` — `FulfilmentModes` and its `asks()` |
+| Changed | `cart/service.py` — the takeaway arm, `CartTotals.takeaway` |
+| Changed | `order_flow_v2.py` — `settled(totals=…)`, the fourth `delivery_line` case, `taste`/`save` required, the takeaway branch in `submitted` |
+| Changed | `order_flow_v3.py` — the COLLECT screen, routing, the `_to_address` fork, `NAME` → v3.3 |
+| Changed | `self_delivery/runs.py` — **the rider guard** |
+| Changed | `render.py`, `composer.py`, `navigation.py`, `webhooks.py` — the buttons and the third delivery-line case |
+| Changed | `orders/notify.py` — `order_ready` for collections; cancellation wording |
+| Changed | `SettlerTable`-adjacent console: `orders/page.tsx`, `lib/api.ts` — badge, advance labels, no rider row, no `cannot_deliver` |
+| Tests | +33 across `test_takeaway.py`, `test_collect_screen.py`, `test_takeaway_no_rider.py`; three reversed |
+
+### Verified
+
+Three tests were REVERSED rather than deleted, and each says so in its own
+docstring: `test_a_queued_order_leaves_the_owed_report`'s sibling for the
+ledger, `test_terms_is_required_and_save_is_not`, and
+`test_the_terms_are_required_and_the_sharing_is_not`. A reversed test with its
+reasoning intact is the record of a decision; a deleted one is a gap.
+
+Full suite: **4256 passed, 21 skipped**. Frontend `tsc`, `eslint` and
+`next build` clean.
+
+### Still open
+
+**The flow is not published.** `NAME` is bumped to v3.3, so the next health poll
+clears the stored id and mints a new DRAFT object — but a DRAFT renders only for
+somebody holding a role on the app. Until `Publish flows` is run per restaurant,
+takeaway diners fall to the chat path, which is complete and correct on its own.
+Run `Diagnose -> flows-status` first; publishing is irreversible.
+
+**The console cannot turn takeaway on yet.** `GET /api/delivery` returns
+`fulfilment_modes` and `PATCH /api/delivery/fulfilment` sets it, but no Settings
+page control calls either, so enabling it today is an API call.
+
+**Nothing has been exercised with a real order**, takeaway or otherwise — §160
+through §168 say the same thing, and this adds a second order path to that.
