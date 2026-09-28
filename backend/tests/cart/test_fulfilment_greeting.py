@@ -436,3 +436,92 @@ async def test_the_button_is_routed_before_the_router(
     assert cart.fulfilment_mode is FulfilmentMode.takeaway
     assert channel.sent, "the tap was answered"
     assert "Collection it is" in channel.sent[0]["text"]["body"]
+
+
+# ------------------------------------------- a question nobody was asked
+#
+# ⚠️ **FOUND IN PRODUCTION, THE FIRST TIME A REAL RESTAURANT WAS SWITCHED TO
+# `both`.** The greeting asked nothing, and the reason was not the switch: a
+# `delivery_only` cart shows a single "Place order", `_checkout` recorded that
+# tap as an ANSWER to the mode question, and the greeting reads that flag to
+# decide whether to ask. Every diner holding an open cart on the day collection
+# was turned on was silently excluded from the question for the life of it.
+
+
+async def test_placing_an_order_where_there_was_no_choice_answers_nothing(
+    db, restaurant, menu
+):
+    """The bug. `delivery_only` offers one button, so tapping it is a checkout
+    and not a decision about fulfilment."""
+    from app.cart.service import CartService
+
+    svc = CartService(db)
+    await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 1)
+
+    await CartNavigation(db)._checkout(restaurant, DINER)
+
+    cart = await svc.get_cart(restaurant.id, DINER)
+    assert cart.fulfilment_mode is FulfilmentMode.delivery, "the bill is priced"
+    assert not cart.fulfilment_chosen, "but nobody was asked anything"
+
+
+async def test_the_question_survives_a_kitchen_turning_collection_on(
+    db, restaurant, menu
+):
+    """⚠️ THE CONSEQUENCE, WHICH IS THE PART THAT WAS ACTUALLY REPORTED. A diner
+    mid-cart when the kitchen switches to `both` must still be asked."""
+    from app.cart.service import CartService
+    from app.models.restaurant import FulfilmentModes
+
+    await CartService(db).add_item(
+        restaurant.id, DINER, menu["chicken_biryani"].id, 1
+    )
+    await CartNavigation(db)._checkout(restaurant, DINER)
+
+    restaurant.fulfilment_modes = FulfilmentModes.both
+    await db.commit()
+
+    replies = await welcome(db, restaurant, DINER)
+
+    assert _titles(replies[0]) == ["Delivery", "Takeaway"]
+
+
+async def test_a_real_answer_is_still_recorded(db, restaurant, menu):
+    """The other half — the gate must not swallow a genuine choice. Where the
+    kitchen DOES offer both, tapping a cart button is an answer."""
+    from app.cart.service import CartService
+
+    await _both(db, restaurant)
+    svc = CartService(db)
+    await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 1)
+
+    await CartNavigation(db)._checkout(restaurant, DINER)
+
+    cart = await svc.get_cart(restaurant.id, DINER)
+    assert cart.fulfilment_chosen
+    assert cart.fulfilment_mode is FulfilmentMode.delivery
+
+
+async def test_collecting_at_a_takeaway_only_kitchen_answers_nothing(
+    db, restaurant, menu
+):
+    """The same rule on the other side. `takeaway_only` also shows one button."""
+    from app.cart.service import CartService
+    from app.models.restaurant import FulfilmentModes
+
+    from app.models.cart import Cart
+
+    restaurant.fulfilment_modes = FulfilmentModes.takeaway_only
+    await db.commit()
+    svc = CartService(db)
+    await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 1)
+    cart_id = (await svc.get_cart(restaurant.id, DINER)).id
+
+    await CartNavigation(db)._collect(restaurant, DINER)
+
+    # ⚠️ BY ID, NOT `get_cart`. Collecting PLACES the order, which closes the
+    # cart — `get_cart` only ever returns an active one, so it answers None
+    # here and an assertion through it would pass for the wrong reason.
+    cart = await db.get(Cart, cart_id)
+    assert cart.fulfilment_mode is FulfilmentMode.takeaway, "the bill is priced"
+    assert not cart.fulfilment_chosen, "but nobody was asked anything"

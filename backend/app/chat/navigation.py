@@ -631,11 +631,9 @@ class CartNavigation:
         cart = await CartService(self._db).get_cart(restaurant.id, diner_wa_id)
         if cart is not None:
             cart.fulfilment_mode = FulfilmentMode.takeaway
-            # Tapping this IS the answer, so the cart records that it was given
-            # and not merely defaulted to. It matters on the one path where this
-            # cart survives the tap: a placement that fails leaves the diner
-            # back on a cart summary, which must not re-ask.
-            cart.fulfilment_chosen = True
+            # Tapping this IS the answer — but only where a question was asked.
+            # See `_answered` for why that distinction is not pedantry.
+            cart.fulfilment_chosen = _answered(restaurant)
             await self._db.commit()
 
         # `place` has been addressless-safe since it was written — every
@@ -667,12 +665,13 @@ class CartNavigation:
         # cart, and their bill would silently keep no delivery line. The cart
         # outlives the tap, so the tap has to say what it meant.
         cart = await CartService(self._db).get_cart(restaurant.id, diner_wa_id)
+        answered = _answered(restaurant)
         if cart is not None and not (
             cart.fulfilment_mode is FulfilmentMode.delivery
-            and cart.fulfilment_chosen
+            and cart.fulfilment_chosen is answered
         ):
             cart.fulfilment_mode = FulfilmentMode.delivery
-            cart.fulfilment_chosen = True
+            cart.fulfilment_chosen = answered
             await self._db.commit()
 
         saved = await AddressBook(self._db).saved(restaurant.id, diner_wa_id)
@@ -1341,6 +1340,27 @@ def _offers(modes: FulfilmentModes, mode: FulfilmentMode) -> bool:
     if modes is FulfilmentModes.takeaway_only:
         return mode is FulfilmentMode.takeaway
     return mode is FulfilmentMode.delivery
+
+
+def _answered(restaurant: Restaurant) -> bool:
+    """Whether tapping a cart button counted as ANSWERING the mode question.
+
+    ⚠️ **ONLY WHERE THERE WAS A QUESTION, AND THIS IS NOT PEDANTRY — IT DECIDES
+    WHETHER A DINER IS EVER ASKED.** On a `delivery_only` kitchen the cart shows
+    a single "Place order", which is a checkout and not an answer: nobody was
+    offered a choice. Recording it as one set `fulfilment_chosen` on the cart,
+    and the greeting reads that flag to decide whether to ask — so the day the
+    kitchen turned collection on, every diner holding an open cart was silently
+    excluded from the question for the life of that cart.
+
+    Found the first time somebody switched a real restaurant to `both` and the
+    buttons did not appear.
+
+    ⚠️ THE MODE IS STILL WRITTEN EITHER WAY. That is what prices the bill, and
+    it is true regardless of whether anybody was asked. Only the claim that a
+    DINER chose it is gated.
+    """
+    return restaurant.fulfilment_modes.asks()
 
 
 FLOW_STAGE = "cart_flow"

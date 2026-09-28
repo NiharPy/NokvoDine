@@ -21210,3 +21210,76 @@ them, which is how the mislabelled payment cancellation was spotted.
 column and `prep_time_minutes` / `acceptance_sla_minutes` are both `NOT NULL`
 with server defaults, so neither can fail the same way — checked rather than
 assumed, because the same commit added all four.
+
+---
+
+## 173. The greeting asked nobody, and the reason was not the switch (2026-09-28)
+
+Reported: the welcome message on Nihar's Biriyani arrives without the Delivery
+and Takeaway buttons §170 added.
+
+### The first answer is configuration, and it is working as designed
+
+    1  Nihar's Biriyani    delivery_only  (default — nobody has changed it)
+
+`FulfilmentModes.asks()` is true only for `both`, and §169's migration refuses
+to default anybody to it: *"`both` would have silently started asking every
+diner on the platform a question their kitchen never agreed to offer."* A
+restaurant that has not said it will hand food over at a counter must not be
+made to offer collection by a deploy. So: one CLI call per restaurant, which
+§169 already lists as still open because no Settings control calls the endpoint.
+
+### ⚠️ But flipping that switch would not have been enough, and that is the bug
+
+`_checkout` set `cart.fulfilment_chosen = True` on EVERY checkout tap. On a
+`delivery_only` kitchen the cart shows a single "Place order" — that is a
+checkout, not a decision about fulfilment, because **nobody was offered a
+choice.** Recording it as an answer put the flag on the cart, and the greeting
+reads that flag to decide whether to ask.
+
+So the day a kitchen turns collection on, every diner holding an open cart is
+silently excluded from the question for the life of that cart. The switch would
+have appeared not to work, for exactly the diners most likely to be testing it.
+
+`_collect` had the mirror of it on a `takeaway_only` kitchen.
+
+⚠️ **THE MODE IS STILL WRITTEN EITHER WAY.** It prices the bill and it is true
+regardless of whether anybody was asked. Only the claim that a DINER chose it is
+gated, on `_answered(restaurant)` — one function, so the two call sites cannot
+disagree about what counts as an answer.
+
+### ⚠️ Why §170's own tests did not catch it
+
+They set `fulfilment_modes = both` first, because that is the feature under
+test — so every one of them exercised the branch where the flag IS an answer.
+The broken case is the DEFAULT configuration, which is what every restaurant on
+the platform actually runs. A test suite that only configures the feature it is
+testing cannot see what the feature does to everybody else.
+
+The four new tests start from `delivery_only` and turn collection on midway,
+which is the sequence a real kitchen goes through.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Fixed | `navigation.py` — `_answered()`, read by `_checkout` and `_collect` |
+| Tests | +4 in `test_fulfilment_greeting.py` |
+
+### Verified
+
+**4294 passed, 21 skipped.** The gate was removed and the three cases failed,
+including the one stated the way it was reported — a kitchen switching to `both`
+mid-cart and the greeting staying silent.
+
+### Still open
+
+**Nihar's Biriyani is still `delivery_only`.** Turning it on is a production
+write and one command:
+
+    scripts/with-db.sh nokvo_prod .venv/bin/python -m app.fulfilment set 1 both
+
+**And the console still cannot do it** — §169 has said so since it landed.
+`PATCH /api/delivery/fulfilment` exists and no Settings control calls it, so
+every restaurant that ever wants collection needs somebody at a terminal. That
+is the durable fix and it is not built.
