@@ -6,7 +6,12 @@ from pydantic import BaseModel, ConfigDict
 
 from app.models.delivery import DeliveryStatus
 from app.models.self_delivery import RunStatus
-from app.models.order import FulfilmentMode, OrderStatus, RejectionReason
+from app.models.order import (
+    CancelledBy,
+    FulfilmentMode,
+    OrderStatus,
+    RejectionReason,
+)
 
 
 class OrderItemOut(BaseModel):
@@ -138,6 +143,23 @@ class OrderOut(BaseModel):
     #: The restaurant's own rider, when this restaurant carries its own orders.
     #: Mutually exclusive with `delivery` above — never both, often neither.
     run: RunOut | None = None
+
+    #: How this order ended, when it ended badly. Both null on every order that
+    #: is still alive, and `models/order.py` sets them together or not at all.
+    #:
+    #: ⚠️ **SERVED BECAUSE THE CONSOLE'S COMPLETED TAB HAS TO EXPLAIN A
+    #: CANCELLATION, AND COULD NOT.** A cancelled order with neither field is a
+    #: row that says only "cancelled" — which reads as though the kitchen lost
+    #: it. The three answers are genuinely different things to see: the diner
+    #: changed their mind, the kitchen turned it down for a stated reason, or
+    #: `app/orders/sla.py` swept it because nobody ever accepted it. That last
+    #: one is the row a restaurant most needs to look at, and it is the one the
+    #: board gave no way of finding.
+    #:
+    #: `cancellation_reason` is null on a diner's own cancellation and on the
+    #: sweeper's — a `RejectionReason` is something a RESTAURANT chooses.
+    cancelled_by: CancelledBy | None = None
+    cancellation_reason: RejectionReason | None = None
 
     is_demo: bool
     created_at: datetime

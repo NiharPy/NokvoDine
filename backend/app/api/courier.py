@@ -198,6 +198,8 @@ async def _settings_out(
         city=restaurant.city,
         state=restaurant.state,
         postal_code=restaurant.postal_code,
+        prep_time_minutes=restaurant.prep_time_minutes,
+        acceptance_sla_minutes=restaurant.acceptance_sla_minutes,
     )
 
 

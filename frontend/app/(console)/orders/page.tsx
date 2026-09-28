@@ -1,31 +1,30 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { OrderCard } from "@/components/console/OrderCard";
+import { OrdersTabs } from "@/components/console/OrdersTabs";
 import { PageHeader } from "@/components/PageHeader";
 import {
   ApiError,
-  ORDER_ADVANCE_LABELS,
-  TAKEAWAY_ADVANCE_LABELS,
-  ORDER_LIFECYCLE,
+  BOARD_STAGES,
   ORDER_STATUS_LABELS,
-  isCancellable,
-  mintRiderLink,
-  nextStatus,
+  getDeliverySettings,
   setOrderStatus,
-  type Delivery,
-  type DeliveryStatus,
   type Order,
   type OrderStatus,
   type RejectionReason,
-  type RiderLink,
-  type RunStatus,
 } from "@/lib/api";
 import { useLiveOrders } from "@/lib/console/useLiveOrders";
-import { formatPaise, timeAgo } from "@/lib/money";
+import {
+  TONE_DOT,
+  worstTone,
+  type Timings,
+} from "@/lib/console/urgency";
 
 /**
- * A board with one column per lifecycle stage, advanced by a single button.
+ * A board with one column per stage a kitchen still has work to do in, advanced
+ * by a single button.
  *
  * It replaces a two-state toggle whose second state was a "Reopen" button
  * sending `completed -> new` — a transition `OrderService._ALLOWED` has always
@@ -33,425 +32,19 @@ import { formatPaise, timeAgo } from "@/lib/money";
  * comes from `nextStatus()`, which mirrors the backend's `LIFECYCLE`, so the UI
  * cannot offer a move the service will reject. A test on the backend side
  * (`tests/orders/test_lifecycle_states.py`) asserts the two agree.
+ *
+ * ⚠️ **`completed` IS NO LONGER A COLUMN, AND NEITHER IS `cancelled`.** The
+ * commit that made this board usable on a phone said what was wrong with that:
+ * "during service an operator scrolled past FINISHED orders to reach the ones
+ * waiting on them." It fixed the stacking and left the cause — a fifth of the
+ * board, and one of five phone tabs, spent on work nobody has to do. Both live
+ * at `/orders/completed` now. What is on this screen is what somebody still has
+ * to touch.
+ *
+ * The card, the courier row, the rider row and the rejection list moved to
+ * `components/console/OrderCard.tsx` unchanged, so the archive can render an
+ * order without a second implementation of one.
  */
-
-function StatusPill({ status }: { status: OrderStatus }) {
-  const tone: Record<OrderStatus, string> = {
-    new: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
-    preparing:
-      "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-    ready:
-      "border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300",
-    out_for_delivery:
-      "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
-    completed:
-      "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-    cancelled:
-      "border-neutral-500/40 bg-neutral-500/10 text-neutral-600 dark:text-neutral-400",
-  };
-  return (
-    <span className={`rounded-full border px-2 py-0.5 text-xs ${tone[status]}`}>
-      {ORDER_STATUS_LABELS[status]}
-    </span>
-  );
-}
-
-const COURIER_LABELS: Record<DeliveryStatus, string> = {
-  pending: "Finding a courier",
-  quoted: "Finding a courier",
-  booked: "Courier booked",
-  assigned: "Driver on the way to you",
-  picked_up: "Picked up",
-  delivered: "Delivered",
-  cancelled: "Courier cancelled",
-  failed: "No courier",
-};
-
-/**
- * The courier for one order.
- *
- * ⚠️ THE TRACKING LINK IS HERE AND NOT ON THE DINER'S PHONE, deliberately. A
- * courier is assigned hours after the diner last typed anything, and outside
- * Meta's 24-hour customer-service window a free-form message is never
- * attempted — so the restaurant reads this out until an approved template
- * exists. That is a Meta review cycle, not a code change.
- *
- * `failed` is shown as loudly as the rest, because a delivery nobody can carry
- * is a decision waiting for a human: the food is still cooking and the order is
- * deliberately untouched.
- */
-function CourierRow({ delivery }: { delivery: Delivery }) {
-  const failed = delivery.status === "failed" || delivery.status === "cancelled";
-
-  return (
-    <div
-      className={`mt-3 rounded-lg border px-3 py-2 text-sm ${
-        failed
-          ? "border-red-500/30 bg-red-500/5 text-red-700 dark:text-red-400"
-          : "border-black/10 bg-black/[0.02] dark:border-white/10 dark:bg-white/[0.03]"
-      }`}
-    >
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <span className="font-medium">
-          {COURIER_LABELS[delivery.status]}
-          {delivery.courier_name && (
-            <span className="font-normal text-neutral-500">
-              {" "}
-              · {delivery.courier_name}
-            </span>
-          )}
-        </span>
-        {delivery.tracking_url && (
-          <a
-            href={delivery.tracking_url}
-            target="_blank"
-            rel="noreferrer"
-            className="underline underline-offset-2 hover:no-underline"
-          >
-            Track
-          </a>
-        )}
-      </div>
-
-      {delivery.courier_phone && (
-        <a
-          href={`tel:${delivery.courier_phone}`}
-          className="mt-0.5 block text-neutral-500 underline underline-offset-2 hover:no-underline"
-        >
-          {delivery.courier_phone}
-        </a>
-      )}
-
-      {failed && delivery.last_error && (
-        <p className="mt-1 text-xs opacity-80">
-          {delivery.last_error}
-          {delivery.attempts > 1 && ` · ${delivery.attempts} attempts`}
-        </p>
-      )}
-    </div>
-  );
-}
-
-const RUN_LABELS: Record<RunStatus, string> = {
-  offered: "Waiting for the rider",
-  started: "On the way",
-  delivered: "Delivered",
-  cancelled: "Cancelled",
-};
-
-/**
- * The restaurant's OWN rider on one order.
- *
- * ⚠️ NOT `CourierRow`, AND THE TWO ARE NEVER BOTH SHOWN. A self-delivery order
- * writes no courier row at all — nobody is quoted, nobody is booked — so these
- * are two components for two worlds rather than one with a flag in it.
- *
- * ⚠️ "SEND TO RIDER" IS NOT A CONVENIENCE, IT IS THE PATH THAT WORKS TODAY.
- * The link is meant to go out automatically from NOKVO's own number, but that
- * needs an approved template AND a production number — and what
- * `PLATFORM_PHONE_NUMBER_ID` points at is a Meta test number, which may only
- * message a handful of pre-registered recipients. Until that changes, this
- * button is how a kitchen gets the link onto its rider's phone: `wa.me` from
- * the restaurant's own WhatsApp, no template and no window involved.
- *
- * ⚠️ THE LINK CANNOT BE SHOWN TWICE. Only its HMAC is stored, so pressing this
- * mints a fresh link and kills the previous one. That is the intent — it is
- * pressed precisely because the first message did not arrive — and it is why
- * the button disappears once the rider has started.
- */
-function RiderRow({ order }: { order: Order }) {
-  const run = order.run;
-  const [link, setLink] = useState<RiderLink | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  if (!run) return null;
-
-  const waiting = run.status === "offered";
-  const stalled = waiting && run.last_error !== null;
-
-  async function mint() {
-    setBusy(true);
-    setError(null);
-    try {
-      setLink(await mintRiderLink(order.id));
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not make a link.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div
-      className={`mt-3 rounded-lg border px-3 py-2 text-sm ${
-        stalled
-          ? "border-red-500/30 bg-red-500/5 text-red-700 dark:text-red-400"
-          : "border-black/10 bg-black/[0.02] dark:border-white/10 dark:bg-white/[0.03]"
-      }`}
-    >
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <span className="font-medium">
-          {RUN_LABELS[run.status]}
-          {run.partner_name && (
-            <span className="font-normal text-neutral-500">
-              {" "}
-              · {run.partner_name}
-            </span>
-          )}
-        </span>
-        {run.partner_phone && (
-          <a
-            href={`tel:+${run.partner_phone}`}
-            className="text-neutral-500 underline underline-offset-2 hover:no-underline"
-          >
-            +{run.partner_phone}
-          </a>
-        )}
-      </div>
-
-      {/* Why a rider is sitting there untold. Shown verbatim — "SELF_DELIVERY_
-          TEMPLATE is unset" is an instruction, not a diagnosis to paraphrase. */}
-      {stalled && <p className="mt-1 text-xs opacity-80">{run.last_error}</p>}
-
-      {waiting && !link && (
-        <button
-          onClick={mint}
-          disabled={busy}
-          className="mt-2 rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
-        >
-          {busy
-            ? "Making a link…"
-            : run.notified_at
-              ? "Send again"
-              : "Send to rider"}
-        </button>
-      )}
-
-      {link && (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          {link.whatsapp_url && (
-            <a
-              href={link.whatsapp_url}
-              target="_blank"
-              rel="noreferrer"
-              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-emerald-700"
-            >
-              Open WhatsApp
-            </a>
-          )}
-          <button
-            onClick={() => void navigator.clipboard?.writeText(link.url)}
-            className="rounded-lg border border-black/15 px-3 py-1.5 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
-          >
-            Copy link
-          </button>
-          <span className="text-xs text-neutral-500">
-            This link replaces any earlier one.
-          </span>
-        </div>
-      )}
-
-      {error && (
-        <p role="alert" className="mt-1 text-xs text-red-700 dark:text-red-300">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
-
-/**
- * The five reasons the API will accept, in the order a kitchen reaches for
- * them.
- *
- * ⚠️ LABELS ONLY, NOT THE DINER'S WORDING. `REJECTION_WORDING` in
- * `app/models/order.py` owns the sentence the diner receives, and copying
- * those sentences here would give one message two sources that drift apart.
- * These are what the OWNER picks from; what the DINER reads is decided there.
- */
-const REJECTION_REASONS: { reason: RejectionReason; label: string }[] = [
-  { reason: "out_of_stock", label: "Run out of something" },
-  { reason: "too_busy", label: "Kitchen is too busy" },
-  { reason: "closing", label: "Closing for the day" },
-  { reason: "cannot_deliver", label: "Can’t deliver to that address" },
-  { reason: "other", label: "Something else" },
-];
-
-function OrderCard({
-  order,
-  onMove,
-  busy,
-}: {
-  order: Order;
-  onMove: (order: Order, to: OrderStatus, reason?: RejectionReason) => void;
-  busy: boolean;
-}) {
-  const takeaway = order.fulfilment_mode === "takeaway";
-  // ⚠️ THE MODE GOES IN, BECAUSE A COLLECTION SKIPS `out_for_delivery`. Without
-  // it the counter is asked to "Send out" a bag somebody is standing there to
-  // collect, and then to "Mark delivered" it.
-  const advance = nextStatus(order.status, order.fulfilment_mode);
-  // Armed, not fired. Rejecting is irreversible and refunds a paid order, so
-  // the first tap asks why rather than doing it.
-  const [rejecting, setRejecting] = useState(false);
-
-  return (
-    <article className="rounded-xl border border-black/10 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <div>
-          <h3 className="font-mono text-sm font-semibold">{order.code}</h3>
-          <p className="mt-0.5 text-sm text-neutral-500">
-            {order.diner_name ?? order.diner_wa_id} · {timeAgo(order.created_at)}
-          </p>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {/* ⚠️ A COLLECTION LOOKS EXACTLY LIKE A DELIVERY WITHOUT THIS. The
-              only other tell is an ABSENT address line, and an absence is not
-              a signal — a delivery nobody could geocode shows the same gap. */}
-          {order.fulfilment_mode === "takeaway" && (
-            <span className="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-400">
-              Takeaway
-            </span>
-          )}
-          {order.is_demo && (
-            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-400">
-              demo
-            </span>
-          )}
-          {order.status === "cancelled" && <StatusPill status={order.status} />}
-        </div>
-      </div>
-
-      {/* Where it goes, directly under who it is for — this is the line a
-          rider gets read out, so it sits above the food rather than below the
-          bill where it would be scrolled past. */}
-      {order.fulfilment_mode === "takeaway" ? (
-        <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
-          <span className="text-neutral-500">Customer collects</span>
-        </p>
-      ) : order.delivery_address_text && (
-        <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
-          <span className="text-neutral-500">Deliver to </span>
-          {order.delivery_address_text}
-          {order.delivery_address?.landmark && (
-            <span className="text-neutral-500">
-              {" "}
-              · near {order.delivery_address.landmark}
-            </span>
-          )}
-        </p>
-      )}
-
-      {/* The courier, under the address it is going to. Only rendered when one
-          was asked for — a restaurant with no courier connected sees nothing
-          here rather than an empty row. */}
-      {order.delivery && <CourierRow delivery={order.delivery} />}
-
-      {/* The restaurant's own rider, where a courier would be. Never both.
-
-          ⚠️ SUPPRESSED AT THE CALL SITE FOR A COLLECTION, NOT BY A FLAG INSIDE
-          `RiderRow`. Its own comment sets the precedent — courier and rider are
-          "two components for two worlds rather than one with a flag in it", and
-          a collection is a third world with nobody in it. The server no longer
-          writes a run for these orders either, so this is the second of two
-          locks rather than the only one. */}
-      {order.fulfilment_mode !== "takeaway" && <RiderRow order={order} />}
-
-      <ul className="mt-4 space-y-1.5 border-t border-black/5 pt-3 text-sm dark:border-white/5">
-        {order.items.map((item) => (
-          <li key={item.id} className="flex justify-between gap-3">
-            <span className="text-neutral-700 dark:text-neutral-300">
-              {item.name}
-              {item.spice && (
-                <span className="text-neutral-500"> ({item.spice})</span>
-              )}
-              {item.qty > 1 && <span className="text-neutral-500"> ×{item.qty}</span>}
-            </span>
-            <span className="tabular-nums text-neutral-500">
-              {formatPaise(item.line_total_paise)}
-            </span>
-          </li>
-        ))}
-      </ul>
-
-      <dl className="mt-3 space-y-1 border-t border-black/5 pt-3 text-sm dark:border-white/5">
-        {[
-          ["Subtotal", order.subtotal_paise],
-          ["GST", order.tax_paise],
-          ["Delivery", order.delivery_paise],
-        ].map(([label, value]) => (
-          <div key={label as string} className="flex justify-between text-neutral-500">
-            <dt>{label}</dt>
-            <dd className="tabular-nums">{formatPaise(value as number)}</dd>
-          </div>
-        ))}
-        <div className="flex justify-between border-t border-black/5 pt-1.5 font-medium dark:border-white/5">
-          <dt>Total</dt>
-          <dd className="tabular-nums">{formatPaise(order.total_paise)}</dd>
-        </div>
-      </dl>
-
-      {advance && (
-        <button
-          onClick={() => onMove(order, advance)}
-          disabled={busy}
-          className="mt-4 w-full rounded-lg bg-neutral-900 px-3 py-2 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-        >
-          {busy
-            ? "Saving…"
-            : ((takeaway ? TAKEAWAY_ADVANCE_LABELS : ORDER_ADVANCE_LABELS)[
-                order.status
-              ] ?? "Advance")}
-        </button>
-      )}
-
-      {isCancellable(order.status) &&
-        (rejecting ? (
-          <div className="mt-2 rounded-lg border border-black/15 p-2 dark:border-white/15">
-            <p className="px-1 pb-2 text-xs text-neutral-500">
-              Why? The diner is told, in their own message.
-            </p>
-            <div className="space-y-1">
-              {/* ⚠️ "Can't deliver to that address" IS NONSENSE ON A
-                  COLLECTION, and the reason reaches the DINER verbatim — the
-                  whole argument for a fixed list rather than free text. */}
-              {REJECTION_REASONS.filter(
-                ({ reason }) => !takeaway || reason !== "cannot_deliver",
-              ).map(({ reason, label }) => (
-                <button
-                  key={reason}
-                  onClick={() => {
-                    setRejecting(false);
-                    onMove(order, "cancelled", reason);
-                  }}
-                  disabled={busy}
-                  className="w-full rounded-md px-2 py-1.5 text-left text-sm text-neutral-700 transition hover:bg-black/5 disabled:opacity-50 dark:text-neutral-300 dark:hover:bg-white/5"
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <button
-              onClick={() => setRejecting(false)}
-              disabled={busy}
-              className="mt-1 w-full rounded-md px-2 py-1.5 text-sm font-medium transition hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
-            >
-              Keep the order
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={() => setRejecting(true)}
-            disabled={busy}
-            className="mt-2 w-full rounded-lg border border-black/15 px-3 py-2 text-sm text-neutral-600 transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:text-neutral-400 dark:hover:bg-white/5"
-          >
-            Can&rsquo;t fulfil this
-          </button>
-        ))}
-    </article>
-  );
-}
 
 function Column({
   status,
@@ -459,16 +52,28 @@ function Column({
   onMove,
   busyId,
   emptyText,
+  timings,
+  arrived,
 }: {
   status: OrderStatus;
   orders: Order[];
   onMove: (order: Order, to: OrderStatus, reason?: RejectionReason) => void;
   busyId: number | null;
   emptyText: string;
+  timings: Timings | null;
+  arrived: Set<number>;
 }) {
   return (
     <section>
       <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
+        {/* ⚠️ THE DOT IS THE COLUMN'S WORST CARD, AND IT IS HERE FOR THE
+            DESKTOP BOARD. The phone switcher answers "where is the work" with
+            counts, one stage at a time. On a wide screen every count is visible
+            at once and not one of them says which column is on fire. */}
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${TONE_DOT[worstTone(orders, timings)]}`}
+          aria-hidden
+        />
         {ORDER_STATUS_LABELS[status]}
         <span className="rounded-full bg-black/5 px-2 py-0.5 text-xs tabular-nums dark:bg-white/10">
           {orders.length}
@@ -487,6 +92,8 @@ function Column({
               order={order}
               onMove={onMove}
               busy={busyId === order.id}
+              timings={timings}
+              arrived={arrived.has(order.id)}
             />
           ))}
         </div>
@@ -509,7 +116,7 @@ export default function OrdersPage() {
   // somebody was looking straight at this screen did not appear until they
   // reloaded the page — see `lib/console/useLiveOrders.tsx`, which now polls
   // for the whole console so the alarm has something true to announce.
-  const { orders, error: liveError, replace, refresh } = useLiveOrders();
+  const { orders, error: liveError, arrived, replace, refresh } = useLiveOrders();
   // ⚠️ TWO ERROR CHANNELS, AND THE ACTION'S WINS. A poll failing every five
   // seconds must not overwrite "that order could not be rejected" before the
   // operator has read it — the poll recovers by itself, the action does not.
@@ -521,6 +128,33 @@ export default function OrdersPage() {
   // counts above say where the work is, and a board that reorders itself while
   // somebody is tapping is how the wrong order gets advanced.
   const [stage, setStage] = useState<OrderStatus>("new");
+
+  // ⚠️ READ ONCE, NOT POLLED, AND NOT FATAL. These are the two numbers the
+  // clocks on the cards are measured against — how long this kitchen says it
+  // needs, and how long the server will let an order sit unaccepted before
+  // cancelling it (`app/orders/sla.py`). They change monthly at most, so they
+  // have no business on a five-second interval; and if this read fails the
+  // board still works, with clocks that show an age and claim nothing about it.
+  const [timings, setTimings] = useState<Timings | null>(null);
+  useEffect(() => {
+    let active = true;
+    getDeliverySettings()
+      .then((settings) => {
+        if (!active) return;
+        setTimings({
+          prep_time_minutes: settings.prep_time_minutes,
+          acceptance_sla_minutes: settings.acceptance_sla_minutes,
+        });
+      })
+      .catch(() => {
+        // Deliberately silent. A kitchen does not need to be told that a
+        // countdown it has never seen is unavailable, and `actionError` is for
+        // things somebody just tried to do.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function move(order: Order, to: OrderStatus, reason?: RejectionReason) {
     setBusyId(order.id);
@@ -538,7 +172,9 @@ export default function OrdersPage() {
     }
   }
 
-  const cancelled = (orders ?? []).filter((o) => o.status === "cancelled");
+  // The orders that just rang the alarm, as ids — so a card can show that it is
+  // the one being shouted about without the board reading the banner's state.
+  const justArrived = new Set(arrived.map((order) => order.id));
 
   return (
     <>
@@ -546,6 +182,8 @@ export default function OrdersPage() {
         title="Orders"
         subtitle="Incoming orders from WhatsApp, through the kitchen, to the door."
       />
+
+      <OrdersTabs />
 
       {error && (
         <p
@@ -581,14 +219,16 @@ export default function OrdersPage() {
               actually is.
 
               So: one stage at a time below `lg`, chosen here, with the counts
-              visible so nothing is hidden — only deferred. */}
+              visible so nothing is hidden — only deferred. Four stages now that
+              finished orders have a tab of their own, which is one fewer thumb
+              journey across the switcher. */}
           <div
             role="tablist"
             aria-label="Order stage"
             className="mb-5 flex gap-1 overflow-x-auto [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden"
           >
-            {ORDER_LIFECYCLE.map((status) => {
-              const count = orders.filter((o) => o.status === status).length;
+            {BOARD_STAGES.map((status) => {
+              const inStage = orders.filter((o) => o.status === status);
               const active = status === stage;
               return (
                 <button
@@ -602,6 +242,13 @@ export default function OrdersPage() {
                       : "text-neutral-500 hover:bg-black/[0.04] dark:text-neutral-400 dark:hover:bg-white/[0.06]"
                   }`}
                 >
+                  {/* The same dot the desktop column header carries, so a
+                      switcher hiding three stages still says which one is
+                      late. */}
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT[worstTone(inStage, timings)]}`}
+                    aria-hidden
+                  />
                   {ORDER_STATUS_LABELS[status]}
                   {/* ⚠️ THE COUNT IS THE WHOLE POINT OF NOT USING A DROPDOWN.
                       "Where is the work" has to be answerable without opening
@@ -613,7 +260,7 @@ export default function OrdersPage() {
                         : "bg-black/5 dark:bg-white/10"
                     }`}
                   >
-                    {count}
+                    {inStage.length}
                   </span>
                 </button>
               );
@@ -624,8 +271,8 @@ export default function OrdersPage() {
               board and a desktop board separately would put every order card in
               the DOM twice, and the two would drift the first time one of them
               was edited. */}
-          <div className="grid gap-8 lg:grid-cols-2 xl:grid-cols-5">
-            {ORDER_LIFECYCLE.map((status) => (
+          <div className="grid gap-8 lg:grid-cols-2 xl:grid-cols-4">
+            {BOARD_STAGES.map((status) => (
               <div
                 key={status}
                 className={status === stage ? undefined : "hidden lg:block"}
@@ -636,25 +283,12 @@ export default function OrdersPage() {
                   onMove={move}
                   busyId={busyId}
                   emptyText={EMPTY_TEXT[status]}
+                  timings={timings}
+                  arrived={justArrived}
                 />
               </div>
             ))}
           </div>
-
-          {/* Cancelled sits outside the board: it is an exit, not a stage, and
-              giving it a column would imply orders flow into it as a matter of
-              course. Hidden entirely when empty. */}
-          {cancelled.length > 0 && (
-            <div className="mt-10 border-t border-black/10 pt-8 dark:border-white/10">
-              <Column
-                status="cancelled"
-                orders={cancelled}
-                onMove={move}
-                busyId={busyId}
-                emptyText={EMPTY_TEXT.cancelled}
-              />
-            </div>
-          )}
         </>
       )}
     </>

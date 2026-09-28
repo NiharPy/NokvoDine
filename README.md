@@ -20964,3 +20964,158 @@ intent for it, which was equally true of §169's cart buttons — a diner who ty
 it gets the ordinary menu reply and the question stays open.
 
 **Still nothing exercised with a real order**, which §160 through §169 all say.
+
+---
+
+## 171. The order board becomes a work board (2026-09-28)
+
+`/orders` was five columns — New, Preparing, Ready, Out for delivery,
+**Completed** — with a Cancelled section hanging below them. It is now four
+columns of work, a clock on every card that escalates toward something the
+server is actually going to do, and a second tab holding everything finished.
+
+### The board was carrying work nobody has to do
+
+§37f569e, which made this page usable on a phone, wrote down the problem and
+then fixed only half of it: *"during service an operator scrolled past FINISHED
+orders to reach the ones waiting on them."* It stopped the five columns stacking
+into five screens; it left Completed as a stage, so a fifth of a service surface
+— and one of five phone tabs — was spent on orders nobody can act on.
+
+Cancelled orders were worse off. They rendered in an unlabelled section whose own
+comment explained that cancelled *"is an exit, not a stage"* — true, and it left
+them somewhere nobody looking for a cancelled order would think to scroll.
+
+Both now live at `/orders/completed`.
+
+### ⚠️ Two routes, not two pieces of state
+
+A tab held in `useState` is a tab a kitchen can be left standing on: somebody
+checks the morning's takings, puts the tablet down, and the board they come back
+to is the archive. **A reload must always land on the work.** `NavBar` lights its
+active item with `pathname.startsWith(href + "/")`, so the sub-route keeps
+**Orders** lit and needs no nav entry of its own.
+
+Verified with the console open on the Completed tab and an order arriving: the
+green banner from §164 still fires there, and "Open orders" returns to the board.
+The archive cannot hide an incoming order, because the poller was already in the
+layout rather than on the page.
+
+### ⚠️ The clock: every threshold is a fact about the server
+
+The age used to sit in grey beside the diner's name, the same weight as
+everything else — so the one number that decides which order to touch next was
+the hardest thing on the card to find. And the board said nothing at all about
+this, which is the part that costs money:
+
+**`app/orders/sla.py` cancels an unaccepted order by itself.** It warns the diner
+at `acceptance_sla_minutes / 2` and sweeps at `acceptance_sla_minutes`. A kitchen
+watching the board had no way to see that coming; the order simply vanished, and
+the diner had already been told it was late.
+
+| On a `new` card | Shown |
+| --- | --- |
+| under half the SLA | the age, grey |
+| past half | amber, *"diner told it is late"* — the minute `sla.py` sends that |
+| last quarter | red, **"cancels in 4m"** |
+| past the SLA | red, *"past the accept deadline"* |
+
+⚠️ **AND BOTH NUMBERS ARE READ, NOT ASSUMED.** `sla.py` argues the point itself:
+*"One global constant would impose a service level on kitchens that never agreed
+to it."* A countdown drawn from a guessed twenty minutes is a false factual claim
+on screen for every kitchen set to anything else — so `prep_time_minutes` and
+`acceptance_sla_minutes` are served on `GET /api/delivery`, beside
+`fulfilment_modes` and for the same stated reason: it is the console's one read
+of how a kitchen operates. Read **once on mount**, never in the five-second poll.
+If that read fails the board still works, showing an age and claiming nothing —
+**fail toward saying less.**
+
+⚠️ **NOTHING PAST `new` GETS A COUNTDOWN**, because nothing sweeps it — `sla.py`:
+orders stuck in `preparing` *"are FLAGGED AND NEVER TOUCHED. The kitchen has
+committed; only a human can decide what happened to real food."* Those are
+measured against the kitchen's own `prep_time_minutes` instead.
+
+⚠️ **AND `out_for_delivery` GETS NO PREP-TIME SENTENCE AT ALL** — caught by
+looking at it rather than by reasoning about it. A card read *"past your prep
+time"* on an order the kitchen had cooked and handed over forty minutes earlier,
+blaming the wrong half of the journey. The age still escalates, because the diner
+is still waiting; there is no delivery ETA on `OrderOut` to say anything more.
+
+### The completed tab, and two things it made visible
+
+Chips (Everything · Completed · Cancelled), a day summary — completed, **taken**,
+cancelled — and a row per order that expands to its items. **Taken counts
+completed orders only:** a cancelled order's total is money refunded or never
+collected, and adding it to a "taken" figure overstates the day on the one screen
+somebody reads to find out what they earned.
+
+**No buttons.** Both statuses are terminal — `_ALLOWED[completed]` and
+`[cancelled]` are the empty set — and `api/orders.py`'s header already records a
+"Reopen" button that could only ever have failed.
+
+Two bugs the tab exposed the moment it was rendered, both fixed:
+
+⚠️ **A cancelled order could not say why.** `cancelled_by` and
+`cancellation_reason` are on the row and were absent from `OrderOut`, so every
+cancellation read as a bare "Cancelled" — which looks like the kitchen lost it.
+The three answers are different things to see, and the third is the one that
+matters most: *Diner cancelled* · *You turned it down · Run out of something* ·
+**Auto-cancelled — never accepted**. A restaurant with several of that last one
+is looking at the reason its diners are not coming back. No migration; the
+columns already existed.
+
+⚠️ **A collected takeaway was labelled "Delivered"**, in a row whose next column
+said *Takeaway*. §169 wrote a whole second label map on the backend to avoid
+exactly this — *"`completed` reads 'delivered' for food nobody delivered…
+wording that is nearly correct is the kind a reviewer skims past"* — and the
+console had never mirrored it. It does now, as an overlay of only the two keys
+that differ. The same pass fixed a **How** column that said "Delivered" on an
+order cancelled before anyone cooked it: it states the MODE, and the Outcome
+column says what became of it.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `lib/console/urgency.ts` — the clock, its thresholds and its tones |
+| New | `components/console/OrderCard.tsx` — the card, lifted out WHOLE |
+| New | `components/console/OrdersTabs.tsx` — Live / Completed, with counts |
+| New | `app/(console)/orders/completed/page.tsx` |
+| Changed | `orders/page.tsx` — four columns, 662 lines → 296, every ⚠️ kept |
+| Changed | `lib/api.ts` — `BOARD_STAGES`, `TERMINAL_STATUSES`, `statusLabel`, `TAKEAWAY_STATUS_LABELS`, `cancelled_by`, `cancellation_reason` |
+| Changed | `schemas/order.py`, `schemas/courier.py`, `api/courier.py` |
+
+⚠️ **THE CARD WAS MOVED, NOT REWRITTEN.** It carries a dozen decisions apiece —
+why the tracking link is on the restaurant's screen and not the diner's, why
+"send to rider" exists, why the reason list is fixed, why `cannot_deliver` is
+filtered out for a collection. Rewriting them for a new page would have dropped
+the lot quietly. `BOARD_STAGES` is likewise **derived** from `ORDER_LIFECYCLE`
+rather than retyped, so adding a stage server-side adds a column here.
+
+### Verified
+
+Backend **4279 passed, 21 skipped**; `next build` and `tsc --noEmit` clean; no new
+lint findings (the twelve that exist are all pre-existing and in other files).
+
+⚠️ **AND IT WAS DRIVEN IN A BROWSER, WHICH IS WHERE THE THREE BUGS ABOVE CAME
+FROM** — none of them is a type error and none would have failed a test. Against
+a throwaway stub serving orders at deliberate ages, **not** the real database: a
+cancel on this screen fires a refund at Cashfree and a WhatsApp to a diner, and
+that is not a thing to do for a screenshot. All four `new` states, the takeaway
+and delivery labels, the chips, the summary, the expanding row, the arrival ring
+and the banner-from-the-archive were each looked at.
+
+### Still open
+
+**The window is the newest 100 orders**, which is what `getOrders()` asks for and
+what the tab says on screen. Past that volume the fix is a `limit` argument and a
+one-shot fetch on this page — at the cost of becoming a second source of truth
+beside the poll, which is why it is not done pre-emptively.
+
+**The phone layout was not screenshotted at 390 px.** The automated browser would
+not resize — the markup was confirmed instead (four stage tabs, counts and dots,
+one render path), and the responsive classes are byte-identical to the ones
+§37f569e shipped and checked. It should still be looked at on a real handset.
+
+**Nothing here has been exercised with a real order**, which §160 through §170
+all say too.

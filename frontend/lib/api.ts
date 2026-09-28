@@ -164,6 +164,35 @@ export const ORDER_LIFECYCLE: readonly OrderStatus[] = [
   "completed",
 ] as const;
 
+/**
+ * The stages the live board draws a column for: the lifecycle minus its end.
+ *
+ * ⚠️ **DERIVED, NEVER RETYPED.** `completed` left the board in §171 and moved
+ * to `/orders/completed`, and a hand-written list here would be a second
+ * lifecycle to keep in step with `backend/app/models/order.py` — the exact
+ * drift `ORDER_LIFECYCLE`'s own docstring exists to prevent. Adding a stage
+ * server-side adds a column; it does not also need editing here.
+ */
+export const BOARD_STAGES: readonly OrderStatus[] = ORDER_LIFECYCLE.filter(
+  (status) => status !== "completed",
+);
+
+/**
+ * Nothing leaves these. `OrderService._ALLOWED[completed]` and
+ * `[cancelled]` are both the empty set — "Nothing leaves a terminal state."
+ *
+ * They are what `/orders/completed` shows, and the reason it shows no buttons:
+ * there is no transition left to offer. `api/orders.py`'s own header records a
+ * "Reopen" button that sent `completed -> new` and could only ever have failed.
+ */
+export const TERMINAL_STATUSES: readonly OrderStatus[] = [
+  "completed",
+  "cancelled",
+] as const;
+
+export const isTerminal = (status: OrderStatus): boolean =>
+  TERMINAL_STATUSES.includes(status);
+
 /** What the restaurant reads on the board. */
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   new: "New",
@@ -173,6 +202,33 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   completed: "Delivered",
   cancelled: "Cancelled",
 };
+
+/**
+ * The two that are wrong for an order nobody delivered.
+ *
+ * ⚠️ **"Delivered" ON A COLLECTION IS THE EXACT MISTAKE §169 WROTE A SECOND MAP
+ * TO AVOID** — `TAKEAWAY_STATUS_LABELS` in `app/models/order.py` says it of the
+ * diner's wording: `completed` reading "delivered" is "wording that is nearly
+ * correct… the kind a reviewer skims past". The console said it too, and the
+ * completed tab is where it became visible: a row marked *Collected* in one
+ * column and *Delivered* in the next.
+ *
+ * Only the keys that DIFFER are listed. That is not a substitution — the other
+ * four are the same word for both modes, and writing them out twice would be
+ * two places to edit "In the kitchen".
+ */
+export const TAKEAWAY_STATUS_LABELS: Partial<Record<OrderStatus, string>> = {
+  ready: "Ready to collect",
+  completed: "Collected",
+};
+
+/** The label for one order, in its own mode. */
+export const statusLabel = (
+  status: OrderStatus,
+  mode: FulfilmentMode = "delivery",
+): string =>
+  (mode === "takeaway" ? TAKEAWAY_STATUS_LABELS[status] : undefined) ??
+  ORDER_STATUS_LABELS[status];
 
 /** How the food reaches the diner. Mirrors `app/models/order.py`. */
 export type FulfilmentMode = "delivery" | "takeaway";
@@ -295,6 +351,18 @@ export type Order = {
   // Mutually exclusive with `delivery` above — never both, often neither.
   // See `OrderRun`.
   run: OrderRun | null;
+
+  /** How this order ended, when it ended badly. Both null while it is alive,
+   *  and the server writes them together or not at all.
+   *
+   *  ⚠️ THE THREE ANSWERS ARE DIFFERENT THINGS TO SEE. A diner changed their
+   *  mind; the kitchen turned it down and said why; or `app/orders/sla.py`
+   *  swept it because nobody ever accepted it. The last is the row a
+   *  restaurant most needs to look at, and until §171 the console had no way
+   *  of finding it. `cancellation_reason` is null for the other two — a
+   *  `RejectionReason` is something a RESTAURANT chooses. */
+  cancelled_by: CancelledBy | null;
+  cancellation_reason: RejectionReason | null;
 
   is_demo: boolean;
   created_at: string;
@@ -816,6 +884,9 @@ export const getOrders = (status?: OrderStatus) =>
  * with no reason (422), so this is not decoration — an order cannot be
  * rejected without one.
  */
+/** Who ended an order. Mirrors `CancelledBy` in `app/models/order.py`. */
+export type CancelledBy = "diner" | "restaurant" | "system";
+
 export type RejectionReason =
   | "out_of_stock"
   | "too_busy"
@@ -1867,6 +1938,17 @@ export type DeliverySettings = {
   city: string | null;
   state: string | null;
   postal_code: string | null;
+  /** How long this kitchen says it needs, and how long an order may sit at
+   *  `new` before `app/orders/sla.py` cancels it on its own.
+   *
+   *  ⚠️ **THE ORDER BOARD READS THESE RATHER THAN ASSUMING THEM.** It shows a
+   *  new order's clock escalating toward the minute it will be swept, and the
+   *  sweeper's timeout is per restaurant on purpose: "One global constant would
+   *  impose a service level on kitchens that never agreed to it." A countdown
+   *  computed from an assumed 20 minutes would be false on screen for every
+   *  kitchen set to anything else — see `lib/console/urgency.ts`. */
+  prep_time_minutes: number;
+  acceptance_sla_minutes: number;
 };
 
 /** One of the restaurant's own riders.

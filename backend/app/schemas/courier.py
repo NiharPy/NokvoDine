@@ -199,6 +199,23 @@ class DeliverySettingsOut(BaseModel):
     state: str | None = None
     postal_code: str | None = None
 
+    #: How long this kitchen says it needs, and how long an order may sit
+    #: unaccepted before `app/orders/sla.py` cancels it.
+    #:
+    #: ⚠️ **SERVED HERE FOR THE REASON `fulfilment_modes` IS — this is the
+    #: console's one read of how a kitchen operates — AND BECAUSE THE ORDER
+    #: BOARD CANNOT HONESTLY INVENT THEM.** The board now shows a `new` order's
+    #: clock escalating toward the minute it will be swept, and `sla.py` is
+    #: explicit that the timeout is per restaurant: "One global constant would
+    #: impose a service level on kitchens that never agreed to it." A countdown
+    #: computed from an assumed 20 minutes would be a false factual claim on
+    #: screen for every kitchen set to anything else.
+    #:
+    #: Both are NOT NULL on `restaurants` with defaults, so neither is optional
+    #: here — a board that had to handle "unknown" would be back to guessing.
+    prep_time_minutes: int = 0
+    acceptance_sla_minutes: int = 20
+
 
 def credential_masked(value: str | None) -> str | None:
     """The LAST four characters, and never the length.
