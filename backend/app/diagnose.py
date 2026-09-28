@@ -4,6 +4,7 @@
     python -m app.diagnose riders      can an order actually reach a door
     python -m app.diagnose platform    can NOKVO's own number send
     python -m app.diagnose login       why did an owner get no sign-in code
+    python -m app.diagnose fulfilment  why a diner is not offered takeaway
 
 ⚠️ THIS EXISTS BECAUSE THE ANSWER LIVES SOMEWHERE THE PERSON ASKING CANNOT
 REACH. Production Postgres admits a short list of IPs and SSH admits one; a
@@ -1892,7 +1893,102 @@ async def _login() -> int:
     return 0
 
 
+async def _fulfilment() -> int:
+    """Why a diner is — or is not — offered Delivery and Takeaway.
+
+    ⚠️ **THIS EXISTS BECAUSE THE ANSWER WAS ASKED FOR TWICE AND GUESSED AT BOTH
+    TIMES.** The greeting carries the two buttons only when a kitchen offers
+    `both` AND the diner has not already answered, and neither fact is visible
+    from anywhere a person can reach: production Postgres admits a short list of
+    IPs, and the laptop asking is on a mobile network. The same argument
+    `.github/workflows/diagnose.yml` makes for existing at all.
+
+    Read-only. It prints the offer per restaurant and then the ONE piece of
+    state that silently suppresses the question — an active cart that already
+    claims an answer.
+    """
+    from sqlalchemy import select
+
+    from app.core.db import SessionLocal
+    from app.models.cart import Cart, CartStatus
+    from app.models.restaurant import FulfilmentModes, Restaurant
+
+    async with SessionLocal() as db:
+        restaurants = (
+            await db.execute(select(Restaurant).order_by(Restaurant.id))
+        ).scalars().all()
+        if not restaurants:
+            print("No restaurants.")
+            return 0
+
+        print("WHAT EACH KITCHEN OFFERS")
+        asks = []
+        for row in restaurants:
+            modes = row.fulfilment_modes
+            note = (
+                "  <- the greeting ASKS here"
+                if modes is FulfilmentModes.both
+                else "  (default — nobody has changed it)"
+                if modes is FulfilmentModes.delivery_only
+                else ""
+            )
+            print(f"  {row.id:>4}  {row.name[:38]:<38} {modes.value}{note}")
+            if modes is FulfilmentModes.both:
+                asks.append(row)
+        print()
+
+        if not asks:
+            print("⛔ NO KITCHEN OFFERS BOTH, so no greeting anywhere asks.")
+            print("   That is the default and it is not a bug: README §169")
+            print("   refuses to default anybody to `both`, because it would")
+            print("   offer collection for kitchens that never agreed to it.")
+            print()
+            print("   Turn it on for one:")
+            print("     scripts/with-db.sh nokvo_prod .venv/bin/python \\")
+            print("       -m app.fulfilment set <id> both")
+            return 1
+
+        # ⚠️ THE SECOND CAUSE, AND THE ONE NOBODY WOULD THINK OF. The question
+        # is skipped for a diner whose ACTIVE cart already records an answer.
+        # Before §173 a plain "Place order" tap on a delivery-only kitchen set
+        # that flag, so a cart opened in that window suppresses the buttons for
+        # its whole life — the code no longer writes it, and the rows it already
+        # wrote are still there.
+        print("CARTS THAT WILL SUPPRESS THE QUESTION")
+        blocked = 0
+        for row in asks:
+            carts = (
+                await db.execute(
+                    select(Cart).where(
+                        Cart.restaurant_id == row.id,
+                        Cart.status == CartStatus.active,
+                        Cart.fulfilment_chosen.is_(True),
+                    )
+                )
+            ).scalars().all()
+            for cart in carts:
+                blocked += 1
+                print(
+                    f"  restaurant {row.id}  diner …{cart.diner_wa_id[-4:]}  "
+                    f"cart {cart.id}  mode={cart.fulfilment_mode.value}  "
+                    f"items={len(cart.items)}"
+                )
+        if not blocked:
+            print("  none — every diner at a `both` kitchen will be asked.")
+            print()
+            print("✅ The greeting should carry both buttons.")
+            return 0
+
+        print()
+        print(f"⛔ {blocked} active cart(s) already claim an answer, so those")
+        print("   diners are NOT asked. Emptying the cart clears it — the")
+        print("   diner can tap 'Refresh order', or send STOP and start again.")
+        return 1
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "fulfilment":
+        return asyncio.run(_fulfilment())
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
     if len(argv) >= 2 and argv[1] == "courier":

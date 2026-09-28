@@ -21503,3 +21503,78 @@ The change is surgical — §4.1's two price sentences and the version line, wit
 every other clause byte-identical to v3 — but it is still a contract, and that is
 worth an hour of somebody's time before a restaurant signs it.
 
+---
+
+## 176. Asking the production database why, without being on its allow-list (2026-09-29)
+
+Reported for the second time: the greeting still arrives without the Delivery
+and Takeaway buttons. §173 diagnosed it as configuration — the restaurant is
+`delivery_only` — handed over a one-line command, and fixed a real bug found on
+the way. The report came back unchanged, and **the same diagnosis could not be
+re-run**: `scripts/with-db.sh` timed out, because this laptop's address is now
+`49.238.35.62` and the allow-list holds `49.238.34.78`.
+
+That is not an accident, it is the normal state. `app/diagnose.py`'s own
+docstring wrote it down first: *"a laptop on a mobile network is handed a
+different address every few minutes, so 'add your IP' is a race that cannot be
+won — it moved twice inside one incident on 2026-09-09, mid-command."*
+
+⚠️ **AND THE FIX IS NOT TO WIDEN THE ALLOW-LIST.** A /24 would hand 256
+addresses access to the production database to save one person one command.
+`.github/workflows/diagnose.yml` already solved this: the runner IS the droplet,
+and the droplet is permanently trusted.
+
+### The task, and the second cause it exists to find
+
+`python -m app.diagnose fulfilment`, dispatchable as **Diagnose → fulfilment**.
+Read-only, a closed choice, no write and no Graph call — the rules that file
+already sets for itself.
+
+It reports two things, because there are two causes and only one is a setting:
+
+1. **What each kitchen offers.** `both` is the only value that makes the greeting
+   ask, and §169 refuses to default anybody to it. The output names the command
+   that changes it, because a diagnosis that identifies a cause and leaves
+   somebody to find the fix is half a diagnosis.
+
+2. ⚠️ **ACTIVE CARTS THAT ALREADY CLAIM AN ANSWER — the cause nobody would think
+   of, and the reason this is a command rather than a line of SQL.** The greeting
+   skips the question for a diner whose cart records a choice. Before §173, a
+   plain "Place order" tap on a delivery-only kitchen recorded exactly that. §173
+   stopped the code writing it; **it did not clear the rows already written**, and
+   each one suppresses the buttons for the life of that cart. A restaurant
+   switched to `both` today can therefore still show no buttons to the very
+   diners most likely to be testing it.
+
+The way out is in the output: emptying the cart clears the flag, and "Refresh
+order" is one tap.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Changed | `app/diagnose.py` — `_fulfilment`, and the usage line |
+| Changed | `.github/workflows/diagnose.yml` — the `fulfilment` choice |
+| New | `tests/cart/test_diagnose_fulfilment.py` — 4 tests |
+
+⚠️ **THE REPORT IS TESTED BECAUSE THE REPORT IS WHAT GETS BELIEVED.** It runs
+against production and its output is the only view of that data anybody has; one
+saying "every diner will be asked" while a cart quietly suppressed the question
+sends somebody hunting the greeting code for a bug that is not there. Phone
+numbers print as their last four digits, the rule `login` already follows — a
+workflow log is not a place for a diner's number.
+
+### Verified
+
+**4319 passed, 21 skipped**, including the two causes asserted separately and the
+masking.
+
+### Still open
+
+**Nobody has run it yet.** It needs a dispatch of Diagnose → fulfilment on
+`main`, which is also the first time the second cause can be confirmed or ruled
+out rather than reasoned about.
+
+**Nothing clears a stale `fulfilment_chosen` in bulk.** If the diagnostic finds
+several, the honest fix is a one-off write with its own approval — not something
+a read-only diagnostic may do, per that workflow's own rule.

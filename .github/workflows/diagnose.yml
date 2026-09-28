@@ -41,6 +41,7 @@ on:
           - flow-published # diff the published flow object against the code that answers it
           - pidge          # what Pidge has actually told us: callbacks, and whether its orders carry a rider position
           - courier        # could a courier order be quoted and booked right now - read from STATE, not logs
+          - fulfilment     # why a diner is not offered Delivery and Takeaway on the greeting
 
 permissions:
   contents: read
@@ -101,6 +102,13 @@ jobs:
             # the three causes are actually distinguishable. Phone numbers
             # are printed as their last four digits only.
             login)        CMD="python -m app.diagnose login" ;;
+            # ⚠️ TWO CAUSES, AND ONLY ONE OF THEM IS A SETTING. A greeting asks
+            # "Delivery or Takeaway?" when the kitchen offers `both` AND the
+            # diner has not already answered — and the second is invisible: a
+            # cart opened before §173 recorded a plain "Place order" tap as an
+            # answer, and suppresses the question for its whole life. This was
+            # guessed at twice from a laptop that cannot reach the database.
+            fulfilment)   CMD="python -m app.diagnose fulfilment" ;;
             flow-message) CMD="python -m app.diagnose flow-message" ;;
             flow-published) CMD="python -m app.diagnose flow-published" ;;
             # ⚠️ NOT `exec` — this reads the CONTAINER LOG rather than running
