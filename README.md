@@ -21283,3 +21283,223 @@ write and one command:
 `PATCH /api/delivery/fulfilment` exists and no Settings control calls it, so
 every restaurant that ever wants collection needs somebody at a terminal. That
 is the durable fix and it is not built.
+
+---
+
+## 174. A price a rep agrees, not a constant (2026-09-29)
+
+The subscription price was `MONTHLY_PAISE = 750_000`, a module constant, and
+`app/models/plan.py` said why it was not a column: *"a column that is the same
+on every row invites somebody to make it differ."* It differs now. A rep sets a
+monthly figure between **₹2,500 and ₹7,500** during onboarding, with the owner in
+the room, and it is billed for the term.
+
+### Where the number lives, and where it must not
+
+On `subscriptions.monthly_paise` — the row that is actually billed. **Not on
+`Plan`.** The five plans still do not differ in price; they differ in term and in
+what that term unlocks. What changed is that the price is a property of the
+DEAL rather than of the catalogue, and two restaurants on the same plan may now
+pay different amounts.
+
+⚠️ **THE CEILING IS THE OLD PRICE, SO THIS CANNOT SIGN ANYBODY UP FOR MORE THAN
+THEY COULD HAVE BEEN YESTERDAY.** Every existing subscription is at ₹7,500, so
+the migration's server default records what was true rather than guessing.
+
+### ⚠️ The real risk is not a wrong number on a screen
+
+It is the mandate. Cashfree registers `plan_amount`, `plan_max_amount` and
+`authorization_amount` at authorisation, and the bank honours that for the whole
+term. A recurring debit raised at the list price against a mandate registered for
+₹2,500 is not a cosmetic mismatch — **it is a refused debit, every month, on a
+restaurant paying exactly what it agreed to**, which then looks delinquent.
+
+So the figure was followed rather than checked once. Three readers moved off the
+catalogue and onto the row:
+
+| Where | Was | Now |
+| --- | --- | --- |
+| `service.consent_form` | `plan.monthly_paise` | `row.monthly_paise` — the mandate |
+| `service._plan_paise` | the plan's price | the row's, for a gateway reply that quotes no amount |
+| `reconciler` | `plan.monthly_paise if plan else …` | `row.monthly_paise` — every debit after the first |
+
+`MONTHLY_PAISE` is no longer imported by either billing module. The reconciler's
+plan lookup went with it — it had no other reader.
+
+### The range is refused in the schema, not only in the browser
+
+`RestaurantCreateIn` validates it. The wizard is ONE caller, and a typo that got
+past a browser would be registered on a mandate and debited monthly until
+somebody noticed.
+
+⚠️ **OMITTED IS NOT AN ERROR, THOUGH**, and that is this endpoint's existing rule
+for money: `app/api/admin.py` argues it for the per-kilometre rate — a 422 would
+fail a caller that has no opinion about a price, while *"choose deliberately"*
+belongs *"in front of the person choosing"*. Omitted means the list price, which
+is what every restaurant signed up for before a rep could agree anything else.
+The WIZARD makes somebody answer: the step will not advance, and the gate that
+guards the single-use Meta popup counts an unpriced restaurant as not ready.
+
+### ⚠️ Two display bugs, both found by looking at the screen
+
+**The cards re-priced to an illegal number.** Typing 9,000 turned every card into
+"₹54,000 committed over 6 months" — a commitment the API refuses — shown to a rep
+and an owner as though it were the deal.
+
+**And an EMPTY box put ₹7,500 on all five.** That is the pre-filled ceiling the
+input is deliberately careful to avoid, reintroduced one element away: a rep
+glancing at the cards would read a price nobody had said out loud.
+
+Both were the same line, `monthlyPaise ?? MONTHLY_PAISE`. The cards now quote a
+dash until the price is entered AND legal. Neither is a type error; neither would
+have failed a test.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `alembic … c5e8b21d7f03` — `subscriptions.monthly_paise`, NOT NULL, default 750000 |
+| New | `tests/billing/test_negotiated_price.py` — 13 tests |
+| Changed | `models/plan.py` — `MIN_MONTHLY_PAISE`, `monthly_within_bounds`, and a docstring that no longer claims one price |
+| Changed | `models/subscription.py` — the column |
+| Changed | `billing/service.py`, `billing/reconciler.py` — the row, not the catalogue |
+| Changed | `schemas/admin.py`, `api/admin.py` — the field, its bounds, and the response |
+| Changed | `PlanPicker.tsx` — the price field, live re-pricing, the dash |
+| Changed | `new/page.tsx`, `persist.ts`, `lib/api.ts` — state, restore, payload, gate |
+
+### Verified
+
+**4307 passed, 21 skipped.** `next build` and `tsc` clean, no new lint findings.
+The catalogue lookup was put back and the two mandate tests failed, which is the
+evidence the figure is actually followed rather than coincidentally equal.
+
+Driven in a browser against a stub: ₹2,500 re-prices every card live (₹15,000
+over 6 months), ₹9,000 shows the range and a dash, the step refuses to advance
+with "Enter the monthly price", ₹5,000 on the 12-month plan reads ₹60,000
+committed, and the agreed figure survives a reload.
+
+### Still open
+
+⚠️ **THE SIGNED AGREEMENT STILL QUOTES ₹7,500.** `app/legal/terms/v3.md` §4.1
+says *"All plans are ₹7,500 per month"* and names ₹90,000 as a twelve-month
+commitment. A restaurant signed at ₹2,500 accepts a document contradicting both
+its price and its total. Fixing it means a **v4** — editing v3 would change what
+past accepters agreed to, which is the one thing a versioned agreement exists to
+prevent. Checked while here: bumping `CURRENT_VERSION` does NOT shut existing
+restaurants, because `golive.open_if_ready` returns early for a kitchen that is
+already open and never closes one. It is a legal edit and it is not made here.
+
+**Nothing re-prices an existing subscription.** The figure is fixed when the
+mandate is registered, because the mandate is what the bank honours; changing it
+needs a new mandate, and no path does that.
+
+---
+
+## 175. The agreement states the price that was agreed (2026-09-29)
+
+§174 let a rep set a monthly price between ₹2,500 and ₹7,500 and left this in
+"Still open": **`terms/v3.md` §4.1 says "All plans are ₹7,500 per month"** and
+names ₹90,000 as a twelve-month commitment. A restaurant signed at ₹2,500
+accepted a document contradicting both its price and its total — in the one
+artefact here that is actually signed.
+
+v4 states the restaurant's own figures.
+
+### ⚠️ A new version, because editing one is the thing that must never happen
+
+`app/models/terms.py` has said it since v1: editing a published version *"would
+have changed what a past accepter agreed to, which is the one thing a versioned
+agreement exists to prevent."* v3 still says ₹7,500, still sits on disk, and
+`test_new_restaurant_agreement_keeps_previous_versions_on_disk` now asserts that
+the old sentence is still in v3 **and absent from v4** — the guard works in both
+directions or it is not a guard.
+
+Checked before bumping: `golive.open_if_ready` returns early for a kitchen that
+is already open and never closes one, so no live restaurant is shut by the new
+version. Only a restaurant that has not opened yet must accept v4.
+
+### ⚠️ v4 is the first version that is a TEMPLATE rather than a page
+
+It leaves three blanks — `{{monthly}}`, `{{term}}`, `{{contract}}` — and §4.1
+reads *"Your plan is ₹2,500 per month, and your term is 12 months"* with the
+commitment sentence naming ₹30,000 instead of ₹90,000.
+
+**The immutability rule is unchanged rather than bent.** The FILE is frozen; what
+a restaurant agreed to is the version PLUS the figures rendered into it. Which
+forces the next decision:
+
+### ⚠️ "They accepted v4" no longer identifies what they read
+
+So `terms_acceptances` gained `monthly_paise` and `term_months`. The table exists
+to answer what a dispute would actually ask — which version, at what time, from
+which address, under whose typed name — and from v4 that list has to include the
+numbers that were on the page.
+
+⚠️ **A SNAPSHOT, NOT A JOIN.** Reading the price off `subscriptions` at dispute
+time answers with whatever it says *then*. A signature is evidence about a
+moment, for the same reason `orders.unit_price_paise` is a snapshot rather than a
+lookup against a menu that moves. `test_the_recorded_figure_does_not_follow_a_later_change`
+changes the subscription after acceptance and asserts the record does not move.
+
+Nullable, and that is the one case a null is honest: every acceptance of v1–v3
+was of a document quoting a fixed price, with nothing per-restaurant on it.
+
+### ⚠️ Fail closed, because a blank on a contract gets signed
+
+`_fill` checks for a remaining `{{` after substituting and raises 503 rather than
+serving. A 503 sends the owner to their rep; a rendered `{{monthly}}` is a
+sentence somebody types their name under. `test_v4_leaves_exactly_the_blanks_the_renderer_knows_about`
+pins the placeholder set against the file so a fourth one cannot be added
+silently.
+
+### The public copy is the same template, filled differently
+
+`GET /api/terms` is public on purpose — *"a contract a restaurant is asked to
+sign should be readable before they are asked, and by their lawyer, without a
+token"* — and it has no restaurant. The blanks are filled descriptively there:
+*"between ₹2,500 and ₹7,500 per month"*, *"the term you choose"*. One template,
+two fills, no second document.
+
+### And the Word copy would have printed the braces
+
+`docs/NOKVO-Dine-Restaurant-Terms-v3.docx` (§173) was built straight off the
+markdown — which since v4 means a contract that reads `{{monthly}}` in the one
+copy that gets emailed and printed. The generator now takes a file the APP
+rendered and **refuses to run on text that still has placeholders in it**. The
+committed document is the PUBLIC rendering, regenerated as v4.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| New | `legal/terms/v4.md` — §4.1 parameterised; every other clause byte-identical to v3 |
+| New | `alembic … d7a4c92e1b58` — `terms_acceptances.monthly_paise`, `term_months` |
+| New | `tests/api/test_terms_figures.py` — 8 tests |
+| Changed | `api/terms.py` — `_fill`, `_document(subscription)`, the snapshot on accept |
+| Changed | `models/terms.py` — `CURRENT_VERSION = "v4"`, the two columns |
+| Changed | `docs/…-Terms-v4.docx` replaces the v3 copy |
+| Tests | two assertions REVERSED, each saying so in its own docstring |
+
+⚠️ **`test_the_document_ships_inside_the_package` WAS REVERSED, NOT DELETED.** It
+asserted the served markdown was a literal substring of the file, which was true
+while serving was a pure read and is false for a template. It now asserts what is
+still true: the text comes from this file, and nothing is left unfilled.
+
+### Verified
+
+**4315 passed, 21 skipped.** The fail-closed guard was removed and the
+placeholder test failed; the snapshot write was removed and both record tests
+failed. The rebuilt Word document was checked for braces, the version line, the
+header logo and the range.
+
+### Still open
+
+**Nothing re-prices an existing agreement.** The figures are frozen at
+signature, deliberately. A renegotiation needs a new subscription, a new mandate
+and a new acceptance — and no path does any of that.
+
+**The v4 text is a legal edit and has not been reviewed by anyone qualified.**
+The change is surgical — §4.1's two price sentences and the version line, with
+every other clause byte-identical to v3 — but it is still a contract, and that is
+worth an hour of somebody's time before a restaurant signs it.
+

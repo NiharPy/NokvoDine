@@ -49,6 +49,11 @@ const STAGING_TTL_MS = 2 * 60 * 60 * 1000;
 export type Saved = {
   draft: Draft;
   plan: string | null;
+  /** The agreed monthly price in paise, or null if the rep has not typed one
+   *  yet. ⚠️ RESTORED, BECAUSE IT IS A NEGOTIATED NUMBER AND NOT A DEFAULT — a
+   *  rep resuming a draft must not have to remember what was agreed, and the
+   *  wizard refuses to advance without it either way. */
+  monthlyPaise: number | null;
   staged: Record<string, StagedDocument>;
   /** When the documents were staged, so a restore can tell whether their
    *  handles have expired. */
@@ -148,6 +153,11 @@ export function load(): Saved | null {
       // it, and only an explicit test drops it.
       draft,
       plan: parsed.plan ?? null,
+      // A draft saved before the price was negotiable has no key here. `null`
+      // sends the rep to an empty box they must fill, which is right: nobody
+      // agreed a number in that session either.
+      monthlyPaise:
+        typeof parsed.monthlyPaise === "number" ? parsed.monthlyPaise : null,
       staged,
       stagedAt: fresh ? (parsed.stagedAt ?? null) : null,
       step,

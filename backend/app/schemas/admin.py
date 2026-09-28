@@ -28,6 +28,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.identity.phone import to_e164
 from app.models.document import DocumentKind
+from app.models.plan import (
+    MIN_MONTHLY_PAISE,
+    MONTHLY_PAISE,
+    monthly_within_bounds,
+)
 from app.models.restaurant import (
     BUSINESS_TYPE_COMPANY,
     BUSINESS_TYPE_SOLE_PROPRIETOR,
@@ -667,6 +672,35 @@ class RestaurantCreateIn(BaseModel):
     #: record what price was agreed; since §124 it decides what is charged
     #: minutes later, on the same screen.
     plan_code: str = Field(min_length=1, max_length=32)
+
+    #: What the rep agreed this restaurant pays each month, in paise.
+    #:
+    #: ⚠️ **OPTIONAL HERE AND COMPULSORY IN THE WIZARD, WHICH IS THE PATTERN
+    #: THIS ENDPOINT ALREADY USES FOR MONEY.** `app/api/admin.py` argues it for
+    #: the per-kilometre rate: a 422 would start failing a caller that
+    #: legitimately has no opinion about a price, while "choose deliberately"
+    #: belongs "in front of the person choosing". Omitted means the list price,
+    #: which is what every restaurant signed up for before a rep could agree
+    #: anything else.
+    #:
+    #: ⚠️ **THE RANGE, THOUGH, IS REFUSED HERE AND NOT ONLY IN THE BROWSER.**
+    #: This number is registered on a mandate the bank honours for the whole
+    #: term; a typo that reached it would debit the wrong sum every month until
+    #: somebody re-registered. A field validator is the cheapest place for that
+    #: to be impossible.
+    monthly_paise: int | None = Field(default=None)
+
+    @field_validator("monthly_paise")
+    @classmethod
+    def _within_bounds(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if not monthly_within_bounds(value):
+            raise ValueError(
+                f"the monthly price must be between "
+                f"{MIN_MONTHLY_PAISE // 100} and {MONTHLY_PAISE // 100} rupees"
+            )
+        return value
 
     #: Start a 7-day free trial instead of collecting a first payment.
     #:

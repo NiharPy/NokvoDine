@@ -1,9 +1,17 @@
 """What a restaurant buys, and what it committed to.
 
-Five plans, all ₹7,500 a month. They differ in TERM LENGTH and in what that term
-unlocks — never in the monthly price, which the pricing sheet states twice:
-*"The subscription remains ₹7,500/month regardless of contract length"* and
-*"payment is made monthly on the 1st. No full upfront payment required."*
+Five plans. They differ in TERM LENGTH and in what that term unlocks — never in
+the monthly price, which the pricing sheet states twice: *"The subscription
+remains ₹7,500/month regardless of contract length"* and *"payment is made
+monthly on the 1st. No full upfront payment required."*
+
+⚠️ **THE SECOND HALF OF THAT IS STILL TRUE; THE FIRST IS NOW A CEILING.** A rep
+may agree a monthly figure between `MIN_MONTHLY_PAISE` and `MONTHLY_PAISE` with
+the owner in the room, and it is recorded on `Subscription.monthly_paise` — the
+row that is billed — NOT here. A longer term still does not cost less per month;
+what a longer term does is unlock more. Two restaurants on the same plan may now
+pay different amounts, and that is a fact about two negotiations rather than
+about the plan.
 
 ⚠️ SO A LONGER TERM IS A COMMITMENT, NOT A PREPAYMENT, and the two must not be
 confused anywhere downstream. A 12-month plan does not mean ₹90,000 was
@@ -35,10 +43,32 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-#: Every plan, every term. The monthly price does not vary and is not a field
-#: per plan for that reason — a column that is the same on every row invites
-#: somebody to make it differ.
+#: The most a restaurant can be signed up for, and the price every plan quoted
+#: when there was only one.
+#:
+#: ⚠️ **NO LONGER THE ONLY PRICE, AND STILL NOT A FIELD ON `Plan`.** A rep may
+#: now agree anything from `MIN_MONTHLY_PAISE` to this, per restaurant, during
+#: onboarding — so the negotiated figure lives on the SUBSCRIPTION, which is
+#: the row that is actually billed. Putting it on `Plan` would have made the
+#: five plans differ in price, which they still do not: they differ in term and
+#: in what that term unlocks, exactly as before. What changed is that the price
+#: is a property of the DEAL rather than of the catalogue.
+#:
+#: ⚠️ AND IT IS THE CEILING, WHICH MEANS NOBODY CAN BE SIGNED UP FOR MORE THAN
+#: THEY COULD HAVE BEEN YESTERDAY. Every existing subscription sits exactly
+#: here, and the migration says so rather than guessing.
 MONTHLY_PAISE = 750_000
+
+#: The least a rep may agree to. ⚠️ A FLOOR RATHER THAN A SUGGESTION: it is
+#: enforced where the subscription is created, not only in the wizard, because
+#: the wizard is one caller of that endpoint and the number it sets is the one
+#: a mandate is registered against for the whole term.
+MIN_MONTHLY_PAISE = 250_000
+
+
+def monthly_within_bounds(paise: int) -> bool:
+    """Whether a negotiated monthly price is one a rep may actually agree to."""
+    return MIN_MONTHLY_PAISE <= paise <= MONTHLY_PAISE
 
 
 @dataclass(frozen=True)

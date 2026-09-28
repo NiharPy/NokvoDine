@@ -40,6 +40,9 @@ from app.core.db import as_utc, get_session
 from app.core.ratelimit import SlidingWindow, client_key, limiter
 from app.models import Restaurant, TermsAcceptance
 from app.billing import golive
+from app.core.money import rupees
+from app.models.plan import MIN_MONTHLY_PAISE, MONTHLY_PAISE
+from app.models.subscription import Subscription
 from app.models.terms import CURRENT_VERSION
 from app.self_delivery import tokens
 
@@ -62,7 +65,66 @@ router = APIRouter(prefix="/api/terms", tags=["terms"])
 # ------------------------------------------------------------------ the text
 
 
-def _document() -> tuple[str, str]:
+#: The figures v4 leaves blank. ⚠️ A CLOSED SET, CHECKED AFTER EVERY RENDER —
+#: see `_fill`. A placeholder nobody filled is not a cosmetic defect in a
+#: contract: it is `{{monthly}}` on the screen of somebody typing their name to
+#: agree to it.
+_PLACEHOLDERS = ("monthly", "term", "contract")
+
+
+def _months(count: int) -> str:
+    return f"{count} month" if count == 1 else f"{count} months"
+
+
+def _fill(markdown: str, subscription: "Subscription | None") -> str:
+    """Put this restaurant's own numbers into the agreement.
+
+    ⚠️ **A VERSION IS STILL IMMUTABLE; IT IS NOW A TEMPLATE RATHER THAN A PAGE.**
+    `app/models/terms.py` states the rule this has to keep: editing a published
+    version "would have changed what a past accepter agreed to, which is the one
+    thing a versioned agreement exists to prevent". v4 does not edit itself — it
+    leaves three blanks, and what a restaurant agreed to is the version PLUS the
+    figures that went into it. That is why `TermsAcceptance.monthly_paise`
+    exists: without it the record names a template and the agreed document could
+    not be reproduced.
+
+    ⚠️ **WITH NO SUBSCRIPTION IN HAND THE BLANKS ARE FILLED DESCRIPTIVELY, NOT
+    LEFT OUT.** `GET /api/terms` is public on purpose — "a contract a restaurant
+    is asked to sign should be readable before they are asked, and by their
+    lawyer, without a token" — and it has no restaurant. It gets the range and
+    the shape of the deal, which is what is true of the document in the
+    abstract. Both fills are the same template; there is no second document.
+    """
+    if subscription is not None:
+        months = subscription.term_months or 1
+        values = {
+            "monthly": rupees(subscription.monthly_paise),
+            "term": _months(months),
+            "contract": rupees(subscription.monthly_paise * months),
+        }
+    else:
+        values = {
+            "monthly": f"between {rupees(MIN_MONTHLY_PAISE)} and {rupees(MONTHLY_PAISE)}",
+            "term": "the term you choose",
+            "contract": "the full value of the term",
+        }
+
+    for name in _PLACEHOLDERS:
+        markdown = markdown.replace("{{" + name + "}}", values[name])
+
+    # ⚠️ FAIL CLOSED, AND LOUDLY. A blank this did not know about would reach an
+    # owner as literal braces in a contract. A 503 sends them to their rep; a
+    # rendered `{{whatever}}` gets signed.
+    if "{{" in markdown:
+        log.error("terms %s left a placeholder unfilled", CURRENT_VERSION)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The agreement could not be prepared. Tell your NOKVO rep.",
+        )
+    return markdown
+
+
+def _document(subscription: "Subscription | None" = None) -> tuple[str, str]:
     """The current agreement, as (version, markdown).
 
     ⚠️ READ FROM THE REPOSITORY, NOT FROM THE DATABASE. The terms are code: they
@@ -96,7 +158,7 @@ def _document() -> tuple[str, str]:
     if raw.startswith("---"):
         _, _, rest = raw.partition("---")
         _, _, raw = rest.partition("---")
-    return CURRENT_VERSION, raw.strip()
+    return CURRENT_VERSION, _fill(raw.strip(), subscription)
 
 
 class TermsOut(BaseModel):
@@ -217,8 +279,12 @@ async def agreement(token: str, db: SessionDep) -> AgreementOut:
             "This link has expired. Ask your NOKVO rep to send a new one.",
         )
 
-    version, markdown = _document()
+    # ⚠️ THE SUBSCRIPTION IS LOADED BEFORE THE DOCUMENT NOW, BECAUSE THE
+    # DOCUMENT DEPENDS ON IT. Since v4 the agreement states this restaurant's
+    # own price and term; rendering first and looking the deal up afterwards
+    # would show every owner the public range.
     subscription = await _subscription(db, restaurant.id)
+    version, markdown = _document(subscription)
     return AgreementOut(
         version=version,
         markdown=markdown,
@@ -271,6 +337,21 @@ async def accept(
     row.accepted_ip = _client_address(request)
     row.accepted_user_agent = (request.headers.get("user-agent") or "")[:300]
     row.accepted_name = body.name.strip()
+
+    # ⚠️ **THE FIGURES THE DOCUMENT STATED, SNAPSHOT AT THE MOMENT OF
+    # SIGNATURE.** Since v4 the agreement carries this restaurant's own price
+    # and term, so the version alone no longer identifies what was read — see
+    # `TermsAcceptance.monthly_paise`. Written from the same subscription the
+    # renderer used, so the record and the page agree by construction rather
+    # than by two lookups that could drift.
+    #
+    # None for a restaurant with no subscription row, which is the same
+    # condition under which the page showed the public range: nothing
+    # per-restaurant was stated, so nothing per-restaurant is recorded.
+    subscription = await _subscription(db, restaurant.id)
+    if subscription is not None:
+        row.monthly_paise = subscription.monthly_paise
+        row.term_months = subscription.term_months
 
     # ⚠️ THIS IS ONE OF THE TWO MOMENTS THE KITCHEN CAN OPEN, AND IT IS NO
     # LONGER SUFFICIENT ON ITS OWN. Acceptance used to be the whole gate.

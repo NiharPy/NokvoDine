@@ -54,7 +54,6 @@ from app.models import (
     SubscriptionCharge,
     SubscriptionStatus,
 )
-from app.models.plan import BY_CODE, MONTHLY_PAISE
 
 log = logging.getLogger("nokvo.billing.reconciler")
 
@@ -351,7 +350,6 @@ class BillingReconciler:
                 )
                 continue
 
-            plan = BY_CODE.get(row.plan_code)
             debit_on = row.next_debit_on
             attempt = len(existing) + 1
             charge = SubscriptionCharge(
@@ -360,7 +358,13 @@ class BillingReconciler:
                 attempt_no=attempt,
                 period_start=debit_on,
                 period_end=schedule.add_months(debit_on, 1),
-                amount_paise=plan.monthly_paise if plan else MONTHLY_PAISE,
+                # ⚠️ THE SUBSCRIPTION'S OWN PRICE, NOT THE PLAN'S. Every
+                # recurring debit after the first is raised here, and reading
+                # the catalogue would bill a negotiated restaurant the list
+                # price for the rest of its term — silently, and against a
+                # mandate registered for a smaller sum, so the debit would
+                # simply be refused.
+                amount_paise=row.monthly_paise,
                 txnid=schedule.txnid_for(row.id, debit_on),
                 debit_on=debit_on,
                 status=ChargeStatus.scheduled,

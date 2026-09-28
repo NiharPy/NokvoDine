@@ -50,7 +50,7 @@ from app.models import (
     SubscriptionCharge,
     SubscriptionStatus,
 )
-from app.models.plan import BY_CODE, MONTHLY_PAISE
+from app.models.plan import BY_CODE
 
 log = logging.getLogger("nokvo.billing")
 
@@ -505,9 +505,14 @@ def _amount_paise(fields: Mapping[str, str]) -> int | None:
 
 
 def _plan_paise(row: Subscription) -> int:
-    """The plan's monthly price, for a response that did not quote an amount."""
-    plan = BY_CODE.get(row.plan_code)
-    return plan.monthly_paise if plan else MONTHLY_PAISE
+    """This subscription's monthly price, for a response that did not quote one.
+
+    ⚠️ **THE ROW, NOT THE PLAN.** It read `plan.monthly_paise` — the catalogue's
+    list price — which was the same number for everybody until a rep could agree
+    one. A restaurant on ₹2,500 whose gateway response omitted the amount would
+    otherwise have been recorded as having paid ₹7,500.
+    """
+    return row.monthly_paise
 
 
 async def consent_form(
@@ -567,7 +572,12 @@ async def consent_form(
         body = await cashfree.create_subscription(
             subscription_id=row.mandate_txnid,
             plan_name=f"NOKVO Dine {plan.label} — {plan.unlock}",
-            amount_paise=plan.monthly_paise,
+            # ⚠️ THE NEGOTIATED FIGURE, AND THIS IS THE MOMENT IT IS FROZEN.
+            # It becomes `plan_amount`, `plan_max_amount` and
+            # `authorization_amount` on a mandate the bank will honour for the
+            # whole term — so the row is read here and nothing may change it
+            # afterwards without registering a new mandate.
+            amount_paise=row.monthly_paise,
             cycles=row.term_months,
             customer_id=f"restaurant-{row.restaurant_id}",
             customer_phone=restaurant.owner_phone or restaurant.whatsapp_phone or "",
@@ -597,8 +607,8 @@ async def consent_form(
     if plan is None:
         raise payu.PayUError(f"{row.plan_code!r} is not a known plan")
     if row.status is not SubscriptionStatus.pending_mandate:
-        # Re-registering would take a second ₹7,500 and leave two mandates,
-        # where cancelling one would cancel nothing.
+        # Re-registering would take a second month's payment and leave two
+        # mandates, where cancelling one would cancel nothing.
         raise payu.PayUError(
             f"this subscription is {row.status.value}, not awaiting a mandate"
         )
@@ -609,13 +619,13 @@ async def consent_form(
         await db.commit()
 
     details = payu.si_details(
-        amount_paise=plan.monthly_paise,
+        amount_paise=row.monthly_paise,
         start=schedule.payment_start_date(today),
         end=schedule.mandate_expiry_date(today, row.term_months),
     )
     return payu.checkout_params(
         txnid=row.mandate_txnid,
-        amount_paise=plan.monthly_paise,
+        amount_paise=row.monthly_paise,
         productinfo=f"NOKVO Dine {plan.label} — {plan.unlock}",
         firstname=restaurant.name,
         email=restaurant.support_email or "billing@nokvo.in",

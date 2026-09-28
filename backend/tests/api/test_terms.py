@@ -231,5 +231,22 @@ async def test_the_document_ships_inside_the_package(client):
 
     # And the route actually serves it, rather than a file that happens to sit
     # somewhere else in a checkout.
+    #
+    # ⚠️ **THIS ASSERTION WAS REVERSED IN §175 RATHER THAN DELETED.** It read
+    # `body["markdown"] in document.read_text()` — a literal substring — which
+    # was true while serving the agreement was a pure file read. Since v4 it is
+    # not: the document is a template and the price and term are rendered into
+    # it per restaurant. The substring check would now fail for the right
+    # reason, so what is asserted is the thing that is still true: the served
+    # text comes from THIS file, and nothing is left unfilled.
     body = (await client.get("/api/terms")).json()
-    assert body["markdown"] in document.read_text(encoding="utf-8")
+    on_disk = document.read_text(encoding="utf-8")
+
+    assert "NOKVO Dine — Restaurant Terms of Service" in body["markdown"]
+    # A distinctive line that is NOT near a placeholder, so it survives the
+    # render byte for byte and still pins the served text to this file.
+    assert "We are a technology provider and an aggregator." in body["markdown"]
+    assert "We are a technology provider and an aggregator." in on_disk
+    # ⚠️ AND NO BLANKS REACHED THE READER. A contract rendered with `{{monthly}}`
+    # still on it is one somebody could sign.
+    assert "{{" not in body["markdown"]

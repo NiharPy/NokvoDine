@@ -27,6 +27,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     Index,
@@ -49,8 +50,18 @@ from app.core.db import Base, as_utc
 #: payment. Editing v1 would have changed what a past accepter agreed to, which
 #: is the one thing a versioned agreement exists to prevent.
 # v3 adds Cashfree diner collections and settlement authorisation (§132).
+# v4 states THIS restaurant's own price and term, because a rep may now agree
+# anything from ₹2,500 to ₹7,500 (§174) and v3 said "All plans are ₹7,500 per
+# month" — a sentence that was false for every negotiated deal.
+#
+# ⚠️ **v4 IS THE FIRST VERSION THAT IS A TEMPLATE RATHER THAN A PAGE**, and the
+# immutability rule is unchanged rather than bent: the FILE is still frozen, and
+# what a restaurant agreed to is the version PLUS the figures rendered into it.
+# `TermsAcceptance.monthly_paise` records those, so the document somebody signed
+# can be reproduced exactly. Without it the record would name a template.
+#
 # Previous acceptances still point at their immutable original documents.
-CURRENT_VERSION = "v3"
+CURRENT_VERSION = "v4"
 
 
 class TermsAcceptance(Base):
@@ -101,6 +112,26 @@ class TermsAcceptance(Base):
     #: anything and not treated as if it were — it is there so the record names
     #: a human, and so that typing it is a small deliberate act.
     accepted_name: Mapped[str | None] = mapped_column(String(120))
+
+    #: The monthly price the agreement STATED when it was accepted, in paise,
+    #: and the term it stated alongside it.
+    #:
+    #: ⚠️ **WITHOUT THESE THE RECORD NAMES A TEMPLATE, NOT A DOCUMENT.** From v4
+    #: the agreement carries this restaurant's own figures, so "they accepted
+    #: v4" no longer identifies what they read. These two columns plus the
+    #: version reproduce the exact text — which is the whole standard this table
+    #: is built to: what a dispute would actually ask about.
+    #:
+    #: ⚠️ **AND THEY ARE A SNAPSHOT, NOT A POINTER TO THE SUBSCRIPTION.** Reading
+    #: the price off `subscriptions` at dispute time would answer with whatever
+    #: it says THEN. A signature is evidence about a moment; it has to carry its
+    #: own figures for the same reason `orders.unit_price_paise` is a snapshot
+    #: rather than a join to the menu.
+    #:
+    #: NULL on every acceptance of v1–v3, which is correct: those documents
+    #: quoted a fixed ₹7,500 and there was nothing per-restaurant to record.
+    monthly_paise: Mapped[int | None] = mapped_column(BigInteger)
+    term_months: Mapped[int | None] = mapped_column(Integer)
 
     #: The staff member who sent the link. Not the acceptor, and stored
     #: precisely so the two can never be confused.

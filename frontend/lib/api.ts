@@ -510,7 +510,21 @@ export type Plan = {
   priority: boolean;
 };
 
+/** The most a rep may agree to, and the price every plan quoted when there was
+ *  only one. ⚠️ THE CEILING — a rep can now agree anything down to
+ *  `MIN_MONTHLY_PAISE`, per restaurant, during onboarding. The plans still do
+ *  not differ in price; the DEAL does. See `app/models/plan.py`. */
 export const MONTHLY_PAISE = 750_000;
+
+/** The least a rep may agree to. ⚠️ MIRRORED, NOT AUTHORITATIVE — the API
+ *  refuses anything outside this range independently, because this figure is
+ *  registered on a mandate the bank honours for the whole term. */
+export const MIN_MONTHLY_PAISE = 250_000;
+
+export const monthlyWithinBounds = (paise: number): boolean =>
+  Number.isInteger(paise) &&
+  paise >= MIN_MONTHLY_PAISE &&
+  paise <= MONTHLY_PAISE;
 
 export const PLANS: Plan[] = [
   {
@@ -2160,6 +2174,14 @@ export type CreateRestaurantInput = {
   /** One of `PLANS`. Required — a restaurant nobody agreed a price with is a
    *  gap that only surfaces when somebody tries to bill it. */
   plan_code: string;
+  /** What the rep agreed this restaurant pays each month, in paise. Between
+   *  `MIN_MONTHLY_PAISE` and `MONTHLY_PAISE`.
+   *
+   *  ⚠️ OMITTED MEANS THE LIST PRICE, which is what every restaurant signed up
+   *  for before a rep could agree anything else. The wizard always sends it —
+   *  it makes somebody answer — but the API does not refuse a caller with no
+   *  opinion about a price. It DOES refuse a number outside the range. */
+  monthly_paise?: number;
   business_type: BusinessType;
   /** Start a 7-day free trial instead of collecting a first payment.
    *

@@ -77,6 +77,7 @@ from app.models import (
     User,
 )
 from app.models import plan as plan_catalog
+from app.models.plan import MONTHLY_PAISE
 from app.kyc import staging
 from app.api import terms as terms_api
 from app.models.order import Order, OrderStatus
@@ -459,6 +460,12 @@ async def create_restaurant(
                 restaurant_id=restaurant.id,
                 plan_code=plan.code,
                 term_months=plan.months,
+                # ⚠️ WHAT THE REP AGREED, FALLING BACK TO THE LIST PRICE.
+                # `RestaurantCreateIn` has already refused anything outside
+                # ₹2,500–₹7,500, so this is a bound number by the time it gets
+                # here; omitted means nobody negotiated, which is what every
+                # restaurant signed up for before a rep could.
+                monthly_paise=body.monthly_paise or MONTHLY_PAISE,
                 status=SubscriptionStatus.pending_mandate,
                 # Cashfree is the production subscription gateway. PayU remains
                 # available for explicit test deployments during the migration.
@@ -556,7 +563,11 @@ async def create_restaurant(
         settlement_warning=settlement_warning,
         terms_url=terms_api.link_for(terms_token) if terms_token else None,
         plan_code=plan.code,
-        monthly_paise=plan.monthly_paise,
+        # ⚠️ WHAT WILL ACTUALLY BE CHARGED, NOT THE LIST PRICE. The pay step
+        # renders this number and the owner reads it seconds before authorising
+        # a mandate for it — a screen showing ₹7,500 over a ₹2,500 deal is the
+        # one place that discrepancy would be noticed too late to be a typo.
+        monthly_paise=body.monthly_paise or MONTHLY_PAISE,
         term_months=plan.months,
     )
 

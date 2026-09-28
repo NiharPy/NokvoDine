@@ -115,11 +115,18 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     from app.models.terms import CURRENT_VERSION
     from app.api import terms
 
-    assert CURRENT_VERSION == "v3"
+    assert CURRENT_VERSION == "v4"
     directory = Path(terms.__file__).resolve().parent.parent / "legal" / "terms"
-    for version in ("v1", "v2", "v3"):
+    for version in ("v1", "v2", "v3", "v4"):
         assert (directory / f"{version}.md").exists()
     assert "Easy Split" in (directory / "v3.md").read_text()
+
+    # ⚠️ **v3 STILL SAYS WHAT IT SAID, AND THAT IS THE POINT OF THE CHECK.**
+    # §175 needed the price clause changed; changing it IN v3 would have
+    # rewritten what every past accepter agreed to. The fixed ₹7,500 is
+    # therefore still in v3 and must stay there, and must NOT be in v4.
+    assert "₹7,500 per month" in (directory / "v3.md").read_text()
+    assert "₹7,500 per month" not in (directory / "v4.md").read_text()
 
 
 async def test_the_privacy_policy_describes_cross_restaurant_sharing(

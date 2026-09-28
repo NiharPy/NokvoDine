@@ -8,6 +8,7 @@ import DocumentUpload, {
 } from "@/components/admin/DocumentUpload";
 import EmbeddedSignup from "@/components/admin/EmbeddedSignup";
 import PlanPicker from "@/components/admin/PlanPicker";
+import { monthlyWithinBounds } from "@/lib/api";
 import BusinessStep from "@/components/admin/onboarding/BusinessStep";
 import Finished from "@/components/admin/onboarding/Finished";
 import MoneyStep from "@/components/admin/onboarding/MoneyStep";
@@ -65,6 +66,11 @@ export default function NewRestaurantPage() {
 
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [plan, setPlan] = useState<string | null>(null);
+  // ⚠️ THE NEGOTIATED MONTHLY PRICE, AND IT STARTS EMPTY RATHER THAN AT THE
+  // CEILING. A box pre-filled with ₹7,500 is a box a rep can tab past, and the
+  // restaurant is then signed up for a figure nobody said out loud. Same
+  // reasoning as the delivery rate two steps earlier: make somebody answer.
+  const [monthlyPaise, setMonthlyPaise] = useState<number | null>(null);
   // ⚠️ NOT PERSISTED WITH THE DRAFT, DELIBERATELY. A trial is a decision
   // made with the owner in the room; a rep resuming a week-old draft should
   // re-make it rather than inherit it from a session they have forgotten.
@@ -105,6 +111,7 @@ export default function NewRestaurantPage() {
        sessionStorage at mount; see the comment above. */
     setDraft(saved.draft);
     setPlan(saved.plan);
+    setMonthlyPaise(saved.monthlyPaise);
     setStaged(saved.staged);
     setStagedAt(saved.stagedAt);
     setStep(saved.step);
@@ -117,8 +124,8 @@ export default function NewRestaurantPage() {
   // first render cannot overwrite a draft that is about to be loaded.
   useEffect(() => {
     if (!loaded.current || done) return;
-    persist.save({ draft, plan, staged, stagedAt, step });
-  }, [draft, plan, staged, stagedAt, step, done]);
+    persist.save({ draft, plan, monthlyPaise, staged, stagedAt, step });
+  }, [draft, plan, monthlyPaise, staged, stagedAt, step, done]);
 
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => {
     setRestored(false);
@@ -155,7 +162,16 @@ export default function NewRestaurantPage() {
 
   /** Everything the server checks before it calls Meta, checked here first. */
   const missing = missingRequired(draft.business_type, staged);
-  const ready = Boolean(draft.name.trim()) && Boolean(plan) && missing.length === 0;
+  // ⚠️ **THE PRICE IS PART OF READINESS, NOT ONLY OF THE STEP.** The popup is
+  // single-use — completing it with a field missing spends it — and this gate is
+  // what the whole wizard exists to satisfy. A step somebody navigated past by
+  // the rail must not leave an unpriced restaurant one click from being created.
+  const priced = monthlyPaise !== null && monthlyWithinBounds(monthlyPaise);
+  const ready =
+    Boolean(draft.name.trim()) &&
+    Boolean(plan) &&
+    priced &&
+    missing.length === 0;
 
   async function onCode(
     code: string,
@@ -192,6 +208,7 @@ export default function NewRestaurantPage() {
     persist.clear();
     setDraft(EMPTY_DRAFT);
     setPlan(null);
+    setMonthlyPaise(null);
     setStaged({});
     setStagedAt(null);
     setStep("business");
@@ -272,12 +289,20 @@ export default function NewRestaurantPage() {
           problem={problem}
           onBack={back}
           onNext={next}
-          nextDisabled={!plan}
-          nextLabel={plan ? "Continue" : "Choose a plan"}
+          nextDisabled={!priced || !plan}
+          nextLabel={
+            !priced
+              ? "Enter the monthly price"
+              : plan
+                ? "Continue"
+                : "Choose a term"
+          }
         >
           <PlanPicker
             value={plan}
             onChange={setPlan}
+            monthlyPaise={monthlyPaise}
+            onMonthlyChange={(paise) => setMonthlyPaise(paise)}
             trial={trial}
             onTrialChange={setTrial}
           />
@@ -331,6 +356,7 @@ export default function NewRestaurantPage() {
             input={{
               restaurant: draftToInput(draft),
               plan_code: plan!,
+              monthly_paise: monthlyPaise!,
               free_trial: trial,
               business_type: draft.business_type,
               documents: Object.values(staged).map((d) => d.handle),

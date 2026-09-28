@@ -173,6 +173,29 @@ class Subscription(Base):
     # that nothing is collected upfront, so these bound an obligation to keep
     # paying monthly — they are not a balance and nothing may treat them as one.
     term_months: Mapped[int] = mapped_column(Integer)
+
+    #: What this restaurant actually pays each month, in paise.
+    #:
+    #: ⚠️ **THE DEAL, NOT THE CATALOGUE — AND THE ROW THE GATEWAY IS TOLD
+    #: ABOUT.** `Plan.monthly_paise` is the list price every plan quotes;
+    #: this is what a rep agreed with an owner in the room, anywhere between
+    #: `MIN_MONTHLY_PAISE` and `MONTHLY_PAISE`. Every amount that leaves this
+    #: system reads THIS: the mandate registered at Cashfree, the first
+    #: collection, and every recurring debit the reconciler raises.
+    #:
+    #: ⚠️ **AND IT IS FIXED ONCE THE MANDATE EXISTS.** A Cashfree subscription
+    #: carries `plan_amount`, `plan_max_amount` and `authorization_amount`, all
+    #: registered at authorisation — so changing this afterwards changes what
+    #: this system believes while the bank goes on debiting the old figure.
+    #: That is why the number is collected during onboarding, before the owner
+    #: is handed the payment step, and not from a console field later.
+    #:
+    #: NOT NULL with the old fixed price as its server default: every
+    #: subscription written before this existed was ₹7,500, so recording that
+    #: is a fact rather than an assumption.
+    monthly_paise: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("750000")
+    )
     term_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     term_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
