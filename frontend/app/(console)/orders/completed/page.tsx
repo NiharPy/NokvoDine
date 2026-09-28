@@ -51,11 +51,17 @@ type Filter = "all" | "completed" | "cancelled";
 /** Who ended it, in words. ⚠️ `system` IS THE ONE THAT MATTERS MOST AND THE ONE
  *  NOTHING SURFACED: `app/orders/sla.py` cancels an order nobody ever accepted,
  *  and a restaurant seeing several of these is looking at the reason its diners
- *  are not coming back. */
+ *  are not coming back.
+ *
+ *  ⚠️ AND IT SAYS ONLY "Auto-cancelled", BECAUSE THERE ARE TWO KINDS. This read
+ *  "Auto-cancelled — never accepted" and hard-coded one of them: the sweeper
+ *  also cancels an order whose PAYMENT window closed, which is not the
+ *  kitchen's fault and would have been reported as though it were. The stored
+ *  sentence beside it says which, so the label no longer guesses. */
 const ENDED_BY: Record<CancelledBy, string> = {
   diner: "Diner cancelled",
   restaurant: "You turned it down",
-  system: "Auto-cancelled — never accepted",
+  system: "Auto-cancelled",
 };
 
 function endedBecause(order: Order): string | null {

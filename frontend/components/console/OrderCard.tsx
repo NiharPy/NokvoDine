@@ -293,9 +293,18 @@ const REJECTION_REASONS: { reason: RejectionReason; label: string }[] = [
   { reason: "other", label: "Something else" },
 ];
 
-/** The label for one reason, for a surface that is REPORTING a rejection rather
- *  than choosing it. Derived from the list above so the two cannot drift. */
-export function rejectionLabel(reason: RejectionReason): string {
+/**
+ * The label for one reason, for a surface that is REPORTING a rejection rather
+ * than choosing it. Derived from the list above so the two cannot drift.
+ *
+ * ⚠️ **TAKES A `string`, NOT A `RejectionReason`, AND THE FALLTHROUGH IS THE
+ * WHOLE FUNCTION.** `orders.cancellation_reason` is free text — the SLA sweeper
+ * writes sentences into it — and typing this parameter as the enum is what took
+ * the board down with a 500. Anything outside the five is passed through as
+ * written, which is safe because those values are already sentences meant for a
+ * human to read.
+ */
+export function rejectionLabel(reason: string): string {
   return (
     REJECTION_REASONS.find((entry) => entry.reason === reason)?.label ?? reason
   );

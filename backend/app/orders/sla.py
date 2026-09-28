@@ -56,6 +56,20 @@ from app.orders import notify
 
 log = logging.getLogger("nokvo.orders.sla")
 
+#: What the sweeper writes into `orders.cancellation_reason`.
+#:
+#: ⚠️ **CONSTANTS BECAUSE THE COLUMN IS FREE TEXT AND THESE ARE THE PROOF OF
+#: IT.** `orders.cancellation_reason` is a `String(200)`, not a
+#: `RejectionReason` — these two sentences and `OrderService.cancel`'s argument
+#: are why. Typing it as the enum in `OrderOut` made one swept order 500 the
+#: console's whole order list, and the test that now pins that imports these
+#: rather than retyping them, so a reworded sweeper cannot quietly un-cover it.
+#:
+#: `SWEPT_UNPAID` is also READ, in `app/orders/notify.py`, to choose the
+#: diner's wording — it was a second copy of the same literal.
+SWEPT_UNACCEPTED = "restaurant did not respond in time"
+SWEPT_UNPAID = "payment was not completed"
+
 # Namespaced like the relay's, and a DIFFERENT namespace so the two locks cannot
 # collide on the same restaurant id.
 #: How long a diner has to finish paying before the order is let go.
@@ -259,7 +273,7 @@ class SLASweeper:
 
         order.status = OrderStatus.cancelled
         order.cancelled_by = CancelledBy.system
-        order.cancellation_reason = "restaurant did not respond in time"
+        order.cancellation_reason = SWEPT_UNACCEPTED
 
         db.add(OutboxEvent(**order_cancelled(order)))
         message = notify.for_status_change(
@@ -311,7 +325,7 @@ class SLASweeper:
                 ).values(
                     status=OrderStatus.cancelled,
                     cancelled_by=CancelledBy.system,
-                    cancellation_reason="payment was not completed",
+                    cancellation_reason=SWEPT_UNPAID,
                 ).execution_options(synchronize_session=False)
             )
             if not claimed.rowcount:

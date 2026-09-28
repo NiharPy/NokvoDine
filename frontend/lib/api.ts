@@ -359,10 +359,18 @@ export type Order = {
    *  mind; the kitchen turned it down and said why; or `app/orders/sla.py`
    *  swept it because nobody ever accepted it. The last is the row a
    *  restaurant most needs to look at, and until §171 the console had no way
-   *  of finding it. `cancellation_reason` is null for the other two — a
-   *  `RejectionReason` is something a RESTAURANT chooses. */
+   *  of finding it.
+   *
+   *  ⚠️ **`cancellation_reason` IS `string`, NOT `RejectionReason`, AND THE
+   *  ENUM HERE WAS A 500 IN PRODUCTION.** The column is free text: the SLA
+   *  sweeper writes whole sentences ("restaurant did not respond in time") and
+   *  `OrderService.cancel` takes an arbitrary string. Only the console's own
+   *  rejection path writes one of the five. See `OrderOut` in
+   *  `app/schemas/order.py` — one unparseable row lost the entire board.
+   *  `rejectionLabel` maps the five it knows and passes anything else through
+   *  as written. */
   cancelled_by: CancelledBy | null;
-  cancellation_reason: RejectionReason | null;
+  cancellation_reason: string | null;
 
   is_demo: boolean;
   created_at: string;

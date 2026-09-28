@@ -156,10 +156,24 @@ class OrderOut(BaseModel):
     #: one is the row a restaurant most needs to look at, and it is the one the
     #: board gave no way of finding.
     #:
-    #: `cancellation_reason` is null on a diner's own cancellation and on the
-    #: sweeper's — a `RejectionReason` is something a RESTAURANT chooses.
+    #: ⚠️ **`cancellation_reason` IS `str`, NOT `RejectionReason`, AND TYPING IT
+    #: AS THE ENUM TOOK THE WHOLE BOARD DOWN.** The column is `String(200)` and
+    #: THREE writers put free text in it — `app/orders/sla.py` writes
+    #: `SWEPT_UNACCEPTED` and `SWEPT_UNPAID`, and `OrderService.cancel` takes an
+    #: arbitrary string. Only the console's own rejection path writes one of the
+    #: five. Declared as the enum, a single auto-cancelled order failed
+    #: validation and `GET /api/orders` returned 500 for EVERY order that
+    #: restaurant had — the list is one response, so one unparseable row loses
+    #: all of them.
+    #:
+    #: It passed 4279 tests because every one of them cancels the way a console
+    #: does. The sweeper's own sentences only exist in production.
+    #:
+    #: The renderer maps the five it recognises to labels and shows anything
+    #: else verbatim — the free-text values are already sentences written for a
+    #: human ("restaurant did not respond in time").
     cancelled_by: CancelledBy | None = None
-    cancellation_reason: RejectionReason | None = None
+    cancellation_reason: str | None = None
 
     is_demo: bool
     created_at: datetime

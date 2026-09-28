@@ -21119,3 +21119,94 @@ one render path), and the responsive classes are byte-identical to the ones
 
 **Nothing here has been exercised with a real order**, which §160 through §170
 all say too.
+
+---
+
+## 172. One free-text column, typed as an enum, 500ed the whole board (2026-09-28)
+
+§171 shipped an hour earlier and took the console's order list down in
+production. Every request to `GET /api/orders` returned 500; the board showed
+"Something went wrong (500)" and nothing else.
+
+### The bug
+
+§171 exposed `orders.cancellation_reason` on `OrderOut` so the completed tab
+could say why an order ended, and typed it as `RejectionReason` — the five-value
+enum the console picks from when a kitchen turns an order down.
+
+**The column is `String(200)`, and the console's rejection path is one of three
+writers.**
+
+| Writer | What it stores |
+| --- | --- |
+| `OrderService.set_status(reason=…)` | `reason.value` — one of the five |
+| `app/orders/sla.py`, sweeping an unaccepted order | *"restaurant did not respond in time"* |
+| `app/orders/sla.py`, closing a payment window | *"payment was not completed"* |
+| `OrderService.cancel(reason=…)` | an arbitrary string from the caller |
+
+⚠️ **AND A LIST IS ONE RESPONSE.** Pydantic rejected the first swept order it
+met, so a restaurant did not lose one row — it lost every order it had. The SLA
+sweeper has been running since §-whenever, so essentially every restaurant had
+at least one.
+
+### ⚠️ Why 4279 tests passed
+
+Every test that cancels an order cancels the way a console does, through the
+five-value list. **The sweeper's own sentences only ever existed in production
+data.** No fixture had ever written one, so no test could have caught it, and
+`tsc` and `next build` were clean because the frontend's type was wrong in
+exactly the same way.
+
+That is the lesson worth keeping: a type taken from *"what this field means"*
+rather than from *the column definition* is a guess, and it passes every test
+written by the same person who guessed.
+
+### The fix, and the test that makes it stick
+
+`OrderOut.cancellation_reason` and the frontend `Order.cancellation_reason` are
+`str` / `string`. `rejectionLabel` maps the five it recognises and **passes
+anything else through as written** — safe, because those values are already
+sentences meant for a human.
+
+`tests/orders/test_order_out_reasons.py` parametrises every writer. ⚠️ **IT
+IMPORTS THE SWEEPER'S CONSTANTS RATHER THAN RETYPING THE SENTENCES** —
+`SWEPT_UNACCEPTED` and `SWEPT_UNPAID` are now named in `app/orders/sla.py`, so a
+reworded sweeper changes the test's input instead of quietly leaving the hole
+uncovered. Promoting them also removed a second copy of `"payment was not
+completed"` that `orders/notify.py` was matching on by hand.
+
+Verified the way §169 verified its rider guard: the enum was put back and the
+three free-text cases failed, plus the guard test that exists to name the
+sweeper when somebody narrows the type again.
+
+### ⚠️ And a second bug found on the way out
+
+`ENDED_BY.system` read **"Auto-cancelled — never accepted"**, which hard-codes
+one of the sweeper's two reasons. An order cancelled because the diner's PAYMENT
+window closed would have been reported to the restaurant as though the kitchen
+had ignored it. The label is now "Auto-cancelled" and the stored sentence beside
+it says which — the same class of mistake as the enum, written down instead of
+read.
+
+### Changed
+
+| Where | What |
+| --- | --- |
+| Fixed | `schemas/order.py` — `cancellation_reason: str \| None` |
+| Fixed | `lib/api.ts`, `OrderCard.tsx` — `string`, and `rejectionLabel` passes unknowns through |
+| Fixed | `orders/completed/page.tsx` — "Auto-cancelled" stops guessing which kind |
+| Changed | `orders/sla.py` — `SWEPT_UNACCEPTED` / `SWEPT_UNPAID`; `notify.py` reads one |
+| Tests | +11 `test_order_out_reasons.py` |
+
+### Verified
+
+**4290 passed, 21 skipped** (4279 + 11). `next build` and `tsc` clean. The three
+production shapes were also rendered in a browser against a stub seeded with
+them, which is how the mislabelled payment cancellation was spotted.
+
+### Still open
+
+**Nothing else exposed by §171 is free text.** `cancelled_by` is a real enum
+column and `prep_time_minutes` / `acceptance_sla_minutes` are both `NOT NULL`
+with server defaults, so neither can fail the same way — checked rather than
+assumed, because the same commit added all four.

@@ -91,7 +91,11 @@ def _cancellation_body(order: Order, restaurant_name: str) -> str:
     """
     money = _money_sentence(order)
 
-    if order.cancellation_reason == "payment was not completed":
+    # The sweeper's own sentence, imported rather than retyped — this was a
+    # second copy of the literal `app/orders/sla.py` writes.
+    from app.orders.sla import SWEPT_UNPAID
+
+    if order.cancellation_reason == SWEPT_UNPAID:
         return (
             f"The payment window for order {order.code} has closed, so it is "
             "cancelled. The kitchen has not started it. If a payment reaches "
