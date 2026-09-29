@@ -115,9 +115,9 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     from app.models.terms import CURRENT_VERSION
     from app.api import terms
 
-    assert CURRENT_VERSION == "v4"
+    assert CURRENT_VERSION == "v5"
     directory = Path(terms.__file__).resolve().parent.parent / "legal" / "terms"
-    for version in ("v1", "v2", "v3", "v4"):
+    for version in ("v1", "v2", "v3", "v4", "v5"):
         assert (directory / f"{version}.md").exists()
     assert "Easy Split" in (directory / "v3.md").read_text()
 
@@ -127,6 +127,16 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     # therefore still in v3 and must stay there, and must NOT be in v4.
     assert "₹7,500 per month" in (directory / "v3.md").read_text()
     assert "₹7,500 per month" not in (directory / "v4.md").read_text()
+
+    # ⚠️ AND v4 STILL SAYS WHAT IT SAID, FOR THE SAME REASON ONE VERSION LATER.
+    # §182 needed §12's termination clauses changed; changing them IN v4 would
+    # have rewritten the agreement of everybody who signed before the Cancel
+    # plan button existed. So v4 must NOT mention it, and v5 must.
+    v4, v5 = (directory / "v4.md").read_text(), (directory / "v5.md").read_text()
+    assert "Cancel plan" not in v4
+    assert "deleted automatically" not in v4
+    assert "Cancel plan in Settings" in v5
+    assert "deleted automatically" in v5
 
 
 async def test_the_privacy_policy_describes_cross_restaurant_sharing(
@@ -321,3 +331,41 @@ def test_the_chat_path_does_not_grant_the_taste_permission(monkeypatch):
 
     assert "remember what i like" not in body
     assert "other nokvo restaurants" not in body
+
+
+async def test_the_deletion_policy_describes_the_automatic_purge(client):
+    """⚠️ **A SCHEDULED HARD DELETE THAT NO PUBLISHED POLICY MENTIONS IS THE
+    WRONG HALF OF A PROMISE.** README §182 made deletion something that happens
+    on its own, 30 days after a term ends, with nobody pressing anything. v1 of
+    this policy said deletion was only ever an email request a person carried
+    out and completed within 30 days — true until it was not.
+
+    This is not a documentation test. It is what stops the code and the
+    undertaking drifting apart, the same job
+    `test_the_privacy_policy_describes_cross_restaurant_sharing` does for
+    consent.
+    """
+    from app.billing.cancellation import PURGE_AFTER
+
+    body = (await client.get("/api/legal/restaurant-deletion")).json()["markdown"]
+
+    assert "Cancel plan" in body
+    assert "deleted automatically" in body
+    # The number in the document and the number in the code are the same number.
+    assert f"{PURGE_AFTER.days} days" in body
+    # ⚠️ AND THE CLOCK'S STARTING POINT IS STATED, because "30 days after
+    # cancellation" and "30 days after the term ends" are months apart on a
+    # 6-month plan, and the second one is the truth.
+    assert "not from the day you press" in body
+    # The way out has to be in the document too.
+    assert "change your mind" in body
+
+
+async def test_the_deletion_policy_still_refuses_to_delete_tax_invoices(client):
+    """⚠️ THE PROMISE THE RETENTION CHANGE EXISTS TO KEEP. `invoices` cascaded
+    with the restaurant until §182 — so an unattended purge would have broken
+    this paragraph every time it ran."""
+    body = (await client.get("/api/legal/restaurant-deletion")).json()["markdown"]
+
+    assert "cannot be deleted on request" in body
+    assert "8 years" in body

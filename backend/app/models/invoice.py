@@ -73,11 +73,29 @@ class Invoice(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
-    restaurant_id: Mapped[int] = mapped_column(
-        ForeignKey("restaurants.id", ondelete="CASCADE"), index=True
+    #: ⚠️ **NULLABLE, AND `SET NULL` RATHER THAN `CASCADE`, BECAUSE THIS
+    #: DOCUMENT OUTLIVES THE RESTAURANT IT NAMES.** GST requires the record for
+    #: up to 8 years and `app/legal/restaurant-deletion/v1.md` §4.1 promises
+    #: restaurants exactly that in writing; until README §182 the cascade broke
+    #: that promise every time a tenant was deleted.
+    #:
+    #: It works only because this table is a snapshot: the supplier fields
+    #: below are copied at issue, so a row with no `restaurant_id` still names
+    #: its own supplier, GSTIN and address. Nulling this loses a join, not a
+    #: fact.
+    restaurant_id: Mapped[int | None] = mapped_column(
+        ForeignKey("restaurants.id", ondelete="SET NULL"), index=True
     )
-    order_id: Mapped[int] = mapped_column(
-        ForeignKey("orders.id", ondelete="CASCADE")
+    #: ⚠️ **`SET NULL` TOO, AND FOR A REASON THAT IS EASY TO MISS.** `orders`
+    #: cascades from `restaurants`, so leaving this as CASCADE would destroy
+    #: the invoice through the ORDER the moment a restaurant was deleted —
+    #: undoing the retention on the line above by a second path. README §182.
+    #:
+    #: Safe because every line is a snapshot: `InvoiceLine.description` is "the
+    #: description as it stood, NOT a foreign key to the dish". The document
+    #: does not need the order to still exist to be complete.
+    order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orders.id", ondelete="SET NULL")
     )
 
     #: The consecutive serial within `financial_year`, starting at 1.

@@ -60,8 +60,19 @@ from app.core.db import Base, as_utc
 # `TermsAcceptance.monthly_paise` records those, so the document somebody signed
 # can be reproduced exactly. Without it the record would name a template.
 #
+# v5 describes leaving, because README §182 made it something an owner can do
+# alone. Three clauses move and all three are in the restaurant's favour:
+# §12.1 stops a late cancellation renewing them for another term, §12.2 settles
+# the remainder as ONE payment taken at cancellation rather than as monthly
+# debits they would have to watch continue, and §12.3 releases their WhatsApp
+# number back to them and states the 30-day deletion that now happens on its own.
+#
+# ⚠️ A CONTRACT THAT DID NOT MENTION THE AUTOMATIC DELETION WOULD BE THE WRONG
+# HALF OF A PROMISE. The button is in the console either way; what §12.3 adds is
+# that it is written down in the thing they signed.
+#
 # Previous acceptances still point at their immutable original documents.
-CURRENT_VERSION = "v4"
+CURRENT_VERSION = "v5"
 
 
 class TermsAcceptance(Base):

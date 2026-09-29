@@ -748,17 +748,8 @@ _CASCADES: tuple[str, ...] = (
     # other way: a request from a business no longer on the platform describes
     # nothing either.
     "restaurant_feedback",
-    # ⚠️ DELETING A RESTAURANT DESTROYS ITS PAYOUT HISTORY, and that is money
-    # that left NOKVO's bank for theirs. The cascade is right — a batch that
-    # names no restaurant reconciles nothing — but the count is what the
-    # response and the audit row report, and `admin_audit_log` carries no FK to
-    # `restaurants` precisely so it survives to say the transfers happened.
-    # Same reasoning as the wallet and invoice tables.
-    #
-    # `payout_items` is deliberately absent, for `order_items`' reason: it has
-    # no link to `restaurants` at all and cascades off `payouts`, one level
-    # further down.
-    "payouts",
+    # ⚠️ `payouts` AND `invoices` USED TO BE HERE. Both moved to `_ORPHANS`
+    # in README §182 — see the argument there.
     # Permission to market to a diner, and the record of anyone who said STOP.
     #
     # ⚠️ THE CASCADE IS RIGHT AND IT STILL DESERVES THE COUNT. A consent to
@@ -780,20 +771,6 @@ _CASCADES: tuple[str, ...] = (
     # rather than off the restaurant, so it is not in this tuple — the
     # same shape as `order_items` under `orders`.
     "campaigns",
-    # ⚠️ DELETING A RESTAURANT DESTROYS ITS ISSUED TAX INVOICES, and that is
-    # worth reading twice before anyone presses the button. They are the only
-    # rows here that a tax authority may later ask for, and the series they
-    # belong to cannot be reconstructed from anything that survives. The
-    # cascade is still right — an invoice is a document ABOUT a supplier, and
-    # keeping orphans that name a business no longer on the platform would be
-    # worse — but the count is what the response and the audit row report, and
-    # `admin_audit_log` carries no FK to `restaurants` precisely so it survives
-    # to say the documents existed.
-    #
-    # `invoice_lines` is deliberately absent, for `delivery_pings`' reason
-    # above: it has no link to `restaurants` at all and cascades off
-    # `invoices`, one level further down.
-    "invoices",
     # The commercial relationship: the plan they bought, the documents proving
     # who they are, and the agreement they accepted.
     #
@@ -839,6 +816,30 @@ def _derive_state_code(restaurant: Restaurant) -> None:
 _ORPHANS: tuple[str, ...] = (
     "notifications", "outbox_events", "processed_messages",
     "preference_signals", "whatsapp_account_events",
+    # ⚠️ **TAX INVOICES SURVIVE, AND THEY USED TO CASCADE.** Their entry in
+    # `_CASCADES` said destroying them was "worth reading twice" and then
+    # destroyed them anyway — while `app/legal/restaurant-deletion/v1.md` §4.1
+    # promised restaurants, in writing, that GST records are retained for up to
+    # 8 years. That gap was survivable while the only deleter was a superadmin
+    # typing a slug. README §182 adds one that runs UNATTENDED on a timer, 30
+    # days after a restaurant leaves, and a scheduled job cannot ship on top of
+    # a contradiction like that.
+    #
+    # `SET NULL` works here only because `invoices` is a snapshot: the
+    # supplier's legal name, GSTIN and address are copied onto every row at
+    # issue, so an orphan is still a complete and valid document — nulling the
+    # FK loses a join, not a fact. `invoice_lines` has no link to `restaurants`
+    # at all and cascades off `invoices`, which now survives; they survive with
+    # it, which is the point. A document whose lines were deleted would be
+    # worse than no document.
+    "invoices",
+    # ⚠️ SAME CHANGE, SAME REASON. This is money that left NOKVO's bank for
+    # somebody else's, and §4.3 of the same policy retains settlement records
+    # as "tax, accounting and payment-regulation law requires". `amount_paise`
+    # is frozen when the payout is computed, so an orphaned row is still a
+    # complete record of one transfer. `payout_items` cascades off `payouts`
+    # and survives with it.
+    "payouts",
     # ⚠️ COST HISTORY OUTLIVES THE RESTAURANT, ON PURPOSE. A month's model
     # spend is a fact about what NOKVO paid, not about a tenant, and cascading
     # it would let deleting a restaurant quietly rewrite last month's bill.

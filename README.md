@@ -21988,3 +21988,168 @@ was missing was anything that would notice if it stopped being.
 ### Verified
 
 **4339 passed, 21 skipped.** Four cells, four assertions.
+
+---
+
+## 182. Cancel plan: an owner-pressable exit, and a purge 30 days later (2026-09-29)
+
+An owner could not read their own plan, let alone end it. Every billing route
+lived under `/api/admin` behind `SuperAdmin`, so "what am I paying, and how do I
+stop" was a support email. Meanwhile `SubscriptionStatus.cancelled` had existed
+since the table did — `golive.py` reads it, the staff console renders a
+"Cancelled" pill — and **nothing in the codebase ever wrote it.** Terms §12
+described a termination flow with notice periods and teardown that had zero
+implementation.
+
+Settings now carries the owner's plan and a **Cancel plan** button.
+
+### The shape, and the four findings that produced it
+
+```
+press ──▶ balance for the rest of the term quoted and PAID
+          mandate cancelled at Cashfree
+          ⚠️ `status` NOT touched — they keep the term they bought
+            │
+            ├── Keep my plan ──▶ restored, any time before the purge
+            │
+   term ends ▶ status = cancelled, kitchen shut, number released
+            │
+  +30 days  ▶ purged
+```
+
+**1. `status` must not move when the button is pressed.**
+`Subscription.has_priority` requires `status is active`. Flipping to `cancelled`
+at press time would strip discovery priority from a restaurant that has paid for
+this term and is still being served under it. The decision lives in
+`cancel_requested_at` until the term actually ends — which also makes **Keep my
+plan** a matter of clearing columns rather than reconstructing a state.
+(`entitlements.features_for` reads `plan_code` and not `status`, so marketing
+and analytics were never at risk. Priority was.)
+
+**2. There was no gateway cancel anywhere.** `app/billing/cashfree.py` had no
+`cancel`/`pause`/`manage` call. A local status change alone leaves the mandate
+live: the restaurant leaves and the bank goes on debiting them. Built, not
+assumed.
+
+**3. `golive.py` forbids what this needs, in capitals.** *"`open_if_ready`
+writes `accepts_orders = True` and NOTHING IN `app/billing/` EVER WRITES IT
+FALSE."* `trial.py` is the one existing exception and sets the test:
+
+|  |  |
+|---|---|
+| §71.6 | a restaurant that HAS paid, whose gateway had a bad afternoon |
+| trial | never paid, at the end of a window it was told the length of |
+| **§182** | **asked to leave, at the end of a term it chose, paid for in full, and was served for every day of** |
+
+⚠️ **If this is ever widened to fire on anything the owner did not press —
+`past_due`, a gateway verdict, a support ticket — it becomes exactly the branch
+§71.6 forbids.**
+
+**4. The existing deleter contradicted a published policy.** `invoices` was in
+`_CASCADES`, whose comment admitted *"DELETING A RESTAURANT DESTROYS ITS ISSUED
+TAX INVOICES, and that is worth reading twice"* — while
+`legal/restaurant-deletion` §4.1 promises restaurants, in writing, that GST
+records are retained up to **8 years**. Survivable while the only deleter was a
+superadmin typing a slug. Not survivable behind a timer.
+
+### ⚠️ The retention had a second door, and a test found it
+
+`invoices.restaurant_id` → `SET NULL` was half the fix. `invoices.order_id`
+cascades from `orders`, which cascades from `restaurants` — **so the invoice
+died through the ORDER anyway.** Reasoning about the restaurant FK found one
+path; `test_the_purge_destroys_the_restaurant_but_keeps_the_invoice` found the
+other. Four constraints moved, not two:
+
+| | |
+|---|---|
+| `invoices.restaurant_id` | CASCADE → SET NULL |
+| `invoices.order_id` | CASCADE → SET NULL |
+| `payouts.restaurant_id` | CASCADE → SET NULL |
+| `payout_items.order_id` | CASCADE → SET NULL |
+
+Safe only because these tables are snapshots. `invoice.py` copies
+`supplier_legal_name`, `supplier_gstin` and `supplier_address` onto every row at
+issue; `InvoiceLine.description` is "the description as it stood, NOT a foreign
+key to the dish"; `payout_items.share_paise` is frozen when the batch is built.
+**Nulling the FK loses a join, not a fact.** This also changes the staff
+`DELETE /api/admin/restaurants/{id}` — that is the policy being honoured on both
+paths, not a side effect.
+
+**`diner_taste_edges` was deliberately left cascading.** Its own column comment
+says it exists "so a restaurant leaving the platform can have its contributions
+removed" — a privacy decision, not an oversight. The diner's richer record,
+`preference_signals`, already survives via SET NULL.
+
+### What the owner sees
+
+Plan, negotiated price, status, payments collected, next debit and term end —
+then Cancel plan. The dialog states four things before the confirm field is even
+enabled: **what is owed now**, **when service stops**, **when the data is
+deleted**, and **what survives**. Typing the restaurant's name enables it, for
+`DeleteRestaurantButton`'s reason: *"a button that silently supplies the
+confirmation defeats the guard entirely."*
+
+⚠️ **The 30 days run from the day the term ENDS, not from the press.** A 6-month
+plan cancelled in month one is served for five more months and purged a month
+after that. Both dates are on the screen.
+
+### Decisions
+
+| | |
+|---|---|
+| Remaining term | **one lump-sum payment** at cancellation, not continued monthly debits |
+| Service stops | end of the paid term |
+| Late notice (<30 days) | honoured at this term's end anyway — Terms §12.1 waived in the owner's favour |
+| Reversible | until the purge runs |
+| WhatsApp number | **deregistered at Meta and released back to the owner** |
+| Survives the purge | diner preferences, tax invoices, payouts, audit log |
+
+### ⚠️ The purge is off until somebody switches it on
+
+`settings.cancellation_purge_enabled` defaults **False**. It is the only
+unattended hard delete in this system — every other loop sends a message or
+moves a status; this one runs the cascade with nobody watching and no undo. The
+term-end half is **not** gated: shutting a kitchen is reversible and is the
+thing the owner asked for. Only the destruction waits.
+
+### A bug fixed on the way
+
+`api/billing.py:114` reported `plan.monthly_paise` — the ₹7,500 catalogue
+**ceiling** — instead of `row.monthly_paise`, the negotiated price. A restaurant
+on ₹2,500 was shown ₹7,500 while Cashfree debited ₹2,500. Harmless-ish on a
+staff screen; **an overcharge the moment a cancellation balance is computed from
+it.**
+
+### Changed
+
+| | |
+|---|---|
+| New | `app/billing/cancellation.py` — the service, and the sweeper (`0x4E4B5308`, 900s) |
+| New | `app/api/subscription.py` — `GET`, `/cancel`, `/reactivate`, tenant-scoped |
+| New | `frontend/components/PlanCard.tsx` |
+| New | 3 migrations: cancellation columns, retention FKs |
+| Changed | `cashfree.cancel_subscription`, `meta.deregister_phone`, `OnboardingService.deregister` |
+| Changed | `service.apply_response` — `xk…` is a fourth product on one webhook |
+| Changed | Terms **v5** (§12.1, §12.2, §12.3), Restaurant Deletion Policy **v2** |
+| New | `tests/billing/test_cancellation.py` — 22 tests |
+
+### Verified
+
+**4369 passed, 21 skipped.** The retention DDL was rendered offline against the
+Postgres dialect: twelve statements, all `DROP NOT NULL` or constraint swaps, no
+table rewrite.
+
+### Still open
+
+**Nothing has run against production.** The sweeper has never ended a real term,
+and `cancellation_purge_enabled` is False everywhere — deliberately, until the
+term-end half has been watched behaving on a real restaurant.
+
+**`months_remaining` counts 30-day months, not calendar months.** It rounds
+down, so it undercharges rather than over — which is the right direction — but a
+term ending on the 31st and one ending on the 1st are not distinguished.
+
+**A returning owner earns a fresh free trial.** `trial_started_at` is
+cascade-deleted with the subscription, which `subscription.py:210` already names
+as a known leak. Consistent with "they must create a new account", and still a
+giveaway.

@@ -1449,6 +1449,49 @@ class OnboardingService:
         log.info("restaurant %s reconnected; sending resumed", account.restaurant_id)
 
     # --------------------------------------------------------------- disconnect
+    async def deregister(self, account: WhatsAppAccount) -> bool:
+        """Hand the number back to the restaurant. README §182.
+
+        ⚠️ **A DIFFERENT ACT FROM `disconnect` BELOW, AND THE ORDER MATTERS.**
+        That one retires OUR record; this releases THEIR number at Meta, so
+        they can take it elsewhere or bring it back later without a support
+        conversation. Terms §12.3 promises the integration is disconnected when
+        a restaurant leaves, and a number still registered for Cloud API
+        sending on our WABA is not disconnected in the sense the owner cares
+        about. Call this first — `disconnect` needs no credentials, and this
+        one reads them off the row.
+
+        ⚠️ **A COEXISTENCE NUMBER IS SKIPPED, FOR `register_phone`'S REASON
+        POINTING THE OTHER WAY.** That path refuses to REGISTER a number the
+        handset still owns, because succeeding "would take the number away from
+        the person running their business on it". Here the number was never
+        ours to hold: the owner's WhatsApp Business app has it, deregistering
+        is not ours to do, and there is nothing to hand back.
+
+        Returns False when there was nothing to do or Meta refused. Never
+        raises: a restaurant's teardown must not stall on an asset release.
+        """
+        if not account.phone_number_id:
+            return False
+        if account.platform_type and "CLOUD" not in str(account.platform_type).upper():
+            log.info(
+                "restaurant %s is on %s; leaving the number alone",
+                account.restaurant_id, account.platform_type,
+            )
+            return False
+        try:
+            creds = crypto.decrypt_json(account.credentials_encrypted)
+        except Exception:  # noqa: BLE001 — an undecryptable grant is not fatal
+            log.warning(
+                "restaurant %s: credentials unreadable, cannot deregister",
+                account.restaurant_id,
+            )
+            return False
+        token = creds.get("access_token") or ""
+        if not token:
+            return False
+        return await self._meta().deregister_phone(account.phone_number_id, token)
+
     async def disconnect(self, account: WhatsAppAccount, *, actor: str) -> WhatsAppAccount:
         """Retire a connection. The row is kept, never deleted.
 

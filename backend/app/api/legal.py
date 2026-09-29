@@ -103,7 +103,13 @@ DOCUMENTS: tuple[Document, ...] = (
         title="Restaurant Data Deletion Policy",
         audience="restaurant",
         directory="restaurant-deletion",
-        version="v1",
+        # v2 describes the self-serve Cancel plan button and the automatic
+        # deletion 30 days after a term ends (README §182). v1 said deletion was
+        # only ever an email request a person carried out — true until a
+        # scheduled process started doing it unattended, and a policy that
+        # describes a process nobody runs any more is the wrong half of a
+        # promise. Older versions stay intact.
+        version="v2",
     ),
 )
 

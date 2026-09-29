@@ -230,6 +230,25 @@ async def apply_response(
         await _apply_campaign(db, txnid, fields)
         return None
 
+    # ⚠️ FOUR PRODUCTS NOW, AND THIS ONE MUST BE CHECKED BEFORE THE
+    # `mandate_txnid` LOOKUP BELOW. `xk…` is a restaurant settling the rest of
+    # its term on the way out (README §182). Without this branch the id falls
+    # through to the mandate and charge lookups, matches neither, and is logged
+    # as "unknown" — so the money would arrive, the owner would see it leave
+    # their account, and the cancellation they paid for would never be
+    # recorded.
+    #
+    # ⚠️ AND IT RETURNS None LIKE THE TWO BRANCHES ABOVE. This function's
+    # return value is the subscription a CONSENT OR DEBIT verdict applied to,
+    # and the billing callers act on it; a cancellation has already done its
+    # own work and must not be mistaken for a charge that landed.
+    from app.billing.cancellation import apply_payment as apply_cancellation
+    from app.billing.cancellation import is_cancellation_txnid
+
+    if is_cancellation_txnid(txnid):
+        await apply_cancellation(db, txnid, dict(fields))
+        return None
+
     # The consent transaction is recorded on the subscription itself; a
     # recurring debit is recorded on its charge row. One lookup each, in the
     # order that makes the common case one query.

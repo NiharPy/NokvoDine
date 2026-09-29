@@ -2294,6 +2294,11 @@ export const startCheckout = (restaurantId: number) =>
   );
 
 export type SubscriptionView = {
+  /** The server's spelling of the name. ⚠️ The cancel dialog compares what
+   *  the owner types against THIS, never against a name assembled from
+   *  another endpoint — a confirmation checked against the wrong string is
+   *  a guard that either never passes or never guards. */
+  restaurant_name: string;
   plan_code: string;
   plan_label: string;
   status:
@@ -2321,12 +2326,59 @@ export type SubscriptionView = {
    *  thing that converts one. */
   trial_days_left: number | null;
   trial_ends_at: string | null;
+  /** Set once the owner has cancelled AND settled the balance. Null means no
+   *  cancellation is pending. */
+  cancel_requested_at: string | null;
+  /** The date service stops — always the current term's end, never sooner. */
+  cancel_effective_on: string | null;
+  /** When the term actually ended and the kitchen shut. The 30-day deletion
+   *  clock runs from here, NOT from `cancel_requested_at`. */
+  ended_at: string | null;
+  /** What settling the rest of the term would cost TODAY. Quoted live by the
+   *  server because it shrinks as the term runs down — never cache it. */
+  cancel_balance_paise: number;
 };
 
 export const getSubscription = (restaurantId: number) =>
   request<SubscriptionView>(
     `/api/admin/restaurants/${restaurantId}/subscription`,
   );
+
+// ------------------------------------------- the owner's own plan (README §182)
+//
+// ⚠️ NO `restaurantId` ARGUMENT, UNLIKE THE STAFF HELPER DIRECTLY ABOVE. These
+// are merchant routes: the tenant comes from the session cookie, and the
+// backend refuses to mount a route outside `/api/admin` that accepts a
+// restaurant id at all. Adding one here would not be a shortcut, it would be a
+// call that 404s.
+
+export const getMyPlan = () => request<SubscriptionView>("/api/subscription");
+
+/** What the browser still has to do, if anything. */
+export type CancelStarted = {
+  /** True only when there was nothing left to pay — the plan is already set to
+   *  end and there is no checkout to open. */
+  done: boolean;
+  balance_paise: number;
+  order_id: string | null;
+  session_id: string | null;
+  mode: string | null;
+  subscription: SubscriptionView;
+};
+
+/** Ask to leave. ⚠️ THIS CANCELS NOTHING ON ITS OWN — unless `done` comes back
+ *  true, the plan ends only after the returned checkout is paid. */
+export const cancelMyPlan = (reason?: string) =>
+  request<CancelStarted>("/api/subscription/cancel", {
+    method: "POST",
+    body: JSON.stringify({ reason: reason ?? null }),
+  });
+
+/** Change their mind, any time before the data is purged. ⚠️ Does NOT restore
+ *  the mandate — Cashfree has no un-cancel, so collecting again needs a new
+ *  one. */
+export const reactivateMyPlan = () =>
+  request<SubscriptionView>("/api/subscription/reactivate", { method: "POST" });
 
 // ------------------------------------------------------- menu PDF import
 

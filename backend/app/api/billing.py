@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import json as _json
 
 from app.billing import trial
-from app.billing import cashfree, golive, payu, service
+from app.billing import cancellation, cashfree, golive, payu, service
 from app.core.admin import SuperAdmin
 from app.core.config import settings
 from app.core.db import as_utc, get_session
@@ -55,6 +55,12 @@ hooks = APIRouter(prefix="/api/webhooks/billing", tags=["webhooks"])
 
 
 class SubscriptionOut(BaseModel):
+    #: ⚠️ ON THE PAYLOAD RATHER THAN LOOKED UP BY THE CALLER. The owner's cancel
+    #: dialog asks them to TYPE this to confirm, so the name it checks against
+    #: has to be the server's, not one assembled from whatever other endpoint a
+    #: page happened to have loaded. A confirmation compared against the wrong
+    #: string is a guard that either never passes or never guards.
+    restaurant_name: str = ""
     plan_code: str
     plan_label: str
     status: str
@@ -77,6 +83,23 @@ class SubscriptionOut(BaseModel):
     #: thing that converts a trial.
     trial_days_left: int | None = None
     trial_ends_at: str | None = None
+
+    # ------------------------------------------------- leaving (README §182)
+    #
+    # ⚠️ ON THE SHARED SHAPE, NOT AN OWNER-ONLY ONE. A rep looking at a
+    # restaurant needs to know it is on its way out at least as much as the
+    # owner does — "why is this kitchen shutting on Tuesday" is a support call
+    # either way, and two shapes would mean the staff console answered it only
+    # after somebody remembered to add the field twice.
+    #: When they pressed it, and settled. NULL means no cancellation pending.
+    cancel_requested_at: str | None = None
+    #: The date service stops — always the current term's end.
+    cancel_effective_on: str | None = None
+    #: When the term actually ended. The purge clock starts here.
+    ended_at: str | None = None
+    #: What settling the rest of the term would cost TODAY, in paise. Quoted
+    #: live rather than stored, because it shrinks as the term runs down.
+    cancel_balance_paise: int = 0
 
 
 class CheckoutOut(BaseModel):
@@ -105,13 +128,24 @@ async def _out(db: AsyncSession, row: Subscription) -> SubscriptionOut:
     charged = as_utc(row.last_charge_at)
     ends = as_utc(row.term_ends_at)
     accepted = await golive.terms_accepted(db, row.restaurant_id)
+    restaurant = await db.get(Restaurant, row.restaurant_id)
     return SubscriptionOut(
+        restaurant_name=restaurant.name if restaurant else "",
         plan_code=row.plan_code,
         plan_label=plan.label if plan else row.plan_code,
         status=row.status.value,
         term_months=row.term_months,
         charges_collected=row.charges_collected,
-        monthly_paise=plan.monthly_paise if plan else 0,
+        # ⚠️ **THE ROW, NOT THE PLAN, AND THIS WAS WRONG UNTIL README §182.**
+        # `plan.monthly_paise` is the ₹7,500 CEILING in `app/models/plan.py`;
+        # the figure actually registered on the mandate and actually debited is
+        # `subscriptions.monthly_paise`, the price a rep agreed. A restaurant
+        # negotiated to ₹2,500 was shown ₹7,500 a month on the staff console
+        # while Cashfree took ₹2,500. The commit that moved three other readers
+        # onto the row missed this one, and nothing displayed it to an owner
+        # until now — a cancellation balance computed from the wrong figure
+        # would have been an overcharge.
+        monthly_paise=row.monthly_paise,
         last_charge_at=charged.isoformat() if charged else None,
         last_charge_paise=row.last_charge_paise,
         next_debit_on=row.next_debit_on.isoformat() if row.next_debit_on else None,
@@ -123,6 +157,24 @@ async def _out(db: AsyncSession, row: Subscription) -> SubscriptionOut:
         trial_days_left=trial.days_left(row),
         trial_ends_at=(
             row.trial_ends_at.isoformat() if row.trial_ends_at else None
+        ),
+        cancel_requested_at=(
+            requested.isoformat() if (requested := as_utc(row.cancel_requested_at))
+            else None
+        ),
+        cancel_effective_on=(
+            effective.isoformat()
+            if (effective := as_utc(row.cancel_effective_on)) else None
+        ),
+        ended_at=(
+            ended_on.isoformat() if (ended_on := as_utc(row.ended_at)) else None
+        ),
+        # ⚠️ QUOTED LIVE, NEVER STORED. The balance shrinks every month the term
+        # runs down, so a figure written at any earlier moment is one the owner
+        # would be overcharged by. Zero once nothing is left to settle, and zero
+        # for a cancellation already recorded — there is nothing more to pay.
+        cancel_balance_paise=(
+            0 if cancellation.pending(row) else cancellation.balance_paise(row)
         ),
     )
 

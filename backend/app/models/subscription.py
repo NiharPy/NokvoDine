@@ -142,6 +142,24 @@ class Subscription(Base):
         # The scheduling pass of `BillingReconciler` asks exactly this: which
         # active subscriptions are due a cycle.
         Index("ix_subscriptions_next_debit", "status", "next_debit_on"),
+        # ⚠️ PARTIAL, BECAUSE ALMOST EVERY ROW IS NULL HERE. Both passes of
+        # `app/billing/cancellation.py` run every 15 minutes forever looking
+        # for the handful of restaurants that are leaving; a plain index would
+        # carry the whole table to find none of them.
+        Index(
+            "ix_subscriptions_cancel_effective",
+            "cancel_effective_on",
+            postgresql_where=text("cancel_effective_on IS NOT NULL"),
+        ),
+        Index(
+            "ix_subscriptions_ended",
+            "ended_at",
+            postgresql_where=text("ended_at IS NOT NULL"),
+        ),
+        # ⚠️ UNIQUE, FOR `uq_charge_txnid`'S REASON. This is what a Cashfree
+        # webhook is matched back to, and two rows sharing one would let a
+        # single payment end the wrong restaurant's plan.
+        UniqueConstraint("cancel_txnid", name="uq_subscription_cancel_txnid"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -297,6 +315,76 @@ class Subscription(Base):
     #: Separate from `last_charge_at` because "we looked" and "money moved" are
     #: different facts and only one of them is the customer's.
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # ----------------------------------------------------- leaving (README §182)
+    #
+    # ⚠️ **THE OWNER'S DECISION IS RECORDED HERE, AND `status` IS NOT TOUCHED
+    # UNTIL THE TERM ACTUALLY ENDS.** That separation is the whole design, and
+    # it is not tidiness: `Subscription.has_priority` below requires `status is
+    # active`, so flipping to `cancelled` the moment somebody presses the button
+    # would strip discovery priority they have paid for and are still being
+    # served under. They bought the term; they keep it.
+    #
+    # `app/billing/cancellation.py` is the only writer of all four.
+
+    #: When the owner pressed it. NULL means no cancellation is pending.
+    #:
+    #: ⚠️ SET WHEN THE BALANCE IS PAID, NOT WHEN THE BUTTON IS PRESSED. Terms
+    #: §12.2 makes the remainder of the term payable on leaving, and a
+    #: cancellation recorded before that payment lands is a restaurant that has
+    #: left without settling. The press opens a checkout; the webhook writes
+    #: this.
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    #: The date service stops — always this term's end, never sooner.
+    #:
+    #: ⚠️ A COPY OF `term_ends_at`, NOT A READ THROUGH TO IT, for
+    #: `trial_ends_at`'s reason directly above: a date derived on every read
+    #: moves when the thing it derives from is edited, and a restaurant that
+    #: was told a date must keep it. It also survives a plan change.
+    #:
+    #: ⚠️ Terms §12.1 asks for 30 days' notice before the term ends or it
+    #: renews. README §182 WAIVES that for self-serve cancellation — a button
+    #: that silently commits somebody to another six months because they
+    #: pressed it 29 days early is a dark pattern, not a notice period. So this
+    #: is this term's end whenever it is pressed.
+    cancel_effective_on: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    #: When the term actually ended and the kitchen was shut. **The purge clock
+    #: starts here**, not at `cancel_requested_at` — Terms §12.3 grants the
+    #: 30-day export window from termination, and a 6-month plan cancelled in
+    #: month one is served for five more months before this is stamped.
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    #: Our id for the balance payment. `xk<id>-<yymm>-<8 hex>`.
+    #:
+    #: ⚠️ **THE `xk` PREFIX IS LOAD-BEARING**, exactly as `nk`, `mk` and `dk`
+    #: are. `billing/service.apply_response` routes an incoming Cashfree webhook
+    #: by prefix, and this is now a FOURTH product on that one endpoint. Without
+    #: it a cancellation payment would have to be told from a mandate by
+    #: querying both and hoping one matched — and getting that wrong in the
+    #: other direction registers a standing instruction.
+    #:
+    #: ⚠️ AND IT IS A SEPARATE COLUMN FROM `mandate_txnid`, NOT A REUSE. That
+    #: one identifies the consent transaction that CREATED the mandate; this
+    #: identifies the one-off that ENDS it. A single column would make the
+    #: webhook's answer to "what is this payment for" depend on when it arrived.
+    cancel_txnid: Mapped[str | None] = mapped_column(String(32))
+
+    #: Why they left, if they said. Free text, and deliberately so.
+    #:
+    #: ⚠️ `String(200)`, NOT AN ENUM, AND THAT IS A DECISION RATHER THAN A
+    #: DEFAULT. `orders.cancellation_reason` is the same shape for the same
+    #: reason, and typing it as an enum took the order board down in production
+    #: — three of its four writers are machine-generated sentences, not enum
+    #: members. This column has the same mix ahead of it (an owner's typed
+    #: reason, and whatever a future automatic path writes), so it is settled
+    #: here rather than inherited by analogy later.
+    cancellation_reason: Mapped[str | None] = mapped_column(String(200))
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)

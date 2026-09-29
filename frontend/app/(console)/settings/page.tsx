@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 
 import { PageHeader } from "@/components/PageHeader";
 import PlacesAutocomplete from "@/components/PlacesAutocomplete";
+import PlanCard from "@/components/PlanCard";
 import SettlementCard from "@/components/admin/SettlementCard";
 import {
   ApiError,
@@ -99,7 +100,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        subtitle="Your delivery area and settlement bank account."
+        subtitle="Your delivery area, settlement bank account and plan."
       />
 
       {error && (
@@ -199,6 +200,13 @@ export default function SettingsPage() {
             setSettlementAttempt(attempt => attempt + 1);
           }}>Retry loading bank details</button>
         </div> : <p className="text-sm text-neutral-500">Loading settlement account…</p>}
+      </div>
+      {/* ⚠️ LAST ON THE PAGE, DELIBERATELY. It is the only destructive control
+          an owner has, and putting it above the settings they came here to
+          change would make ending the business the first thing they scroll
+          past. README §182. */}
+      <div className="mt-8 max-w-xl">
+        <PlanCard />
       </div>
     </>
   );

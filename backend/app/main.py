@@ -38,6 +38,7 @@ from app.api import (
     rider_app,
     self_delivery,
     settlement,
+    subscription,
     terms,
     ultra,
     support,
@@ -50,6 +51,7 @@ from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core import deployment, observability
 from app.core.db import SessionLocal
+from app.billing.cancellation import CancellationSweeper
 from app.payouts.loop import PayoutBuilder
 from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
@@ -341,10 +343,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         log.exception("payout builder failed to start; NOTHING WILL BE QUEUED "
                       "FOR SETTLEMENT until this process is restarted")
 
+    # ⚠️ IT ENDS TERMS ALWAYS, AND DESTROYS NOTHING UNLESS TOLD TO. The
+    # term-end pass shuts the kitchen of a restaurant whose owner cancelled —
+    # reversible, and the thing they asked for. The purge pass is gated behind
+    # `cancellation_purge_enabled`, which defaults False, because it is the only
+    # unattended hard delete in this system. README §182.
+    cancellation_sweeper = CancellationSweeper(SessionLocal)
+    app.state.cancellation_sweeper = cancellation_sweeper
+    try:
+        await cancellation_sweeper.start()
+    except Exception:  # noqa: BLE001
+        log.exception("cancellation sweeper failed to start; A CANCELLED "
+                      "RESTAURANT WILL KEEP TRADING past its term end until "
+                      "this process is restarted")
+
     try:
         yield
     finally:
         await inbox.stop()
+        # Writes no orders either, and a tick interrupted mid-teardown simply
+        # runs again next start — `ended_at` makes both passes idempotent.
+        await cancellation_sweeper.stop()
         # Moves no money and writes no orders, so it stops first.
         await payout_builder.stop()
         # Writes no orders, so it stops early — reverse start order.
@@ -408,6 +427,9 @@ app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
 app.include_router(settlement.router)
+# The owner's own plan, and the button that ends it. README §182. Tenant
+# scoped: it takes no `restaurant_id`, and `test_route_authz` enforces that.
+app.include_router(subscription.router)
 app.include_router(places.router)
 # Two mounts, one module. `partners.public_router` is `POST /api/join`, the
 # form on the `/partners` marketing page, and is open to the internet;

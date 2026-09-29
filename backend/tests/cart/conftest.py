@@ -41,8 +41,14 @@ from app.models.order import Order, OrderItem  # noqa: F401
 from app.models.outbox import OrderEventLog, OutboxEvent  # noqa: F401
 from app.models.restaurant import Restaurant
 from app.models.audit import AdminAuditEvent  # noqa: F401
+from app.models.document import RestaurantDocument  # noqa: F401
 from app.models.notification import Notification  # noqa: F401
-from app.models.taste import PreferenceSignal  # noqa: F401
+from app.models.taste import (  # noqa: F401
+    DinerTasteEdge,
+    MenuItemTasteEdge,
+    PreferenceSignal,
+    TasteNode,
+)
 
 _TABLES = [
     Base.metadata.tables[name]
@@ -95,6 +101,13 @@ _TABLES = [
         # `invoices` SELECT that decides so.
         "invoices",
         "invoice_lines",
+        # ⚠️ READ BEFORE THE CASCADE BY ANYTHING THAT DELETES A RESTAURANT.
+        # The rows naming these KYC files are destroyed with the tenant, so the
+        # object keys have to be collected first or the documents survive in
+        # Spaces with nothing referencing them — "an orphaned business PAN is
+        # somebody's identity document that nobody can find to delete".
+        # `app/billing/cancellation.py` does this on a timer.
+        "restaurant_documents",
         # ⚠️ CHECKED AT STARTUP, BEFORE ANY LOOP RUNS. One row naming the
         # environment this database serves; see `app/core/deployment.py`.
         "deployment",
@@ -165,6 +178,13 @@ _TABLES = [
         # to, which is why they were absent rather than deliberately excluded.
         "diners",
         "diner_taste_edges",
+        # ⚠️ THE EDGE TABLES POINT AT `taste_nodes`, so a CASCADE that deletes a
+        # restaurant reaches them and SQLite refuses on the missing referent.
+        # Anything that deletes a whole tenant needs the taste graph present
+        # even when it never writes a single edge — `app/billing/cancellation.py`
+        # purges one on a timer.
+        "taste_nodes",
+        "menu_item_taste_edges",
     )
 ]
 

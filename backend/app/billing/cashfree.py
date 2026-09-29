@@ -321,6 +321,35 @@ async def get_subscription(subscription_id: str) -> dict:
     return await _call("GET", f"/subscriptions/{subscription_id}")
 
 
+async def cancel_subscription(subscription_id: str) -> dict:
+    """Stop the mandate at Cashfree. No more debits, ever, on this one.
+
+    ⚠️ **THIS IS THE CALL THAT WAS MISSING, AND ITS ABSENCE WAS NOT VISIBLE
+    FROM ANYWHERE.** `SubscriptionStatus.cancelled` has existed since the table
+    did, `golive.py` reads it and the console renders a "Cancelled" pill — but
+    nothing ever wrote it, so nothing ever needed to tell the gateway. README
+    §182 gives an owner a button, and a local status change on its own would
+    leave the mandate live: the restaurant leaves, and the bank goes on debiting
+    them every month for a service they are no longer being given.
+
+    ⚠️ **IRREVERSIBLE AT THE GATEWAY.** Cashfree has no un-cancel; a restaurant
+    that changes its mind needs a NEW mandate through `create_subscription`,
+    which is why `app/billing/cancellation.py` only calls this once the owner
+    has settled the balance and the decision is real.
+
+    ⚠️ **AND IT MUST NOT BE MADE QUIETLY BEST-EFFORT.** `_call` keeps a refusal
+    body verbatim and raises; the caller commits nothing until this returns.
+    Swallowing the error would record a cancellation locally while the mandate
+    kept collecting — the one failure mode this function exists to prevent, and
+    the hardest to notice, because everything on our side would look right.
+    """
+    return await _call(
+        "POST",
+        f"/subscriptions/{subscription_id}/manage",
+        json={"action": "CANCEL"},
+    )
+
+
 async def charge(
     *,
     subscription_id: str,

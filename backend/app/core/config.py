@@ -145,6 +145,20 @@ class Settings(BaseSettings):
     # fail; a FastAPI background task has nowhere to put either fact, so the
     # message has to be a row before the work starts.
     inbound_queue_enabled: bool = False
+    #: Whether the cancellation sweeper may actually DESTROY a restaurant 30
+    #: days after its term ended. README §182.
+    #:
+    #: ⚠️ **DEFAULTS FALSE, AND THIS IS THE ONLY FLAG IN THIS FILE GUARDING AN
+    #: UNATTENDED HARD DELETE.** Every other job here sends a message or moves
+    #: a status; this one runs `delete_restaurant`'s sixteen-table cascade on a
+    #: timer, with nobody watching and no undo. Shipping it on by default would
+    #: mean the first deployment of §182 could destroy a tenant before anybody
+    #: had watched the term-end half behave for a single restaurant.
+    #:
+    #: ⚠️ THE TERM-END HALF IS NOT GATED BY THIS. Shutting a kitchen whose
+    #: owner cancelled is reversible and is the service they asked to end; only
+    #: the destruction waits for somebody to say yes.
+    cancellation_purge_enabled: bool = False
     voice_ordering_enabled: bool = False
     deepgram_api_key: str = ""
     # ⚠️ `multi` AND `te` ARE EXCLUSIVE, AND THE CHOICE IS DEPLOYMENT-WIDE.

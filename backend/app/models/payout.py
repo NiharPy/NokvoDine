@@ -128,8 +128,14 @@ class Payout(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    restaurant_id: Mapped[int] = mapped_column(
-        ForeignKey("restaurants.id", ondelete="CASCADE"), index=True
+    #: ⚠️ **NULLABLE AND `SET NULL` SINCE README §182**, for `invoices`' reason:
+    #: this is money that left NOKVO's bank for somebody else's, and
+    #: `app/legal/restaurant-deletion/v1.md` §4.3 retains settlement records as
+    #: "tax, accounting and payment-regulation law requires". `amount_paise` is
+    #: already frozen at the moment it was computed, so an orphaned row is
+    #: still a complete record of one transfer.
+    restaurant_id: Mapped[int | None] = mapped_column(
+        ForeignKey("restaurants.id", ondelete="SET NULL"), index=True
     )
 
     status: Mapped[PayoutStatus] = mapped_column(
@@ -193,8 +199,13 @@ class PayoutItem(Base):
     payout_id: Mapped[int] = mapped_column(
         ForeignKey("payouts.id", ondelete="CASCADE"), index=True
     )
-    order_id: Mapped[int] = mapped_column(
-        ForeignKey("orders.id", ondelete="CASCADE"), index=True
+    #: ⚠️ **`SET NULL` SINCE README §182**, for `invoices.order_id`'s reason:
+    #: `orders` cascades from `restaurants`, so CASCADE here would empty a
+    #: surviving payout of every line the moment its restaurant was purged.
+    #: `share_paise` is frozen when the batch is built, so a line naming no
+    #: order is still a complete record of what was transferred for it.
+    order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orders.id", ondelete="SET NULL"), index=True
     )
     #: What this order contributed, as computed when the batch was built.
     share_paise: Mapped[int] = mapped_column(BigInteger)

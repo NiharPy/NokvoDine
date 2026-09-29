@@ -708,6 +708,42 @@ class MetaOnboardingProvider:
         )
         return bool(data.get("success"))
 
+    async def deregister_phone(self, phone_number_id: str, token: str) -> bool:
+        """Hand the number back. The mirror of `register_phone` above.
+
+        ⚠️ **THIS IS WHAT LETS A DEPARTING RESTAURANT TAKE ITS NUMBER
+        ELSEWHERE.** Terms §12.3 promises to disconnect the integration when a
+        restaurant leaves; leaving the number registered for Cloud API sending
+        on our WABA would keep it ours in the only sense that matters — the
+        owner could not onboard it anywhere else, including back here, without
+        a support conversation. README §182.
+
+        ⚠️ **AND IT IS NOT THE SAME ACT AS RETIRING THE CONNECTION ROW.**
+        `OnboardingService.disconnect` transitions our own record to `retired`
+        and keeps it, because that row IS the audit trail of a connection that
+        existed. This releases the asset at Meta. One is bookkeeping, the other
+        is somebody's phone number.
+
+        Returns False rather than raising when Meta refuses: a number already
+        deregistered, or one on a WABA that has itself been removed, is the
+        outcome this wanted. The caller logs it and moves on — a restaurant's
+        data must not stay alive because a teardown step was already done.
+        """
+        try:
+            data = await self._request(
+                "POST",
+                f"{phone_number_id}/deregister",
+                token=token,
+                json={"messaging_product": "whatsapp"},
+            )
+        except OnboardingError as exc:
+            log.warning(
+                "deregister refused for phone_number_id %s: %s",
+                phone_number_id, exc,
+            )
+            return False
+        return bool(data.get("success"))
+
     # --------------------------------------------------- 3. subscribe + verify
     async def _subscribed_app_ids(self, waba_id: str, token: str) -> set[str]:
         """Which apps actually receive this WABA's webhooks.
