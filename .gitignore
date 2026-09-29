@@ -43,3 +43,20 @@ frontend/out/
 frontend/.env.local
 frontend/next-env.d.ts
 frontend/tsconfig.tsbuildinfo
+
+# rider-android
+#
+# ⚠️ THIS SECTION WAS MISSING UNTIL 2026-09-30, AND `git add -A` FOUND OUT. The
+# module was added with `backend/` and `frontend/` already covered here and no
+# entry of its own, so a build left 19 files of Gradle output staged alongside
+# real work — caches, lock files and a problems report — and they had to be
+# spotted and unstaged by hand before the commit.
+#
+# `local.properties` is the one that would actually hurt: Gradle writes the
+# local Android SDK path into it, which is a machine's filesystem layout and
+# breaks every other checkout that inherits it. It has never existed here, and
+# this is what keeps it that way.
+rider-android/.gradle/
+rider-android/build/
+rider-android/app/build/
+rider-android/local.properties
