@@ -165,15 +165,60 @@ async def test_answering_places_nothing(db, restaurant, menu):
     assert orders == []
 
 
-async def test_answering_hands_back_a_menu_to_order_from(db, restaurant, menu):
+@pytest.mark.parametrize(
+    ("tap", "confirmation"),
+    [("mode:takeaway", "Collection it is"), ("mode:delivery", "Delivery it is")],
+)
+async def test_answering_hands_back_a_menu_to_order_from(
+    db, restaurant, menu, tap, confirmation
+):
     """A tap with no visible effect reads as a dropped tap. The confirmation
-    says which button landed; the list beside it is the way on."""
+    says which button landed; the list beside it is the way on.
+
+    ⚠️ BOTH BUTTONS, AND THE SECOND ONE WAS NOT COVERED. This asserted
+    `mode:takeaway` alone, so half the greeting's question — the half most
+    diners tap — had no test saying a menu comes back at all. The two share
+    `_choose_mode` today, which is exactly why a regression in it would have
+    been caught on one path and shipped on the other.
+    """
     await _both(db, restaurant)
 
-    replies = await CartNavigation(db).handle(restaurant, DINER, "mode:takeaway")
+    replies = await CartNavigation(db).handle(restaurant, DINER, tap)
 
-    assert "Collection it is" in replies[0]["text"]["body"]
+    assert confirmation in replies[0]["text"]["body"]
     assert replies[1]["interactive"]["type"] == "list"
+
+
+@pytest.mark.parametrize("tap", ["mode:takeaway", "mode:delivery"])
+async def test_a_menu_follows_the_answer_even_when_a_cart_is_already_open(
+    db, restaurant, menu, tap
+):
+    """⚠️ THE OTHER HALF OF "AND THEN WHAT", AND IT TAKES A DIFFERENT BRANCH.
+
+    `_choose_mode` answers an EMPTY cart with the menu and a cart with lines in
+    it with the cart — repriced, because the delivery line has just changed.
+    Two branches, and only the first was tested, so "the menu list appears
+    after either button" rested on the branch a returning diner does not take.
+
+    It holds on both, because `summary` carries its own list ("Anything else?
+    Tap a dish to add it."). That is the property worth pinning: whichever
+    button, whatever the cart, the diner is left with something to order from
+    rather than a confirmation and a dead end.
+    """
+    from app.cart.service import CartService
+
+    await _both(db, restaurant)
+    await CartService(db).add_item(
+        restaurant.id, DINER, menu["chicken_biryani"].id, 1
+    )
+
+    replies = await CartNavigation(db).handle(restaurant, DINER, tap)
+
+    assert any(
+        r.get("type") == "interactive"
+        and r["interactive"].get("type") == "list"
+        for r in replies
+    ), "answering left the diner with no way to order"
 
 
 async def test_an_unknown_mode_is_ignored_rather_than_raising(

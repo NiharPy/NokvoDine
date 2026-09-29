@@ -21941,3 +21941,50 @@ diners stranded mid-order. If hand-replies turn out to be this constant by
 nature, the honest next question is whether an owner typing should pause the bot
 at all once it is trusted to answer — a bigger change than a constant, and one
 nobody has asked for yet.
+
+---
+
+## 181. "And then what" had a test on one branch out of four (2026-09-29)
+
+The greeting's two buttons went live (§179, §180) and the question that follows
+is the obvious one: after a diner taps Delivery or Takeaway, do they get
+something to order from?
+
+**They do, on all four paths** — and only one of the four was tested.
+
+`_choose_mode` branches on the cart:
+
+|  | empty cart | cart with lines |
+|---|---|---|
+| **`mode:takeaway`** | confirmation + menu list ✅ *tested* | cart + "Anything else?" list ✅ |
+| **`mode:delivery`** | confirmation + menu list ✅ | cart + "Anything else?" list ✅ |
+
+`test_answering_hands_back_a_menu_to_order_from` asserted the top-left cell
+alone. So the half of the question most diners tap — **Delivery** — had no test
+saying a menu came back at all, and the branch a RETURNING diner takes had none
+either. The two modes share `_choose_mode` today, which is exactly why a
+regression in it would have been caught on one path and shipped on the other.
+
+⚠️ **AND THE SECOND BRANCH WAS NOT WHAT IT LOOKED LIKE.** A cart with lines in
+it answers with the CART, not the menu — the confirmation is replaced by a
+repriced order, because the delivery line has just changed. Written as a test
+that asserted "no menu list here", it **failed**: `summary` carries its own list
+(*"Anything else? Tap a dish to add it."*), so the diner is left with a way to
+order on that path too. The test now pins the property that actually matters
+rather than the mechanism somebody guessed at:
+
+> whichever button, whatever the cart, the diner is left with something to order
+> from rather than a confirmation and a dead end.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `tests/cart/test_fulfilment_greeting.py` — the menu-follows test is parametrised over both modes, and a second covers the open-cart branch |
+
+No production code changed. The behaviour was already right on every path; what
+was missing was anything that would notice if it stopped being.
+
+### Verified
+
+**4339 passed, 21 skipped.** Four cells, four assertions.
