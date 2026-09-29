@@ -42,6 +42,7 @@ on:
           - pidge          # what Pidge has actually told us: callbacks, and whether its orders carry a rider position
           - courier        # could a courier order be quoted and booked right now - read from STATE, not logs
           - fulfilment     # why a diner is not offered Delivery and Takeaway on the greeting
+          - gated          # was the bot told to stay quiet, and when - the pause, from the log
 
 permissions:
   contents: read
@@ -117,6 +118,14 @@ jobs:
             # and an error code, and nothing here should be printing a diner's
             # message body into a workflow log.
             send-errors)  CMD="" ;;
+            # ⚠️ THE GATE ITSELF LOGS NOTHING - it increments
+            # `MESSAGES_GATED` and stays silent, which is correct behaviour
+            # and useless after the fact, because a counter has no clock. The
+            # one line that DOES carry a timestamp is the echo handler
+            # announcing the pause it just set, and until now nothing could
+            # read it. `bot` above reports the same pause from the database
+            # and survives a restart; this says WHAT SET IT.
+            gated)        CMD="" ;;
             flow-endpoint) CMD="" ;;
             pidge)        CMD="" ;;
             *) echo "unknown task"; exit 2 ;;
@@ -158,6 +167,25 @@ jobs:
             $COMPOSE logs --since 24h --no-color api 2>&1 \
               | grep -aiE "nokvo\.delivery\.pidge|pidge callback|pidge order payload|pidge refused|pidge account|authenticated by" \
               | tail -60 || echo "pidge has said nothing in the last 24h"
+            echo "::endgroup::"
+            exit 0
+          fi
+          if [ "${{ inputs.task }}" = "gated" ]; then
+            echo "::group::gated"
+            # ⚠️ SIX HOURS, AND IT STILL LOSES TO A DEPLOY. `logs` covers the
+            # CURRENT container only, so a release between the silence and
+            # this command throws the answer away - the same trap `pidge`
+            # records. `python -m app.diagnose bot` reads the pause out of the
+            # database instead and survives that; run BOTH, and believe the
+            # database when they disagree.
+            #
+            # ⚠️ THE PATTERN NAMES GATES, NOT MESSAGES. Every line matched
+            # here carries a restaurant id, a duration or a phone_number_id
+            # and nothing else - no diner number and no message body, the
+            # rule `send-errors` already follows.
+            $COMPOSE logs --since 6h --no-color api 2>&1 \
+              | grep -aiE "owner reply seen|bot paused|no active tenant for phone_number_id" \
+              | tail -60 || echo "no gate activity logged in the last 6h"
             echo "::endgroup::"
             exit 0
           fi

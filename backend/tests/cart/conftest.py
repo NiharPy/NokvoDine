@@ -40,6 +40,7 @@ from app.models.delivery import (  # noqa: F401
 from app.models.order import Order, OrderItem  # noqa: F401
 from app.models.outbox import OrderEventLog, OutboxEvent  # noqa: F401
 from app.models.restaurant import Restaurant
+from app.models.audit import AdminAuditEvent  # noqa: F401
 from app.models.notification import Notification  # noqa: F401
 from app.models.taste import PreferenceSignal  # noqa: F401
 
@@ -103,6 +104,12 @@ _TABLES = [
         # The notifier checks it on every `order_preparing` send, to decide
         # whether this tenant has a tracker flow to send instead of plain text.
         "whatsapp_accounts",
+        # ⚠️ `app/diagnose.py:_bot` ASKS WHO LAST FLIPPED THE BOT SWITCH, and
+        # the answer to "why was it silent" is half missing without it — the
+        # audit trail is what proved the switch had been ON for four of the
+        # five messages it was blamed for. The diagnostic reads this table on
+        # every run, so any suite that exercises it needs the table to exist.
+        "admin_audit_log",
         "outbox_events",
         "order_event_log",
         # `place_order` now enqueues a taste signal in the SAME transaction as

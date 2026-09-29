@@ -21578,3 +21578,111 @@ out rather than reasoned about.
 **Nothing clears a stale `fulfilment_chosen` in bulk.** If the diagnostic finds
 several, the honest fix is a one-off write with its own approval — not something
 a read-only diagnostic may do, per that workflow's own rule.
+
+---
+
+## 177. The report said "0 paused" about a gate that had closed twelve seconds earlier (2026-09-29)
+
+Five "hi"s to Nihar's Biriyani, no reply. **Diagnose → bot** was dispatched and
+answered: `bot_enabled is False`. That was true when it ran, and it was not the
+reason — the report's own audit trail, four lines further down, said so:
+
+```
+05:17:58 → True          05:19:34  ignored   ← switch ON
+                         05:19:42  ignored   ← switch ON
+05:19:45 → False         05:19:49  ignored   ← switch OFF
+05:19:59 → True          05:20:23  ignored   ← switch ON
+                         05:20:38  ignored   ← switch ON
+05:20:42 → False
+```
+
+**Four of the five arrived with the switch ON.** The switch explains one.
+
+Everything upstream was fine and the report proved it: all five reached the
+webhook, resolved to restaurant 1, and were recorded `ignored` — the status
+`webhooks.py:handle_inbound` writes when it *deliberately* stays quiet.
+Diagnose → send-errors found no refused send in 3h, so the bot never tried to
+speak. `status=live`, `can_send=True`. Not Meta, not credentials, not a crash.
+
+### The gate that was open by the time anybody looked
+
+`handle_inbound` has exactly two silent gates: `bot_disabled` and
+`conversation_paused`. With the switch on, only the second is left — and a
+pause lasts `gate.PAUSE`, **ten minutes**.
+
+The report ran at **05:30:50**. A pause covering the last message (05:20:38)
+ends at **05:30:38**. It printed `conversations paused 0 active` twelve seconds
+after the evidence expired.
+
+⚠️ **AND THE EVIDENCE WAS NEVER GONE — THE REPORT THREW IT AWAY.**
+`gate.pause` writes a timestamp and *nothing sweeps it*; `app/messaging/gate.py`
+says so deliberately ("a timestamp in the past simply reads as 'not paused'").
+The expired value was sitting in `diner_sessions.bot_paused_until` the whole
+time. `_bot` filtered to `> now` and printed only the surviving count.
+
+That is the defect. **The report answered "is a conversation paused right now"
+when the question it exists for is always "why was it silent then".** A
+diagnostic whose subject is a ten-minute window, read by a human who asks hours
+later, cannot describe only the instant it runs in.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/diagnose.py` — `_bot` section 5, the footer, and `_span` |
+| Changed | `.github/workflows/diagnose.yml` — the `gated` choice |
+| Changed | `tests/cart/conftest.py` — `admin_audit_log`, which `_bot` reads |
+| New | `tests/cart/test_diagnose_bot_pause.py` — 10 tests |
+
+**Pauses that have ENDED are reported, with their age**, for `_LAPSED_WINDOW` —
+12 hours, because the complaint arrives on a human timescale ("I tested this
+morning") and a report that has already forgotten is the thing being fixed.
+
+⚠️ **IN THEIR OWN BLOCK, NOT IN `problems`.** That module promises the gates in
+the order `handle_inbound` applies them, first closed one first. A gate that has
+since reopened is not a closed gate, and folding it in would make **LIKELIEST
+CAUSE** name something untrue. It prints under **RECENTLY CLOSED**, and it
+prints *even when every gate is open* — because that combination is precisely
+this incident.
+
+**Diagnose → gated** greps the api log for the echo handler announcing a pause.
+The gate itself logs nothing — it increments `MESSAGES_GATED` and stays silent,
+which is correct and useless afterwards, because a counter has no clock.
+⚠️ It still loses to a deploy: `docker compose logs` covers the current
+container only. `bot` reads the same pause from the database and survives a
+restart. **Run both; believe the database when they disagree.**
+
+`_span` renders durations as `12h` / `10m` / `12s`. `str(timedelta(hours=12))`
+is `12:00:00`, three columns from a real timestamp in the same report.
+
+Section 5 and 6 now mask diner numbers to their last four digits — the rule
+§176 set for `login` and `fulfilment`, applied to the report that predates it.
+
+### Verified
+
+**4329 passed, 21 skipped.** The lapsed pause, the window that excludes an old
+one, the active pause still reporting as the likeliest cause, the masking, and
+`_span` never rendering a colon.
+
+### Still open
+
+⚠️ **THE CAUSE OF THIS PARTICULAR SILENCE IS NARROWED, NOT PROVEN.** A
+conversation pause is the only gate left that fits, and `smb_message_echoes` is
+subscribed on app `1380264684311808` — so echoes are delivered and
+`gate.pause` can fire. What is not yet confirmed is *what set it*: the owner
+typing by hand in the Business app, or an echo of our own send that missed the
+`bot_sent_messages` ledger — the self-pause `app/messaging/gate.py` warns about,
+which would read to a diner as exactly this.
+
+One fact still argues against the pause: the session for the busiest diner
+carries a `last_diner_message_at` stamp inside the burst, and that column is
+written **below** the gate (`webhooks.py:1074`). Either the pause landed between
+two messages, or something after the gate ate one. Diagnose → gated on the next
+occurrence separates them.
+
+**This deploy destroys the log evidence for 2026-09-29.** Recreating the api
+container throws its output away, so `gated` cannot be run retroactively for
+this incident — the same trap the `pidge` task already records. The database
+half survives: the expired `bot_paused_until` is still in the row and falls
+inside the 12-hour window, so **Diagnose → bot immediately after this deploy is
+the one chance to read it.**

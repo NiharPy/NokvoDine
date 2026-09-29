@@ -41,8 +41,41 @@ from app.models import (
     WhatsAppAccount,
 )
 from app.chat import idle
+from app.messaging import gate
 from app.models.messaging import DinerSession
 from app.models.whatsapp import ACTIVE
+
+#: How far back `_bot` looks for a conversation pause that has already ENDED.
+#:
+#: ⚠️ THE REPORT IS READ HOURS AFTER THE SILENCE IT IS ASKED ABOUT, AND THAT
+#: GAP IS THE WHOLE BUG THIS CONSTANT EXISTS FOR. A pause lasts
+#: `gate.PAUSE` — ten minutes — and nothing sweeps the column afterwards, so
+#: the evidence survives long after the gate it closed has reopened. On
+#: 2026-09-29 five messages went unanswered at 05:19 UTC and this report ran
+#: at 05:30:50, twelve seconds after the pause covering them lapsed; it said
+#: "0 active" and blamed a switch that had been ON for four of the five.
+#:
+#: Twelve hours rather than a tighter window because the complaint arrives on
+#: a human timescale — "I tested this morning" — and a report that has already
+#: forgotten by the time somebody asks is the thing being fixed.
+_LAPSED_WINDOW = timedelta(hours=12)
+
+
+def _span(value: timedelta) -> str:
+    """A duration a reader converts at a glance.
+
+    ⚠️ `str(timedelta)` RENDERS `12:00:00`, WHICH READS AS A CLOCK TIME. In a
+    report whose other columns are genuine timestamps, "paused 0 active, 1
+    lapsed in the last 12:00:00" invites somebody to read a window as noon.
+    """
+    seconds = int(value.total_seconds())
+    if seconds >= 3600:
+        hours, rest = divmod(seconds, 3600)
+        return f"{hours}h" if rest < 60 else f"{hours}h{rest // 60}m"
+    if seconds >= 60:
+        minutes, rest = divmod(seconds, 60)
+        return f"{minutes}m" if rest == 0 else f"{minutes}m{rest}s"
+    return f"{seconds}s"
 
 
 def _usage() -> int:
@@ -53,6 +86,13 @@ def _usage() -> int:
 async def _bot() -> int:
     now = datetime.now(UTC)
     problems: list[str] = []
+    # ⚠️ SEPARATE FROM `problems`, DELIBERATELY. This module's docstring
+    # promises the gates in the order `handle_inbound` applies them, first
+    # closed one first, and a gate that has since REOPENED is not a closed gate
+    # — folding it in would make "LIKELIEST CAUSE" name something that is not
+    # true right now. It is still the likeliest cause of silence somebody is
+    # asking about in the past tense, which is why it is reported at all.
+    history: list[str] = []
 
     async with SessionLocal() as db:
         accounts = (
@@ -104,6 +144,15 @@ async def _bot() -> int:
 
             # 5. Per-conversation pause — the owner replying by hand. Sliding,
             #    so an active one means somebody is answering RIGHT NOW.
+            #
+            # ⚠️ AND ONE THAT HAS ENDED IS STILL THE ANSWER. `gate.pause`
+            #    writes a timestamp and nothing sweeps it, so an expired value
+            #    is a RECORD of a gate that was closed — for ten minutes, over
+            #    a window that has almost certainly passed by the time anybody
+            #    runs this. Filtering to `> now` and printing only the count
+            #    threw that record away, which is how this report came to blame
+            #    `bot_enabled` for five messages on 2026-09-29 when its own
+            #    audit trail showed the switch was ON for four of them.
             paused = (
                 (
                     await db.execute(
@@ -116,15 +165,39 @@ async def _bot() -> int:
                 .scalars()
                 .all()
             )
-            active = [s for s in paused if as_utc(s.bot_paused_until) > now]
+            active: list[tuple[DinerSession, datetime]] = []
+            lapsed: list[tuple[DinerSession, datetime]] = []
+            for s in paused:
+                until = as_utc(s.bot_paused_until)
+                if until > now:
+                    active.append((s, until))
+                elif until > now - _LAPSED_WINDOW:
+                    lapsed.append((s, until))
+            lapsed.sort(key=lambda pair: pair[1], reverse=True)
+
             print(f"  5. conversations paused {len(active)} active"
+                  f", {len(lapsed)} lapsed in the last {_span(_LAPSED_WINDOW)}"
                   f"{'' if not active else '   ⚠️ owner is replying by hand'}")
-            for s in active[:5]:
-                print(f"       {s.diner_wa_id} until {as_utc(s.bot_paused_until)}")
+            for s, until in active[:5]:
+                print(f"       {_masked(s.diner_wa_id)} until {until}")
+            # ⚠️ WITH ITS AGE, NOT JUST ITS TIMESTAMP. "ended 00:00:12 before
+            #    this ran" is what makes somebody check whether the messages
+            #    they are asking about fell inside it; a bare clock time is a
+            #    fact nobody converts.
+            for s, until in lapsed[:5]:
+                print(f"       {_masked(s.diner_wa_id)} ended {until} "
+                      f"({_span(now - until)} ago)")
             if active:
                 problems.append(
                     f"restaurant {a.restaurant_id}: {len(active)} conversation(s) "
                     "paused because the business was seen replying by hand"
+                )
+            for s, until in lapsed[:5]:
+                history.append(
+                    f"restaurant {a.restaurant_id}: {_masked(s.diner_wa_id)} was "
+                    f"paused until {until} ({_span(now - until)} ago) — any "
+                    f"message from them in the {_span(gate.PAUSE)} before that "
+                    "got no reply, by design"
                 )
 
             # 6. The idle-reset clock. Read-only, and the answer to "why did my
@@ -158,8 +231,8 @@ async def _bot() -> int:
                     else:
                         state = f"active, {span - (now - last)} of grace left"
                     source = "stamp" if sess.last_diner_message_at else "ledger"
-                    print(f"       {sess.diner_wa_id}  stage={sess.stage}  "
-                          f"[{source}] {state}")
+                    print(f"       {_masked(sess.diner_wa_id)}  "
+                          f"stage={sess.stage}  [{source}] {state}")
             print()
 
         # ---- is anything even arriving? A silent webhook is a different fault.
@@ -222,10 +295,22 @@ async def _bot() -> int:
         print("LIKELIEST CAUSE, first closed gate first:")
         for p in problems:
             print(f"  • {p}")
-        return 1
-    print("Every gate is open. If the bot is still silent the fault is outside")
-    print("them — check the flows/messages webhook and Meta's own delivery.")
-    return 0
+    else:
+        print("Every gate is open RIGHT NOW. If the bot is still silent the")
+        print("fault is outside them — check the flows/messages webhook and")
+        print("Meta's own delivery.")
+    if history:
+        # ⚠️ PRINTED EVEN WHEN EVERY GATE IS OPEN, because that combination is
+        # exactly the incident: a diner got silence, the pause lapsed, and by
+        # the time anybody looked the report had nothing to say.
+        print()
+        print("RECENTLY CLOSED — a gate that has since reopened. The report")
+        print("above describes THIS INSTANT; a pause lasts only "
+              f"{_span(gate.PAUSE)}, so")
+        print("silence somebody is asking about in the past tense belongs here:")
+        for h in history:
+            print(f"  • {h}")
+    return 1 if problems else 0
 
 
 async def _checkout() -> int:
