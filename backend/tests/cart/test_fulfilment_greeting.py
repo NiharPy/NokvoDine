@@ -73,9 +73,16 @@ async def test_the_menu_still_travels_with_the_question(db, restaurant, menu):
 async def test_a_delivery_only_kitchen_is_greeted_exactly_as_before(
     db, restaurant, menu
 ):
-    """⚠️ THE COMPATIBILITY ASSERTION. `delivery_only` is what every restaurant
-    on the platform is until somebody runs `app.fulfilment set`, so this is the
-    greeting almost everybody gets: plain text, no buttons, no question."""
+    """⚠️ THE COMPATIBILITY ASSERTION, AND IT PINS THE MODE SINCE §179.
+    `delivery_only` used to be what every restaurant was until somebody ran
+    `app.fulfilment set`, so this test leaned on the fixture default. The
+    default is now `both`, and a test ABOUT delivery_only that gets its subject
+    from a default is a test that silently changes subject the day the default
+    moves — which is exactly what it did. This is still the greeting every
+    kitchen that does not do collection gets: plain text, no buttons."""
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
+
     replies = await welcome(db, restaurant, DINER)
 
     assert replies[0]["type"] == "text"
@@ -452,8 +459,11 @@ async def test_placing_an_order_where_there_was_no_choice_answers_nothing(
     db, restaurant, menu
 ):
     """The bug. `delivery_only` offers one button, so tapping it is a checkout
-    and not a decision about fulfilment."""
+    and not a decision about fulfilment. Pinned since §179 moved the default."""
     from app.cart.service import CartService
+
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
 
     svc = CartService(db)
     await svc.add_item(restaurant.id, DINER, menu["chicken_biryani"].id, 1)
@@ -472,6 +482,11 @@ async def test_the_question_survives_a_kitchen_turning_collection_on(
     mid-cart when the kitchen switches to `both` must still be asked."""
     from app.cart.service import CartService
     from app.models.restaurant import FulfilmentModes
+
+    # The kitchen has to START without the choice for "turning it on" to mean
+    # anything. Pinned since §179 made `both` the default.
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
 
     await CartService(db).add_item(
         restaurant.id, DINER, menu["chicken_biryani"].id, 1

@@ -178,10 +178,16 @@ async def test_the_same_kitchen_is_unsettled_for_a_delivery(db, restaurant, menu
 
 
 async def test_a_delivery_only_kitchen_offers_no_choice(db, restaurant, menu):
-    """⚠️ THE DEFAULT, AND THE COMPATIBILITY ASSERTION. Every restaurant on the
-    platform is `delivery_only` until somebody changes it, so this is what all
-    of them must keep seeing: one button, worded exactly as before."""
+    """⚠️ THE COMPATIBILITY ASSERTION, NO LONGER THE DEFAULT. Until §179 every
+    restaurant was `delivery_only` until somebody changed it and this test read
+    that from the fixture; the default is now `both`, so the subject is set
+    here. This is what a kitchen that does not do collection must keep seeing:
+    one button, worded exactly as before."""
     from app.chat.navigation import CartNavigation
+    from app.models.restaurant import FulfilmentModes
+
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
 
     svc, _ = await _cart(db, restaurant, menu, takeaway=False)
     replies = await CartNavigation(db).summary(restaurant.id, DINER)

@@ -278,11 +278,27 @@ class Restaurant(Base):
 
     #: Which ways this kitchen will hand food over.
     #:
-    #: ⚠️ **DEFAULTS TO `delivery_only`, WHICH IS WHAT EVERY RESTAURANT ALREADY
-    #: DOES.** The same compatibility story `delivery_radius_km` tells directly
-    #: below: nothing changes for anyone already on the platform until somebody
-    #: sets a value. A default of `both` would silently start asking every
-    #: diner on the platform a question their restaurant never agreed to answer.
+    #: ⚠️ **DEFAULTS TO `both` SINCE README §179, REVERSING §169.** A new
+    #: kitchen is asked "delivery or takeaway?" from its first diner, and one
+    #: that does not do collection is set to `delivery_only` during onboarding.
+    #:
+    #: §169 defaulted this to `delivery_only` and gave a reason that was right
+    #: at the time and is worth keeping, because it still governs EXISTING
+    #: rows: *"A default of `both` would silently start asking every diner on
+    #: the platform a question their restaurant never agreed to answer."*
+    #:
+    #: ⚠️ **THAT ARGUMENT IS ABOUT ROWS THAT ALREADY EXIST, AND THIS CHANGE
+    #: DOES NOT TOUCH ONE.** `a1c7f4e93b26` alters the column DEFAULT and runs
+    #: no UPDATE; a default applies to an INSERT that omits the column and to
+    #: nothing else. Every kitchen already on the platform keeps whatever it
+    #: has. What changes is where the burden falls for the NEXT one: opt out of
+    #: collection rather than opt in.
+    #:
+    #: ⚠️ **AND THE ONBOARDING WIZARD DOES NOT SEND THIS FIELD** —
+    #: `app/schemas/admin.py:RestaurantCreate` has no `fulfilment_modes` — so
+    #: the default is not one input among several, it is the whole answer for
+    #: every kitchen created through the console. The day that field is added,
+    #: the rep answers and this stops deciding.
     #:
     #: ⚠️ **AND IT COULD NOT HANG OFF THE TWO SWITCHES THAT ALREADY EXIST.**
     #: `self_delivery` means "carries its own food" and `app/api/courier.py:
@@ -294,8 +310,8 @@ class Restaurant(Base):
     #: is a screen nobody should have to tap through.
     fulfilment_modes: Mapped["FulfilmentModes"] = mapped_column(
         Enum(FulfilmentModes, name="fulfilment_modes", native_enum=False),
-        default=FulfilmentModes.delivery_only,
-        server_default=text("'delivery_only'"),
+        default=FulfilmentModes.both,
+        server_default=text("'both'"),
     )
 
     #: How far this kitchen will deliver, in kilometres.

@@ -31,15 +31,28 @@ def _point_at_the_test_database(monkeypatch, sessions):
 async def test_it_names_delivery_only_as_the_reason_and_says_how_to_change_it(
     db, restaurant, capsys
 ):
-    """The first cause, which is also the default every restaurant ships with."""
+    """The first cause — no longer the default, which is the point of §179.
+
+    Pinned rather than inherited: this asserts what the report says about a
+    kitchen that does NOT offer collection, and since §179 the fixture default
+    is `both`.
+    """
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
+
     code = await _fulfilment()
 
     out = capsys.readouterr().out
     assert code == 1, "not asking is a finding, not an all-clear"
     assert "delivery_only" in out
     assert "NO KITCHEN OFFERS BOTH" in out
-    # ⚠️ THE FIX IS IN THE OUTPUT. A diagnosis that names a cause and leaves
-    # somebody to find the command is half a diagnosis.
+    # ⚠️ AND IT MUST NOT STILL CALL THAT THE DEFAULT. The old wording sent
+    # somebody away reassured by a fact §179 reversed.
+    assert "THAT IS NO LONGER THE DEFAULT" in out
+    # ⚠️ THE FIX IS IN THE OUTPUT, AND IT HAS TO BE ONE THAT CAN BE RUN. §178:
+    # naming only `scripts/with-db.sh` is what brought the same report back a
+    # third time, because it needs the caller on the production allow-list.
+    assert "Repair -> fulfilment" in out
     assert "app.fulfilment set" in out
 
 

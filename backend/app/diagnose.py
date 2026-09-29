@@ -2010,10 +2010,12 @@ async def _fulfilment() -> int:
         asks = []
         for row in restaurants:
             modes = row.fulfilment_modes
+            # See `app/fulfilment.py:status` for why the second note stopped
+            # claiming "nobody has changed it" when §179 moved the default.
             note = (
-                "  <- the greeting ASKS here"
+                "  <- the greeting ASKS here (the default since §179)"
                 if modes is FulfilmentModes.both
-                else "  (default — nobody has changed it)"
+                else "  (no collection — chosen, or onboarded before §179)"
                 if modes is FulfilmentModes.delivery_only
                 else ""
             )
@@ -2024,11 +2026,24 @@ async def _fulfilment() -> int:
 
         if not asks:
             print("⛔ NO KITCHEN OFFERS BOTH, so no greeting anywhere asks.")
-            print("   That is the default and it is not a bug: README §169")
-            print("   refuses to default anybody to `both`, because it would")
-            print("   offer collection for kitchens that never agreed to it.")
+            # ⚠️ THIS USED TO SAY "that is the default and it is not a bug",
+            # citing §169. Since §179 it is NOT the default — a kitchen created
+            # today offers `both` — so the same sentence would now send
+            # somebody away reassured by a fact that had reversed under them.
+            print("   ⚠️ THAT IS NO LONGER THE DEFAULT. README §179 reversed")
+            print("   §169: a kitchen created today offers `both`. So every")
+            print("   row above was either set to delivery_only deliberately")
+            print("   or onboarded before §179 and never changed.")
             print()
-            print("   Turn it on for one:")
+            # ⚠️ THE COMMAND THAT CAN ACTUALLY BE RUN, WHICH IS THE WHOLE POINT
+            # OF §178. This named `scripts/with-db.sh` alone for three reports
+            # running, and every one ended with somebody unable to run it: that
+            # script needs the caller's laptop on the production allow-list, a
+            # race §176 gave up on winning. A diagnosis whose fix is
+            # unreachable is how the same report comes back a third time.
+            print("   Turn it on for one — Actions -> Repair -> fulfilment,")
+            print("   restaurant_id <id>, fulfilment_mode both. Or, from a")
+            print("   machine that IS on the allow-list:")
             print("     scripts/with-db.sh nokvo_prod .venv/bin/python \\")
             print("       -m app.fulfilment set <id> both")
             return 1

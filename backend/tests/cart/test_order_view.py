@@ -45,6 +45,19 @@ def rows(payload):
 
 @pytest.fixture
 async def cart(db, restaurant, menu):
+    """A cart at a kitchen that does NOT offer collection.
+
+    ⚠️ PINNED SINCE §179 MOVED THE DEFAULT TO `both`. Every assertion in this
+    file is about the two controls a plain cart shows — `Place order` and
+    `Refresh order` — and a kitchen offering `both` shows the mode question
+    there instead. Leaning on the fixture default meant this file quietly
+    changed subject the day the default did. The `both` layout has its own
+    test: `test_takeaway.py:test_a_kitchen_offering_both_asks_on_the_cart`.
+    """
+    from app.models.restaurant import FulfilmentModes
+
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
     return await CartService(db).add_item(
         restaurant.id, DINER, menu["chicken_biryani"].id, 2
     )

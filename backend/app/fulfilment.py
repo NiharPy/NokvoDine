@@ -42,12 +42,20 @@ async def status(db) -> int:
 
     for r in rows:
         modes = r.fulfilment_modes
-        # ⚠️ NAMED, NOT JUST PRINTED. "delivery_only" is the default every row
-        # was migrated to, and somebody reading this list needs to be able to
-        # tell "nobody has chosen yet" from "somebody chose delivery".
-        note = "  (default — nobody has changed it)" if (
-            modes is FulfilmentModes.delivery_only
-        ) else ""
+        # ⚠️ NAMED, NOT JUST PRINTED, AND THE NAME MOVED WITH THE DEFAULT.
+        # Until README §179 `delivery_only` was the value every row was
+        # migrated to, so it meant "nobody has chosen yet". The default is now
+        # `both`, which inverts that: an unchanged row is one that ASKS, and
+        # `delivery_only` means either a deliberate choice or a kitchen
+        # onboarded before §179. The column does not record which, so this
+        # does not guess — a list that invented the distinction would be
+        # believed, which is how §177 happened.
+        if modes is FulfilmentModes.both:
+            note = "  (default — the greeting asks here)"
+        elif modes is FulfilmentModes.delivery_only:
+            note = "  (no collection — chosen, or onboarded before §179)"
+        else:
+            note = ""
         print(f"  {r.id:>4}  {r.name[:40]:<40} {modes.value}{note}")
     return 0
 

@@ -21765,3 +21765,104 @@ guardrail working. It needs **Repair → fulfilment**, `restaurant_id` `1`,
 **Nothing clears a stale `fulfilment_chosen` in bulk**, unchanged from §176. If
 the second diagnose finds several, that is a one-off write with its own
 approval — not something a read-only diagnostic may do.
+
+---
+
+## 179. A new kitchen offers both, and §169 is reversed for new rows only (2026-09-29)
+
+§169 defaulted `restaurants.fulfilment_modes` to `delivery_only` and gave a
+reason the migration repeated word for word:
+
+> *"A default of `both` would silently start asking every diner on the platform
+> a question their restaurant never agreed to answer."*
+
+That was right, and it is still right — **about rows that already exist.** It was
+doing a second job it was never argued for: deciding what the NEXT kitchen
+offers. Asked directly, the answer is the other way round. A kitchen that does
+collection is the common case, the wizard has a rep sitting with the owner, and
+"does not do takeaway" is the thing worth having to say out loud.
+
+So the default is `both`. A kitchen created today is asked "delivery or
+takeaway?" by its first diner, and one that does not do collection is set to
+`delivery_only` during onboarding.
+
+### What this does not do
+
+⚠️ **IT TOUCHES NO EXISTING ROW, AND THAT IS THE WHOLE SAFETY ARGUMENT.**
+`a1c7f4e93b26` emits exactly one statement:
+
+```sql
+ALTER TABLE restaurants ALTER COLUMN fulfilment_modes SET DEFAULT 'both';
+```
+
+A column default applies to an INSERT that omits the column and to nothing
+else. Every kitchen already on the platform keeps what it has — which is what
+`a94f1c7d3e28` promised when it said *"nothing changes for anybody until
+somebody sets a value"*. That promise is kept; what changed is which way the
+NEXT kitchen has to opt.
+
+⚠️ **AND A DATA MIGRATION HERE WOULD BE THE PRODUCT CHANGE §169 REFUSED,
+SMUGGLED IN AS A MIGRATION DEFAULT — that file's own words.** If every existing
+kitchen should offer collection, that is somebody deciding it per kitchen, with
+Repair → fulfilment, one approval at a time. `test_the_migration_changes_a_default_and_never_a_row`
+asserts the file contains no `op.execute` and no UPDATE, because the next person
+to edit it will not have read this.
+
+### The default is the whole answer, not one input among several
+
+`app/schemas/admin.py:RestaurantCreate` has **no `fulfilment_modes` field**, so
+the onboarding wizard never sends one and every kitchen created through the
+console takes the default. That is why moving it is a product change rather than
+a config tweak — and there is a test saying so, which will fail the day a rep
+can answer it on the form.
+
+### Two reports that had to move with it
+
+⚠️ **A NOTE THAT NAMES THE DEFAULT IS A LIE THE DAY THE DEFAULT MOVES, AND §177
+IS WHAT THAT COSTS.** Both listings said `(default — nobody has changed it)`
+next to `delivery_only`. They now say it next to `both`, and `delivery_only`
+reads `(no collection — chosen, or onboarded before §179)` — the column records
+no way to tell those two apart, so neither report guesses.
+
+The diagnostic's all-clear had the same problem, and it was worse: *"That is the
+default and it is not a bug: README §169"* would have sent somebody away
+reassured by a fact that had reversed under them. It now says **THAT IS NO
+LONGER THE DEFAULT** and explains what the row therefore means.
+
+### And the fix it names can now be run
+
+⚠️ **THE DIAGNOSTIC NAMED `scripts/with-db.sh` FOR THREE REPORTS RUNNING, AND
+EVERY ONE ENDED WITH SOMEBODY UNABLE TO RUN IT** — §178. It now names
+**Actions → Repair → fulfilment** first, and the script second, for a machine
+that is actually on the allow-list.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/models/restaurant.py` — the default, and the comment that argued the old one |
+| New | `alembic/versions/a1c7f4e93b26_fulfilment_default_both.py` |
+| Changed | `app/fulfilment.py`, `app/diagnose.py` — the two `(default)` notes and the all-clear |
+| Changed | 5 test files that read their subject from the default instead of setting it |
+| New | `tests/cart/test_fulfilment_default.py` — 4 tests |
+
+⚠️ **TEN TESTS FAILED ON THIS CHANGE AND NOT ONE OF THEM WAS A BUG.** Every one
+was a test *about* `delivery_only` that took its subject from the fixture
+default — so the day the default moved, they quietly changed subject. They now
+set the mode they are testing. That is worth knowing before the next default
+moves: a test that inherits its subject is a test that stops testing it.
+
+### Verified
+
+**4334 passed, 21 skipped.** Including the new default, that the wizard still
+sends no mode, that a row already set to `delivery_only` is not moved, and that
+the migration file contains no UPDATE.
+
+The emitted DDL was rendered against the Postgres dialect offline and is the one
+statement above — no table rewrite, no type change.
+
+### Still open
+
+**Restaurant 1 is unaffected.** It exists already, so it keeps `delivery_only`
+and still needs Repair → fulfilment — the dispatch §178 left open. The new
+default is for kitchens created from here on.
