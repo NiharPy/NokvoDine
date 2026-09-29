@@ -34,10 +34,22 @@ on:
           - rider-app-template  # create the rider app invite template on NOKVO's own WABA
           - rider-app-waba      # read-only: what the platform token is and which WABAs it can reach
           - new-order-template  # create the owner's "an order is waiting" template
+          - fulfilment     # set ONE restaurant's delivery/takeaway modes
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
         type: string
+      fulfilment_mode:
+        # ⚠️ A CLOSED CHOICE, LIKE `task`. The CLI validates the enum before it
+        # writes, and this keeps a typo from reaching it at all.
+        description: For `fulfilment` only - which modes that restaurant offers
+        required: false
+        default: both
+        type: choice
+        options:
+          - both
+          - delivery_only
+          - takeaway_only
 
 permissions:
   contents: read
@@ -85,6 +97,24 @@ jobs:
             # Read-only, and here rather than in diagnose.yml only because it
             # is the probe for the task above and belongs beside it.
             rider-app-waba) CMD="python -m app.messaging.platform_templates whoami" ;;
+            # ⚠️ ONE RESTAURANT, NEVER ALL OF THEM, AND THE BLANK IS REFUSED
+            # BELOW. `flows` above treats an empty `restaurant_id` as "every
+            # live tenant" and that is right for provisioning something a
+            # tenant is missing. It would be wrong here: README §169 refuses to
+            # default anybody to `both` because it would offer collection for
+            # kitchens that never agreed to it, and a loop over every tenant is
+            # that refusal undone by an empty form field.
+            #
+            # The column decides whether a diner is ASKED, so this is a change
+            # to what every diner at that kitchen sees - which is why it is a
+            # repair with an approval and not a diagnose task.
+            fulfilment)
+              if ! printf %s "${{ inputs.restaurant_id }}" | grep -qE "^[0-9]+$"; then
+                echo "::error::fulfilment needs ONE restaurant_id - it must never run over every tenant" >&2
+                exit 2
+              fi
+              CMD="python -m app.fulfilment set ${{ inputs.restaurant_id }} ${{ inputs.fulfilment_mode }}"
+              ;;
             *) echo "unknown task"; exit 2 ;;
           esac
 
