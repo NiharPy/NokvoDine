@@ -246,7 +246,7 @@ async def test_another_diners_conversation_keeps_its_bot(
     assert fake_channel.recipients() == [DINER_B]
 
 
-async def test_the_bot_speaks_again_after_ten_minutes(db, restaurant):
+async def test_the_bot_speaks_again_once_the_window_elapses(db, restaurant):
     await gate.pause(db, restaurant.id, DINER_A)
     await db.commit()
     assert await gate.paused(db, restaurant.id, DINER_A) is True
@@ -266,11 +266,80 @@ async def test_the_bot_speaks_again_after_ten_minutes(db, restaurant):
     assert await gate.paused(db, restaurant.id, DINER_A) is False
 
 
+async def test_the_window_is_two_minutes(db, restaurant):
+    """⚠️ THE NUMBER, ASSERTED, BECAUSE IT WAS MEASURED RATHER THAN CHOSEN.
+
+    README §180 cut it from ten minutes: Diagnose → gated found the pause firing
+    22 times in six hours on one Coexistence number, where at ten minutes and
+    sliding a handful of hand-typed replies silences the bot for a morning.
+    """
+    assert gate.PAUSE == timedelta(minutes=2)
+
+    before = datetime.now(UTC)
+    await gate.pause(db, restaurant.id, DINER_A)
+    await db.commit()
+
+    until = (
+        await db.execute(
+            select(DinerSession.bot_paused_until).where(
+                DinerSession.restaurant_id == restaurant.id,
+                DinerSession.diner_wa_id == DINER_A,
+            )
+        )
+    ).scalar_one()
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=UTC)
+
+    assert timedelta(minutes=2) <= until - before <= timedelta(minutes=2, seconds=5)
+
+
+async def test_each_owner_message_restarts_the_window_from_itself(db, restaurant):
+    """⚠️ TWO MINUTES FROM THE LAST MESSAGE, NOT TWO MINUTES FROM THE FIRST AND
+    NOT FOUR FROM TWO.
+
+    The window slides, and both halves of that matter. A second owner message
+    must push the end OUT — otherwise a conversation the owner is still running
+    reopens under them mid-sentence — and it must push it out to
+    `PAUSE` from THAT message rather than adding another `PAUSE` to whatever
+    was already there, which would make a busy owner's chat silent for hours.
+    """
+    # An owner message a while back, most of whose window has already run down.
+    await gate.pause(db, restaurant.id, DINER_A)
+    # Committed before the read: the fixture sessionmaker sets `autoflush=False`,
+    # so the row `pause` added is not visible to a SELECT until it is flushed.
+    await db.commit()
+    session = (
+        await db.execute(
+            select(DinerSession).where(
+                DinerSession.restaurant_id == restaurant.id,
+                DinerSession.diner_wa_id == DINER_A,
+            )
+        )
+    ).scalar_one()
+    session.bot_paused_until = datetime.now(UTC) + timedelta(seconds=10)
+    await db.commit()
+
+    # The next one they type.
+    sent_at = datetime.now(UTC)
+    await gate.pause(db, restaurant.id, DINER_A)
+    await db.commit()
+    await db.refresh(session)
+
+    until = session.bot_paused_until
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=UTC)
+
+    # Pushed out from the NEW message...
+    assert until - sent_at >= timedelta(minutes=2)
+    # ...and not stacked on top of the old one.
+    assert until - sent_at <= timedelta(minutes=2, seconds=5)
+
+
 async def test_an_echo_of_our_own_message_does_not_pause_anything(
     monkeypatch, sessions, db, restaurant, make_account, fake_channel
 ):
     """The trap: without the sent-message ledger, the bot would silence
-    itself for ten minutes after every single reply it sends."""
+    itself after every single reply it sends."""
     await make_account(restaurant, phone_number_id="pnid-live")
     monkeypatch.setattr(webhooks, "SessionLocal", sessions)
     monkeypatch.setattr(
@@ -558,7 +627,7 @@ async def test_a_switched_off_bot_counts_every_diner_it_ignores(
 
     # ⚠️ AND IT IS LABELLED `bot_disabled`, NOT LUMPED IN WITH THE PAUSE.
     # Restaurant-wide "somebody must flip a switch back" and per-diner "the
-    # owner is typing right now, this clears itself in ten minutes" are
+    # owner is typing right now, this clears itself shortly" are
     # different incidents; a counter that conflated them would answer neither.
     #
     # It also proves the short-circuit survived: with the switch off,

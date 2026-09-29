@@ -49,7 +49,7 @@ from app.models.whatsapp import ACTIVE
 #:
 #: ⚠️ THE REPORT IS READ HOURS AFTER THE SILENCE IT IS ASKED ABOUT, AND THAT
 #: GAP IS THE WHOLE BUG THIS CONSTANT EXISTS FOR. A pause lasts
-#: `gate.PAUSE` — ten minutes — and nothing sweeps the column afterwards, so
+#: `gate.PAUSE` and nothing sweeps the column afterwards, so
 #: the evidence survives long after the gate it closed has reopened. On
 #: 2026-09-29 five messages went unanswered at 05:19 UTC and this report ran
 #: at 05:30:50, twelve seconds after the pause covering them lapsed; it said
@@ -147,7 +147,7 @@ async def _bot() -> int:
             #
             # ⚠️ AND ONE THAT HAS ENDED IS STILL THE ANSWER. `gate.pause`
             #    writes a timestamp and nothing sweeps it, so an expired value
-            #    is a RECORD of a gate that was closed — for ten minutes, over
+            #    is a RECORD of a gate that was closed — for `gate.PAUSE`, over
             #    a window that has almost certainly passed by the time anybody
             #    runs this. Filtering to `> now` and printing only the count
             #    threw that record away, which is how this report came to blame

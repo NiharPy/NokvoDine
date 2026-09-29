@@ -41,11 +41,27 @@ log = logging.getLogger("nokvo.messaging.gate")
 
 #: How long an owner's own reply silences the bot in that one conversation.
 #: Sliding — each fresh owner message calls `pause()` again and pushes this
-#: window out, so a conversation the owner is actively running never reopens
-#: under them mid-sentence. One constant for every restaurant: nothing here is
-#: per-tenant configuration, so nothing here is a setting anybody has to have
-#: an opinion about.
-PAUSE = timedelta(minutes=10)
+#: window out FROM THAT MESSAGE, so a conversation the owner is actively
+#: running never reopens under them mid-sentence. One constant for every
+#: restaurant: nothing here is per-tenant configuration, so nothing here is a
+#: setting anybody has to have an opinion about.
+#:
+#: ⚠️ **TWO MINUTES SINCE README §180, DOWN FROM TEN, AND THE NUMBER WAS
+#: MEASURED RATHER THAN CHOSEN.** Diagnose → gated found this firing 22 times
+#: in six hours on a single restaurant — a Coexistence number, where every
+#: message the owner types in the WhatsApp Business app is echoed back here.
+#: At ten minutes and sliding, a handful of hand-typed replies silences the
+#: bot for the rest of the morning, and a diner sat at `await_address` for 14
+#: days because of it.
+#:
+#: ⚠️ **THE COST IS REAL AND IT IS THE RIGHT WAY ROUND.** A shorter window
+#: means the bot can take a conversation back while the owner is still in it —
+#: the thing the original ten minutes was protecting. Two minutes still covers
+#: the gap between an owner's consecutive messages, which is what actually
+#: matters; it does not cover an owner who walks away mid-conversation, and
+#: that diner now gets a bot rather than silence. Silence was the worse of the
+#: two.
+PAUSE = timedelta(minutes=2)
 
 
 async def bot_enabled(db: AsyncSession, restaurant_id: int) -> bool:

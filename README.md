@@ -21866,3 +21866,78 @@ statement above — no table rewrite, no type change.
 **Restaurant 1 is unaffected.** It exists already, so it keeps `delivery_only`
 and still needs Repair → fulfilment — the dispatch §178 left open. The new
 default is for kitchens created from here on.
+
+---
+
+## 180. The owner's pause drops to two minutes, and the number was measured (2026-09-29)
+
+§177 built **Diagnose → gated** to find out what was silencing the bot. The
+answer it gave was not the one it was built for:
+
+```
+owner reply seen for restaurant 1 — bot paused for 0:10:00   03:47:54Z
+...                                                          (22 times)
+owner reply seen for restaurant 1 — bot paused for 0:10:00   06:50:14Z
+```
+
+**Twenty-two pauses in six hours, on one restaurant.** That is not "the owner
+occasionally replies by hand". This number is on Coexistence, so every message
+typed in the WhatsApp Business app is echoed to the webhook and calls
+`gate.pause` — and the window slides, so a run of hand-typed replies keeps the
+bot shut indefinitely rather than for ten minutes.
+
+The cost is visible in the same report: `••••8788` sat at `await_address` for
+**14 days**, a diner mid-order whose every message since had been gated before
+the bot could see it.
+
+So `gate.PAUSE` is **two minutes**, down from ten. The semantics did not change
+and did not need to: `pause()` has always written `now + PAUSE` on every echo,
+so the window has always run from the LAST message the owner sent, not the
+first.
+
+### The cost, which is real and is the right way round
+
+⚠️ **A SHORTER WINDOW MEANS THE BOT CAN TAKE A CONVERSATION BACK WHILE THE
+OWNER IS STILL IN IT** — precisely what the original ten minutes was protecting,
+and this is a genuine loss, not a free win.
+
+Two minutes still covers the gap between an owner's *consecutive* messages,
+which is the case that matters: nobody types the next line of a reply ten
+minutes after the last. What it no longer covers is an owner who walks away
+mid-conversation — and that diner now gets a bot instead of silence. **Silence
+was the worse of the two**, and 14 days of it is the evidence.
+
+### Numbers in prose are lies waiting for a value to move
+
+§179 had just been written when this landed, and it made the same point: a
+comment that names a value is wrong the day the value changes. Five places said
+"ten minutes" about this pause — two in `diagnose.py`, one in
+`observability.py`, one in `models/messaging.py`, and a test whose NAME carried
+it (`test_the_bot_speaks_again_after_ten_minutes`). All of them now refer to
+`gate.PAUSE` instead. The only place the number is written down is the constant,
+and the one line of history above it.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/messaging/gate.py` — `PAUSE`, and why it moved |
+| Changed | `app/diagnose.py`, `app/core/observability.py`, `app/models/messaging.py` — prose that named the number |
+| Changed | `tests/channels/test_bot_pause.py` — 2 new tests, and a test name that carried the old value |
+
+### Verified
+
+**4336 passed, 21 skipped.** Two new tests: the window is two minutes, and each
+owner message restarts it **from itself** — pushed out from the new message, and
+*not* stacked on top of whatever was already there, which would make a busy
+owner's chat silent for hours.
+
+### Still open
+
+**Nobody has watched this in production yet.** The thing to check is the same
+Diagnose → gated count over a comparable window: 22 pauses should become 22
+pauses of two minutes rather than 22 of ten, and `bot` should stop showing
+diners stranded mid-order. If hand-replies turn out to be this constant by
+nature, the honest next question is whether an owner typing should pause the bot
+at all once it is trusted to answer — a bigger change than a constant, and one
+nobody has asked for yet.

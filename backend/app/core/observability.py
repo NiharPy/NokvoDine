@@ -217,7 +217,7 @@ FLOW_SKIPS = _counter(
 #:
 #: `reason` separates them because the fixes are different: `bot_disabled` is
 #: restaurant-wide and somebody must flip a switch back; `conversation_paused`
-#: is one diner and self-expires in ten minutes.
+#: is one diner and self-expires after `app/messaging/gate.py:PAUSE`.
 MESSAGES_GATED = _counter(
     "nokvo_messages_gated_total",
     "Inbound diner messages deliberately not answered, by which gate closed.",

@@ -222,7 +222,7 @@ class BotSentMessage(Base):
     in the WhatsApp Business app (see `app/messaging/gate.py`'s module
     docstring for why that distinction cannot be assumed either way). Without
     this table, an echo of our own reply would pause the bot on the reply it
-    just sent — one message, ten minutes of silence, one message — which reads
+    just sent — one message, a pause, one message — which reads
     to a diner as the bot being broken, not as it stepping back.
 
     A separate table rather than a column on `ProcessedMessage`, which is
