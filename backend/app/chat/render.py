@@ -95,7 +95,25 @@ def welcome(
         else "\n\nWhat are you in the mood for?"
     )
 
-    out = [fulfilment_question(body) if ask_mode else payloads.text("", body)]
+    if ask_mode:
+        # ⚠️ **THE QUESTION GOES OUT ALONE, AND THIS REVERSES §170.** The menu
+        # list used to travel with it, on the argument that withholding it
+        # "reintroduces exactly the cost §169 removed" — a diner who ignores
+        # both buttons should be where they always were.
+        #
+        # That argument was written before answering the question DID anything.
+        # `navigation._choose_mode` now hands back the menu the moment either
+        # button is tapped, so ignoring them costs one tap rather than a turn —
+        # and a diner who types "two biryanis" still reaches the cart exactly as
+        # before, because the classifier never needed the list to be on screen.
+        #
+        # What it cost was worse than what it saved: two interactive messages
+        # arrive back to back, WhatsApp gives no clue which one to engage, and
+        # the menu is then sent AGAIN one tap later. The same list twice inside
+        # two taps reads as the bot repeating itself. README §183.
+        return [fulfilment_question(body)]
+
+    out = [payloads.text("", body)]
     listed = category_list(restaurant, categories)
     if listed:
         out.append(listed)

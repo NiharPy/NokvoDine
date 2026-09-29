@@ -116,13 +116,23 @@ async def greeting(
     """
     from app.chat.menu_picker import offer
 
+    # ⚠️ **ASKED BEFORE THE FLOW IS EVEN OFFERED, AND THE ORDER IS LOAD-BEARING.**
+    # Since README §183 a greeting that asks the fulfilment question sends
+    # nothing else — the menu follows the answer. `offer()` is not merely
+    # discarded in that case, it is never called: it MINTS A FLOW TOKEN and
+    # commits it to the session, so calling it and dropping the result would
+    # leave a token for a Flow nobody was sent, waiting for a submission that
+    # can never arrive.
+    ask = await unanswered_fulfilment(db, restaurant, diner_wa_id)
+    if ask:
+        return render.welcome(restaurant, [], ask_mode=True)
+
     offered = await offer(db, restaurant, diner_wa_id)
     if offered is None:
         return await welcome(db, restaurant, diner_wa_id)
-    ask = await unanswered_fulfilment(db, restaurant, diner_wa_id)
     # No categories: the Flow IS the menu here, so `render.welcome` returns its
     # text message alone rather than a list nobody needs twice.
-    return [*render.welcome(restaurant, [], ask_mode=ask), *offered]
+    return [*render.welcome(restaurant, [], ask_mode=False), *offered]
 
 
 async def menu(db: AsyncSession, restaurant: Restaurant, page: int = 0) -> list[dict]:

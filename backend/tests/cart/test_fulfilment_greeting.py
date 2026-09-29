@@ -55,14 +55,39 @@ async def test_a_kitchen_offering_both_asks_on_the_welcome(db, restaurant, menu)
     assert _ids(replies[0]) == ["mode:delivery", "mode:takeaway"]
 
 
-async def test_the_menu_still_travels_with_the_question(db, restaurant, menu):
-    """⚠️ **NOT A GATE, AND THIS IS THE ASSERTION THAT KEEPS IT HONEST.** §169's
-    reason for putting the choice on a button was that a question as its own
-    message costs every diner a turn. Withholding the menu until somebody
-    answers reintroduces exactly that cost by another route — so the category
-    list goes out with the buttons, and a diner who ignores both is where they
-    always were."""
+async def test_the_question_goes_out_alone(db, restaurant, menu):
+    """⚠️ **THIS ASSERTED THE OPPOSITE UNTIL README §183, AND THE ARGUMENT IT
+    MADE WAS SOUND WHEN IT WAS WRITTEN.** §170 sent the category list with the
+    buttons so that withholding it could not "reintroduce exactly the cost §169
+    removed" — a diner who ignores both buttons should be where they always
+    were.
+
+    What changed is that answering now DOES something: `_choose_mode` hands
+    back the menu the moment either button is tapped, so ignoring them costs one
+    tap rather than a turn, and a diner who types "two biryanis" still reaches
+    the cart because the classifier never needed the list on screen.
+
+    What it cost was worse. Two interactive messages arrived together, WhatsApp
+    gives no clue which to engage, and the same list was sent again one tap
+    later — the bot repeating itself inside two taps.
+    """
     await _both(db, restaurant)
+
+    replies = await welcome(db, restaurant, DINER)
+
+    assert len(replies) == 1
+    assert _titles(replies[0]) == ["Delivery", "Takeaway"]
+
+
+async def test_a_kitchen_that_asks_nothing_still_gets_its_menu(
+    db, restaurant, menu
+):
+    """⚠️ **THE HALF §183 MUST NOT TAKE WITH IT.** Suppressing the list
+    unconditionally would leave a `delivery_only` kitchen's greeting with no
+    buttons AND no menu — a dead end for every diner at a restaurant that never
+    asked anything. The list goes only where a question replaces it."""
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
 
     replies = await welcome(db, restaurant, DINER)
 
@@ -375,16 +400,37 @@ async def test_the_add_items_flow_no_longer_swallows_the_greeting(
     the Flow displaced."""
     from app.chat import menu_picker
 
+    calls: list[int] = []
+
     async def _offer(db, restaurant, diner, page=0):
+        calls.append(1)
         return [{"type": "interactive", "interactive": {"type": "flow"}}]
 
     monkeypatch.setattr(menu_picker, "offer", _offer)
+
+    # ---- a kitchen that asks: the question, and nothing else (§183)
     await _both(db, restaurant)
+    asked = await greeting(db, restaurant, DINER)
 
-    replies = await greeting(db, restaurant, DINER)
+    assert _titles(asked[0]) == ["Delivery", "Takeaway"], "still greeted"
+    assert len(asked) == 1, "the menu follows the answer"
+    # ⚠️ **`offer` IS NOT CALLED, NOT MERELY DISCARDED.** It MINTS A FLOW TOKEN
+    # and commits it to the session, so calling it and dropping the result
+    # would leave a token for a Flow nobody was sent, waiting for a submission
+    # that can never arrive.
+    assert calls == [], "no token minted for a Flow we did not send"
 
-    assert _titles(replies[0]) == ["Delivery", "Takeaway"]
-    assert replies[-1]["interactive"]["type"] == "flow"
+    # ---- a kitchen that asks nothing: the greeting AND the Flow, which is the
+    # original bug this test exists for — the Flow used to return alone and a
+    # restaurant in the batch pilot greeted nobody.
+    restaurant.fulfilment_modes = FulfilmentModes.delivery_only
+    await db.commit()
+    plain = await greeting(db, restaurant, DINER)
+
+    assert plain[0]["type"] == "text"
+    assert "Welcome to" in plain[0]["text"]["body"]
+    assert plain[-1]["interactive"]["type"] == "flow"
+    assert calls == [1]
 
 
 # --------------------------------------------- through the real inbound handler

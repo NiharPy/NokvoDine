@@ -22153,3 +22153,66 @@ term ending on the 31st and one ending on the 1st are not distinguished.
 cascade-deleted with the subscription, which `subscription.py:210` already names
 as a known leak. Consistent with "they must create a new account", and still a
 giveaway.
+
+---
+
+## 183. The question goes out alone, reversing §170 (2026-09-30)
+
+Reported from a live chat: the greeting arrives with the menu list attached, and
+it should not.
+
+§170 put it there deliberately, and `render.fulfilment_question` still carries
+the argument:
+
+> *"the greeting's own text carries the buttons, and the menu list still travels
+> with it: a diner who ignores both buttons and types 'two biryanis' is exactly
+> where they were before"*
+
+⚠️ **THAT WAS SOUND WHEN IT WAS WRITTEN, AND IT STOPPED BEING SOUND WHEN
+ANSWERING STARTED DOING SOMETHING.** §169's rule is that a question must not
+cost a diner a turn, and at the time the menu was the only way forward for
+somebody who ignored the buttons. `navigation._choose_mode` now hands the menu
+back the instant either button is tapped — so ignoring them costs **one tap, not
+a turn**, and a diner who types their order still reaches the cart, because the
+classifier never needed the list to be on screen.
+
+What it cost was worse than what it saved:
+
+- **two interactive messages arrive together**, and WhatsApp gives no clue which
+  one to engage;
+- **the same list is sent again one tap later**, so the diner sees it twice
+  inside two taps, which reads as the bot repeating itself.
+
+### What did not change
+
+⚠️ **A KITCHEN THAT ASKS NOTHING STILL GETS ITS MENU.** Suppressing the list
+unconditionally would leave a `delivery_only` greeting with no buttons *and* no
+menu — a dead end for every diner at a restaurant that never asked anything.
+The list is replaced by the question, not removed.
+
+```
+both           1 message   Welcome … → [Delivery] [Takeaway]
+delivery_only  2 messages  Welcome …  +  Our Menu (unchanged)
+```
+
+### ⚠️ `offer()` is not called, not merely discarded
+
+`menu_picker.offer` **mints a Flow token and commits it to the session.** Asking
+the fulfilment question therefore has to be decided *before* it is called —
+calling it and dropping the result would leave a token for a Flow nobody was
+sent, waiting for a submission that can never arrive. `navigation.greeting`
+checks `unanswered_fulfilment` first for that reason alone, and a test asserts
+the call count rather than the output.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/chat/render.py` — `welcome` returns the question alone |
+| Changed | `app/chat/navigation.py` — `greeting` asks before it offers |
+| Changed | `tests/cart/test_fulfilment_greeting.py` — the test that pinned §170 now pins its reversal, plus the `delivery_only` half and the token-minting guard |
+
+### Verified
+
+**4370 passed, 21 skipped.** Both shapes rendered and read back: one message
+where the kitchen asks, two where it does not.
