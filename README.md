@@ -21686,3 +21686,82 @@ this incident — the same trap the `pidge` task already records. The database
 half survives: the expired `bot_paused_until` is still in the row and falls
 inside the 12-hour window, so **Diagnose → bot immediately after this deploy is
 the one chance to read it.**
+
+---
+
+## 178. The greeting still did not ask, and this time the fix was the unreachable part (2026-09-29)
+
+Reported for the third time, with a screenshot: the welcome arrives, the menu
+arrives, and there are no Delivery / Takeaway buttons between them.
+
+§176 built the diagnostic for exactly this and it answered in one line:
+
+```
+WHAT EACH KITCHEN OFFERS
+     1  Nihar's Biriyani                       delivery_only  (default — nobody has changed it)
+
+⛔ NO KITCHEN OFFERS BOTH, so no greeting anywhere asks.
+```
+
+**Cause 1, the setting.** Not a bug in the greeting — `both` is the only value
+that makes it ask, and §169 refuses to default anybody to it. Three reports, and
+the answer was a column nobody had ever changed.
+
+⚠️ **AND THE DIAGNOSIS HAD BEEN RIGHT SINCE §173.** What made it repeat was not
+a wrong answer, it was an answer nobody could act on: every version of it ended
+in `scripts/with-db.sh`, which needs this laptop on the production allow-list —
+the race §176 already gave up on winning. **A fix that cannot be run is not a
+fix, and handing it over again is how a report comes back a third time.**
+
+### The write gets what the read already got
+
+`python -m app.fulfilment set <id> <mode>`, dispatchable as **Repair →
+fulfilment**, with a `fulfilment_mode` choice alongside `restaurant_id`.
+
+⚠️ **IN `repair.yml`, NOT `diagnose.yml`.** That file's contract is that every
+task in it is read-only, and the contract is what makes it safe to hand to
+anyone who can dispatch a workflow. This writes the column that decides whether
+a diner is ASKED.
+
+⚠️ **ONE RESTAURANT, AND A BLANK ID IS REFUSED.** `flows` reads an empty
+`restaurant_id` as "every live tenant" — right for provisioning something a
+tenant is missing, wrong here. §169 refuses to default anybody to `both` because
+it would offer collection for kitchens that never agreed to it, and **a loop
+over every tenant is that refusal undone by an empty form field.** The guard is
+a digits-only grep, before any command is built.
+
+### Cause 2 is still in front of whoever runs it
+
+⚠️ **FLIPPING THE SETTING MAY NOT BE ENOUGH, AND THE SECOND CAUSE IS INVISIBLE.**
+`navigation._answered` records the whole trap in its own docstring: on a
+`delivery_only` kitchen the cart shows a single "Place order", which is a
+checkout and not an answer — but it used to set `fulfilment_chosen` anyway, and
+the greeting reads that flag to decide whether to ask.
+
+> *"the day the kitchen turned collection on, every diner holding an open cart
+> was silently excluded from the question for the life of that cart. Found the
+> first time somebody switched a real restaurant to `both` and the buttons did
+> not appear."*
+
+§173 stopped the code writing it. **It did not clear the rows already written.**
+This restaurant has been tested against for weeks, so a stale flag on the
+tester's own cart is the likely next stop — and it would present as the setting
+not having worked.
+
+**Diagnose → fulfilment reports those carts, but only once cause 1 is cleared**
+— it short-circuits at "NO KITCHEN OFFERS BOTH" and never reaches the cart
+query. So the order is fixed: repair, then diagnose again, then clear.
+
+The way out is one tap: emptying the cart clears the flag, and "Refresh order"
+does it.
+
+### Still open
+
+**The repair has not been dispatched.** It is a production write, and this
+session could not run it — the sandbox refused the dispatch, which is the
+guardrail working. It needs **Repair → fulfilment**, `restaurant_id` `1`,
+`fulfilment_mode` `both`, from somebody who can approve a production write.
+
+**Nothing clears a stale `fulfilment_chosen` in bulk**, unchanged from §176. If
+the second diagnose finds several, that is a one-off write with its own
+approval — not something a read-only diagnostic may do.
