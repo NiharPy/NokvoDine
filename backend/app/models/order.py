@@ -345,7 +345,48 @@ class Order(Base):
     #: zero rather than null: they genuinely were not charged it, and a null
     #: would make `sum()` over a month's revenue return null.
     service_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+
+    #: WHETHER THE RESTAURANT PAID THE FEE ABOVE INSTEAD OF THE DINER.
+    #:
+    #: ⚠️ **`service_paise` IS NOKVO'S CUT EITHER WAY. THIS SAYS WHOSE POCKET
+    #: IT CAME OUT OF**, and the difference is visible only in `total_paise`:
+    #:
+    #:     False   total = subtotal + tax + delivery + 750   diner paid it
+    #:     True    total = subtotal + tax + delivery         restaurant paid it
+    #:
+    #: In both cases `restaurant_share_paise()` is `total − service`, so the
+    #: money arithmetic never had to learn about this flag — see
+    #: `app/orders/payments.py`. What DOES have to read it is anything that
+    #: shows the diner a number or a sentence: a fee they were not charged must
+    #: not appear on their receipt, their tax invoice, or in a message about
+    #: refunds. Use `diner_fee_paise` for that rather than branching again.
+    #:
+    #: ⚠️ **FROZEN AT PLACEMENT, LIKE EVERY OTHER FIGURE ON THIS ROW.** The
+    #: restaurant's switch is today's answer; this is what was true when the
+    #: money changed hands. Reading the restaurant's flag when rendering a
+    #: six-week-old receipt would restate a settled bill — the same reasoning
+    #: `tax_included` states above, and for the same reason.
+    #:
+    #: `server_default` as well as `default`, so every order placed before this
+    #: existed reads as False rather than null: they genuinely did charge the
+    #: diner, and a null would make every downstream branch three-valued.
+    fee_borne_by_restaurant: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+
     total_paise: Mapped[int] = mapped_column(BigInteger)
+
+    @property
+    def diner_fee_paise(self) -> int:
+        """What the DINER was charged in platform fee. Zero when the kitchen ate it.
+
+        ⚠️ **EVERY DINER-FACING SURFACE READS THIS, NEVER `service_paise`.** The
+        receipt, the tax invoice and the cancellation message are all statements
+        about what this person paid, and `service_paise` is a statement about
+        what NOKVO earned. They are the same number on most orders and
+        different on exactly the ones this property exists for.
+        """
+        return 0 if self.fee_borne_by_restaurant else int(self.service_paise or 0)
 
     # ---------------------------------------------------------- the money
     #

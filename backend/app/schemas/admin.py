@@ -588,6 +588,14 @@ class RestaurantDetail(BaseModel):
     self_delivery: bool
     self_delivery_per_km_paise: int | None
     flat_delivery_fee: bool
+    #: Whether this kitchen covers NOKVO's per-order fee instead of its diners.
+    #:
+    #: ⚠️ READ-ONLY ON THIS SURFACE. The owner sets it from their own console
+    #: at `PATCH /api/pricing`; staff see it here because "why is this
+    #: restaurant's share ₹7.50 light" is a support question, and the answer is
+    #: this field. Staff changing a restaurant's commercial terms for them is a
+    #: different decision and deliberately not one this form makes.
+    fee_borne_by_restaurant: bool
     whatsapp_phone: str | None
     owner_phone: str | None
     support_name: str | None

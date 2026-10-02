@@ -1182,6 +1182,12 @@ export type AdminRestaurantDetail = {
    *  gap to the courier's actual quote. Still routes through a courier, which
    *  is what separates it from `self_delivery`. */
   flat_delivery_fee: boolean;
+  /** This kitchen covers NOKVO's per-order fee instead of its diners.
+   *
+   *  ⚠️ READ-ONLY on the staff surface — the owner sets it from their own
+   *  console. Staff see it because "why is this restaurant's share ₹7.50
+   *  light" is a support question and this is the answer. */
+  fee_borne_by_restaurant: boolean;
   whatsapp_phone: string | null;
   owner_phone: string | null;
   /** Who answers diners when something goes wrong.
@@ -1199,6 +1205,32 @@ export type AdminRestaurantDetail = {
 };
 
 /** The signed-in kitchen's settlement details; the account number is write-only. */
+// ---------------------------------------------------------------- the fee
+//
+// Who pays NOKVO's per-order fee: the diner, or the kitchen. When the kitchen
+// bears it the diner is never charged it and never shown it — see
+// `app/models/restaurant.py:fee_borne_by_restaurant`.
+
+export type PricingSettings = {
+  fee_borne_by_restaurant: boolean;
+  /** ⚠️ FROM THE SERVER, NEVER HARD-CODED HERE. The figure appears in a pricing
+   *  sheet a restaurant has signed, so a copy in the frontend that drifts from
+   *  the backend is a billing dispute rather than a cosmetic bug. */
+  platform_fee_paise: number;
+};
+
+export const getPricing = () => request<PricingSettings>("/api/pricing");
+
+/** Move the fee between the diner and the kitchen.
+ *
+ *  Applies to FUTURE orders only — every order already placed froze the answer
+ *  onto its own row, so nothing here can restate a bill somebody has paid. */
+export const setFeeBearer = (fee_borne_by_restaurant: boolean) =>
+  request<PricingSettings>("/api/pricing", {
+    method: "PATCH",
+    body: JSON.stringify({ fee_borne_by_restaurant }),
+  });
+
 export type SettlementSettings = Pick<AdminRestaurantDetail,
   "bank_ifsc" | "bank_account_holder" | "cashfree_vendor_id">;
 

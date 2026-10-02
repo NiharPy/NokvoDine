@@ -165,7 +165,7 @@ def _totals(**kwargs) -> CartTotals:
 def test_the_address_screen_stops_claiming_delivery_is_in_the_total():
     """⚠️ THE WORST SCREEN IN THE PRODUCT TO SAY THIS ON, AND IT SAID IT.
 
-    "Total ₹448.50, including tax, delivery and the ₹7.50 service fee" was
+    "Total ₹448.50, including tax, delivery and the ₹7.50 platform fee" was
     written when delivery was flat and already in the total. On a per-kilometre
     kitchen the diner is one tap from giving the address that creates the
     charge — so the sentence named a final amount immediately before it grew,

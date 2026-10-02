@@ -67,13 +67,23 @@ class CartTotals:
     subtotal_paise: int
     tax_paise: int
     delivery_paise: int
-    #: ⚠️ NOKVO'S REVENUE, NOT THE RESTAURANT'S, AND THE ONLY LINE HERE THAT IS.
-    #: The pricing sheet promises the diner pays "menu price + delivery charge +
-    #: ₹7.5 service charge per order". It is carried separately all the way to
-    #: the tax invoice, where §65 issues the document in the RESTAURANT's name
-    #: under the RESTAURANT's GSTIN — folding this into the taxable value would
-    #: overstate their turnover and put NOKVO's income inside somebody else's
-    #: GST return.
+    #: ⚠️ **WHAT THE DINER IS CHARGED IN PLATFORM FEE — ZERO WHEN THE KITCHEN
+    #: BEARS IT.** This dataclass is "every number the diner is shown", and
+    #: this field keeps that promise: a restaurant with
+    #: `fee_borne_by_restaurant` set charges its diners nothing here, so every
+    #: renderer's `if totals.service_paise:` and the `total_paise` sum below
+    #: are correct with no change at all.
+    #:
+    #: ⚠️ **THIS IS NOT NOKVO'S REVENUE. `platform_fee_paise` IS.** NOKVO is
+    #: paid ₹7.50 either way; the two fields differ precisely when the kitchen
+    #: is paying it. `orders.service_paise` is the revenue column and is
+    #: written from `platform_fee_paise` — see `app/orders/service.py`.
+    #:
+    #: Carried separately from the subtotal all the way to the tax invoice,
+    #: where §65 issues the document in the RESTAURANT's name under the
+    #: RESTAURANT's GSTIN — folding a NOKVO charge into the taxable value would
+    #: overstate their turnover and put our income inside somebody else's GST
+    #: return.
     service_paise: int
     total_paise: int
     #: Whether `tax_paise` was EXTRACTED from `subtotal_paise` rather than added
@@ -107,6 +117,28 @@ class CartTotals:
     #: cart have identical numbers. A renderer that reads `delivery_paise == 0`
     #: and infers anything is now wrong in three ways instead of one.
     takeaway: bool = False
+
+    #: The kitchen is paying NOKVO's fee instead of its diners. Frozen onto the
+    #: order at placement; see `app/models/restaurant.py`.
+    fee_borne_by_restaurant: bool = False
+
+    #: ⚠️ **NOKVO'S REVENUE, REGARDLESS OF WHO PAYS IT** — the partner to
+    #: `service_paise` above, which is the DINER's charge for the same fee. The
+    #: two differ by exactly ₹7.50 on a kitchen that bears it.
+    #:
+    #: ₹7.50 on any non-empty cart, including one whose diner is charged
+    #: nothing. Never shown to a diner, and never added to `total_paise` — it
+    #: reaches NOKVO by being deducted from the restaurant's share, which is
+    #: `total − service` and so shrinks on its own.
+    #:
+    #: ⚠️ **DOWN HERE ONLY BECAUSE A DEFAULTED DATACLASS FIELD MUST FOLLOW THE
+    #: REQUIRED ONES**, not because it is incidental. It is defaulted so test
+    #: fixtures can omit it; `calculate_totals` is the single place in `app/`
+    #: that builds this dataclass and it always sets it explicitly. A second
+    #: construction site that forgot it would hand NOKVO ₹0 with no symptom
+    #: anywhere — `tests/cart/test_platform_fee.py` pins the one hop that
+    #: matters, from here onto `orders.service_paise`.
+    platform_fee_paise: int = 0
 
     @property
     def unpriced_delivery(self) -> bool:
@@ -387,7 +419,14 @@ class CartService:
         #
         # Not charged on an empty cart, for delivery's reason directly above:
         # there is no order to charge for.
-        service = 0 if not items else SERVICE_CHARGE_PAISE
+        # ⚠️ TWO NUMBERS, BECAUSE THE FEE AND THE CHARGE FOR IT ARE NOW
+        # DIFFERENT QUESTIONS. `platform_fee` is what NOKVO earns; `service` is
+        # what the diner is billed, which is nothing when the kitchen has
+        # chosen to cover it. Both are zero on an empty cart for delivery's
+        # reason above: there is no order to charge for.
+        platform_fee = 0 if not items else SERVICE_CHARGE_PAISE
+        borne = bool(restaurant.fee_borne_by_restaurant)
+        service = 0 if borne else platform_fee
 
         minimum = int(restaurant.min_order_paise or 0)
 
@@ -396,6 +435,7 @@ class CartService:
             tax_paise=tax,
             delivery_paise=delivery,
             service_paise=service,
+            platform_fee_paise=platform_fee,
             # ⚠️ THE TAX IS ADDED ONLY WHEN IT WAS NOT ALREADY IN THE PRICE.
             # On an inclusive menu `subtotal` carries it, so adding `tax` here
             # would charge it twice — the one bug in this whole change that a
@@ -408,6 +448,7 @@ class CartService:
             delivery_per_km_paise=delivery_per_km,
             delivery_km=delivery_km,
             takeaway=takeaway,
+            fee_borne_by_restaurant=borne,
         )
 
     # ------------------------------------------------------------ write paths

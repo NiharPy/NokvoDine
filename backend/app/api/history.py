@@ -241,7 +241,7 @@ async def history(db: SessionDep, token: str) -> HistoryOut:
                 subtotal_paise=order.subtotal_paise,
                 tax_paise=order.tax_paise,
                 delivery_paise=order.delivery_paise,
-                service_paise=getattr(order, "service_paise", 0) or 0,
+                service_paise=order.diner_fee_paise,
                 total_paise=order.total_paise,
                 lines=[
                     HistoryLine(
@@ -379,7 +379,7 @@ async def document(db: SessionDep, token: str, code: str) -> DocumentOut:
         cgst_paise=0,
         sgst_paise=0,
         delivery_paise=order.delivery_paise,
-        service_paise=getattr(order, "service_paise", 0) or 0,
+        service_paise=order.diner_fee_paise,
         total_paise=order.total_paise,
         tax_rate_percent=0.0,
     )

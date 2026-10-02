@@ -22491,3 +22491,302 @@ Three tests were confirmed to fail against the bug they describe before being
 kept: the race, against a read-modify-write reservation; and both sweeper
 restores, against the `set_status`-only wiring. `npm run build` and
 `tsc --noEmit` clean.
+
+
+## 185. Who pays the ₹7.50 — a switch, and a fee that disappears (2026-10-02)
+
+A restaurant can now choose to **bear NOKVO's per-order fee instead of passing
+it to diners**, and when they do the diner is never charged it and never shown
+it. One switch, in the console's settings, beside the account the money lands
+in.
+
+### ⚠️ The money needed no changes at all, and that is the design
+
+The temptation is to add a discount, or a second fee column, or a branch in the
+settlement query. None of that was necessary, because
+`payments.restaurant_share_paise` has always been **subtraction**:
+
+```
+share = total_paise − service_paise
+```
+
+So keeping `orders.service_paise` as NOKVO's revenue on every order — ₹7.50
+either way — and simply **not adding it to `total_paise`** makes the restaurant
+absorb it, by arithmetic:
+
+```
+                        total                     share            NOKVO
+diner pays    S + T + D + 750    S + T + D                   750
+kitchen pays  S + T + D          S + T + D − 750             750
+```
+
+`restaurant_share_paise`, `settlements._SHARE`, `settlements._FEE`,
+`payouts`, Easy Split and the staff revenue report are **untouched by this
+work**. The one thing that moved is whether a number was added to a total.
+
+§19's note on that subtraction turns out to have been the load-bearing decision
+here, and it said so at the time:
+
+> *"`total - service` is arithmetic that cannot disagree with the total the
+> diner actually paid. Re-adding `subtotal + tax + delivery` would be a second
+> expression of the same number, and the day rounding or a discount makes them
+> differ, the restaurant is paid an amount nobody was charged."*
+
+A discount made them differ. The subtraction held.
+
+### ⚠️ Two fields, because "what NOKVO earns" and "what the diner pays" stopped being one number
+
+`CartTotals` is documented as "every number the diner is shown", so its
+`service_paise` is **the diner's charge** and is zero on a kitchen that bears
+the fee. That single decision is what makes `render.cart_summary`'s
+`if totals.service_paise:`, the `total_paise` sum, and `GET /api/diner/cart`'s
+totals all correct **with no change to any of them**.
+
+NOKVO's revenue moved to a new `platform_fee_paise`, and `orders.service_paise`
+is written from that.
+
+⚠️ **THAT ONE HOP IS THE WHOLE RISK OF THIS CHANGE.** Writing the natural-looking
+`service_paise=totals.service_paise` would hand NOKVO ₹0 and the restaurant the
+entire total — and it would be **completely silent**. No screen changes, no
+order fails, nothing errors; a month of settlements is simply ₹7.50 an order
+light, on exactly the orders this feature creates.
+`test_nokvo_is_paid_its_fee_even_when_the_kitchen_bears_it` was confirmed to
+fail against that exact mistake before being kept.
+
+A diner-facing surface reads `Order.diner_fee_paise` instead, so the receipt,
+the tax invoice and the refund message cannot each decide for themselves.
+
+### ⚠️ The refund bug this would have shipped
+
+The v3 terms retain the service fee when a **diner** cancels, implemented as
+`total − service_paise`. On a kitchen that bears the fee, `service_paise` is
+still ₹7.50 while the diner was charged nothing — so that diner would have been
+**docked ₹7.50 of money they did pay, for a charge they did not.**
+
+A fee you never paid cannot be forfeited, so the honest reading of the same
+clause is a full refund. `refundable_paise` and the confirmation sentence in
+`notify.py` now read the same `diner_fee_paise`, so the promise and the
+arithmetic cannot drift — which is the property §19 built `governed_by_v3` for.
+
+### Six surfaces said "₹7.50", and one builder replaced them
+
+The WhatsApp summary, both Flow cart screens, the address screen and the
+collection screen each word what a total includes, and all of them hard-coded
+the fee because it was always there. Conditionalising five f-strings
+independently is five chances to ship `"including tax, delivery."` with a
+dangling comma, or to quote a fee nobody is paying.
+
+So `core/money.includes_phrase(service_paise, *, delivery=…)` builds the list
+once:
+
+```
+750, delivery   "tax, delivery and the ₹7.50 service fee"
+750, takeaway   "tax and the ₹7.50 service fee"
+  0, delivery   "tax and delivery"
+  0, takeaway   "tax"
+```
+
+⚠️ **A PLAIN INT, NOT A METHOD ON `CartTotals`.** It was written as a method
+first, and that broke **30 tests**: half the Flow suite builds its totals with
+`types.SimpleNamespace`, which has no methods to call. A pure function of two
+values is reachable from a stub, a real total, or a test with no fixture at all.
+
+`test_no_screen_mentions_a_fee_the_kitchen_bore` asserts the absence across all
+six rather than trusting six edits, and its mirror asserts the fee is still
+named when the diner does pay — a feature that hid it from everybody would pass
+the first test and be a ₹7.50 surprise on the bill.
+
+### ⚠️ The Flow slot is `EMPTY`, not a layout change
+
+`fee_line` is a **fixed slot in a published Flow**, and republishing one is the
+single irreversible act in this repository — `publish-flows.yml` is a manual
+workflow gated on typing the word PUBLISH.
+
+So the fee leaves that screen by what travels in the **send**, never by hiding a
+component. `confirm_data` has defaulted the slot to `EMPTY` (`"-"`) since it was
+written, which means `"-"` there is a value the **live** Flow already renders:
+no republish, and no screen nobody has seen. Not `"NOKVO fee ₹0"`, which reads
+as a bug, and not `""`, which §44 records Flow JSON 6.0 rejects outright.
+
+### Frozen onto the order, like every other figure
+
+`orders.fee_borne_by_restaurant` is a snapshot, the same kind of column as
+`orders.tax_included`. The restaurant's switch is today's answer; the order's
+column is what was true when the money changed hands. Without it, an owner
+flipping the switch next week would rewrite what last week's diners were
+charged on every receipt reprinted afterwards.
+
+### Not a discount, and not a waiver
+
+The fee is charged either way; this chooses whose pocket it comes from. A
+kitchen switching it on is buying a round number on the diner's bill and paying
+₹7.50 an order for it — so the console states each option as its own
+consequence rather than as a toggle label, and the change is written to
+`admin_audit_log`. "Who moved ₹7.50 an order, and when" has one place to look.
+
+**The fee AMOUNT is not settable.** `SERVICE_CHARGE_PAISE` is a term in a signed
+agreement, and `PricingIn` carries exactly one field, so a restaurant cannot
+price NOKVO's own fee. It is *returned* so the console never keeps its own copy
+of a figure that appears on a pricing sheet.
+
+### Defaults false, and a default of true would be a price cut nobody agreed to
+
+Every restaurant on the platform passes the fee on today. `server_default
+false` on both columns means this migration changes nothing about any existing
+row, and nothing about an order placed the minute after it runs. The same
+reasoning `prices_include_gst` states, and the same reasoning that made the
+portion counter nullable in [§184](#184).
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/api/pricing.py`, `app/schemas/pricing.py` — `GET`/`PATCH /api/pricing`, audited |
+| Added | `alembic/versions/b2e87a4f16d9_fee_bearer.py` — two booleans, both defaulted false |
+| Added | `components/console/FeeCard.tsx` — two options, each stating its own cost |
+| Added | `tests/cart/test_platform_fee.py`, `tests/api/test_pricing.py` |
+| Changed | `app/models/restaurant.py` — `fee_borne_by_restaurant`, the switch |
+| Changed | `app/models/order.py` — the frozen snapshot, and `diner_fee_paise` |
+| Changed | `app/cart/service.py` — `service_paise` is the diner's charge; `platform_fee_paise` is NOKVO's |
+| Changed | `app/core/money.py` — `includes_phrase`, replacing six hard-coded fees |
+| Changed | `app/orders/service.py` — writes the fee from `platform_fee_paise`, freezes the flag |
+| Changed | `app/orders/payments.py` — a diner who never paid the fee is refunded in full |
+| Changed | `app/orders/notify.py`, `app/invoicing/service.py`, `app/api/history.py` — the diner's documents |
+| Changed | `app/chat/flow.py`, `order_flow_v2.py`, `order_flow_v3.py` — worded from the builder; the Flow slot falls to `EMPTY` |
+| Changed | `app/billing/cashfree.py` — the split docstring, which had become imprecise |
+| Changed | `app/schemas/admin.py` — staff can see it; only the owner can set it |
+
+### Verified
+
+**4439 passed, 21 skipped**, including 24 new. `npm run build` and
+`tsc --noEmit` clean.
+
+Two tests were confirmed to fail against the bug they describe before being
+kept: the silent revenue loss, against `service_paise=totals.service_paise`;
+and the short refund, against the fee column the retention used to read.
+
+## 186. The contract catches up with the switch (2026-10-03)
+
+The ₹7.50 is now called the **platform fee** everywhere a diner or an owner can
+read it, and the published documents say so. Two new versions:
+**customer-terms v4** and **restaurant terms v6**.
+
+### ⚠️ This started as a rename and was not one
+
+Renaming a label is a copy change. Reading §185's clauses against the in-force
+documents turned up three sentences that were simply **false** for a kitchen
+that bears the fee — shipped, live, and contradicted by the contracts:
+
+| Document | Clause | Said | Actually |
+|---|---|---|---|
+| customer-terms v3 | §6.1 | "shown to you before you confirm" | never shown |
+| customer-terms v3 | §7 | cancel → "refunded except the ₹7.50" | refunded in full |
+| terms v5 | §4.3 | "Diners pay … plus a ₹7.50 service charge" | the restaurant pays it |
+
+⚠️ **THE CODE SHIPPED AHEAD OF THE CONTRACT, AND NOTHING FAILED.** That is the
+same silence `c7e2b95f8d41` records about tax invoices, where `app/api/admin.py`
+and the deletion policy contradicted each other *in writing* for weeks and the
+only symptom was that nobody had read both. **A published document is part of
+the surface a feature changes**, and §185 should have carried these clauses with
+it.
+
+### No version is edited in place, ever
+
+`app/models/terms.py` states the rule and it is not bent here:
+
+> *"Editing v1 would have changed what a past accepter agreed to, which is the
+> one thing a versioned agreement exists to prevent."*
+
+So v3 and v5 still say the diner always pays, under the old name, and
+`test_new_restaurant_agreement_keeps_previous_versions_on_disk` now asserts that
+one version further — the same guard §175 and §182 each added a clause to.
+
+### ⚠️ Every restaurant must re-sign, and that was the decision
+
+`golive.terms_accepted` is version-sensitive by design, so bumping
+`CURRENT_VERSION` to v6 makes every existing acceptance **historical**: until an
+owner accepts v6, their restaurant reads as un-accepted in the console and in
+`/api/ultra`, and a kitchen not yet opened is gated.
+
+**Kitchens already open stay open.** `open_if_ready` only ever opens — its first
+line is `if restaurant.accepts_orders: return False` — and nothing anywhere sets
+`accepts_orders` false on a stale acceptance. That was checked before the bump
+rather than assumed, because the alternative reading is a platform-wide outage
+caused by a word.
+
+The cost was weighed and accepted: a contract that misdescribes who pays a
+charge is worth a re-signature campaign.
+
+### No notice period on the diner side, and the reason is in the document
+
+§15 promises notice before a material change. v4 takes effect the day it is
+published anyway, because **every change in it is in the diner's favour**: they
+are either charged nothing extra or handed money back. A notice period protects
+somebody from a change that costs them something; delaying this one would only
+mean charging people a fee their restaurant had already agreed to absorb.
+
+⚠️ **AND NO `*_FROM` CONSTANT ACCOMPANIES IT**, unlike `SERVICE_FEE_RETAINED_FROM`
+in §19. There is no instant before which the old, worse-for-the-diner rule has
+to keep applying — an order placed under v3 at a fee-bearing kitchen is refunded
+in full too, which is *more* than v3 promised, and over-refunding against your
+own published terms is not a breach of them.
+
+### ⚠️ Cashfree holds v3 and owes a re-submission
+
+`test_cashfree_versions_are_published` carries the warning already:
+
+> *"a payment aggregator onboards a merchant partly on its published refund
+> policy, so a version that changes what is refunded has to be re-submitted"*
+
+v4 changes what is refunded. Until Cashfree holds it, their copy **understates**
+what we refund — which is the harmless direction, and still an outstanding
+action. The test's comment says so in those words rather than quietly moving the
+version string.
+
+### A bug in the rename itself
+
+The first pass renamed `service charge` → `platform fee` with a plain string
+replace, and **silently missed the entire §4.3 clause** — because v5 wraps it as
+`service\ncharge` across a line. The clause most in need of rewriting was the
+one the rename could not see. The second pass uses a wrap-tolerant
+`re.sub(r"[Ss]ervice(\s+)charge", …)`, and both documents are now asserted to
+contain zero stray occurrences.
+
+The same shape bit the tests: a phrase wrapping inside a `>` block has a `>`
+sitting in the middle of it, so `" ".join(raw.split())` produced
+`"called it > the service charge"`. `tests/api/test_legal.py:_prose` strips the
+blockquote furniture, which is what the file's existing whitespace-insensitivity
+was already reaching for.
+
+### Deliberately left alone
+
+- **`orders.service_paise`, `invoices.service_paise`, `CartTotals.service_paise`.**
+  Column and field names, not labels. Renaming them is a migration across
+  orders, invoices, settlements and payouts for a wording change. One comment in
+  `payments.py` now quotes the contract's own "₹7.50 service charge" verbatim and
+  says why it is not renamed: a comment that paraphrases a clause into the UI's
+  vocabulary is one a reader cannot find in the document.
+- **v5's own heading said "Version v4"** — the frontmatter was bumped when v5 was
+  created and the visible line was not. v6's heading is correct; v5's is left
+  wrong, because it is frozen.
+- **`SettlerTable.tsx`'s "NOKVO fee" column** and the sales runbook's "service
+  charge". Staff-internal and sales material respectively.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/legal/customer-terms/v4.md` — the fee may be borne; full refund where it was |
+| Added | `app/legal/terms/v6.md` — §4.3 states both arrangements and what each does to the payout |
+| Changed | `app/models/terms.py` — `CURRENT_VERSION = "v6"`, and why the re-signature is worth it |
+| Changed | `app/api/legal.py` — customer-terms v4, and why it needs no notice period |
+| Changed | `app/core/money.py`, `app/chat/render.py`, `flow.py`, `order_flow_v2.py`, `order_flow_v3.py`, `app/orders/notify.py` — "platform fee" on all six diner surfaces |
+| Changed | `frontend/components/console/FeeCard.tsx`, `app/(console)/settings/page.tsx` |
+| Changed | `tests/api/test_legal.py` — `_prose`, the v5/v6 immutability pins, the Cashfree note |
+
+### Verified
+
+**4440 passed, 21 skipped.** `tsc --noEmit` clean. Both documents assert zero
+stray occurrences of the old term, and the old term survives exactly once in
+each new version — in its what-changed note, so an owner comparing versions can
+see a line was renamed rather than introduced.

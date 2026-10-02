@@ -37,6 +37,7 @@ from app.api import (
     places,
     rider_app,
     self_delivery,
+    pricing,
     settlement,
     subscription,
     terms,
@@ -426,6 +427,7 @@ app.include_router(webhooks.router)
 app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
+app.include_router(pricing.router)
 app.include_router(settlement.router)
 # The owner's own plan, and the button that ends it. README §182. Tenant
 # scoped: it takes no `restaurant_id`, and `test_route_authz` enforces that.

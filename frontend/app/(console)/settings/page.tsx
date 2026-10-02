@@ -6,6 +6,7 @@ import { PageHeader } from "@/components/PageHeader";
 import PlacesAutocomplete from "@/components/PlacesAutocomplete";
 import PlanCard from "@/components/PlanCard";
 import SettlementCard from "@/components/admin/SettlementCard";
+import FeeCard from "@/components/console/FeeCard";
 import {
   ApiError,
   getDeliverySettings,
@@ -14,6 +15,8 @@ import {
   getSettlementSettings,
   setSettlementSettings,
   type SettlementSettings,
+  getPricing,
+  type PricingSettings,
 } from "@/lib/api";
 
 /**
@@ -42,6 +45,18 @@ export default function SettingsPage() {
   const [settlement, setSettlement] = useState<SettlementSettings | null>(null);
   const [settlementError, setSettlementError] = useState<string | null>(null);
   const [settlementAttempt, setSettlementAttempt] = useState(0);
+  const [pricing, setPricing] = useState<PricingSettings | null>(null);
+  const [pricingError, setPricingError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getPricing().then((next) => {
+      if (active) setPricing(next);
+    }).catch((err) => {
+      if (active) setPricingError(errorMessage(err, "Could not load the platform fee setting."));
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -100,7 +115,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        subtitle="Your delivery area, settlement bank account and plan."
+        subtitle="Your delivery area, platform fee, settlement bank account and plan."
       />
 
       {error && (
@@ -188,6 +203,17 @@ export default function SettingsPage() {
           )}
         </div>
       )}
+      <div className="mt-8 max-w-xl">
+        {pricing ? (
+          <FeeCard pricing={pricing} onChange={setPricing} />
+        ) : pricingError ? (
+          <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+            {pricingError}
+          </p>
+        ) : (
+          <p className="text-sm text-neutral-500">Loading the platform fee…</p>
+        )}
+      </div>
       <div className="mt-8 max-w-xl">
         {settlement ? <SettlementCard restaurant={settlement} onSave={async (input) => {
           const updated = await setSettlementSettings(input);

@@ -55,7 +55,7 @@ async def test_the_food_and_the_fee_are_identical_in_both_modes(
     """⚠️ TAKEAWAY IS NOT A DISCOUNT. The only line that may differ is delivery.
 
     A test that only checked the takeaway total would pass just as well if
-    somebody quietly zeroed the service fee or the tax along with it.
+    somebody quietly zeroed the platform fee or the tax along with it.
     """
     svc, cart = await _cart(db, restaurant, menu, takeaway=False)
     delivery = await svc.calculate_totals(cart, restaurant.id)

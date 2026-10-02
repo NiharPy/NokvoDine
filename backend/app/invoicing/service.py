@@ -175,7 +175,12 @@ async def issue(
             cgst_paise=split.cgst_paise,
             sgst_paise=split.sgst_paise,
             delivery_paise=int(order.delivery_paise or 0),
-            service_paise=int(getattr(order, "service_paise", 0) or 0),
+            # ⚠️ THE DINER'S FEE, NOT NOKVO'S REVENUE. This document states what
+            # this person was charged; a kitchen that bore the fee charged them
+            # nothing for it, and printing ₹7.50 here would be a tax invoice
+            # claiming money that never left their account — in the
+            # RESTAURANT's name, under the RESTAURANT's GSTIN.
+            service_paise=order.diner_fee_paise,
             total_paise=int(order.total_paise),
             tax_rate_percent=rate_percent,
         )

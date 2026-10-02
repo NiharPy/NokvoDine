@@ -183,7 +183,7 @@ def _money_sentence(order: Order) -> str:
     if kept > 0:
         return (
             f" {rupees(amount)} of your {rupees(order.total_paise)} is on its "
-            f"way back to the way you paid — the {rupees(kept)} service fee is "
+            f"way back to the way you paid — the {rupees(kept)} platform fee is "
             f"not returned when you cancel. Most banks take 5-7 working days."
         )
     return (
@@ -305,10 +305,16 @@ def payment_received(
             # terms the charge came back on any pre-acceptance cancellation, so
             # for an order placed before v3 takes effect this sentence would be
             # a claim our own published document contradicts.
+            # ⚠️ AND `diner_fee_paise` IS WHAT DECIDES, NOT `service_paise`.
+            # On a kitchen that bears the fee this diner was charged nothing
+            # for it, so there is nothing for them to forfeit and the
+            # full-refund sentence is the true one — which is also exactly what
+            # `payments._refund_amount` now pays out. Both read the same
+            # property so the promise and the arithmetic cannot drift.
             + (
                 f"_You can cancel until they start cooking — the "
-                f"{_rupees(order.service_paise)} service fee isn't refunded._"
-                if _governed_by_v3(order)
+                f"{_rupees(order.diner_fee_paise)} platform fee isn't refunded._"
+                if _governed_by_v3(order) and order.diner_fee_paise
                 else "_You can cancel until they start cooking, and you'll be "
                 "refunded in full._"
             )

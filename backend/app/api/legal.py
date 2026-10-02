@@ -68,13 +68,29 @@ DOCUMENTS: tuple[Document, ...] = (
         title="Customer Terms of Service",
         audience="customer",
         directory="customer-terms",
-        # v3 retains the ₹7.50 service charge when the DINER cancels. v2 refunded
-        # it in every pre-delivery case, so this is a material change and §15
-        # requires notice: it is dated 28 Sep 2026, and
+        # v3 retained the ₹7.50 when the DINER cancels. v2 refunded it in every
+        # pre-delivery case, so that was a material change and §15 required
+        # notice: it is dated 28 Sep 2026, and
         # `payments.SERVICE_FEE_RETAINED_FROM` is the same instant, because §15
         # also promises that the version in force when an order was placed is
-        # the version that governs it. Publishing this early is the notice.
-        version="v3",
+        # the version that governs it. Publishing this early was the notice.
+        #
+        # v4 covers §185 — a Restaurant may now bear the fee, in which case the
+        # diner is neither charged nor shown it, and a pre-acceptance
+        # cancellation is refunded IN FULL because no fee of theirs exists to
+        # retain. It also renames it the platform fee (§186).
+        #
+        # ⚠️ **NO NOTICE PERIOD, AND THE REASON IS IN THE DOCUMENT.** §15's
+        # notice exists to protect a diner from a change that costs them
+        # something; every change in v4 either costs them nothing or hands them
+        # money back. Delaying it would only mean charging people a fee their
+        # Restaurant had already agreed to absorb. No `*_FROM` constant
+        # accompanies it for the same reason: there is no instant before which
+        # the old, worse-for-the-diner rule has to keep applying. An order
+        # placed under v3 at a fee-bearing kitchen is refunded in full too,
+        # which is more than v3 promised — and over-refunding against your own
+        # published terms is not a breach of them.
+        version="v4",
     ),
     Document(
         slug="customer-privacy",

@@ -64,6 +64,24 @@ async def test_the_restaurant_agreement_is_not_served_here(client: AsyncClient):
     assert (await client.get("/api/legal/terms")).status_code == 404
 
 
+def _prose(markdown: str) -> str:
+    """Document text with markdown's line furniture taken out.
+
+    ⚠️ **BLOCKQUOTE MARKERS, NOT JUST WHITESPACE.** Every version's
+    what-changed note is a `>` block, so a phrase wrapping inside one has a
+    `>` sitting in the middle of it — `" ".join(raw.split())` alone turns
+    "called it\n>    the service charge" into "called it > the service
+    charge", and an assertion about the sentence fails for a reason that has
+    nothing to do with the sentence.
+
+    Same motive as the whitespace-insensitivity already here: where a line
+    happens to wrap is a formatting detail, and a test that breaks on a reflow
+    teaches people to reflow less.
+    """
+    lines = [line.lstrip().removeprefix(">").strip() for line in markdown.splitlines()]
+    return " ".join(" ".join(lines).split())
+
+
 # ------------------------------------------------- what the consent rests on
 
 #: ⚠️ **THESE ARE THE VERSIONS CASHFREE WAS SHOWN.** Bumping one here is not a
@@ -71,8 +89,16 @@ async def test_the_restaurant_agreement_is_not_served_here(client: AsyncClient):
 #: refund policy, so a version that changes what is refunded has to be
 #: re-submitted to them. `customer-terms` moved to v3 on 2026-09-21; until
 #: Cashfree has the new document, what they hold and what a diner reads differ.
+#:
+#: ⚠️ **v4 (2026-10-03) CHANGES WHAT IS REFUNDED AND THEREFORE OWES CASHFREE A
+#: RE-SUBMISSION.** A pre-acceptance cancellation on a kitchen that bears the
+#: platform fee is now refunded IN FULL, where v3 said the ₹7.50 is retained.
+#: The change is in the diner's favour, which is why it needed no notice period
+#: — it is not why it needs no re-submission. Until Cashfree holds v4, their
+#: copy understates what we refund. **This is an outstanding action, not a
+#: finished one.**
 @pytest.mark.parametrize("slug,version", [
-    ("customer-terms", "v3"), ("customer-privacy", "v3"),
+    ("customer-terms", "v4"), ("customer-privacy", "v3"),
     ("restaurant-privacy", "v2"),
 ])
 async def test_cashfree_versions_are_published(client, slug, version):
@@ -82,20 +108,41 @@ async def test_cashfree_versions_are_published(client, slug, version):
 
 
 async def test_customer_refund_terms_say_who_ended_the_order(client):
-    """v3 splits the service charge by WHO cancelled, and the document has to
-    say both halves out loud — the half we keep and the half we do not. A terms
-    page that only mentions the retention reads as a fee grab; one that only
-    mentions the refund is what `refundable_paise` would contradict."""
+    """The document splits the fee by WHO cancelled, and has to say both halves
+    out loud — the half we keep and the half we do not. A terms page that only
+    mentions the retention reads as a fee grab; one that only mentions the
+    refund is what `refundable_paise` would contradict."""
     raw = (await client.get("/api/legal/customer-terms")).json()["markdown"]
     # Whitespace-insensitive: where a sentence happens to wrap is a formatting
     # detail, and a test that breaks on a reflow teaches people to reflow less.
     body = " ".join(raw.split())
     assert "rejected by the Restaurant" in body
-    assert "including the ₹7.50 service charge**, is refunded" in body
-    assert "**except the ₹7.50 service charge**" in body
+    assert "including the ₹7.50 platform fee**, is refunded" in body
+    assert "**except the ₹7.50 platform fee**" in body
     # The wording this replaced, and the wording it must not become.
     assert "**non-refundable** once" not in body
     assert "**60 minutes**" in body
+
+
+async def test_customer_terms_cover_a_fee_the_restaurant_bore(client):
+    """⚠️ THE CLAUSE §185 MADE NECESSARY, AND THE REASON v4 EXISTS.
+
+    v3 said the ₹7.50 "is shown to you before you confirm" and that a diner's
+    cancellation is refunded "except the ₹7.50". Both are false at a kitchen
+    that pays the fee itself — it is never shown, and the refund is full. A
+    published document that misdescribes a charge is the gap
+    `c7e2b95f8d41` records about tax invoices, in the other direction.
+    """
+    body = _prose((await client.get("/api/legal/customer-terms")).json()["markdown"])
+    # Not charged, and not shown.
+    assert "not added to your total and is not shown to you" in body
+    # And refunded in full rather than docked a fee that was never theirs.
+    assert "everything you paid is refunded" in body
+    # ⚠️ THE OLD NAME MUST NOT SURVIVE AS A DEFINED TERM. It appears exactly
+    # once, in the what-changed note, so an owner comparing versions can see
+    # that a line was renamed rather than introduced.
+    assert body.count("service charge") == 1
+    assert "Earlier versions called it the service charge" in body
 
 
 async def test_the_retained_fee_takes_effect_with_notice(client):
@@ -115,9 +162,9 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     from app.models.terms import CURRENT_VERSION
     from app.api import terms
 
-    assert CURRENT_VERSION == "v5"
+    assert CURRENT_VERSION == "v6"
     directory = Path(terms.__file__).resolve().parent.parent / "legal" / "terms"
-    for version in ("v1", "v2", "v3", "v4", "v5"):
+    for version in ("v1", "v2", "v3", "v4", "v5", "v6"):
         assert (directory / f"{version}.md").exists()
     assert "Easy Split" in (directory / "v3.md").read_text()
 
@@ -137,6 +184,25 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     assert "deleted automatically" not in v4
     assert "Cancel plan in Settings" in v5
     assert "deleted automatically" in v5
+
+    # ⚠️ AND v5 STILL SAYS WHAT IT SAID, ONE VERSION LATER AGAIN. §185 gave the
+    # restaurant a choice about who pays the ₹7.50 and §186 renamed it; making
+    # either change IN v5 would have rewritten the agreement of everybody who
+    # signed when the diner always paid it and it was always called the service
+    # charge. So v5 must still say the diner pays it, under the old name, and
+    # v6 must carry the choice.
+    v6 = (directory / "v6.md").read_text()
+    assert "service\ncharge per order**, which is NOKVO's" in v5
+    assert "It is shown to the diner before they confirm." in v5
+    assert "You choose who pays it" not in v5
+    assert "You choose who pays it" in v6
+    assert "not added to the diner's\ntotal and is not shown to them" in v6
+    # v6 carries the whole §182 termination text forward rather than dropping it.
+    assert "Cancel plan in Settings" in v6
+    assert "deleted automatically" in v6
+    # And the negotiated-price template survives — v6 is a template, like v4/v5.
+    for placeholder in ("{{monthly}}", "{{term}}", "{{contract}}"):
+        assert placeholder in v6
 
 
 async def test_the_privacy_policy_describes_cross_restaurant_sharing(

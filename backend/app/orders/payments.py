@@ -133,7 +133,7 @@ def refundable_paise(order: Order) -> int:
     do not follow. The same argument that made `refund_for` serve every path
     applies to the amount it asks for.
 
-    THE RULE: the service fee is retained ONLY when the DINER changed their
+    THE RULE: the platform fee is retained ONLY when the DINER changed their
     mind. It is a charge for work already done — the order was taken, priced
     and put in front of a kitchen — and retaining it is what stops a free
     place-and-cancel loop.
@@ -158,7 +158,21 @@ def refundable_paise(order: Order) -> int:
     if not governed_by_v3(order):
         # A v2 order. Section 15 says v2 governs it, and v2 refunded the charge.
         return total
-    return max(0, total - int(order.service_paise or 0))
+    # ⚠️ **NOTHING TO RETAIN WHEN THE RESTAURANT PAID THE FEE.** `service_paise`
+    # is NOKVO's revenue on every order, including one whose diner was never
+    # billed for it — so subtracting it here would dock ₹7.50 from a refund of
+    # money this diner did pay, for a charge they did not. The v3 terms say the
+    # diner forfeits "the ₹7.50 service charge" — THE CONTRACT'S WORDING, which
+    # is deliberately left as it stands here even though the product now calls
+    # this a platform fee (§186): a comment that paraphrases a clause into the
+    # UI's vocabulary is one a reader cannot find in the document. A charge they
+    # never paid cannot be forfeited, so the honest reading of the same clause
+    # is a full refund.
+    #
+    # `diner_fee_paise` rather than a second branch, so this and the
+    # confirmation message in `app/orders/notify.py` cannot disagree about what
+    # this person was charged.
+    return max(0, total - order.diner_fee_paise)
 
 
 def governed_by_v3(order: Order) -> bool:

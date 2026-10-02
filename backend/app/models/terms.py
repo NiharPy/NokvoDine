@@ -71,8 +71,36 @@ from app.core.db import Base, as_utc
 # HALF OF A PROMISE. The button is in the console either way; what §12.3 adds is
 # that it is written down in the thing they signed.
 #
+# v6 states WHO PAYS THE ₹7.50, because §185 made that a choice the restaurant
+# gets to make and v5 said flatly that "Diners pay … plus a ₹7.50 service charge
+# … It is shown to the diner before they confirm." For a kitchen that elected to
+# bear the fee, both halves of that sentence were false the moment the switch
+# shipped — so this is not a rename with a new number on it, it is a clause the
+# code had already outgrown.
+#
+# ⚠️ **THE CODE SHIPPED AHEAD OF THE CONTRACT, AND THAT IS THE THING TO NOT DO
+# AGAIN.** The feature landed, the agreement still described the old world, and
+# nothing failed — the same silence `c7e2b95f8d41` records about tax invoices,
+# where `app/api/admin.py` and the deletion policy contradicted each other in
+# writing for weeks. A published document is part of the surface a feature
+# changes.
+#
+# It also renames the charge to the platform fee, matching what the bot and the
+# console now call it (§186). v6 names the old term once, in its own
+# what-changed note, so an owner comparing versions can see that one line was
+# renamed rather than introduced.
+#
+# ⚠️ **BUMPING THIS MAKES EVERY EXISTING ACCEPTANCE HISTORICAL, SO EVERY
+# RESTAURANT MUST RE-SIGN.** `app/billing/golive.py:terms_accepted` is
+# version-sensitive by design, so until an owner accepts v6 their restaurant
+# reads as un-accepted in the console and in `/api/ultra`. Kitchens already open
+# STAY OPEN — `open_if_ready` only ever opens, and nothing anywhere sets
+# `accepts_orders` false on a stale acceptance — but a kitchen not yet opened is
+# gated until it signs. That cost was weighed and accepted: a contract that
+# misdescribes who pays a charge is worth a re-signature.
+#
 # Previous acceptances still point at their immutable original documents.
-CURRENT_VERSION = "v5"
+CURRENT_VERSION = "v6"
 
 
 class TermsAcceptance(Base):

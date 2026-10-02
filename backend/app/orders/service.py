@@ -440,7 +440,21 @@ class OrderService:
                 if totals.takeaway
                 else FulfilmentMode.delivery
             ),
-            service_paise=totals.service_paise,
+            # ⚠️ **`platform_fee_paise`, NOT `service_paise`, AND THE TWO ARE
+            # DIFFERENT ON PURPOSE.** This column is NOKVO's revenue and must
+            # carry the fee even when the diner was charged nothing for it —
+            # `restaurant_share_paise()` is `total − service`, so this number
+            # is what actually moves the money out of the kitchen's share.
+            #
+            # `totals.service_paise` is the DINER's charge and is zero on a
+            # kitchen that bears the fee. Writing it here would hand NOKVO ₹0
+            # and the restaurant the whole total: a silent revenue loss with no
+            # symptom anywhere, on exactly the orders this feature creates.
+            # `tests/cart/test_platform_fee.py` pins it.
+            service_paise=totals.platform_fee_paise,
+            #: Frozen, so a receipt reprinted after the owner flips the switch
+            #: still describes the bill the diner actually paid.
+            fee_borne_by_restaurant=totals.fee_borne_by_restaurant,
             total_paise=totals.total_paise,
             is_demo=False,
             **(address.snapshot() if address is not None else {}),

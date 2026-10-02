@@ -293,6 +293,10 @@ async def app(db: AsyncSession):
     # nothing about the pair.
     from app.api.billing import hooks as billing_hooks
     from app.api.billing import router as billing_router
+    # Who pays NOKVO's per-order fee. Mounted so the authorisation sweep walks
+    # it and so `test_pricing.py` goes through the real tenancy chain rather
+    # than the service behind it.
+    from app.api.pricing import router as pricing_router
 
     application = FastAPI()
     application.include_router(auth_router)
@@ -309,6 +313,7 @@ async def app(db: AsyncSession):
     application.include_router(settlement_router)
     application.include_router(billing_router)
     application.include_router(billing_hooks)
+    application.include_router(pricing_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

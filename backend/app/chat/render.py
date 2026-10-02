@@ -470,7 +470,7 @@ def cart_summary(lines: list, totals, *, modes=None, chosen: bool = False) -> di
     # first time on the bill is one the RESTAURANT has to answer a complaint
     # about, and it is not even theirs.
     if totals.service_paise:
-        body += f"Service fee {rupees(totals.service_paise)}\n"
+        body += f"Platform fee {rupees(totals.service_paise)}\n"
     body += f"*Total {rupees(totals.total_paise)}*"
 
     if not totals.meets_minimum:

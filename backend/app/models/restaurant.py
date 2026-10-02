@@ -209,6 +209,33 @@ class Restaurant(Base):
     #: every restaurant has tax added on top; a default of True would silently
     #: reduce the price of every order on the platform.
     prices_include_gst: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    #: WHO PAYS NOKVO'S ₹7.50 PER-ORDER FEE — the diner, or this restaurant.
+    #:
+    #: False (the default, and what every existing row does): the fee is added
+    #: to the diner's total and shown to them as its own line. The pricing sheet
+    #: promises exactly that — "menu price + delivery charge + ₹7.5 service
+    #: charge per order" — and `app/cart/service.py` has charged it since §19.
+    #:
+    #: True: the fee is NOT added to the diner's total and is NEVER SHOWN TO
+    #: THEM. NOKVO is still paid it — out of the restaurant's share, which is
+    #: `total_paise − service_paise` and therefore shrinks by ₹7.50 on its own.
+    #: See `app/cart/service.py:CartTotals` for why that arithmetic needed no
+    #: change at all.
+    #:
+    #: ⚠️ **NOT A DISCOUNT, AND NOT A WAIVER.** The fee is charged either way;
+    #: this chooses whose pocket it comes from. A kitchen that switches this on
+    #: is buying a round number on the diner's bill, and paying ₹7.50 an order
+    #: for it.
+    #:
+    #: ⚠️ **DEFAULTS FALSE, AND A DEFAULT OF TRUE WOULD BE A PRICE CUT NOBODY
+    #: AGREED TO.** Every restaurant on the platform today passes the fee on.
+    #: Flipping the default would silently move ₹7.50 an order from every
+    #: diner's bill onto every restaurant's invoice — the same reasoning
+    #: `prices_include_gst` states directly above.
+    fee_borne_by_restaurant: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)
 
     # ------------------------------------------------------ operating rules

@@ -1,7 +1,7 @@
-"""What a cancelled order gives back, and who pays the service fee.
+"""What a cancelled order gives back, and who pays the platform fee.
 
 ⚠️ **THE ONE MISTAKE EVERY TEST HERE GUARDS: charging somebody for a failure
-that was not theirs.** The service fee is retained so that place-and-cancel is
+that was not theirs.** The platform fee is retained so that place-and-cancel is
 not free, which is an argument about a diner who changed their mind. It is not
 an argument about a diner whose order the restaurant refused, or one nobody
 looked at until the sweeper killed it — and `refundable_paise` is the only

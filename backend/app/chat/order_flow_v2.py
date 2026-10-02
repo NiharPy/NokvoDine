@@ -37,7 +37,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from app.core.money import rupees
+from app.core.money import includes_phrase, rupees
 
 log = logging.getLogger("nokvo.chat.order_flow_v2")
 
@@ -229,10 +229,10 @@ def _confirm_screen() -> dict:
             # ⚠️ THE BREAKDOWN EXISTS BECAUSE THE BUTTON NOW TAKES MONEY. A
             # single "Total ₹466.50" was honest while the next tap only placed
             # an order; asking somebody to PAY that without showing what the
-            # delivery and the service fee are is the shape of a complaint.
+            # delivery and the platform fee are is the shape of a complaint.
             "items_line": {"type": "string", "__example__": "Items ₹400.00"},
             "delivery_line": {"type": "string", "__example__": "Delivery ₹39.00"},
-            "fee_line": {"type": "string", "__example__": "NOKVO fee ₹7.50"},
+            "fee_line": {"type": "string", "__example__": "Platform fee ₹7.50"},
             # ⚠️ THE FOOTER LABEL IS DATA-BOUND, WHICH MEANS THIS FLOW MUST BE
             # REPUBLISHED. A static "Place order" cannot name an amount, and a
             # payment button that does not say what it will charge is the one
@@ -304,15 +304,20 @@ def address_data(
         # an address, and the number they were told was final is about to grow
         # by the delivery this sentence claimed was in it. So the same total is
         # described two ways, from `unpriced_delivery`.
+        # ⚠️ WORDED FROM `includes_phrase`, WHICH DROPS THE FEE WHEN THE KITCHEN
+        # IS PAYING IT. Hard-coding it here was safe only while every order
+        # carried one; a diner whose restaurant covers the fee must not be told
+        # their total includes a charge they were never billed.
         "total_line": (
-            f"Items, tax and the {rupees(totals.service_paise)} service fee "
-            f"come to {rupees(totals.total_paise)}. Delivery is "
+            f"Items and {includes_phrase(totals.service_paise, delivery=False)} "
+            f"come to "
+            f"{rupees(totals.total_paise)}. Delivery is "
             f"{rupees(totals.delivery_per_km_paise)}/km and is added once you "
             "choose an address."
             if totals.unpriced_delivery
             else (
-                f"Total {rupees(totals.total_paise)}, including tax, delivery "
-                f"and the {rupees(totals.service_paise)} service fee."
+                f"Total {rupees(totals.total_paise)}, including "
+                f"{includes_phrase(totals.service_paise, delivery=True)}."
             )
         ),
         # ⚠️ NEVER AN EMPTY ARRAY WITH `has_saved` TRUE. §44 records that an
@@ -413,7 +418,19 @@ def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
                 )
             )
         ),
-        "fee_line": f"NOKVO fee {rupees(totals.service_paise)}",
+        # ⚠️ **`EMPTY`, NOT "Platform fee ₹0", AND NOT A STRUCTURAL CHANGE.** A
+        # Flow's layout is fixed and published, and republishing one is the
+        # single irreversible act in this repository — see
+        # `.github/workflows/publish-flows.yml`. So the fee is removed from
+        # this screen by what travels in the SEND, never by hiding a component:
+        # `confirm_data` has defaulted this slot to `EMPTY` since it was
+        # written, which means "-" in this slot is a state the PUBLISHED flow
+        # already renders. No republish, and no layout nobody has seen.
+        "fee_line": (
+            EMPTY
+            if not totals.service_paise
+            else f"Platform fee {rupees(totals.service_paise)}"
+        ),
         "total_line": f"Total {rupees(totals.total_paise)}{estimated}",
         "pay_label": (
             f"Pay {rupees(totals.total_paise)}"

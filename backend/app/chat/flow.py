@@ -37,7 +37,7 @@ codebase has already had Meta accept (`validation_errors: []` on flow
 
 from __future__ import annotations
 
-from app.core.money import rupees
+from app.core.money import includes_phrase, rupees
 
 # Flow JSON version. Pinned rather than tracking latest: a version bump can
 # change component semantics, and this JSON is validated by Meta on upload —
@@ -464,14 +464,16 @@ def screen_data(
     """
     data: dict = {
         "heading": "Your order",
+        # Both worded from `includes_phrase`, which omits the fee entirely on a
+        # kitchen that pays it rather than quoting a ₹0 line.
         "subheading": (
             f"Subtotal {rupees(totals.subtotal_paise)} · "
-            f"total {rupees(totals.total_paise)} with tax, delivery and the "
-            f"{rupees(totals.service_paise)} service fee."
+            f"total {rupees(totals.total_paise)} with "
+            f"{includes_phrase(totals.service_paise, delivery=True)}."
         ),
         "total_line": (
-            f"Total {rupees(totals.total_paise)}, including tax, delivery and "
-            f"the {rupees(totals.service_paise)} service fee."
+            f"Total {rupees(totals.total_paise)}, including "
+            f"{includes_phrase(totals.service_paise, delivery=True)}."
         ),
     }
     slots: dict[str, int] = {}

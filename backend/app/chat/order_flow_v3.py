@@ -46,7 +46,7 @@ from app.chat import customize as customizemod
 from app.chat import flow as flowmod
 from app.chat import order_flow_v2 as v2
 from app.core.config import settings
-from app.core.money import rupees
+from app.core.money import includes_phrase, rupees
 from app.models.menu_option import MAX_GROUPS
 from app.models.whatsapp import WhatsAppAccount
 
@@ -283,7 +283,7 @@ def _collect_screen() -> dict:
             "heading": {"type": "string", "__example__": "Collect from Bawarchi"},
             "total_line": {
                 "type": "string",
-                "__example__": "Total ₹466 including tax and the ₹7.50 service fee",
+                "__example__": "Total ₹466 including tax and the ₹7.50 platform fee",
             },
             "policy_url": {"type": "string", "__example__": "https://x/legal"},
             "restaurant_name": {"type": "string", "__example__": "Bawarchi"},
@@ -341,9 +341,11 @@ def collect_data(totals, policy_url: str, *, restaurant_name: str,
     return {
         "heading": f"Collect from {restaurant_name}" if restaurant_name
         else "Collect your order",
+        # `delivery=False`: this is the collection screen, and §169's whole
+        # point is that a takeaway order has no delivery line to include.
         "total_line": (
-            f"Total {rupees(totals.total_paise)}, including tax and the "
-            f"{rupees(totals.service_paise)} service fee."
+            f"Total {rupees(totals.total_paise)}, including "
+            f"{includes_phrase(totals.service_paise, delivery=False)}."
         ),
         "policy_url": policy_url,
         "restaurant_name": restaurant_name or EMPTY,
