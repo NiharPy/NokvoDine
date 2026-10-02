@@ -22,7 +22,9 @@ from app.api.auth import CurrentUser
 from app.menu import routes as imports
 from app.menu.slugs import unique_slug as _unique_slug
 from app.core.tenancy import RestaurantId
+from app.menu import inventory
 from app.models import MenuCategory, MenuItem
+from app.models.inventory import InventoryMovement, MovementReason
 from app.models.menu_option import MenuOption, MenuOptionGroup
 from app.schemas.menu_json import MenuJSONResult
 from app.schemas.menu_import import (
@@ -35,6 +37,9 @@ from app.schemas.menu_import import (
 from app.schemas.menu import (
     SPICE_LEVELS,
     CategoryMove,
+    InventoryMovementOut,
+    PortionsAdjust,
+    PortionsSet,
     MenuCategoryCreate,
     MenuCategoryOut,
     MenuCategoryUpdate,
@@ -214,6 +219,20 @@ async def update_item(
     if "option_groups" in changes:
         changes.pop("option_groups")
         groups = [g.model_dump() for g in (body.option_groups or [])]
+
+    # ⚠️ **A HAND TOGGLE CLEARS `sold_out_at`, WHICH IS WHAT MAKES IT A HAND
+    # TOGGLE.** The column answers "did the portion counter switch this dish
+    # off?", and the counter may only ever undo its own decision — see
+    # `MenuItem.sold_out_at`. Leaving a stale timestamp here on an owner
+    # switching a dish off would let the next restocked portion switch it back
+    # on against their wishes, and leaving one on a dish they switched back ON
+    # would claim it is sold out while it takes orders.
+    #
+    # The counter itself is deliberately left alone. "Available again" does not
+    # conjure food: a dish switched back on with 0 portions sells out again on
+    # its first order, which is correct. Making portions is `PUT .../portions`.
+    if "available" in changes:
+        item.sold_out_at = None
 
     for field, value in changes.items():
         setattr(item, field, value)
@@ -473,3 +492,120 @@ async def discard_menu_import(
     import_id: int, db: SessionDep, rid: RestaurantId
 ) -> None:
     await imports.discard_import(db, rid, import_id)
+
+
+# ---------------------------------------------------------------- portions
+#
+# How many servings of a dish exist, and what happens when they run out. The
+# mechanism — a guarded UPDATE, a ledger, and the dish switching itself off at
+# zero — is in `app/menu/inventory.py`; these three routes are the console's
+# way in.
+#
+# ⚠️ **SEPARATE FROM `PATCH /items/{id}` ON PURPOSE.** Every counter movement
+# appends to `inventory_movements`, and a column somebody could also set through
+# the item form would be the one write with no ledger row behind it. See the
+# note above `PortionsSet` in `app/schemas/menu.py`.
+
+
+def _actor(user) -> str:  # noqa: ANN001
+    """Who to record against a portion movement.
+
+    `User` HAS NO `email` COLUMN. Owners sign in through WhatsApp or Facebook
+    and are identified by `name`; only NOKVO staff carry a `google_email`, and
+    only after an ultraadmin provisioned one — see `app/models/user.py`. So the
+    staff address is preferred when there is one, because it names a person
+    across restaurants, and `name` is the fallback that every account has.
+    """
+    return user.google_email or user.name
+
+
+@router.put("/items/{item_id}/portions", response_model=MenuItemOut)
+async def set_portions(
+    item_id: int,
+    body: PortionsSet,
+    db: SessionDep,
+    rid: RestaurantId,
+    user: CurrentUser,
+) -> MenuItem:
+    """Declare today's prep, or stop counting this dish.
+
+    `{"portions": 40}` says the kitchen made 40 and switches the dish on.
+    `{"portions": 0}` says it has none and switches it off — the honest way to
+    pull a dish that ran out before anybody counted it.
+    `{"portions": null}` stops tracking: the dish goes back to unlimited, which
+    is how every dish behaved before this feature existed.
+
+    Idempotent in the sense that matters: sending 40 twice leaves 40 on the
+    board, and the second call appends a movement of 0 — a visible record that
+    somebody re-declared the prep, which is more useful than silence when two
+    people are working one console.
+    """
+    item = await _get_owned_item(db, item_id, rid)
+    await inventory.set_prep(db, item, body.portions, actor=_actor(user))
+    await db.commit()
+    return await _get_owned_item(db, item.id, rid)
+
+
+@router.post("/items/{item_id}/portions/adjust", response_model=MenuItemOut)
+async def adjust_portions(
+    item_id: int,
+    body: PortionsAdjust,
+    db: SessionDep,
+    rid: RestaurantId,
+    user: CurrentUser,
+) -> MenuItem:
+    """Nudge a counter mid-service: made ten more, dropped three, miscounted.
+
+    409, not 422, when the dish is untracked: the body is well-formed and the
+    caller is not wrong about anything they could see — the dish simply has no
+    counter to nudge, and the fix is to set a prep first. That sentence is what
+    the route returns.
+    """
+    item = await _get_owned_item(db, item_id, rid)
+    try:
+        await inventory.adjust(
+            db,
+            item,
+            body.delta,
+            MovementReason(body.reason),
+            actor=_actor(user),
+            note=body.note,
+        )
+    except inventory.UntrackedItem as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    await db.commit()
+    return await _get_owned_item(db, item.id, rid)
+
+
+@router.get(
+    "/items/{item_id}/portions/movements",
+    response_model=list[InventoryMovementOut],
+)
+async def list_movements(
+    item_id: int, db: SessionDep, rid: RestaurantId, limit: int = 50
+) -> list[InventoryMovement]:
+    """This dish's ledger, newest first. "I prepped 40 — where did they go?"
+
+    The ownership check is on the ITEM rather than on the movements, so a
+    request for another tenant's dish 404s before a single row is read, exactly
+    as every other route in this module does it. `restaurant_id` is still in the
+    query below — the id came from the session on the way in, and a scoped
+    query that relies on an earlier check is one refactor away from not being
+    scoped at all.
+    """
+    await _get_owned_item(db, item_id, rid)
+    result = await db.execute(
+        select(InventoryMovement)
+        .where(
+            InventoryMovement.restaurant_id == rid,
+            InventoryMovement.menu_item_id == item_id,
+        )
+        # `id` breaks ties on `created_at`, which several movements can share:
+        # a default timestamp has whatever resolution the database gives it,
+        # and a prep followed immediately by a top-up would otherwise come back
+        # in an undefined order — reading, to whoever is reconciling, as the
+        # top-up having happened first.
+        .order_by(InventoryMovement.created_at.desc(), InventoryMovement.id.desc())
+        .limit(max(1, min(limit, 200)))
+    )
+    return list(result.scalars().all())

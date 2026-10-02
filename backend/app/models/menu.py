@@ -10,6 +10,7 @@ from decimal import Decimal
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Integer,
@@ -53,6 +54,15 @@ class MenuItem(Base):
     __tablename__ = "menu_items"
     __table_args__ = (
         UniqueConstraint("restaurant_id", "slug", name="uq_item_restaurant_slug"),
+        # ⚠️ THE DATABASE REFUSES A NEGATIVE COUNTER, which is what makes the
+        # guarded UPDATE in `app/menu/inventory.py` safe to rely on rather than
+        # merely likely to work. That statement is written so it cannot
+        # oversell; this constraint is what would catch a future caller who
+        # decrements some other way. NULL passes — untracked is not negative.
+        CheckConstraint(
+            "portions_remaining IS NULL OR portions_remaining >= 0",
+            name="ck_item_portions_non_negative",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -72,6 +82,37 @@ class MenuItem(Base):
     spice: Mapped[str | None] = mapped_column(String(16))
     popular: Mapped[bool] = mapped_column(Boolean, default=False)
     available: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # ------------------------------------------------------------- portions
+    #
+    # How many servings of this dish exist right now, and what was prepped to
+    # get there. See `app/menu/inventory.py` for the whole mechanism; what
+    # matters at the schema level is the meaning of NULL.
+    #
+    # ⚠️ **NULL MEANS UNTRACKED, AND EVERY ROW THAT EXISTS TODAY IS NULL.** A
+    # kitchen that never counts portions must keep selling exactly as it did —
+    # the same reasoning as the nullable `opens_at`/`closes_at` of the
+    # admission work (README §79): a feature that retroactively closed every
+    # restaurant would be a worse outage than the problem it solves. 0 is a
+    # different statement from NULL and the two must never be conflated: 0 is
+    # "I prepped some and they are gone", NULL is "I do not count this dish".
+    portions_remaining: Mapped[int | None] = mapped_column(Integer)
+    #: What the last `prep` set the counter to, kept only so the console can say
+    #: "12 of 40 left". Not load-bearing: nothing decides anything from it, and
+    #: a top-up deliberately does not move it — "12 of 40" after a +10 would be
+    #: a lie about either number.
+    portions_initial: Mapped[int | None] = mapped_column(Integer)
+
+    #: ⚠️ **WHY THE DISH IS OFF, WHICH IS A DIFFERENT QUESTION FROM WHETHER.**
+    #: Non-null means the portion counter turned it off; NULL with
+    #: `available=False` means a person did, by hand.
+    #:
+    #: Without this column the two are indistinguishable, and restoring a
+    #: portion — which a cancelled order does — would switch a dish back on
+    #: that an owner had deliberately pulled. An owner who marks a bad batch
+    #: unavailable, and whose next unpaid order expires, would find it back on
+    #: the menu. The counter may only ever undo its own decision.
+    sold_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     customizable: Mapped[list[str]] = mapped_column(JSONColumn, default=list)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
 

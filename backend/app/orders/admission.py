@@ -25,7 +25,11 @@ import enum
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle, types only
+    from app.menu.inventory import Shortfall
 
 log = logging.getLogger("nokvo.orders.admission")
 
@@ -35,6 +39,11 @@ class Refusal(str, enum.Enum):
     paused = "PAUSED"
     at_capacity = "AT_CAPACITY"
     unavailable_items = "UNAVAILABLE_ITEMS"
+    #: The dish is on the menu, but the kitchen does not have as many portions
+    #: as the cart asks for. Distinct from `unavailable_items`, which is a dish
+    #: that cannot be served at all — "we have 2, not 5" is a different
+    #: sentence and a different action for the diner.
+    short_portions = "SHORT_PORTIONS"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +103,51 @@ def _friendly(t: time) -> str:
     hour = t.hour % 12 or 12
     suffix = "am" if t.hour < 12 else "pm"
     return f"{hour}:{t.minute:02d}{suffix}" if t.minute else f"{hour}{suffix}"
+
+
+def short_portions(shortfalls: list["Shortfall"]) -> Admission:
+    """The refusal for "we have some, but not that many".
+
+    ⚠️ **LIVES HERE RATHER THAN IN `app/menu/inventory.py`, WHICH IS WHERE IT
+    IS RAISED.** Every sentence a diner can be refused with is in this module,
+    so "what can the bot say when it won't take an order" is one file to read
+    rather than a grep. The portion counter decides *whether*; this decides
+    *how it is put*.
+
+    ⚠️ **AND IT IS NOT A BRANCH OF `check()`.** `check()` is a pure function of
+    a read-only snapshot, and a portion shortfall cannot be known that way
+    without a race — only the guarded UPDATE in `app/menu/inventory.py:reserve`
+    can answer it, and by then the gate has already run. So the portion refusal
+    is produced at the point of reservation and shaped here.
+
+    Names the number in every case, because "not enough" leaves a diner
+    guessing at what to type next. A dish down to zero between the gate and the
+    reservation is phrased as sold out rather than as "0 left", which reads
+    like a bug.
+    """
+    parts: list[str] = []
+    for short in shortfalls:
+        if short.remaining <= 0:
+            parts.append(f"{short.name} just sold out")
+        else:
+            portions = "portion" if short.remaining == 1 else "portions"
+            parts.append(
+                f"we have {short.remaining} {portions} of {short.name} left, "
+                f"not {short.wanted}"
+            )
+
+    return Admission(
+        False,
+        Refusal.short_portions,
+        f"Sorry — {_join(parts)}. Adjust the quantity and I'll place it.",
+    )
+
+
+def _join(parts: list[str]) -> str:
+    """"a", "a and b", "a, b and c" — how a person lists things."""
+    if len(parts) == 1:
+        return parts[0]
+    return f"{', '.join(parts[:-1])} and {parts[-1]}"
 
 
 def check(

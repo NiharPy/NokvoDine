@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import MenuImport from "@/components/menu/MenuImport";
 import MenuJSONPaste from "@/components/menu/MenuJSONPaste";
 import MenuItemDialog from "@/components/MenuItemDialog";
+import PortionsControl from "@/components/menu/PortionsControl";
 import CatalogNotice from "@/components/CatalogNotice";
 import { PageHeader } from "@/components/PageHeader";
 import SectionHeader from "@/components/SectionHeader";
@@ -55,12 +56,15 @@ function ItemCard({
   onEdit,
   onToggle,
   onDelete,
+  onPortions,
   busy,
 }: {
   item: MenuItem;
   onEdit: () => void;
   onToggle: () => void;
   onDelete: () => void;
+  /** The row the portions routes returned, swapped into the menu tree. */
+  onPortions: (updated: MenuItem) => void;
   busy: boolean;
 }) {
   const macros = [
@@ -99,9 +103,14 @@ function ItemCard({
           )}
         </div>
 
+        {/* ⚠️ TWO DIFFERENT SENTENCES, BECAUSE THEY ARE TWO DIFFERENT FACTS.
+            `sold_out_at` set means the portion counter switched this dish off
+            and a top-up brings it back; null means somebody pulled it by hand
+            and only they should put it back. One "unavailable" badge for both
+            would hide which of those a cook is looking at. */}
         {!item.available && (
           <span className="absolute right-2 top-2 rounded-full bg-neutral-900/85 px-2 py-0.5 text-[11px] font-medium text-white">
-            unavailable
+            {item.sold_out_at ? "sold out" : "unavailable"}
           </span>
         )}
       </div>
@@ -149,6 +158,8 @@ function ItemCard({
             {item.ingredients.join(", ")}
           </p>
         )}
+
+        <PortionsControl item={item} onChange={onPortions} />
 
         <div className="mt-3 flex items-center gap-2 border-t border-black/5 pt-3 dark:border-white/5">
           <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
@@ -443,6 +454,11 @@ export default function MenuPage() {
                       }
                       onToggle={() => toggle(item)}
                       onDelete={() => remove(item)}
+                      // `replaceItem`, not a refetch: a portion movement
+                      // changes one row, and the server already returned it.
+                      // It carries `available` too, so the card's badge
+                      // follows the counter off and back on.
+                      onPortions={replaceItem}
                     />
                   ))}
                 </div>

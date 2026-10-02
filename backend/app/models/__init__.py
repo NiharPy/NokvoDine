@@ -6,6 +6,12 @@ module must be imported here.
 
 from app.models.address import MAX_ADDRESS, DinerAddress
 from app.models.inbound import InboundMessage
+from app.models.inventory import (
+    MANUAL_REASONS,
+    SYSTEM_ACTOR,
+    InventoryMovement,
+    MovementReason,
+)
 from app.models.audit import AdminAuditEvent
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.catalog import PRESENT, CatalogProduct, ProductState
@@ -160,6 +166,10 @@ from app.models.whatsapp import (
 )
 
 __all__ = [
+    "InventoryMovement",
+    "MovementReason",
+    "MANUAL_REASONS",
+    "SYSTEM_ACTOR",
     "Campaign",
     "CampaignRecipient",
     "CampaignStatus",

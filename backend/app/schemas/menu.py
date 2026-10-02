@@ -5,6 +5,7 @@ formatted currency string — that is the frontend's job, so there is exactly on
 formatter to keep correct.
 """
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -135,6 +136,15 @@ class MenuItemOut(BaseModel):
     customizable: list[str]
     option_groups: list[MenuOptionGroupOut] = Field(default_factory=list)
     sort_order: int
+
+    #: Null means the kitchen does not count this dish — not zero. The console
+    #: renders no portion badge at all for null, and "0 left" for 0, because
+    #: they are different statements about the kitchen.
+    portions_remaining: int | None
+    portions_initial: int | None
+    #: When the counter switched this dish off. Null on a dish an owner pulled
+    #: by hand, which is how the console knows not to offer "back in stock".
+    sold_out_at: datetime | None
 
     image_url: str | None
     calories: int | None
@@ -276,3 +286,78 @@ class MenuItemUpdate(_NutritionFields):
     @classmethod
     def _tags(cls, v: list[str] | None) -> list[str] | None:
         return _clean_labels(v, MAX_TAGS)
+
+
+# ------------------------------------------------------------------- portions
+#
+# ⚠️ **PORTIONS ARE NOT ON `MenuItemUpdate`, AND THAT IS THE POINT.** Every
+# movement of a counter is ledgered in `inventory_movements`, and a PATCH that
+# set the column directly would be the one write with no row behind it — which
+# breaks the property the ledger exists to provide, that the movements sum to
+# the counter. A separate route cannot be reached by accident from the item
+# form, and it is the route that writes the ledger.
+#
+# `available` IS still on `MenuItemUpdate`, because a person pulling a dish by
+# hand is a real thing to do and is not a portion movement. The route clears
+# `sold_out_at` when it happens — see `app/api/menu.py:update_item`.
+
+#: One kitchen's prep, bounded. Above this somebody has typed a price into the
+#: portions box; a kitchen genuinely making 10,000 servings is not using a
+#: counter per dish to track them.
+MAX_PORTIONS = 10_000
+
+
+class PortionsSet(BaseModel):
+    """Today's prep: "I have 40 of these", or "stop counting this dish".
+
+    `null` is the second sentence, and it is spelled as a null rather than as a
+    separate DELETE route because the console's control is one field with an
+    empty state — "untracked" is what clearing the box means.
+    """
+
+    portions: int | None = Field(ge=0, le=MAX_PORTIONS)
+
+
+class PortionsAdjust(BaseModel):
+    """A nudge to a counter mid-service: a top-up, some waste, a miscount."""
+
+    # Signed and non-zero: a delta of 0 would append a movement row that says
+    # nothing happened, which is noise in the one place that has to stay
+    # readable.
+    delta: int = Field(ge=-MAX_PORTIONS, le=MAX_PORTIONS)
+    #: ⚠️ ONLY THE MANUAL REASONS. `sale` and `restock` belong to the ordering
+    #: path and name an order; a console caller who could file one would move a
+    #: counter with no order behind it and make the ledger lie about why.
+    #: `prep` and `untracked` are absolute, and go through `PortionsSet`.
+    reason: Literal["topup", "waste", "correction"]
+    note: str | None = Field(default=None, max_length=280)
+
+    @model_validator(mode="after")
+    def _meaningful(self) -> "PortionsAdjust":
+        if self.delta == 0:
+            raise ValueError("delta cannot be zero")
+        # Direction is part of what the reason means, and a mismatch is far
+        # more likely a dropped minus sign than an intention. Waste that reads
+        # as a top-up would silently inflate stock for a dish somebody just
+        # binned — so it is refused rather than guessed at.
+        if self.reason == "topup" and self.delta < 0:
+            raise ValueError("a topup adds portions; use waste or correction to remove")
+        if self.reason == "waste" and self.delta > 0:
+            raise ValueError("waste removes portions; use topup to add")
+        return self
+
+
+class InventoryMovementOut(BaseModel):
+    """One line of the ledger: what moved, why, and what was left."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    menu_item_id: int
+    delta: int
+    balance_after: int | None
+    reason: str
+    order_id: int | None
+    actor: str
+    note: str | None
+    created_at: datetime

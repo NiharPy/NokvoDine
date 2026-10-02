@@ -50,6 +50,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.observability import beat, capture_loop_error, register_loop
+from app.menu import inventory
 from app.models.order import CancelledBy, Order, OrderStatus
 from app.models.restaurant import Restaurant
 from app.orders import notify
@@ -214,6 +215,23 @@ class SLASweeper:
 
                 if age >= sla:
                     self._auto_cancel(db, order, restaurant)
+                    # ⚠️ **THE PORTIONS GO BACK HERE, AND NOWHERE ELSE WOULD
+                    # DO IT.** `_auto_cancel` bypasses
+                    # `OrderService.set_status` on purpose, so the restore
+                    # wired into that method never fires for an order nobody
+                    # answered — and GUARD 1 above means every order in this
+                    # batch has `accepted_at IS NULL`, which is exactly the
+                    # "the kitchen never made it" case where the food still
+                    # exists. A kitchen that misses five orders overnight would
+                    # otherwise open to dishes switched off for meals it never
+                    # cooked.
+                    #
+                    # In the loop rather than after the commit, unlike the
+                    # refund: this is a database write that belongs in the same
+                    # transaction as the cancellation, not a network call. The
+                    # rule the refund obeys is "no HTTP under a row lock", and
+                    # a query is not HTTP — `self._owns` above is one too.
+                    await inventory.restore_for_order(db, order.id)
                     # Refunded after the commit below, never here — see
                     # `_refund_cancelled`.
                     refundable.append(order)
@@ -337,6 +355,11 @@ class SLASweeper:
             )
             if message is not None:
                 db.add(message)
+            # Same reasoning as the auto-cancel above, and an even clearer
+            # case: a `pending_payment` order was never visible to the kitchen
+            # at all, so nothing was ever cooked. Its portions have been held
+            # since placement by somebody who walked away from a checkout.
+            await inventory.restore_for_order(db, order.id)
             expired += 1
             log.info("expired unpaid order %s", order.code)
         return expired

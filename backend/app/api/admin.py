@@ -782,6 +782,19 @@ _CASCADES: tuple[str, ...] = (
     # and the route removes them after it, which is the only moment both the
     # rows and the reason to delete them still exist.
     "subscriptions", "restaurant_documents", "terms_acceptances",
+    # The portion ledger. ⚠️ **THIS IS KITCHEN HISTORY, AND THE CASCADE IS
+    # STILL RIGHT.** A movement says "3 portions of Chicken Biryani were
+    # wasted" about a dish that cascades away in the same statement — there is
+    # no dish left for it to be a fact about, so keeping it would orphan a row
+    # that nothing can interpret rather than preserve a record anybody could
+    # read. Unlike `invoices` and `payouts` below, nothing outside NOKVO can
+    # ever ask for it: no tax authority, no settlement, no money.
+    #
+    # It is COUNTED, though, for the same reason the wallet tables are: a
+    # deleted restaurant's response and audit row should say how much was
+    # destroyed, and "a day's prep and waste for every dish" is a number an
+    # owner may later ask about.
+    "inventory_movements",
 )
 
 #: ⚠️ `diner_taste_edges` CASCADES TOO AND IS DELIBERATELY ABSENT ABOVE. Its

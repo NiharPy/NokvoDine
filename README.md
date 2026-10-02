@@ -22216,3 +22216,278 @@ the call count rather than the output.
 
 **4370 passed, 21 skipped.** Both shapes rendered and read back: one message
 where the kitchen asks, two where it does not.
+
+## 184. Portions: a counter per dish, and the dish switches itself off (2026-10-02)
+
+A kitchen preps a number of each thing. Forty biryanis, twenty paneer tikka.
+Until now the system had no idea — `menu_items.available` was a switch somebody
+had to remember to flip, which means it gets flipped late, by a person holding a
+ladle, after a diner has already ordered food that ran out an hour ago.
+
+So: **each dish may carry a count of portions, orders spend it, and at zero the
+dish takes itself off the menu.**
+
+### What did not change, which is most of it
+
+⚠️ **NOT ONE LINE OF THE CONVERSATION LAYER MOVED**, and that is the measure of
+whether this was designed right rather than a happy accident. "Sold out" was
+already a state this system handled well, and portions are a new way of
+*entering* it, not a new state:
+
+```
+portions hit 0  →  available = false  →  ├─ render.unavailable()  "sold out today"
+                                         ├─ admission.check()      refuses, by name
+                                         ├─ catalog/product.py     OUT_OF_STOCK to Meta
+                                         └─ menu_picker / navigation  filtered out
+```
+
+Every one of those already existed and already worked. The feature is the
+counter and the ledger; the consequence was free.
+
+### NULL is not zero, and the whole migration rests on it
+
+`portions_remaining` is **nullable with no server default**. NULL means "this
+kitchen does not count this dish" and is unlimited; 0 means "I prepped some and
+they are gone" and switches the dish off.
+
+Every row on the platform is NULL the moment this deploys, so no restaurant's
+behaviour changes until somebody declares a prep. A `server_default='0'` here
+would have switched off **every dish on the platform** at deploy — the same
+class of mistake as a feature that retroactively closed every kitchen, which is
+why `opens_at`/`closes_at` are nullable in [§79](#79).
+
+### ⚠️ The last portion is the only hard problem
+
+Two diners tapping "place order" in the same second must not both get it. The
+implementation that suggests itself is the one that oversells:
+
+```python
+item = await db.get(MenuItem, id)        # both read 1 remaining
+if item.portions_remaining >= qty:       # both pass
+    item.portions_remaining -= qty       # both write 0
+```
+
+It fails only under load, and it passes every single-threaded test anybody
+would think to write. So a portion is spent by **one guarded UPDATE**, with
+`rowcount` as the verdict:
+
+```sql
+UPDATE menu_items SET portions_remaining = portions_remaining - :qty
+ WHERE id = :id AND portions_remaining IS NOT NULL
+   AND portions_remaining >= :qty
+```
+
+The database evaluates the test and the write as one operation, so the loser of
+the race updates nothing and is told the truth. No application lock, no row held
+for the length of a transaction, and it compiles identically on Postgres and
+SQLite — so the offline suite exercises the real statement rather than a mock of
+it. `ck_item_portions_non_negative` backs it: a future caller who decrements
+some other way is refused by the database rather than quietly going negative.
+
+**`test_two_placements_cannot_both_win_the_last_portion` was verified by
+sabotage.** The read-modify-write above was pasted in temporarily: 13 of the 14
+portion tests still passed and only that one failed. A concurrency test that has
+never been seen to fail is a decoration.
+
+### Spent inside the order's transaction, which is what makes a refusal traceless
+
+The reservation runs after the flush that assigns `order.id` — the ledger names
+the order that caused each sale — and **inside the same transaction**. That is
+what makes it exact in both directions:
+
+- a shortfall raises, the transaction rolls back, the counter is untouched. "A
+  refusal leaves no trace" ([§79](#79)) is now true of portions too;
+- an order that dies later for any reason gives its portions back for free,
+  **including down the code-collision retry path**, which rolls back and
+  re-enters `place_order`. Correct by construction rather than by remembering
+  to compensate.
+
+`test_a_refused_order_leaves_the_counter_alone` is the one that pins this: the
+naan is reserved before the biryani's shortfall is discovered, so a reservation
+that committed separately would spend a naan on an order nobody placed.
+
+### Quantities are summed per dish, not per line
+
+One cart can hold the same dish twice — "biryani mild" and "biryani hot" are two
+lines over one counter. Reserving line by line would let the pair oversell
+between themselves, each passing a test the other had already spent.
+
+### ⚠️ `sold_out_at` answers *why* the dish is off, which is a different question from *whether*
+
+Non-null means the counter switched it off. NULL with `available = false` means a
+person did, by hand.
+
+Without the column the two are indistinguishable, and this happens:
+
+> An owner pulls a bad batch. A diner's unpaid order expires half an hour later,
+> restoring a portion — and the bad batch goes back on the menu.
+
+**The counter may only ever undo its own decision.** The guard is in the WHERE
+clause of the restock, not in Python, because checking it in application code is
+a race with the owner's own toggle. `PATCH /api/menu/items/{id}` clears the
+column whenever `available` is written, which is what makes a hand toggle a hand
+toggle.
+
+The one deliberate exception is **prep**, which switches a dish on
+unconditionally: declaring "I made 40" is an explicit human act on that dish and
+says everything needed. A restock is an automatic consequence and gets no such
+licence.
+
+### Portions come back only if the kitchen never accepted the order
+
+`accepted_at IS NULL` — the same line the SLA sweeper uses to decide what it is
+allowed to touch, chosen here for the same reason. Once a restaurant has
+accepted, the rice is in the pan; crediting the counter would offer a diner food
+that does not exist, which is the phone call this feature exists to prevent.
+
+**An order cancelled while cooking keeps its portions spent.** That is a real
+loss and it is the conservative direction, which is the right one to be wrong
+in.
+
+### Three ways an order dies, and only one of them runs through `set_status`
+
+The restore was wired into `OrderService.set_status` first, which is where a
+restaurant rejecting and a diner cancelling both go. **It was wrong, and
+`SLASweeper` had already written down why.**
+
+`_auto_cancel` and `_expire_unpaid` deliberately bypass `set_status` — they
+stamp `cancelled_by` in the same write and are already holding `FOR UPDATE` row
+locks, so a second code path is not available to them. A restore wired only
+into `set_status` therefore silently never fires for:
+
+- **an order nobody answered**, swept after the acceptance SLA — and GUARD 1
+  puts `accepted_at IS NULL` in that query, so every order it touches is
+  precisely the "never cooked" case;
+- **an abandoned checkout**, expired at `pending_payment` — an order the kitchen
+  never even saw.
+
+Those are the commonest ways an order dies overnight. A kitchen that missed five
+orders would open the next morning to dishes switched off for meals it never
+cooked, and a ledger showing five sales nobody ate.
+
+This is the identical trap the sweeper records for *refunds*, in as many words:
+
+> *"a refund wired only there would silently never fire for an order nobody
+> answered, which is precisely the case where the diner is most owed their money
+> and least likely to be told"*
+
+So `inventory.restore_for_order(db, order_id)` is the single definition of what
+an order owes back, called from all three. It reads `order_items` directly
+rather than through `Order.items`, because the sweeper selects `Order` without
+its items and a lazy load there would raise MissingGreenlet nowhere near the
+cause. Both sweeper paths have a test, and both were **confirmed to fail with
+the restore removed** before being kept.
+
+### A counter alone cannot answer the only question an owner asks
+
+"I prepped 40, there are nine orders on the board, and the dish is off — where
+did the other 31 go?" A single number has no memory, so every movement appends
+to `inventory_movements` in the same transaction as the write it describes:
+`prep`, `topup`, `waste`, `sale`, `restock`, `untracked`, `correction`.
+
+The invariant, asserted by `test_the_ledger_sums_to_the_counter`: **SUM(delta)
+over a tracked dish is what the counter says.** Any path that moves the counter
+without ledgering it breaks the feature's ability to answer the question it
+exists for. Append-only — a correction is a new row with the opposite sign, as
+an accounting ledger does it.
+
+This is the same complaint [§79](#79) records about cancellations before
+`cancelled_by` existed: a state nobody could explain after the fact.
+
+**`order_id` is `SET NULL`, not `CASCADE`.** The ledger has to outlive the
+orders it describes — somebody reconciling a service is doing it precisely
+because something looks wrong, and deleting the evidence with the order leaves
+the counter unexplainable.
+
+### Portions are not on `MenuItemUpdate`, deliberately
+
+A column the item form could also set would be the one write with no ledger row
+behind it. `PUT /items/{id}/portions` and `POST /items/{id}/portions/adjust` are
+the only doors, and they are the doors that write the ledger. `available` stays
+on the PATCH, because pulling a dish by hand is a real thing to do and is not a
+portion movement.
+
+The adjust route takes only the three manual reasons. A console caller who could
+file a `sale` would move a counter with no order behind it, and the ledger would
+lie about why. It also **refuses a sign that disagrees with its reason** rather
+than guessing: a dropped minus sign on a waste would silently inflate stock
+somebody had just binned.
+
+**Waste is clamped at zero, not refused.** A cook filing "4 went in the bin"
+against a counter of 3 made a reporting error, not an attempt to oversell, and
+rejecting it leaves the dish on the menu with a phantom portion — the worse of
+the two outcomes. The movement records what was actually applied, so the ledger
+still sums.
+
+### The cart's check is advisory, and says so
+
+Nothing is reserved when a dish goes into a cart. A cart is not a claim on food,
+and holding stock for an hour-old cart would starve diners who are actually
+ordering — so the counter is spent at placement and that is the only authority.
+`add_item` refuses an over-count anyway, because finding out at checkout is
+worse than finding out while choosing, and it checks **the total the line would
+reach** rather than the increment: otherwise "add one more", three times, walks
+past a counter that "add three" is refused by.
+
+`NotEnoughPortions` subclasses `MenuItemUnavailable`, so all four existing
+relays — `MenuNavigation._add`, the catalog intake, `POST /api/diner/cart/items`,
+the stdlib agent — carry its sentence with no change at any of them. A sibling
+class would have been one missed `except` away from a 500 where a sentence
+belonged.
+
+### What a diner is told
+
+Every refusal is still a specific, actionable sentence, relayed verbatim:
+
+```
+"Sorry — we have 2 portions of Chicken Biryani left, not 5. Adjust the
+ quantity and I'll place it."
+"Sorry — Chicken Biryani just sold out. Adjust the quantity and I'll place it."
+"Only 2 portions of Chicken Biryani left, so I can't add 5."      (at add time)
+"Sorry — Chicken Biryani just went off the menu…"            (the §79 sentence)
+```
+
+The wording lives in `app/orders/admission.py` beside every other refusal, even
+though it is raised from `app/menu/inventory.py` — "what can the bot say when it
+won't take an order" should be one file to read. It is deliberately **not** a
+branch of `check()`: that function is pure over a read-only snapshot, and a
+shortfall cannot be known that way without a race.
+
+**The exact count is not shown to diners.** The diner API has its own
+`MenuItemOut` carrying `available` and not the counter, which is unchanged.
+
+### No daily reset, on purpose
+
+Nothing zeroes or refills a counter on a timer. "I prepped 40" is an explicit
+act, and a loop that re-enabled a dish nobody had made would be inventing stock.
+A kitchen that preps the same number every morning taps the number every
+morning.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/menu/inventory.py` — the guarded UPDATE, the restore, prep/adjust |
+| Added | `app/models/inventory.py` — `inventory_movements`, `MovementReason` |
+| Added | `alembic/versions/a1f93c7d2e68_menu_item_portions.py` |
+| Added | `components/menu/PortionsControl.tsx` — the count, ±, re-prep, the log |
+| Added | `tests/orders/test_portions.py`, `tests/api/test_inventory.py` |
+| Changed | `app/models/menu.py` — `portions_remaining`, `portions_initial`, `sold_out_at`, `ck_item_portions_non_negative` |
+| Changed | `app/orders/service.py` — reserve at placement, restore on pre-acceptance cancellation |
+| Changed | `app/orders/sla.py` — the restore the two bypassing paths would have missed |
+| Changed | `app/orders/admission.py` — `Refusal.short_portions` and its sentence |
+| Changed | `app/cart/service.py`, `app/cart/errors.py` — the advisory add-time check |
+| Changed | `app/api/menu.py`, `app/schemas/menu.py` — three routes; the PATCH clears `sold_out_at` |
+| Changed | `app/api/admin.py` — `inventory_movements` counted by the delete route |
+| Changed | `frontend/lib/api.ts`, `app/(console)/menu/page.tsx` — "12 of 40 left", sold-out vs unavailable badge |
+
+### Verified
+
+**4411 passed, 21 skipped**, including 35 new. `test_the_cascade_lists_match_the_actual_schema`
+caught `inventory_movements` missing from the delete route's tally before a human
+did — which is exactly what that test was written for.
+
+Three tests were confirmed to fail against the bug they describe before being
+kept: the race, against a read-modify-write reservation; and both sweeper
+restores, against the `set_status`-only wiring. `npm run build` and
+`tsc --noEmit` clean.

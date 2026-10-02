@@ -64,7 +64,12 @@ from app.orders.events import (
     order_status_changed,
 )
 from app.orders import notify
-from app.orders.admission import Admission, check as admission_check
+from app.menu import inventory
+from app.orders.admission import (
+    Admission,
+    check as admission_check,
+    short_portions as short_portions_refusal,
+)
 from app.taste import signals
 
 log = logging.getLogger("nokvo.orders")
@@ -470,6 +475,44 @@ class OrderService:
 
         try:
             await self._db.flush()  # assigns order.id, still inside the transaction
+
+            # ⚠️ **PORTIONS ARE TAKEN HERE, AFTER THE FLUSH AND INSIDE THIS
+            # TRANSACTION.** After, because every movement row names the order
+            # that caused it and `order.id` does not exist until the flush —
+            # a ledger whose sales cannot be traced to an order would not
+            # answer the question it exists for.
+            #
+            # Inside, because that is what makes the reservation exact in both
+            # directions. A shortfall raises, the transaction rolls back, and
+            # the counter is untouched — so a refusal still leaves no trace,
+            # exactly as `_admit` promises one line up. And an order that dies
+            # later for any other reason gives its portions back for free,
+            # including down the code-collision retry path below, which rolls
+            # back and re-enters this method.
+            #
+            # ⚠️ SUMMED PER DISH, NOT PER LINE. One cart can hold the same dish
+            # twice — "biryani mild" and "biryani hot" are two lines over one
+            # counter — and reserving line by line would let the pair oversell
+            # between themselves, each passing a test the other had already
+            # spent.
+            wanted: dict[int, int] = {}
+            for line in cart.items:
+                wanted[line.menu_item_id] = (
+                    wanted.get(line.menu_item_id, 0) + line.quantity
+                )
+            shortfalls = await inventory.reserve(
+                self._db, wanted, order_id=order.id
+            )
+            if shortfalls:
+                log.info(
+                    "refused order for restaurant %s: SHORT_PORTIONS (%s)",
+                    restaurant_id,
+                    ", ".join(
+                        f"{s.name} {s.wanted}>{s.remaining}" for s in shortfalls
+                    ),
+                )
+                raise NotAdmissible(short_portions_refusal(shortfalls))
+
             self._db.add(
                 OutboxEvent(**order_placed(order, list(order.items)))
             )
@@ -852,6 +895,23 @@ class OrderService:
                 )
             )
         )
+        # ⚠️ **PORTIONS COME BACK ONLY IF THE KITCHEN NEVER ACCEPTED THE
+        # ORDER**, and `accepted_at IS NULL` is that test — the same line the
+        # SLA sweeper uses to decide what it is allowed to touch, chosen here
+        # for the same reason. Once a restaurant has taken responsibility the
+        # food is being made, and crediting the counter would put a dish back
+        # on the menu that no longer exists in the kitchen: the exact phone
+        # call portions exist to prevent. An order cancelled while cooking
+        # keeps its portions spent, which is a deliberate and conservative
+        # loss. `previous` rather than `order.status`, because the status has
+        # already been moved above.
+        #
+        # In this transaction, because the credit and the cancellation are one
+        # fact. A separate commit would leave a cancelled order whose portions
+        # were never returned if the process died between the two.
+        if status is OrderStatus.cancelled and order.accepted_at is None:
+            await inventory.restore_for_order(self._db, order.id)
+
         # Same transaction as the status change and the event. Four writes, one
         # unit of work: the analytics stream, the diner's phone, the courier
         # request, and the row they all describe.

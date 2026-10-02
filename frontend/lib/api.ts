@@ -123,6 +123,19 @@ export type MenuItem = {
   fat_g: string | null;
   ingredients: string[];
   tags: string[];
+
+  /** How many servings are left, or `null` when this kitchen does not count
+   *  this dish. **Null is not zero** — null is unlimited and renders no badge,
+   *  0 means "prepped some, they are gone" and the dish is switched off. */
+  portions_remaining: number | null;
+  /** What the last prep was set to, for "12 of 40 left". A top-up deliberately
+   *  does not move it, so it is a record of the prep rather than a running
+   *  total. */
+  portions_initial: number | null;
+  /** When the portion counter switched this dish off. `null` on a dish an owner
+   *  pulled by hand — which is how the console knows a "sold out" badge from an
+   *  "unavailable" one. */
+  sold_out_at: string | null;
 };
 
 export type MenuCategory = {
@@ -892,6 +905,64 @@ export const uploadMenuItemImage = (id: number, file: File) => {
 
 export const deleteMenuItemImage = (id: number) =>
   request<MenuItem>(`/api/menu/items/${id}/image`, { method: "DELETE" });
+
+// -------------------------------------------------------------- portions
+//
+// Portions are NOT part of `MenuItemInput`, deliberately: every movement of a
+// counter is ledgered server-side, and a field on the item form would be the
+// one write with no ledger row behind it. See `app/schemas/menu.py`.
+
+export type MovementReason =
+  | "prep"
+  | "topup"
+  | "waste"
+  | "sale"
+  | "restock"
+  | "untracked"
+  | "correction";
+
+/** Only these three can be filed from the console. `sale` and `restock` belong
+ *  to the ordering path and name an order; `prep` and `untracked` are absolute
+ *  and go through `setPortions`. */
+export type AdjustReason = "topup" | "waste" | "correction";
+
+export type InventoryMovement = {
+  id: number;
+  menu_item_id: number;
+  delta: number;
+  balance_after: number | null;
+  reason: MovementReason;
+  order_id: number | null;
+  actor: string;
+  note: string | null;
+  created_at: string;
+};
+
+/** Today's prep. A number sets the counter and switches the dish on; `0` means
+ *  "I have none" and switches it off; `null` stops counting this dish, which is
+ *  how every dish behaved before portions existed. */
+export const setPortions = (id: number, portions: number | null) =>
+  request<MenuItem>(`/api/menu/items/${id}/portions`, {
+    method: "PUT",
+    body: JSON.stringify({ portions }),
+  });
+
+/** A mid-service nudge. `delta` is signed, and its sign has to agree with the
+ *  reason — the server refuses a negative topup rather than guessing, because a
+ *  dropped minus sign would silently inflate stock somebody just binned. */
+export const adjustPortions = (
+  id: number,
+  delta: number,
+  reason: AdjustReason,
+  note?: string,
+) =>
+  request<MenuItem>(`/api/menu/items/${id}/portions/adjust`, {
+    method: "POST",
+    body: JSON.stringify({ delta, reason, note: note || null }),
+  });
+
+export const getPortionMovements = (id: number) =>
+  request<InventoryMovement[]>(`/api/menu/items/${id}/portions/movements`);
 
 // ---------------------------------------------------------------- orders
 

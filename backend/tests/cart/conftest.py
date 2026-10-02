@@ -25,6 +25,7 @@ from app.core.db import Base
 from app.models.cart import Cart, CartItem  # noqa: F401  (register mappers)
 from app.models.diner import Diner  # noqa: F401
 from app.models.menu_option import MenuOption, MenuOptionGroup  # noqa: F401
+from app.models.inventory import InventoryMovement  # noqa: F401
 from app.models.menu import MenuCategory, MenuItem
 from app.models.messaging import (  # noqa: F401
     BotSentMessage,
@@ -58,6 +59,11 @@ _TABLES = [
         "menu_items",
         "menu_option_groups",
         "menu_options",
+        # ⚠️ `place_order` APPENDS TO THIS IN THE SAME TRANSACTION AS THE ORDER,
+        # for every dish whose portions are counted. Omitting it would make an
+        # order fail on a missing table rather than on anything under test —
+        # the same rule as `preference_signals` and `notifications` below.
+        "inventory_movements",
         "carts",
         "cart_items",
         "processed_messages",

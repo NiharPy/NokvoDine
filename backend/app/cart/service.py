@@ -41,6 +41,7 @@ from app.cart.errors import (
     InvalidQuantity,
     MenuItemNotFound,
     MenuItemUnavailable,
+    NotEnoughPortions,
 )
 from app.cart.options import price_options
 from app.delivery.pricing import journey_km, self_delivery_fee_paise
@@ -129,6 +130,27 @@ def variant_key_for(customizations: dict[str, str]) -> str:
     if not customizations:
         return ""
     return ";".join(f"{k}={customizations[k]}" for k in sorted(customizations))
+
+
+def _check_portions(item: MenuItem, quantity: int) -> None:
+    """Refuse a cart line the kitchen has fewer portions than, if it counts them.
+
+    ⚠️ **NULL IS UNTRACKED AND PASSES.** Every dish that existed before portions
+    did is NULL, so this is a no-op for them — the guard is the first line
+    rather than a branch for exactly that reason.
+
+    A dish at 0 is already `available=False` and was refused one line up by the
+    caller, so the sentence here only ever has to cover "some, but not that
+    many".
+    """
+    remaining = item.portions_remaining
+    if remaining is None or quantity <= remaining:
+        return
+    portions = "portion" if remaining == 1 else "portions"
+    raise NotEnoughPortions(
+        f"Only {remaining} {portions} of {item.name} left, so I can't add "
+        f"{quantity}."
+    )
 
 
 class CartService:
@@ -410,6 +432,9 @@ class CartService:
         item = await self._owned_menu_item(restaurant_id, menu_item_id)
         if not item.available:
             raise MenuItemUnavailable(f"{item.name} is not available right now")
+        # The new-line case. The merge case re-checks below against the total
+        # the line would reach, which is a different number.
+        _check_portions(item, quantity)
 
         # PRICED HERE, FROM THE DATABASE, BEFORE ANYTHING IS WRITTEN. The caller
         # handed us option IDS; `price_options` reads `menu_options` to find out
@@ -440,6 +465,12 @@ class CartService:
 
         if existing is not None:
             self._check_quantity(existing.quantity + quantity)
+            # ⚠️ AGAINST THE TOTAL THE LINE WOULD REACH, not against the
+            # increment. "Add one more" to a line already holding 3 asks the
+            # kitchen for 4, and checking the 1 would wave through a line that
+            # cannot be served — the one case where adding one at a time would
+            # pass a test that adding four at once fails.
+            _check_portions(item, existing.quantity + quantity)
             existing.quantity += quantity
             # Re-snapshot: the diner is being shown a new total right now, so it
             # should reflect today's menu price rather than the price at first add.

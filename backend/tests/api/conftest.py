@@ -82,6 +82,12 @@ _TABLES = [
         # read, so the routes cannot answer without them.
         "menu_option_groups",
         "menu_options",
+        # The portion ledger. Written by the portions routes and by
+        # `place_order`, so it is a dependency of the routes rather than only
+        # of its own tests — a missing table is a 500 that reads as "past the
+        # gate", which is exactly what the note at the top of this list warns
+        # of.
+        "inventory_movements",
         # Cascades off a restaurant and is therefore counted by the delete
         # route — found missing only by diffing `_CASCADES` against the
         # production schema.

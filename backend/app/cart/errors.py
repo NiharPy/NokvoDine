@@ -30,6 +30,26 @@ class MenuItemUnavailable(CartError):
     """The item exists but is marked unavailable, so it cannot be added."""
 
 
+class NotEnoughPortions(MenuItemUnavailable):
+    """The dish is on the menu, but fewer portions are left than were asked for.
+
+    ⚠️ **A SUBCLASS OF `MenuItemUnavailable`, DELIBERATELY.** Every caller that
+    already relays an unavailable dish — `MenuNavigation._add`, the catalog
+    intake, `POST /api/diner/cart/items`, the stdlib agent — relays this with
+    its sentence and its status code intact, with no change at any of them.
+    A sibling class would have meant finding all four and would have been one
+    missed `except` away from a 500 where a sentence belonged.
+
+    ⚠️ **AND IT IS ADVISORY, NOT THE GUARANTEE.** Nothing is reserved when a
+    dish goes into a cart — a cart is not a claim on food, and holding stock
+    for an hour-old cart would starve diners who are actually ordering. The
+    counter is spent at placement, by the guarded UPDATE in
+    `app/menu/inventory.py:reserve`, which is the only authority. This exists
+    so a diner finds out while they are choosing rather than at checkout, and a
+    cart that passes here can still be refused later.
+    """
+
+
 class InvalidOptions(CartError):
     """The chosen customizations are not something this dish permits.
 
