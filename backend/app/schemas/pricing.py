@@ -1,16 +1,16 @@
 """What a restaurant charges its diners beyond the menu — read and write shapes.
 
 Money crosses this boundary as integer paise only, like every other schema
-here. The fee amount is read-only on purpose: `SERVICE_CHARGE_PAISE` is a
-commercial term in a signed agreement, not a console setting, and a route that
-accepted it would let a restaurant price NOKVO's own fee.
+here. The fee amounts are read-only on purpose: they are commercial terms in a
+signed agreement, not console settings, and a route that accepted them would
+let a restaurant price NOKVO's own fee.
 """
 
 from pydantic import BaseModel, ConfigDict
 
 
 class PricingOut(BaseModel):
-    """The fee, and who is paying it."""
+    """The fees, and who is paying them."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -23,7 +23,17 @@ class PricingOut(BaseModel):
     #: day it changes — and this one appears in a pricing sheet a restaurant
     #: has signed, so the two disagreeing is a billing dispute rather than a
     #: cosmetic bug.
-    platform_fee_paise: int
+    delivery_platform_fee_paise: int
+
+    #: The same, on an order the diner collects. Lower since §187, because a
+    #: collection never reaches `app/delivery/`.
+    #:
+    #: ⚠️ **TWO FIELDS RATHER THAN ONE `platform_fee_paise`, AND THE RENAME IS
+    #: THE POINT.** The old single field was the whole fee; an unqualified name
+    #: carrying only the delivery figure is one a console would happily print
+    #: on a collection, ₹2.50 wrong and looking exactly right. Each field now
+    #: says which order it describes.
+    takeaway_platform_fee_paise: int
 
 
 class PricingIn(BaseModel):

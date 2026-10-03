@@ -146,6 +146,22 @@ def _governed_by_v3(order: Order) -> bool:
     return governed_by_v3(order)
 
 
+def _refundable_if_cancelled(order: Order) -> int:
+    """What this diner would get back if they cancelled now, in paise.
+
+    Lazily imported for `_governed_by_v3`'s reason exactly — `payments` imports
+    this module for its cancellation wording, so the edge has to go one way at
+    module level.
+
+    ⚠️ **A SHIM AND NOT A COPY OF THE RULE.** `payments` owns the arithmetic;
+    this exists so `payment_received` can promise the figure the refund will
+    actually pay rather than subtract its own.
+    """
+    from app.orders.payments import refundable_if_diner_cancels
+
+    return refundable_if_diner_cancels(order)
+
+
 def _money_sentence(order: Order) -> str:
     """What happened to the diner's money, if any of it moved.
 
@@ -309,11 +325,28 @@ def payment_received(
             # On a kitchen that bears the fee this diner was charged nothing
             # for it, so there is nothing for them to forfeit and the
             # full-refund sentence is the true one — which is also exactly what
-            # `payments._refund_amount` now pays out. Both read the same
-            # property so the promise and the arithmetic cannot drift.
+            # `payments.refundable_paise` pays out. Both read the same property
+            # so the promise and the arithmetic cannot drift.
+            #
+            # ⚠️ **AND IT NAMES WHAT COMES BACK, NOT ONLY WHAT IS KEPT.** This
+            # said just "the ₹7.50 platform fee isn't refunded", which is the
+            # half of the rule that costs the diner something. Somebody reading
+            # only that cannot tell whether the rest is refunded, partially
+            # refunded, or at the kitchen's discretion — and the customer terms
+            # promise the whole of it back minus that fee. Both halves, in the
+            # order a worried person reads them: what returns, then what does
+            # not.
+            #
+            # ⚠️ **THE FIGURE COMES FROM `refundable_if_diner_cancels`, NEVER
+            # FROM A SUBTRACTION HERE.** `total − diner_fee_paise` written at
+            # this call site is a second expression of the refund rule, and the
+            # day one of them changes this message promises an amount Cashfree
+            # does not send. Same reasoning `_cancellation_body` gives for
+            # calling `refundable_paise` rather than doing its own arithmetic.
             + (
-                f"_You can cancel until they start cooking — the "
-                f"{_rupees(order.diner_fee_paise)} platform fee isn't refunded._"
+                f"_You can cancel until they start cooking — everything except "
+                f"the {_rupees(order.diner_fee_paise)} platform fee comes back, "
+                f"which is {_rupees(_refundable_if_cancelled(order))}._"
                 if _governed_by_v3(order) and order.diner_fee_paise
                 else "_You can cancel until they start cooking, and you'll be "
                 "refunded in full._"

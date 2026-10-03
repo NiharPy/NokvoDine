@@ -592,9 +592,9 @@ class RestaurantDetail(BaseModel):
     #:
     #: ⚠️ READ-ONLY ON THIS SURFACE. The owner sets it from their own console
     #: at `PATCH /api/pricing`; staff see it here because "why is this
-    #: restaurant's share ₹7.50 light" is a support question, and the answer is
-    #: this field. Staff changing a restaurant's commercial terms for them is a
-    #: different decision and deliberately not one this form makes.
+    #: restaurant's share a platform fee light" is a support question, and the
+    #: answer is this field. Staff changing a restaurant's commercial terms for
+    #: them is a different decision and deliberately not one this form makes.
     fee_borne_by_restaurant: bool
     whatsapp_phone: str | None
     owner_phone: str | None

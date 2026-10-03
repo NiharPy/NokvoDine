@@ -351,8 +351,11 @@ class Order(Base):
     #: ⚠️ **`service_paise` IS NOKVO'S CUT EITHER WAY. THIS SAYS WHOSE POCKET
     #: IT CAME OUT OF**, and the difference is visible only in `total_paise`:
     #:
-    #:     False   total = subtotal + tax + delivery + 750   diner paid it
+    #:     False   total = subtotal + tax + delivery + fee   diner paid it
     #:     True    total = subtotal + tax + delivery         restaurant paid it
+    #:
+    #: — where `fee` is this order's own, ₹7.50 delivered and ₹5 collected since
+    #: §187, which is `service_paise` directly above and never a constant.
     #:
     #: In both cases `restaurant_share_paise()` is `total − service`, so the
     #: money arithmetic never had to learn about this flag — see

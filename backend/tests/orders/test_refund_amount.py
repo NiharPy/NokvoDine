@@ -74,7 +74,7 @@ async def test_an_order_nobody_looked_at_costs_the_diner_nothing():
 
 
 async def test_the_fee_is_the_order_s_own_not_today_s():
-    """`SERVICE_CHARGE_PAISE` is what a cart costs NOW. An order placed when the
+    """`DELIVERY_PLATFORM_FEE_PAISE` is what a cart costs NOW. An order placed when the
     fee was ₹5 must retain ₹5 — what it actually charged."""
     order = cancelled(CancelledBy.diner, service=500)
     assert refundable_paise(order) == TOTAL - 500

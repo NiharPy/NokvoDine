@@ -552,15 +552,19 @@ async def split_order(order_id: str, *, vendor_id: str, vendor_paise: int) -> di
     Cashfree refuses a split totalling more than the order and settles whatever
     is left to the platform merchant. So this splits ONLY the restaurant's share
     — `total_paise − service_paise`, per `payments.restaurant_share_paise` — and
-    the ₹7.50 in `orders.service_paise` stays with NOKVO by arithmetic rather
+    the fee in `orders.service_paise` stays with NOKVO by arithmetic rather
     than by a second entry that could disagree with the first.
 
     ⚠️ **THAT SUBTRACTION, NOT `subtotal + tax + delivery`, AND SINCE THE FEE
     SWITCH THEY ARE NOT THE SAME SUM.** A kitchen with
     `fee_borne_by_restaurant` set is not billing its diners the fee, so the
     total never contained it — and the share is therefore `subtotal + tax +
-    delivery − 750`. Re-adding the parts here would send that kitchen ₹7.50
-    it never collected, out of NOKVO's own merchant balance.
+    delivery − fee`. Re-adding the parts here would send that kitchen a fee it
+    never collected, out of NOKVO's own merchant balance.
+
+    ⚠️ **AND `fee` IS THAT ORDER'S OWN**, which since §187 is ₹7.50 on a
+    delivery and ₹5 on a collection. Reading it off the row rather than from a
+    constant is why this split needed no change when the second figure arrived.
 
     ⚠️ `disable_split` CLOSES THE ORDER TO FURTHER SPLITS. One order is settled
     once; leaving it open means a retry could split the same money twice.

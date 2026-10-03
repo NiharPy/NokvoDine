@@ -75,7 +75,7 @@ async def test_the_ledger_carries_the_arithmetic_and_not_only_its_answer(
 async def test_the_fee_is_the_orders_own_and_never_the_constant(db, restaurant):
     """⚠️ AN ORDER THAT TOOK NO CHARGE MUST NOT SHOW ONE DEDUCTED.
 
-    `settlements._FEE` reads the row rather than `SERVICE_CHARGE_PAISE`, the
+    `settlements._FEE` reads the row rather than `DELIVERY_PLATFORM_FEE_PAISE`, the
     same rule `payments.refundable_paise` follows. Multiplying the order count
     by today's constant would make the ledger's own columns disagree, and the
     net — which is what somebody types into a bank — is the one that would be

@@ -99,14 +99,16 @@ def _owed(query):
 #: acts on.
 _SHARE = Order.total_paise - func.coalesce(Order.service_paise, 0)
 
-#: NOKVO's cut of one order — the ₹7.50 flat charge, read off the order.
+#: NOKVO's cut of one order — the flat platform fee, read off the order.
 #:
-#: ⚠️ **THE ORDER'S OWN FEE, NEVER `SERVICE_CHARGE_PAISE`.** `payments.py` makes
-#: this point for the refund rule and it holds harder for a ledger somebody
-#: reads before typing a number into a bank: the constant is what a cart costs
-#: TODAY. An order placed when the charge was different, or one carrying no
-#: charge at all, must show the deduction it actually took — a ledger whose
-#: subtraction column is a constant is a ledger whose rows do not add up.
+#: ⚠️ **THE ORDER'S OWN FEE, NEVER A CONSTANT.** `payments.py` makes this point
+#: for the refund rule and it holds harder for a ledger somebody reads before
+#: typing a number into a bank: a constant is what a cart costs TODAY, and
+#: since §187 there is not even one of them — ₹7.50 on a delivery, ₹5 on a
+#: collection. An order placed when the charge was different, one in the other
+#: mode, or one carrying no charge at all must show the deduction it actually
+#: took — a ledger whose subtraction column is a constant is a ledger whose
+#: rows do not add up.
 _FEE = func.coalesce(Order.service_paise, 0)
 
 

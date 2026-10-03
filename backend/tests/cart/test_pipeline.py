@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.cart.pipeline import CartPipeline, Effect
-from app.cart.service import SERVICE_CHARGE_PAISE, CartService
+from app.cart.service import DELIVERY_PLATFORM_FEE_PAISE, CartService
 from app.models.cart import CartItem
 from app.router.schemas import RoutingDecision
 from app.router.taxonomy import Complexity, Intent
@@ -101,7 +101,7 @@ async def test_totals_are_returned_with_every_mutation(pipeline, restaurant, men
     assert out.totals.tax_paise == 1600
     # No delivery in the total: the kitchen charges by the kilometre and a cart
     # has no address to measure to (README §146).
-    assert out.totals.total_paise == 32000 + 1600 + SERVICE_CHARGE_PAISE
+    assert out.totals.total_paise == 32000 + 1600 + DELIVERY_PLATFORM_FEE_PAISE
     assert out.totals.delivery_per_km_paise == 1000
 
 

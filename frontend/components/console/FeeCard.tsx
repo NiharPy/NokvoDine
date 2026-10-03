@@ -10,14 +10,20 @@ import { formatPaise } from "@/lib/money";
  *
  * ⚠️ **THE TWO OPTIONS ARE SPELLED OUT AS WHAT THEY COST, NOT AS A TOGGLE
  * LABEL.** "Bear the fee" is a sentence an owner can agree to without noticing
- * it is ₹7.50 off every order they take — so each option states its own
+ * it is a fee off every order they take — so each option states its own
  * consequence in the diner's terms and the kitchen's. A switch that quietly
  * moves money should read like a decision, not a preference.
  *
- * ⚠️ **AND THE FIGURE COMES FROM THE SERVER.** `platform_fee_paise` is on the
- * response precisely so this file does not keep its own ₹7.50; the number
- * appears in a signed pricing sheet, and a frontend copy that drifts is a
- * billing dispute.
+ * ⚠️ **AND THE FIGURES COME FROM THE SERVER.** Both are on the response
+ * precisely so this file does not keep its own ₹7.50; they appear in a signed
+ * pricing sheet, and a frontend copy that drifts is a billing dispute.
+ *
+ * ⚠️ **BOTH FIGURES ARE NAMED, AND THE CHOICE STILL APPLIES TO BOTH.** §187
+ * made a collection cheaper, so "NOKVO charges ₹7.50 per order" became false of
+ * every order a diner collects. Printing one number and letting an owner
+ * discover the other on a payout statement is the version of this card that
+ * causes a support call. What is NOT split is who pays: one answer for the
+ * kitchen, across both modes — see `app/models/restaurant.py`.
  *
  * Same conventions as the rest of this console: plain `useState`, no optimistic
  * updates — the server's answer is what renders.
@@ -33,7 +39,8 @@ export default function FeeCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fee = formatPaise(pricing.platform_fee_paise);
+  const delivered = formatPaise(pricing.delivery_platform_fee_paise);
+  const collected = formatPaise(pricing.takeaway_platform_fee_paise);
   const borne = pricing.fee_borne_by_restaurant;
 
   async function choose(next: boolean) {
@@ -55,12 +62,12 @@ export default function FeeCard({
     {
       value: false,
       title: "Add it to the diner's bill",
-      detail: `Diners see a ${fee} platform fee as its own line and pay it. Your payout is the full value of the food.`,
+      detail: `Diners see the platform fee as its own line and pay it — ${delivered} on a delivery, ${collected} on a collection. Your payout is the full value of the food.`,
     },
     {
       value: true,
       title: "We'll cover it",
-      detail: `Diners are never charged or shown the fee. ${fee} comes out of your payout on every order.`,
+      detail: `Diners are never charged or shown the fee. ${delivered} comes out of your payout on a delivery, ${collected} on a collection.`,
     },
   ];
 
@@ -68,7 +75,8 @@ export default function FeeCard({
     <section className="rounded-xl border border-black/10 p-5 dark:border-white/10">
       <h2 className="font-semibold">Platform fee</h2>
       <p className="mt-2 text-sm text-neutral-500">
-        NOKVO charges {fee} per order. Choose who pays it.
+        NOKVO charges {delivered} on an order you deliver and {collected} on one
+        the diner collects. Choose who pays it.
       </p>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-2">

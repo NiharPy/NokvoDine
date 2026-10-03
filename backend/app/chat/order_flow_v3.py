@@ -283,7 +283,10 @@ def _collect_screen() -> dict:
             "heading": {"type": "string", "__example__": "Collect from Bawarchi"},
             "total_line": {
                 "type": "string",
-                "__example__": "Total ₹466 including tax and the ₹7.50 platform fee",
+                # ₹5, not ₹7.50: this is the COLLECTION screen, and §187
+                # priced a collection lower. An example carrying the delivery
+                # figure is the one a reader would copy into a renderer.
+                "__example__": "Total ₹466 including tax and the ₹5 platform fee",
             },
             "policy_url": {"type": "string", "__example__": "https://x/legal"},
             "restaurant_name": {"type": "string", "__example__": "Bawarchi"},

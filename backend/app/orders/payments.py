@@ -145,33 +145,57 @@ def refundable_paise(order: Order) -> int:
     precisely because "the three cases need very different responses"; this is
     one of those responses.
 
-    ⚠️ **THE ORDER'S OWN FEE, NEVER THE CONSTANT.** `SERVICE_CHARGE_PAISE` is
-    what a cart costs TODAY. What this diner was charged is on the row, and an
-    order placed when the fee was different must retain what it actually paid.
+    ⚠️ **THE ORDER'S OWN FEE, NEVER A CONSTANT.** A constant is what a cart
+    costs TODAY, and since §187 there are two of them — ₹7.50 on a delivery, ₹5
+    on a collection. What this diner was charged is on the row, and an order
+    placed when the fee was different, or placed in the other mode, must retain
+    what it actually paid. This arithmetic needed no change for §187 for exactly
+    that reason.
 
     Floored at zero, because a total that is somehow below the fee must not
     turn a refund into a charge.
     """
-    total = int(order.total_paise or 0)
     if order.cancelled_by is not CancelledBy.diner:
-        return total
+        return int(order.total_paise or 0)
+    return refundable_if_diner_cancels(order)
+
+
+def refundable_if_diner_cancels(order: Order) -> int:
+    """What would come back if THIS diner cancelled, in paise.
+
+    ⚠️ **SPLIT OUT SO THE PROMISE CAN READ THE SAME FUNCTION AS THE PAYOUT.**
+    `notify.payment_received` tells the diner what they get back *before* they
+    press anything, and until §188 it could only name the fee it would keep —
+    the amount coming back it had no way to state without doing the subtraction
+    itself. A second subtraction is the one thing this module exists to prevent:
+    the day either copy changes, the product promises a figure the refund does
+    not pay.
+
+    ⚠️ **IT ASKS A HYPOTHETICAL, WHICH IS WHY `cancelled_by` IS NOT CONSULTED
+    HERE.** `refundable_paise` above answers "this order WAS cancelled, by
+    whom"; this answers "if the diner cancelled now". On an order already
+    cancelled by the restaurant the two differ on purpose, and only the caller
+    knows which question it is asking.
+
+    ⚠️ **NOTHING TO RETAIN WHEN THE RESTAURANT PAID THE FEE.** `service_paise`
+    is NOKVO's revenue on every order, including one whose diner was never
+    billed for it — so subtracting it here would dock the fee from a refund of
+    money this diner did pay, for a charge they did not. The v3 terms say the
+    diner forfeits "the ₹7.50 service charge" — THE CONTRACT'S WORDING, which
+    is deliberately left as it stands here even though the product now calls
+    this a platform fee (§186): a comment that paraphrases a clause into the
+    UI's vocabulary is one a reader cannot find in the document. A charge they
+    never paid cannot be forfeited, so the honest reading of the same clause is
+    a full refund.
+
+    `diner_fee_paise` rather than a second branch, so this and the confirmation
+    message in `app/orders/notify.py` cannot disagree about what this person was
+    charged.
+    """
+    total = int(order.total_paise or 0)
     if not governed_by_v3(order):
         # A v2 order. Section 15 says v2 governs it, and v2 refunded the charge.
         return total
-    # ⚠️ **NOTHING TO RETAIN WHEN THE RESTAURANT PAID THE FEE.** `service_paise`
-    # is NOKVO's revenue on every order, including one whose diner was never
-    # billed for it — so subtracting it here would dock ₹7.50 from a refund of
-    # money this diner did pay, for a charge they did not. The v3 terms say the
-    # diner forfeits "the ₹7.50 service charge" — THE CONTRACT'S WORDING, which
-    # is deliberately left as it stands here even though the product now calls
-    # this a platform fee (§186): a comment that paraphrases a clause into the
-    # UI's vocabulary is one a reader cannot find in the document. A charge they
-    # never paid cannot be forfeited, so the honest reading of the same clause
-    # is a full refund.
-    #
-    # `diner_fee_paise` rather than a second branch, so this and the
-    # confirmation message in `app/orders/notify.py` cannot disagree about what
-    # this person was charged.
     return max(0, total - order.diner_fee_paise)
 
 

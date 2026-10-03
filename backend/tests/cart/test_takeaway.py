@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import pytest
 
-from app.cart.service import SERVICE_CHARGE_PAISE, CartService
+from app.cart.service import (
+    DELIVERY_PLATFORM_FEE_PAISE,
+    TAKEAWAY_PLATFORM_FEE_PAISE,
+    CartService,
+)
 from app.chat import order_flow_v2 as v2
 from app.chat import render
 from app.models.order import FulfilmentMode
@@ -37,7 +41,7 @@ async def _cart(db, restaurant, menu, *, takeaway: bool):
 
 async def test_a_takeaway_cart_is_charged_no_delivery(db, restaurant, menu):
     """The whole feature, in one assertion: the total is the food, the tax and
-    NOKVO's fee. Nothing else."""
+    NOKVO's collection fee. Nothing else."""
     svc, cart = await _cart(db, restaurant, menu, takeaway=True)
 
     totals = await svc.calculate_totals(cart, restaurant.id)
@@ -45,17 +49,22 @@ async def test_a_takeaway_cart_is_charged_no_delivery(db, restaurant, menu):
     assert totals.delivery_paise == 0
     assert totals.takeaway
     assert totals.total_paise == (
-        totals.subtotal_paise + totals.tax_paise + SERVICE_CHARGE_PAISE
+        totals.subtotal_paise + totals.tax_paise + TAKEAWAY_PLATFORM_FEE_PAISE
     )
 
 
-async def test_the_food_and_the_fee_are_identical_in_both_modes(
+async def test_only_delivery_and_the_fee_differ_between_the_modes(
     db, restaurant, menu
 ):
-    """⚠️ TAKEAWAY IS NOT A DISCOUNT. The only line that may differ is delivery.
+    """⚠️ TAKEAWAY IS STILL NOT A DISCOUNT ON THE FOOD. Two lines may differ —
+    delivery, and NOKVO's own fee since §187 — and nothing else may.
 
-    A test that only checked the takeaway total would pass just as well if
-    somebody quietly zeroed the platform fee or the tax along with it.
+    ⚠️ **THE FOOD AND THE TAX ARE WHAT THIS PINS, AND THEY ARE THE HALF THAT
+    DID NOT CHANGE.** The fee assertion was `takeaway == delivery` until §187
+    priced a collection at ₹5, so the obvious edit was to drop the line. Dropped,
+    this test would pass just as well if somebody zeroed the fee, or the tax, or
+    quietly took 10% off a collection's subtotal — which is why both figures are
+    named here rather than compared to each other.
     """
     svc, cart = await _cart(db, restaurant, menu, takeaway=False)
     delivery = await svc.calculate_totals(cart, restaurant.id)
@@ -68,7 +77,12 @@ async def test_the_food_and_the_fee_are_identical_in_both_modes(
 
     assert takeaway.subtotal_paise == delivery.subtotal_paise
     assert takeaway.tax_paise == delivery.tax_paise
-    assert takeaway.service_paise == delivery.service_paise == SERVICE_CHARGE_PAISE
+    assert delivery.service_paise == DELIVERY_PLATFORM_FEE_PAISE == 750
+    assert takeaway.service_paise == TAKEAWAY_PLATFORM_FEE_PAISE == 500
+    # The gap is NOKVO's to give up, not the restaurant's: the kitchen's share
+    # is `total − service` in both modes, so a cheaper fee is a cheaper bill for
+    # the diner and an identical payout for the food.
+    assert delivery.service_paise - takeaway.service_paise == 250
 
 
 # ------------------------------------------------- landmine 1: unpriced_delivery

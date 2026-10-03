@@ -13,7 +13,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from app.api.diner import router as diner_router
-from app.cart.service import SERVICE_CHARGE_PAISE, CartService
+from app.cart.service import DELIVERY_PLATFORM_FEE_PAISE, CartService
 from app.core.config import settings
 from app.core.db import get_session
 from app.router.schemas import RoutingDecision
@@ -151,7 +151,7 @@ async def test_add_through_http_changes_the_database(api, db, restaurant, menu):
     # §146) — `agent.py` renders the rate rather than a ₹0 delivery line.
     assert (
         body["cart"]["totals"]["total_paise"]
-        == 64000 + 3200 + SERVICE_CHARGE_PAISE
+        == 64000 + 3200 + DELIVERY_PLATFORM_FEE_PAISE
     )
     assert body["cart"]["totals"]["delivery_paise"] == 0
     assert body["cart"]["totals"]["delivery_per_km_paise"] == 1000

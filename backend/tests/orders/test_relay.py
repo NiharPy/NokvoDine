@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.cart.service import CartService
-from app.cart.service import SERVICE_CHARGE_PAISE
+from app.cart.service import DELIVERY_PLATFORM_FEE_PAISE
 from app.events.publisher import LogPublisher, PublishError
 from app.events.relay import OutboxRelay
 from app.models.outbox import OutboxEvent, OutboxStatus
@@ -120,7 +120,7 @@ async def test_a_dead_broker_loses_nothing(sessions, db, restaurant, menu):
     assert row.attempts == 1
     assert "unreachable" in row.last_error
     # And the order itself is untouched and real.
-    assert order.code and order.total_paise == 46200 + SERVICE_CHARGE_PAISE
+    assert order.code and order.total_paise == 46200 + DELIVERY_PLATFORM_FEE_PAISE
 
 
 async def test_it_publishes_once_the_broker_returns(sessions, db, restaurant, menu):

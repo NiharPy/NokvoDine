@@ -18,7 +18,7 @@ from app.cart.errors import (
     MenuItemUnavailable,
 )
 from app.cart.service import (
-    SERVICE_CHARGE_PAISE,
+    DELIVERY_PLATFORM_FEE_PAISE,
     CartService,
     variant_key_for,
 )
@@ -220,7 +220,7 @@ async def test_totals_match_the_agents_arithmetic(svc, restaurant, menu):
     assert totals.delivery_paise == 0
     assert totals.unpriced_delivery
     assert totals.delivery_per_km_paise == 1000
-    assert totals.total_paise == 46200 + SERVICE_CHARGE_PAISE
+    assert totals.total_paise == 46200 + DELIVERY_PLATFORM_FEE_PAISE
     assert totals.item_count == 3
 
 

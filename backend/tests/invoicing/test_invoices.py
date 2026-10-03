@@ -143,17 +143,17 @@ async def test_nokvos_fee_is_not_the_restaurants_turnover(
     inside their GST return — and it would be invisible, because the total
     would still add up.
     """
-    from app.cart.service import SERVICE_CHARGE_PAISE
+    from app.cart.service import DELIVERY_PLATFORM_FEE_PAISE
 
     await _register(db, restaurant)
     order = await _completed(orders, carts, restaurant, menu)
 
     invoice = await _invoice(db, order)
 
-    assert invoice.service_paise == SERVICE_CHARGE_PAISE
+    assert invoice.service_paise == DELIVERY_PLATFORM_FEE_PAISE
     # The taxable value is the FOOD, and nothing else.
     assert invoice.taxable_paise == sum(l.line_paise for l in invoice.lines)
-    assert SERVICE_CHARGE_PAISE not in (
+    assert DELIVERY_PLATFORM_FEE_PAISE not in (
         invoice.taxable_paise,
         invoice.taxable_paise - sum(l.line_paise for l in invoice.lines),
     ) or invoice.taxable_paise == sum(l.line_paise for l in invoice.lines)

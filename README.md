@@ -22790,3 +22790,318 @@ was already reaching for.
 stray occurrences of the old term, and the old term survives exactly once in
 each new version — in its what-changed note, so an owner comparing versions can
 see a line was renamed rather than introduced.
+
+## 187. A collection costs ₹5, because a collection is less work (2026-10-03)
+
+NOKVO's platform fee is now **₹7.50 on an order somebody delivers and ₹5 on an
+order the diner collects**. One number became two, and the two new documents
+that say so — **customer-terms v5** and **restaurant terms v7** — shipped in the
+same commit as the arithmetic.
+
+### Why there are two figures and not one
+
+A collection never reaches `app/delivery/`. No courier quote, no Pidge booking,
+no rider token, no tracking link, no delivery leg to answer for when it goes
+wrong. §169 charged it the full fee anyway, and the honest reason was that the
+mode was a day old and one constant was simpler — not that the platform did the
+same work. This is the commercial term catching up with what was built.
+
+### ⚠️ The money needed one line, for the reason §185 wrote down
+
+```python
+platform_fee = 0 if not items else platform_fee_for(takeaway=takeaway)
+```
+
+That is the whole behavioural change. `takeaway` was already in scope, three
+lines above, because the delivery branch reads the mode off the cart — so the
+fee now depends on the same answer the delivery line does, from the same read,
+in the same function.
+
+Everything downstream was already reading the order rather than a constant, and
+each of those decisions was recorded with a reason at the time:
+
+| | Reads | Written when |
+|---|---|---|
+| `payments.refundable_paise` | `order.diner_fee_paise` | §185 |
+| `payments.restaurant_share_paise` | `total − service_paise` | §19 |
+| `settlements._FEE` | `coalesce(Order.service_paise, 0)` | §140, §167 |
+| `invoicing`, `api/history`, `notify` | `order.diner_fee_paise` | §185 |
+| `cashfree.split_order` | `total − service_paise`, as the remainder | §132 |
+| `money.includes_phrase` | the caller's `service_paise` | §185 |
+
+**Not one of them changed.** `refundable_paise` had already said why in those
+words — *"`SERVICE_CHARGE_PAISE` is what a cart costs TODAY. What this diner was
+charged is on the row"* — written for a fee that might change over time, and it
+paid for a fee that changes per order instead.
+
+⚠️ **AND `includes_phrase` IS THE ONE THAT WOULD HAVE COST SIX EDITS.** It takes
+the amount as an int and formats it, so all six diner surfaces began saying
+"tax and the ₹5 platform fee" on a collection without one of them being touched.
+Had §185 hard-coded ₹7.50 inside the builder — the obvious simplification, since
+it was a single number from §19 to §186 — every collection in the product would
+now quote a fee no diner is charged.
+
+### ⚠️ The constant was renamed, and that was the deliberate churn
+
+`SERVICE_CHARGE_PAISE` became `DELIVERY_PLATFORM_FEE_PAISE` and
+`TAKEAWAY_PLATFORM_FEE_PAISE`, with `platform_fee_for(*, takeaway=…)` as the
+only place in `app/` that chooses between them. Eleven test files were updated
+for the rename.
+
+Keeping the old name for the delivery figure would have been a one-line diff and
+a trap: a future caller imports "the platform fee", prices a collection with it,
+and is ₹2.50 wrong with nothing to catch it. §186 left `orders.service_paise`
+alone on exactly the opposite reasoning — that was a *label* for the same number,
+where this is a name that would now mean one of two numbers.
+
+The resolver is keyword-only, because `platform_fee_for(True)` reads as "the
+fee, true" at a call site and is unreviewable.
+
+### ⚠️ Two response fields, because a console cannot print what it is not sent
+
+`PricingOut.platform_fee_paise` became `delivery_platform_fee_paise` and
+`takeaway_platform_fee_paise`. §185 put that figure on the response precisely so
+`FeeCard` would never keep its own copy — and a response still carrying one
+number would have left the card quoting "NOKVO charges ₹7.50 per order", which
+is now false of every order a diner collects.
+
+**The fee amounts are still not settable**, under either spelling.
+`test_the_fee_amounts_cannot_be_set_by_a_restaurant` sends all three names,
+including the retired one, because a restaurant reaching for the figure it read
+in last month's response must not find it writable.
+
+The audit row carries both figures now. "Who moved the fee, and when" stops
+being answerable the day either number changes.
+
+### ⚠️ What was NOT split: who pays
+
+`fee_borne_by_restaurant` stays one boolean for the whole kitchen, covering both
+modes. A per-mode switch is a matrix an owner has to be taught instead of a
+choice they make, and a kitchen bearing the fee on collections while passing it
+on deliveries is quoting two different bills for the same food. The amount
+depends on the order; who pays depends on the restaurant. Those are different
+questions and only one of them is anybody's to choose.
+
+### The contract shipped with the code this time
+
+§186's entry is the reason, and it named itself:
+
+> *"**THE CODE SHIPPED AHEAD OF THE CONTRACT, AND THAT IS THE THING TO NOT DO
+> AGAIN.** … A published document is part of the surface a feature changes."*
+
+v6 said "NOKVO charges a **₹7.50 platform fee per order**" — true of every order
+the morning it was published and false of every collection by the afternoon. So
+both documents moved:
+
+| Document | Was | Now |
+|---|---|---|
+| terms v7 §4.3 | one fee, flat, per order | a table of two, keyed on fulfilment |
+| terms v7 §4.4 | share is "those amounts less ₹7.50" | less **that order's** fee, and why a month's total is not orders × a figure |
+| customer-terms v5 §6.1 | "A ₹7.50 platform fee per order" | a table of two, and why a collection is cheaper |
+| customer-terms v5 §7 | "except the ₹7.50 platform fee" | except the fee **you were charged**, both named |
+| customer-terms v5 §8.1 | *(collection unmentioned)* | collection described: no courier, no tracking link, no delivery charge |
+| customer-terms v5 §3.1 | "you give a delivery address" | "an address if one is needed" |
+
+⚠️ **v5 FIXES A GAP OLDER THAN THIS CHANGE.** v4 described an ordering flow in
+which a diner always gives a delivery address, which stopped being true at §169
+and nobody noticed for a week. It became impossible to leave alone once the fee
+itself depended on the answer: a document that prices a collection and never
+admits one is possible is worse than one that is merely out of date.
+
+### Two versions in one day, and the re-signature is the same one
+
+v6 was published at 01:27 this morning and v7 replaces it. Nothing is edited in
+place — `test_new_restaurant_agreement_keeps_previous_versions_on_disk` now
+asserts one version further, that v6 still quotes a single fee and that ₹5
+appears nowhere in it.
+
+⚠️ **AND THE RE-SIGNATURE COST IS THE ONE v6 ALREADY INCURRED.** `CURRENT_VERSION`
+was bumped this morning, so every acceptance on the platform was already
+historical and every restaurant was already going to be asked to sign again. v7
+changes *which* document they sign, not whether they are asked. An owner who
+accepted v6 in the hours between is asked once more — that is the entire cost,
+and it only grows the longer this waits, which is why it was not batched into
+the next revision.
+
+The comment in `models/terms.py` says "any owner who accepted v6 in the hours
+between" rather than "nobody has signed it yet", because the second is a claim
+about a production table that no test in this repository can check.
+
+### No notice period, for v4's reason exactly
+
+§15 of the customer terms promises notice before a material change. The only
+change here is **a charge going down**, so a notice period would mean collecting
+₹2.50 more per collection from people for no reason. No `*_FROM` constant
+accompanies it either, unlike `SERVICE_FEE_RETAINED_FROM` in §19: there is no
+instant before which the higher fee has to keep applying, because the refund
+arithmetic retains what each order was actually charged.
+`test_a_collection_order_placed_before_the_change_keeps_its_own_fee` pins that —
+a row carrying ₹7.50 still forfeits ₹7.50.
+
+### ⚠️ Cashfree holds v3 and now owes two re-submissions
+
+`test_cashfree_versions_are_published` already carried the warning, and v5
+changes what is refunded for the second time in a day: a diner cancelling a
+collection forfeits ₹5. Their copy **understates** what we refund, which is the
+harmless direction and not a reason to leave it.
+**v5 is what has to be submitted, and this is still an outstanding action.**
+
+### The test that was wrong to delete
+
+`test_the_food_and_the_fee_are_identical_in_both_modes` asserted
+`takeaway.service_paise == delivery.service_paise`, and the obvious edit was to
+drop the line. Dropped, the test would pass just as well if somebody zeroed the
+tax on a collection, or took 10% off its subtotal. It is now
+`test_only_delivery_and_the_fee_differ_between_the_modes`, naming both figures
+rather than comparing them — the food and the tax are still identical and that
+is the half worth pinning.
+
+### Deliberately left alone
+
+- **`order_flow_v2`'s `"Platform fee ₹7.50"` example.** It is a fixed slot in a
+  **published** Flow, and `fee_line` already carries whatever the send puts in
+  it. The example is correct for a delivery and republishing a Flow is the one
+  irreversible act in this repository. `order_flow_v3`'s COLLECTION screen
+  example did move to ₹5 — v3 is provisioned as a draft and never auto-published
+  (§103), and an example on the collection screen quoting the delivery fee is
+  the one a reader would copy into a renderer.
+- **`orders.service_paise`, `invoices.service_paise`, `CartTotals.service_paise`.**
+  Still column and field names, for §186's reason — and now also the mechanism
+  that made this change small, since every one of them already held the order's
+  own figure.
+- **`SettlerTable`'s "NOKVO fee" column.** Staff-internal, and it sums the rows
+  rather than multiplying a constant. Its comment now says that the column
+  cannot be checked by multiplying the order count, because on a mixed month it
+  no longer can.
+
+### ⚠️ The sales runbook was NOT left alone this time
+
+§186 left `docs/sales-runbook.html` out on the grounds that a rename is a
+vocabulary change and sales material may use either word. **A price change is
+not that.** The runbook is what a rep reads off while sitting opposite an owner,
+and it quoted ₹7.50 as *the* per-order fee in five places — a figure that now
+overstates what a mostly-takeaway kitchen will be charged, in a conversation
+whose whole point is the commercial terms. All five name both figures, and the
+one remaining "service charge" in the pitch script is now the platform fee.
+
+⚠️ **AND `docs/NOKVO-Dine-Sales-Runbook.pdf` IS NOW STALE.** It is a print of
+that HTML, last regenerated in `c159bcf`, and nothing in this repository
+regenerates it. **Reprinting it is an outstanding action** — until then the PDF
+a rep might hand over quotes one fee, which is the surface this entry exists to
+close.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/legal/customer-terms/v5.md` — two fees, and collection described at all |
+| Added | `app/legal/terms/v7.md` — §4.3's table, §4.4's per-order subtraction |
+| Added | `tests/cart/test_collection_fee.py` — the cart, the frozen row, the refund, the screens |
+| Changed | `app/cart/service.py` — two constants, `platform_fee_for`, one line in `calculate_totals` |
+| Changed | `app/schemas/pricing.py`, `app/api/pricing.py` — both figures returned, neither settable, both audited |
+| Changed | `app/models/terms.py` — `CURRENT_VERSION = "v7"` |
+| Changed | `app/api/legal.py` — customer-terms v5, and why it needs no notice period |
+| Changed | `app/chat/order_flow_v3.py` — the collection screen's example |
+| Changed | `app/core/money.py`, `app/models/order.py`, `app/models/restaurant.py`, `app/models/invoice.py`, `app/orders/payments.py`, `app/orders/settlements.py`, `app/billing/cashfree.py`, `app/schemas/admin.py` — comments that named one figure |
+| Changed | `frontend/lib/api.ts`, `components/console/FeeCard.tsx`, `components/ultra/SettlerTable.tsx` |
+| Changed | `tests/cart/test_takeaway.py` — the both-modes test, rewritten rather than deleted |
+| Changed | `docs/sales-runbook.html` — both figures in all five places it quoted one |
+| Changed | `tests/api/test_pricing.py`, `tests/api/test_legal.py`, and nine test files for the rename |
+
+### Verified
+
+**4452 passed, 21 skipped**, including 12 new. `tsc --noEmit` and
+`npm run build` clean.
+
+## 188. The confirmation names what comes back, not only what is kept (2026-10-03)
+
+The message a diner gets when their payment lands used to say:
+
+> *You can cancel until they start cooking — the ₹7.50 platform fee isn't
+> refunded.*
+
+It now says:
+
+> *You can cancel until they start cooking — everything except the ₹7.50
+> platform fee comes back, which is ₹462.*
+
+### Why the old sentence was the wrong half
+
+It named **only the money the diner loses**. Somebody reading it cannot tell
+whether the rest comes back in full, in part, or at the kitchen's discretion —
+and "cancellation is at the Restaurant's discretion" is a real clause two
+sections away in the same terms, about a *later* window. The customer terms
+promise the whole of it back minus that fee, so the product was disclosing the
+worse half of its own rule and leaving the better half to be guessed at.
+
+This is the same test `_cancellation_body` already passes and says out loud:
+
+> *"A diner told their money is 'on its way back' who then receives less than
+> they paid reads it as a short refund and opens a dispute."*
+
+That argument runs in both directions. A diner told only what is kept, who then
+receives most of it back, has been worried for no reason — which is cheaper than
+a dispute and still not free.
+
+### ⚠️ The figure is not computed here
+
+`total − diner_fee_paise` written into the message would have been one line and
+a second expression of the refund rule. `payments` is the module whose whole
+docstring argument is that a refund rule written at a call site is a rule the
+other callers do not follow — so the subtraction stayed there and gained a name:
+
+```python
+def refundable_if_diner_cancels(order: Order) -> int:
+```
+
+`refundable_paise` now delegates to it after deciding *who* cancelled, and
+`notify.payment_received` calls the same function to promise the figure. The
+message and Cashfree cannot disagree, which is the property §185 built
+`diner_fee_paise` for and §19 built the `total − service` subtraction for.
+
+⚠️ **AND IT DELIBERATELY DOES NOT CONSULT `cancelled_by`.** `refundable_paise`
+answers "this order WAS cancelled, by whom"; the new function answers "if the
+diner cancelled now". Collapsing them would either refund a rejected diner short
+of a fee they are owed, or promise a full refund to somebody about to forfeit
+one. `test_a_restaurant_cancellation_does_not_change_what_was_promised` pins the
+two apart.
+
+### Lazily imported, for the reason already in the file
+
+`payments` imports `notify` for its cancellation wording, so the module-level
+edge has to run one way. `_refundable_if_cancelled` is a shim beside
+`_governed_by_v3`, which was there for exactly this and says so.
+
+### The document says so too
+
+v5 §7 now states that the amount is named **in the payment confirmation, before
+you cancel anything**, as well as in the cancellation message. v5 is in the same
+uncommitted change as this, so the clause ships with the sentence rather than
+describing it a version later — §186's rule, applied without having to be
+reminded of it this time.
+
+### Where this does NOT appear
+
+`navigation._place` and `catalog/intake.py` both confirm an order with "is with
+the kitchen — ₹466.50", and neither mentions refunds. They are the **unpaid**
+path: `_place` hands off to `_ask_for_payment` whenever the order is
+`pending_payment`, so a diner reading those sentences has not been charged.
+`_cancellation_body` makes the same distinction in one line — *"and you haven't
+been charged"* — and a refund promise on a payment nobody made is noise at best.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/orders/payments.py` — `refundable_if_diner_cancels`, which `refundable_paise` now delegates to |
+| Changed | `app/orders/notify.py` — both halves of the rule and the figure; `_refundable_if_cancelled` shim |
+| Changed | `app/legal/customer-terms/v5.md` — §7 says the figure is named before you cancel |
+| Changed | `tests/cart/test_platform_fee.py` — the sentence, and the promise-equals-payout pin |
+| Changed | `tests/cart/test_collection_fee.py` — the same message on a collection, keeping ₹5 |
+
+### Verified
+
+**4455 passed, 21 skipped**, including 3 new beyond §187. The refund figure in
+the message is asserted against `refundable_if_diner_cancels` rather than a
+literal, so a test that passes cannot be a message naming a figure the refund
+will not pay.

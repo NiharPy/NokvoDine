@@ -90,7 +90,28 @@ DOCUMENTS: tuple[Document, ...] = (
         # placed under v3 at a fee-bearing kitchen is refunded in full too,
         # which is more than v3 promised — and over-refunding against your own
         # published terms is not a breach of them.
-        version="v4",
+        #
+        # v5 covers §187 — the platform fee on an order the diner COLLECTS is ₹5
+        # rather than ₹7.50, because a collection never reaches a courier. It
+        # also writes collection into the document at all: v4 described an
+        # ordering flow in which an address is always given, which stopped being
+        # true at §169 and became impossible to leave alone once the fee itself
+        # depended on the answer.
+        #
+        # ⚠️ **NO NOTICE PERIOD EITHER, FOR V4'S REASON EXACTLY.** The only
+        # change is a charge going DOWN. §15's notice protects a diner from a
+        # change that costs them something; delaying this one would mean
+        # collecting ₹2.50 more per collection from people for no reason, and no
+        # `*_FROM` constant accompanies it because there is no instant before
+        # which the higher fee has to keep applying. An order placed under v4 and
+        # cancelled tomorrow retains the fee IT was charged, which the refund
+        # arithmetic reads off the order row rather than from any constant.
+        #
+        # ⚠️ **AND v5 REPLACES v4 ON THE DAY v4 WAS PUBLISHED.** Both are dated
+        # 3 October 2026. §186 is the reason: the code shipped ahead of the
+        # contract once and nothing failed, so a fee change now moves the
+        # document with it even when the document is a few hours old.
+        version="v5",
     ),
     Document(
         slug="customer-privacy",

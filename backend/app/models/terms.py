@@ -99,8 +99,27 @@ from app.core.db import Base, as_utc
 # gated until it signs. That cost was weighed and accepted: a contract that
 # misdescribes who pays a charge is worth a re-signature.
 #
+# v7 states THE TWO FEE AMOUNTS, because §187 made a collection cheaper than a
+# delivery and v6 said flatly that "NOKVO charges a ₹7.50 platform fee per
+# order". That sentence was true of every order when it was written and false of
+# every collection the day after.
+#
+# ⚠️ **AND THIS TIME THE CONTRACT SHIPPED WITH THE CODE**, which is the thing
+# §186 recorded as the mistake to not repeat. v6 was published on 3 October and
+# v7 replaces it the same day — two versions in one day is a strange-looking
+# history and the alternative was an in-force agreement overstating NOKVO's fee
+# by ₹2.50 on every collection taken under it.
+#
+# ⚠️ **AND THE RE-SIGNATURE IS THE SAME ONE v6 ALREADY ASKED FOR.** Bumping to
+# v6 this morning had already made every existing acceptance historical, so every
+# restaurant was going to be asked to sign again regardless; v7 changes WHICH
+# document they sign, not whether they are asked. Any owner who accepted v6 in
+# the hours between the two will be asked once more, which is the whole cost, and
+# it shrinks the earlier this lands — which is why it landed the same day rather
+# than being batched into the next revision.
+#
 # Previous acceptances still point at their immutable original documents.
-CURRENT_VERSION = "v6"
+CURRENT_VERSION = "v7"
 
 
 class TermsAcceptance(Base):

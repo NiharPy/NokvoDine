@@ -312,10 +312,14 @@ export default function SettlerTable() {
       </section>
 
       {/* ⚠️ THE SUBTRACTION IS SHOWN, NOT APPLIED SILENTLY. Gross minus NOKVO's
-          ₹7.50 an order is the whole commercial arrangement, and a screen that
+          per-order fee is the whole commercial arrangement, and a screen that
           prints only the answer is one nobody can reconcile against a bank
           statement or against a restaurant asking why they got less than the
-          orders say. Three figures, one of which is the one to transfer. */}
+          orders say. Three figures, one of which is the one to transfer.
+
+          The fee column is a SUM of what each order actually took — ₹7.50 on a
+          delivery, ₹5 on a collection since §187 — so it cannot be checked by
+          multiplying the order count. */}
       <div className="mb-4">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className="text-sm text-neutral-500">To be settled across all restaurants</span>

@@ -90,15 +90,20 @@ def _prose(markdown: str) -> str:
 #: re-submitted to them. `customer-terms` moved to v3 on 2026-09-21; until
 #: Cashfree has the new document, what they hold and what a diner reads differ.
 #:
-#: ⚠️ **v4 (2026-10-03) CHANGES WHAT IS REFUNDED AND THEREFORE OWES CASHFREE A
+#: ⚠️ **v4 (2026-10-03) CHANGED WHAT IS REFUNDED AND THEREFORE OWES CASHFREE A
 #: RE-SUBMISSION.** A pre-acceptance cancellation on a kitchen that bears the
 #: platform fee is now refunded IN FULL, where v3 said the ₹7.50 is retained.
 #: The change is in the diner's favour, which is why it needed no notice period
-#: — it is not why it needs no re-submission. Until Cashfree holds v4, their
-#: copy understates what we refund. **This is an outstanding action, not a
-#: finished one.**
+#: — it is not why it needs no re-submission.
+#:
+#: ⚠️ **AND v5 (2026-10-03) CHANGES IT AGAIN, IN THE SAME DIRECTION.** §187 made
+#: the fee on a collection ₹5, so the amount retained on a diner's cancellation
+#: of a collection is ₹5 rather than ₹7.50 — a smaller retention than either
+#: document Cashfree holds describes. **v5 is what has to be submitted, and this
+#: is still an outstanding action, not a finished one.** Their copy understating
+#: what we refund is the harmless direction and not an excuse for leaving it.
 @pytest.mark.parametrize("slug,version", [
-    ("customer-terms", "v4"), ("customer-privacy", "v3"),
+    ("customer-terms", "v5"), ("customer-privacy", "v3"),
     ("restaurant-privacy", "v2"),
 ])
 async def test_cashfree_versions_are_published(client, slug, version):
@@ -117,8 +122,14 @@ async def test_customer_refund_terms_say_who_ended_the_order(client):
     # detail, and a test that breaks on a reflow teaches people to reflow less.
     body = " ".join(raw.split())
     assert "rejected by the Restaurant" in body
-    assert "including the ₹7.50 platform fee**, is refunded" in body
-    assert "**except the ₹7.50 platform fee**" in body
+    assert "including the platform fee**, is refunded" in body
+    # ⚠️ **THE RETAINED HALF NAMES BOTH AMOUNTS SINCE §187.** "Except the
+    # platform fee" alone is true and useless: a diner cancelling a collection
+    # wants to know it is ₹5 they are forfeiting, not the ₹7.50 the rest of the
+    # document mentions. `refundable_paise` retains what the order was actually
+    # charged, so the document has to be able to describe both.
+    assert "**except the platform fee you were charged**" in body
+    assert "₹7.50 on a delivery, ₹5 on a collection" in body
     # The wording this replaced, and the wording it must not become.
     assert "**non-refundable** once" not in body
     assert "**60 minutes**" in body
@@ -138,11 +149,38 @@ async def test_customer_terms_cover_a_fee_the_restaurant_bore(client):
     assert "not added to your total and is not shown to you" in body
     # And refunded in full rather than docked a fee that was never theirs.
     assert "everything you paid is refunded" in body
-    # ⚠️ THE OLD NAME MUST NOT SURVIVE AS A DEFINED TERM. It appears exactly
-    # once, in the what-changed note, so an owner comparing versions can see
-    # that a line was renamed rather than introduced.
-    assert body.count("service charge") == 1
-    assert "Earlier versions called it the service charge" in body
+    # ⚠️ THE OLD NAME IS NOW GONE ENTIRELY, AND ZERO IS THE RIGHT NUMBER HERE.
+    # v4 kept it exactly once, in its own what-changed note, because v4 WAS the
+    # rename and a diner comparing it against v3 had to see that a line had been
+    # renamed rather than introduced. v5 renames nothing, so the note has no
+    # reason to mention a term retired two versions ago — carrying the sentence
+    # forward out of habit would reintroduce the old name into the document that
+    # was supposed to have finished with it.
+    assert body.count("service charge") == 0
+    assert "platform fee" in body
+
+
+async def test_the_customer_terms_price_a_collection_lower(client):
+    """⚠️ THE CLAUSE §187 MADE NECESSARY, AND THE REASON v5 EXISTS.
+
+    v4 said "A ₹7.50 platform fee per order" and described an ordering flow in
+    which a diner always gives a delivery address. Both were false of a
+    collection the moment the cheaper fee shipped — the first by ₹2.50, the
+    second since §169 — and `app/cart/service.py` charges ₹5 whatever this
+    document says. A published document that misquotes a charge is the gap
+    `c7e2b95f8d41` records about tax invoices, and §186 is the entry that
+    promised not to leave it open again.
+    """
+    body = _prose((await client.get("/api/legal/customer-terms")).json()["markdown"])
+
+    # Both figures, each tied to how the order reaches the diner.
+    assert "You collect** it from the Restaurant yourself | **₹5**" in body
+    assert "**delivers** it to you | **₹7.50**" in body
+    # And why, stated rather than left as an unexplained difference.
+    assert "no delivery to price, no courier to dispatch" in body
+    # Collection exists in the document at all, which it did not in v4.
+    assert "Orders you collect yourself" in body
+    assert "no delivery charge" in body
 
 
 async def test_the_retained_fee_takes_effect_with_notice(client):
@@ -162,9 +200,9 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     from app.models.terms import CURRENT_VERSION
     from app.api import terms
 
-    assert CURRENT_VERSION == "v6"
+    assert CURRENT_VERSION == "v7"
     directory = Path(terms.__file__).resolve().parent.parent / "legal" / "terms"
-    for version in ("v1", "v2", "v3", "v4", "v5", "v6"):
+    for version in ("v1", "v2", "v3", "v4", "v5", "v6", "v7"):
         assert (directory / f"{version}.md").exists()
     assert "Easy Split" in (directory / "v3.md").read_text()
 
@@ -203,6 +241,28 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     # And the negotiated-price template survives — v6 is a template, like v4/v5.
     for placeholder in ("{{monthly}}", "{{term}}", "{{contract}}"):
         assert placeholder in v6
+
+    # ⚠️ AND v6 STILL SAYS WHAT IT SAID, ONE VERSION LATER AGAIN — this time
+    # after a single day. §187 made a collection cheaper; making that change IN
+    # v6 would have rewritten the agreement of anybody who signed it in the hours
+    # it was the current version, and "nobody had signed it yet" is a claim about
+    # a production table that no test here can check. So v6 must still quote one
+    # fee for every order, and v7 must carry both.
+    v7 = (directory / "v7.md").read_text()
+    assert "**₹7.50 platform fee per order**" in v6
+    assert "₹5" not in v6
+    assert "**₹7.50 platform fee per order**" not in v7
+    assert "| **Collected** by the diner from your premises | **₹5** |" in v7
+    # The choice from §185 survives the change rather than being replaced by it,
+    # and it stays ONE choice: a kitchen does not get to bear the fee on
+    # collections and pass it on deliveries.
+    assert "You choose who pays it" in v7
+    assert "one answer for your whole kitchen" in v7
+    # v7 carries §182's termination text and the price template forward too.
+    assert "Cancel plan in Settings" in v7
+    assert "deleted automatically" in v7
+    for placeholder in ("{{monthly}}", "{{term}}", "{{contract}}"):
+        assert placeholder in v7
 
 
 async def test_the_privacy_policy_describes_cross_restaurant_sharing(

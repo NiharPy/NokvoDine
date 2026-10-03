@@ -28,6 +28,14 @@ def rupees(paise: int) -> str:
 def includes_phrase(service_paise: int, *, delivery: bool) -> str:
     """"tax, delivery and the ₹7.50 platform fee" — what a total covers.
 
+    ⚠️ **THE FIGURE IS THE CALLER'S, NEVER THIS FUNCTION'S**, which is what let
+    §187 give a collection its own ₹5 fee without touching a single sentence:
+    every screen passes the total it is already rendering, so a takeaway screen
+    reads "tax and the ₹5 platform fee" on its own. Hard-coding the amount in
+    this builder — the obvious simplification, since it was a single number
+    from §19 all the way to §186 — would have quoted ₹7.50 on every collection
+    in the product.
+
     ⚠️ **ONE BUILDER FOR FIVE SENTENCES, BECAUSE THE FEE CAN NOW BE ABSENT.**
     Each Flow screen and the WhatsApp summary names what the total includes,
     and until the fee became optional they could hard-code it because it was

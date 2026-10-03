@@ -52,12 +52,47 @@ from app.models.restaurant import Restaurant
 
 log = logging.getLogger("nokvo.cart")
 
-#: What NOKVO charges the diner on every order, in paise. ₹7.50.
+#: What NOKVO earns on an order somebody delivers, in paise. ₹7.50.
 #:
 #: ⚠️ ONE DEFINITION, BECAUSE IT REACHES FOUR SURFACES — the cart Flow, the
 #: button cart, the WhatsApp summary and the tax invoice. A second copy is a
 #: second number to keep in step with a printed pricing sheet.
-SERVICE_CHARGE_PAISE = 750
+#:
+#: ⚠️ **AND IT IS NAMED FOR ITS MODE RATHER THAN BEING THE FEE.** It was
+#: `SERVICE_CHARGE_PAISE` while there was one fee for every order; §187 made a
+#: collection cheaper, and a bare `PLATFORM_FEE_PAISE` imported by a caller
+#: that happened to be pricing a takeaway would be ₹2.50 too much with nothing
+#: to catch it. Every call site now has to say which order it means.
+DELIVERY_PLATFORM_FEE_PAISE = 750
+
+#: What NOKVO earns on an order the diner collects themselves, in paise. ₹5.
+#:
+#: ⚠️ **LOWER BECAUSE THE PLATFORM DOES LESS, NOT AS A DISCOUNT TO THE DINER.**
+#: A collection order never reaches `app/delivery/`: no quote, no courier, no
+#: rider tracking, no delivery leg to answer for. §169 charged it the delivery
+#: fee anyway because the mode was new and one number was simpler; this is the
+#: commercial term catching up with the work.
+#:
+#: ⚠️ **AND IT IS NOT A LEVER A RESTAURANT CAN PULL.** Both figures appear in a
+#: signed pricing sheet — see `app/api/pricing.py`, which returns them and
+#: accepts neither. The only thing a kitchen chooses is who pays.
+TAKEAWAY_PLATFORM_FEE_PAISE = 500
+
+
+def platform_fee_for(*, takeaway: bool) -> int:
+    """NOKVO's fee on one order of this mode, in paise.
+
+    ⚠️ **THE ONLY PLACE THE TWO FIGURES ARE CHOSEN BETWEEN.** `calculate_totals`
+    is the one caller in `app/`, which is the same rule the module docstring
+    states about prices: a conditional at a second site is a second answer, and
+    the day one of them is updated the bill and the payout disagree.
+
+    Keyword-only, because `platform_fee_for(True)` at a call site reads as
+    "the fee, true" and would be impossible to review. The parameter is the
+    cart's `fulfilment_mode` already reduced to a boolean by the caller that
+    read it off the row.
+    """
+    return TAKEAWAY_PLATFORM_FEE_PAISE if takeaway else DELIVERY_PLATFORM_FEE_PAISE
 
 
 @dataclass(frozen=True)
@@ -75,9 +110,9 @@ class CartTotals:
     #: are correct with no change at all.
     #:
     #: ⚠️ **THIS IS NOT NOKVO'S REVENUE. `platform_fee_paise` IS.** NOKVO is
-    #: paid ₹7.50 either way; the two fields differ precisely when the kitchen
-    #: is paying it. `orders.service_paise` is the revenue column and is
-    #: written from `platform_fee_paise` — see `app/orders/service.py`.
+    #: paid this order's fee either way; the two fields differ precisely when
+    #: the kitchen is paying it. `orders.service_paise` is the revenue column
+    #: and is written from `platform_fee_paise` — see `app/orders/service.py`.
     #:
     #: Carried separately from the subtotal all the way to the tax invoice,
     #: where §65 issues the document in the RESTAURANT's name under the
@@ -124,11 +159,16 @@ class CartTotals:
 
     #: ⚠️ **NOKVO'S REVENUE, REGARDLESS OF WHO PAYS IT** — the partner to
     #: `service_paise` above, which is the DINER's charge for the same fee. The
-    #: two differ by exactly ₹7.50 on a kitchen that bears it.
+    #: two differ by exactly this order's fee on a kitchen that bears it.
     #:
-    #: ₹7.50 on any non-empty cart, including one whose diner is charged
-    #: nothing. Never shown to a diner, and never added to `total_paise` — it
-    #: reaches NOKVO by being deducted from the restaurant's share, which is
+    #: ⚠️ **AND IT DEPENDS ON THE FULFILMENT MODE, NOT ONLY ON WHETHER THE CART
+    #: IS EMPTY.** ₹7.50 on a delivery, ₹5 on a collection — `platform_fee_for`
+    #: holds both. A reader who remembers one number from §185 is reading a
+    #: figure that has since become two.
+    #:
+    #: Set on any non-empty cart, including one whose diner is charged nothing.
+    #: Never shown to a diner, and never added to `total_paise` — it reaches
+    #: NOKVO by being deducted from the restaurant's share, which is
     #: `total − service` and so shrinks on its own.
     #:
     #: ⚠️ **DOWN HERE ONLY BECAUSE A DEFAULTED DATACLASS FIELD MUST FOLLOW THE
@@ -415,7 +455,14 @@ class CartService:
             delivery = int(restaurant.delivery_fee_paise or 0)
         # ⚠️ FLAT, PER ORDER, AND NOT SCALED BY ANYTHING. A percentage would
         # make this a commission — a different commercial relationship and a
-        # different conversation with a restaurant. One constant, one place.
+        # different conversation with a restaurant. Two figures since §187, one
+        # per fulfilment mode, and `platform_fee_for` is the only place they are
+        # chosen between.
+        #
+        # ⚠️ **AND THE MODE COMES FROM `takeaway` ABOVE, WHICH WAS READ OFF THE
+        # CART.** The fee now depends on the same answer the delivery line does,
+        # so a surface that forwarded a mode of its own could quote ₹5 on an
+        # order being delivered. Nothing forwards it; this function reads it.
         #
         # Not charged on an empty cart, for delivery's reason directly above:
         # there is no order to charge for.
@@ -424,7 +471,7 @@ class CartService:
         # what the diner is billed, which is nothing when the kitchen has
         # chosen to cover it. Both are zero on an empty cart for delivery's
         # reason above: there is no order to charge for.
-        platform_fee = 0 if not items else SERVICE_CHARGE_PAISE
+        platform_fee = 0 if not items else platform_fee_for(takeaway=takeaway)
         borne = bool(restaurant.fee_borne_by_restaurant)
         service = 0 if borne else platform_fee
 

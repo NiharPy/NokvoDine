@@ -1,13 +1,17 @@
-"""Who pays NOKVO's ₹7.50 — the diner, or the kitchen.
+"""Who pays NOKVO's platform fee — the diner, or the kitchen.
+
+HOW MUCH the fee is, which since §187 depends on the fulfilment mode, is
+`tests/cart/test_collection_fee.py`. Every order in this file is a delivery, so
+the figure throughout is `DELIVERY_PLATFORM_FEE_PAISE`.
 
 THE TEST THAT MATTERS MOST IS `test_nokvo_is_paid_its_fee_even_when_the_kitchen_bears_it`.
 The whole design rests on one hop: `CartTotals.platform_fee_paise` (NOKVO's
 revenue) lands on `orders.service_paise`, while `CartTotals.service_paise` (the
 diner's charge) is what reaches a screen. They are the same number on most
-orders and differ by exactly ₹7.50 on the orders this feature creates — so the
+orders and differ by exactly the fee on the orders this feature creates — so the
 natural-looking `service_paise=totals.service_paise` would hand NOKVO ₹0 and
 the restaurant the entire total, **with no symptom anywhere**. No screen would
-change, no order would fail, and a month of settlements would quietly be ₹7.50
+change, no order would fail, and a month of settlements would quietly be a fee
 an order light.
 
 The second group is the one the feature was asked for: a diner whose restaurant
@@ -19,8 +23,8 @@ from __future__ import annotations
 
 import pytest
 
-from app.cart.service import SERVICE_CHARGE_PAISE, CartService
-from app.core.money import includes_phrase
+from app.cart.service import DELIVERY_PLATFORM_FEE_PAISE, CartService
+from app.core.money import includes_phrase, rupees
 from app.models.order import CancelledBy, OrderStatus
 from app.orders import payments
 from app.orders.service import OrderService
@@ -84,8 +88,8 @@ async def test_the_diner_pays_the_fee_by_default(carts, restaurant, menu):
     cart = await carts.get_cart(restaurant.id, DINER)
     totals = await carts.calculate_totals(cart, restaurant.id)
 
-    assert totals.service_paise == SERVICE_CHARGE_PAISE
-    assert totals.platform_fee_paise == SERVICE_CHARGE_PAISE
+    assert totals.service_paise == DELIVERY_PLATFORM_FEE_PAISE
+    assert totals.platform_fee_paise == DELIVERY_PLATFORM_FEE_PAISE
     assert totals.fee_borne_by_restaurant is False
     # 44000 + 2200 tax + 750 fee. No delivery on an addressless cart (§146).
     assert totals.total_paise == 46950
@@ -103,7 +107,7 @@ async def test_a_kitchen_that_bears_it_charges_the_diner_nothing(
     # Nothing charged, nothing to show.
     assert totals.service_paise == 0
     # But NOKVO's fee is still a fact about this order.
-    assert totals.platform_fee_paise == SERVICE_CHARGE_PAISE
+    assert totals.platform_fee_paise == DELIVERY_PLATFORM_FEE_PAISE
     assert totals.fee_borne_by_restaurant is True
     # ₹7.50 lighter than the test above, and that is the entire diner-visible
     # effect of the switch.
@@ -142,13 +146,13 @@ async def test_nokvo_is_paid_its_fee_even_when_the_kitchen_bears_it(
     order = await orders.place_order(restaurant.id, DINER)
 
     # NOKVO's cut is on the row in full...
-    assert order.service_paise == SERVICE_CHARGE_PAISE
+    assert order.service_paise == DELIVERY_PLATFORM_FEE_PAISE
     # ...the diner was charged none of it...
     assert order.diner_fee_paise == 0
     assert order.total_paise == 46200
     # ...and the kitchen's share is ₹7.50 short of what the diner paid, which
     # is precisely what "the restaurant bears it" means.
-    assert payments.restaurant_share_paise(order) == 46200 - SERVICE_CHARGE_PAISE
+    assert payments.restaurant_share_paise(order) == 46200 - DELIVERY_PLATFORM_FEE_PAISE
 
 
 async def test_the_kitchen_keeps_the_whole_bill_when_the_diner_pays(
@@ -159,9 +163,9 @@ async def test_the_kitchen_keeps_the_whole_bill_when_the_diner_pays(
     await _stock_cart(carts, restaurant, menu)
     order = await orders.place_order(restaurant.id, DINER)
 
-    assert order.service_paise == SERVICE_CHARGE_PAISE
-    assert order.diner_fee_paise == SERVICE_CHARGE_PAISE
-    assert payments.restaurant_share_paise(order) == 46950 - SERVICE_CHARGE_PAISE == 46200
+    assert order.service_paise == DELIVERY_PLATFORM_FEE_PAISE
+    assert order.diner_fee_paise == DELIVERY_PLATFORM_FEE_PAISE
+    assert payments.restaurant_share_paise(order) == 46950 - DELIVERY_PLATFORM_FEE_PAISE == 46200
 
 
 async def test_the_answer_is_frozen_onto_the_order(
@@ -176,14 +180,14 @@ async def test_the_answer_is_frozen_onto_the_order(
     await _stock_cart(carts, restaurant, menu)
     order = await orders.place_order(restaurant.id, DINER)
     assert order.fee_borne_by_restaurant is False
-    assert order.diner_fee_paise == SERVICE_CHARGE_PAISE
+    assert order.diner_fee_paise == DELIVERY_PLATFORM_FEE_PAISE
 
     # The owner changes their mind after the order was paid for.
     await _bears(db, restaurant)
     await db.refresh(order)
 
     assert order.fee_borne_by_restaurant is False
-    assert order.diner_fee_paise == SERVICE_CHARGE_PAISE
+    assert order.diner_fee_paise == DELIVERY_PLATFORM_FEE_PAISE
 
 
 # ------------------------------------------------------------- the refund
@@ -218,7 +222,7 @@ async def test_a_cancelling_diner_still_forfeits_a_fee_they_paid(
     order.cancelled_by = CancelledBy.diner
     await db.commit()
 
-    assert payments.refundable_paise(order) == order.total_paise - SERVICE_CHARGE_PAISE
+    assert payments.refundable_paise(order) == order.total_paise - DELIVERY_PLATFORM_FEE_PAISE
 
 
 async def test_a_restaurant_cancellation_is_always_refunded_in_full(
@@ -357,10 +361,72 @@ async def test_the_cancellation_message_promises_a_full_refund(
 async def test_the_cancellation_message_names_the_fee_when_the_diner_paid_it(
     orders, carts, db, restaurant, menu
 ):
+    """⚠️ **BOTH HALVES OF THE RULE, AND THE REFUND FIGURE ITSELF (§188).**
+
+    This sentence used to name only the fee it keeps. The half that costs the
+    diner something is the half they are most likely to misread: told what is
+    retained and nothing else, somebody cannot tell whether the rest comes back
+    in full, in part, or at the kitchen's discretion — while the customer terms
+    promise all of it less that fee.
+
+    The amount is asserted against `refundable_if_diner_cancels`, not against a
+    literal: a message naming a figure the refund will not pay is worse than one
+    naming none, so the test pins that they are the SAME function's answer.
+    """
     from app.orders import notify
+    from app.orders.payments import refundable_if_diner_cancels
 
     await _stock_cart(carts, restaurant, menu)
     order = await orders.place_order(restaurant.id, DINER)
 
     message = notify.payment_received(order, "Test Kitchen", 30)
-    assert "₹7.50 platform fee isn't refunded" in message.body
+    assert "everything except the ₹7.50 platform fee comes back" in message.body
+    assert rupees(refundable_if_diner_cancels(order)) in message.body
+    # 46950 paid, 750 kept.
+    assert "₹462" in message.body
+
+
+async def test_the_promised_refund_is_the_one_the_refund_pays(
+    orders, carts, db, restaurant, menu
+):
+    """⚠️ **THE DRIFT THIS GUARDS IS A PRODUCT THAT LIES ABOUT MONEY.** The
+    confirmation promises a figure before the diner presses Cancel and
+    `refundable_paise` pays one after. Two subtractions would agree today and
+    the day either moved, the message would name an amount Cashfree does not
+    send — which a diner reads as a short refund and disputes.
+
+    So the diner-cancellation rule lives in ONE function and both read it.
+    """
+    from app.orders import payments
+
+    await _stock_cart(carts, restaurant, menu)
+    order = await orders.place_order(restaurant.id, DINER)
+
+    promised = payments.refundable_if_diner_cancels(order)
+
+    order.cancelled_by = CancelledBy.diner
+    await db.commit()
+
+    assert payments.refundable_paise(order) == promised
+
+
+async def test_a_restaurant_cancellation_does_not_change_what_was_promised(
+    orders, carts, db, restaurant, menu
+):
+    """⚠️ **THE TWO FUNCTIONS ANSWER DIFFERENT QUESTIONS, ON PURPOSE.**
+    `refundable_if_diner_cancels` is a hypothetical and must not consult
+    `cancelled_by`; `refundable_paise` must. Collapsing them would either refund
+    a rejected diner short of the fee, or promise a full refund to somebody
+    about to forfeit one.
+    """
+    from app.orders import payments
+
+    await _stock_cart(carts, restaurant, menu)
+    order = await orders.place_order(restaurant.id, DINER)
+    order.cancelled_by = CancelledBy.restaurant
+    await db.commit()
+
+    assert payments.refundable_paise(order) == order.total_paise
+    assert payments.refundable_if_diner_cancels(order) == (
+        order.total_paise - DELIVERY_PLATFORM_FEE_PAISE
+    )

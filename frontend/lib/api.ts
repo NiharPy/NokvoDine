@@ -1185,8 +1185,8 @@ export type AdminRestaurantDetail = {
   /** This kitchen covers NOKVO's per-order fee instead of its diners.
    *
    *  ⚠️ READ-ONLY on the staff surface — the owner sets it from their own
-   *  console. Staff see it because "why is this restaurant's share ₹7.50
-   *  light" is a support question and this is the answer. */
+   *  console. Staff see it because "why is this restaurant's share a platform
+   *  fee light" is a support question and this is the answer. */
   fee_borne_by_restaurant: boolean;
   whatsapp_phone: string | null;
   owner_phone: string | null;
@@ -1213,10 +1213,16 @@ export type AdminRestaurantDetail = {
 
 export type PricingSettings = {
   fee_borne_by_restaurant: boolean;
-  /** ⚠️ FROM THE SERVER, NEVER HARD-CODED HERE. The figure appears in a pricing
+  /** ⚠️ FROM THE SERVER, NEVER HARD-CODED HERE. The figures appear in a pricing
    *  sheet a restaurant has signed, so a copy in the frontend that drifts from
-   *  the backend is a billing dispute rather than a cosmetic bug. */
-  platform_fee_paise: number;
+   *  the backend is a billing dispute rather than a cosmetic bug.
+   *
+   *  ⚠️ TWO OF THEM SINCE §187 — a collection is cheaper, because it never
+   *  reaches a courier. Named for their modes rather than one being `the` fee:
+   *  an unqualified `platform_fee_paise` rendered on a collection would be
+   *  ₹2.50 wrong and look entirely correct. */
+  delivery_platform_fee_paise: number;
+  takeaway_platform_fee_paise: number;
 };
 
 export const getPricing = () => request<PricingSettings>("/api/pricing");
@@ -2960,7 +2966,8 @@ export type SettlementRow = {
   orders: number;
   /** What the diners paid across those orders, before NOKVO's cut. */
   gross_paise: number;
-  /** NOKVO's charge across them — ₹7.50 an order, summed from the rows. */
+  /** NOKVO's charge across them — summed from the rows, never orders × a
+   *  constant: since §187 the fee depends on each order's fulfilment mode. */
   fee_paise: number;
   /** `gross_paise - fee_paise`. The one figure that goes into a bank. */
   owed_paise: number;
@@ -2973,8 +2980,9 @@ export type SettlementOrderRow = {
   paid_at: string | null;
   /** What the diner paid for this order. */
   total_paise: number;
-  /** NOKVO's charge on it — normally ₹7.50, read off the order rather than
-   *  assumed, so a row that took a different charge still adds up. */
+  /** NOKVO's charge on it — ₹7.50 delivered, ₹5 collected, read off the order
+   *  rather than assumed, so a row that took a different charge still adds
+   *  up. */
   fee_paise: number;
   /** The restaurant's SHARE — the order total minus NOKVO's service charge.
    *  What to transfer, never what the diner paid. */

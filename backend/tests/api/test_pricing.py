@@ -1,9 +1,13 @@
 """`/api/pricing` — the switch that moves NOKVO's fee between diner and kitchen.
 
-The fee AMOUNT is deliberately not writable here, and
-`test_the_fee_amount_cannot_be_set_by_a_restaurant` is the test that matters:
-`SERVICE_CHARGE_PAISE` is a term in a signed agreement, and a route that
-accepted it would let a restaurant choose what NOKVO earns.
+The fee AMOUNTS are deliberately not writable here, and
+`test_the_fee_amounts_cannot_be_set_by_a_restaurant` is the test that matters:
+both are terms in a signed agreement, and a route that accepted either would
+let a restaurant choose what NOKVO earns.
+
+⚠️ **AND THERE ARE TWO AMOUNTS SINCE §187**, one per fulfilment mode. The route
+returns both and the console prints both; a response carrying only the delivery
+figure is one an owner reads as the price of every order they take.
 """
 
 from __future__ import annotations
@@ -11,7 +15,10 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
-from app.cart.service import SERVICE_CHARGE_PAISE
+from app.cart.service import (
+    DELIVERY_PLATFORM_FEE_PAISE,
+    TAKEAWAY_PLATFORM_FEE_PAISE,
+)
 from app.models import Restaurant, UserRole
 from app.models.audit import AdminAuditEvent
 
@@ -24,11 +31,31 @@ async def owner(client, restaurant, make_user, sign_in):
 
 async def test_a_new_restaurant_passes_the_fee_on(client, owner):
     """⚠️ THE DEFAULT IS THE CURRENT BEHAVIOUR, AND A DEFAULT OF TRUE WOULD BE A
-    PRICE CUT NOBODY AGREED TO — ₹7.50 an order moved off every diner's bill
-    and onto every restaurant's, platform-wide, at deploy."""
+    PRICE CUT NOBODY AGREED TO — the fee on every order moved off every diner's
+    bill and onto every restaurant's, platform-wide, at deploy."""
     body = (await client.get("/api/pricing")).json()
     assert body["fee_borne_by_restaurant"] is False
-    assert body["platform_fee_paise"] == SERVICE_CHARGE_PAISE
+    assert body["delivery_platform_fee_paise"] == DELIVERY_PLATFORM_FEE_PAISE
+    assert body["takeaway_platform_fee_paise"] == TAKEAWAY_PLATFORM_FEE_PAISE
+
+
+async def test_both_fees_are_quoted_and_the_collection_is_the_cheaper_one(
+    client, owner
+):
+    """⚠️ **THE CONSOLE CANNOT PRINT WHAT THE ROUTE DOES NOT SEND.** `FeeCard`
+    states each option as what it costs, and until §187 one figure covered every
+    order. A response that still carried one would leave the card quoting ₹7.50
+    on collections — a number no diner is charged and no kitchen is docked.
+
+    The ordering is asserted rather than the two literals alone: a collection
+    costing MORE than a delivery is the direction that would mean somebody had
+    swapped the constants, which is the one mistake here that looks correct.
+    """
+    body = (await client.get("/api/pricing")).json()
+
+    assert body["delivery_platform_fee_paise"] == 750
+    assert body["takeaway_platform_fee_paise"] == 500
+    assert body["takeaway_platform_fee_paise"] < body["delivery_platform_fee_paise"]
 
 
 async def test_the_switch_moves_both_ways(client, owner):
@@ -40,25 +67,35 @@ async def test_the_switch_moves_both_ways(client, owner):
     assert off.json()["fee_borne_by_restaurant"] is False
 
 
-async def test_the_fee_amount_cannot_be_set_by_a_restaurant(client, db, owner):
+async def test_the_fee_amounts_cannot_be_set_by_a_restaurant(client, db, owner):
     """⚠️ A KITCHEN MUST NOT BE ABLE TO PRICE NOKVO'S OWN FEE.
 
     Pydantic ignores unknown keys by default, so this does not 422 — it is
-    accepted and the figure is untouched, which is the behaviour worth pinning.
-    A field added to `PricingIn` tomorrow would break this test, which is the
-    point.
+    accepted and the figures are untouched, which is the behaviour worth
+    pinning. A field added to `PricingIn` tomorrow would break this test, which
+    is the point.
+
+    Both names are sent, including the old single `platform_fee_paise`: a
+    restaurant reaching for the figure it read in last month's response must not
+    find it writable under either spelling.
     """
     body = (
         await client.patch(
             "/api/pricing",
-            json={"fee_borne_by_restaurant": True, "platform_fee_paise": 1},
+            json={
+                "fee_borne_by_restaurant": True,
+                "platform_fee_paise": 1,
+                "delivery_platform_fee_paise": 1,
+                "takeaway_platform_fee_paise": 1,
+            },
         )
     ).json()
-    assert body["platform_fee_paise"] == SERVICE_CHARGE_PAISE
+    assert body["delivery_platform_fee_paise"] == DELIVERY_PLATFORM_FEE_PAISE
+    assert body["takeaway_platform_fee_paise"] == TAKEAWAY_PLATFORM_FEE_PAISE
 
 
 async def test_the_change_is_audited_with_both_sides(client, db, owner):
-    """"Who moved ₹7.50 an order, and when" has exactly one place to look."""
+    """"Who moved the fee, and when" has exactly one place to look."""
     await client.patch("/api/pricing", json={"fee_borne_by_restaurant": True})
 
     events = (
@@ -70,6 +107,11 @@ async def test_the_change_is_audited_with_both_sides(client, db, owner):
     ).scalars().all()
     assert len(events) == 1
     assert events[0].detail["fee_borne_by_restaurant"] == {"from": False, "to": True}
+    # ⚠️ **AND WHAT THE FEES WERE AT THE TIME**, both of them. The row is read
+    # by somebody reconstructing a payout dispute months later, and a figure
+    # that has since changed makes the rest of the row unreadable.
+    assert events[0].detail["delivery_platform_fee_paise"] == DELIVERY_PLATFORM_FEE_PAISE
+    assert events[0].detail["takeaway_platform_fee_paise"] == TAKEAWAY_PLATFORM_FEE_PAISE
 
 
 async def test_setting_the_value_it_already_has_writes_no_audit_row(
