@@ -754,6 +754,12 @@ _CASCADES: tuple[str, ...] = (
     # owner reading the confirmation should see that the floor goes too — the
     # stickers outlive the rows and nothing can reach back to peel them off.
     "restaurant_tables",
+    # The visits to those tables and who was at them (§190). Both carry
+    # `restaurant_id` directly — `table_sitting_members` denormalises it so the
+    # seating lookup on every inbound message needs no join — so `_tally` counts
+    # them both. The carts and orders hanging off a sitting are already counted
+    # on their own lines above.
+    "table_sittings", "table_sitting_members",
     # ⚠️ `payouts` AND `invoices` USED TO BE HERE. Both moved to `_ORPHANS`
     # in README §182 — see the argument there.
     # Permission to market to a diner, and the record of anyone who said STOP.

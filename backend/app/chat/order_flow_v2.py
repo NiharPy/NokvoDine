@@ -38,6 +38,7 @@ import logging
 from datetime import UTC, datetime
 
 from app.core.money import includes_phrase, rupees
+from app.models.order import FulfilmentMode
 
 log = logging.getLogger("nokvo.chat.order_flow_v2")
 
@@ -406,7 +407,9 @@ def money_lines(totals, *, paying: bool, exact: bool = True) -> dict:
         # `totals.takeaway` separates them. Getting this order wrong tells
         # somebody standing in a queue that their food is on its way.
         "delivery_line": (
-            "Collect from the restaurant"
+            "Eating in — we'll bring it to your table"
+            if totals.mode is FulfilmentMode.dine_in
+            else "Collect from the restaurant"
             if totals.takeaway
             else (
                 f"Delivery {rupees(totals.delivery_paise)}{estimated}"

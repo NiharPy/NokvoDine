@@ -31,6 +31,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.order import FulfilmentMode
 from app.cart.errors import CartError
 from app.cart.idempotency import IdempotencyGuard
 from app.cart.intents import ORDER_LEVEL
@@ -121,6 +122,17 @@ class LineOut(BaseModel):
     line_total_paise: int
     customizations: dict[str, str] = Field(default_factory=dict)
 
+    #: Who put this line in the cart, on a shared table (§190). `""` — the
+    #: cart's own sentinel — on every personal cart.
+    #:
+    #: ⚠️ **CARRIED FOR THE REASON `TotalsOut` STATES BELOW: A FIELD THE
+    #: RENDERER READS HAS TO EXIST ON BOTH SHAPES.** `render.cart_summary` is
+    #: handed these objects by `CartNavigation` and the ORM's own `CartItem` by
+    #: the checkout Flow, and the table's cart has to name each line's author in
+    #: both. Without it the shared cart renders as an unattributed list — which
+    #: is the one thing a table of six cannot read.
+    added_by_wa_id: str = ""
+
 
 class TotalsOut(BaseModel):
     subtotal_paise: int
@@ -157,6 +169,18 @@ class TotalsOut(BaseModel):
     #: so leaving this off would make the API unable to say which one it meant
     #: — and `render.cart_summary` reads this object as readily as `CartTotals`.
     takeaway: bool = False
+
+    #: Which of the three modes this cart is in (§190).
+    #:
+    #: ⚠️ **ADDED BECAUSE THE RENDERER READ IT AND THIS OBJECT DID NOT HAVE IT**,
+    #: which is the failure the property below already warns about in those
+    #: words. `takeaway` says "nobody is delivering this" and that became true
+    #: of two modes, so the cart line that confirms the diner's choice needs to
+    #: know which — telling somebody at table 7 to "collect from the restaurant"
+    #: is the mistake it exists to prevent.
+    #:
+    #: Defaulted, so a caller constructing this by hand is unaffected.
+    mode: FulfilmentMode = FulfilmentMode.delivery
 
     @property
     def unpriced_delivery(self) -> bool:
@@ -237,6 +261,7 @@ async def _cart_out(db: AsyncSession, restaurant_id: int, diner_wa_id: str) -> C
                 unit_price_paise=line.unit_price_paise,
                 line_total_paise=line.line_total_paise,
                 customizations=line.customizations or {},
+                added_by_wa_id=line.added_by_wa_id or "",
             )
             for line in cart.items
         ]
@@ -948,6 +973,10 @@ async def place_order(body: OrderIn, db: SessionDep) -> OrderOut:
                 unit_price_paise=i.price_paise,
                 line_total_paise=i.line_total_paise,
                 customizations={"spice": i.spice} if i.spice else {},
+                # An order line's author is `ordered_by_wa_id`, snapshotted at
+                # placement; the cart column it came from no longer exists by
+                # the time anybody reads this.
+                added_by_wa_id=i.ordered_by_wa_id or "",
             )
             for i in order.items
         ],

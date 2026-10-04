@@ -65,6 +65,14 @@ _TABLES = [
         # the same rule as `preference_signals` and `notifications` below.
         "inventory_movements",
         "carts",
+        # ⚠️ A DEPENDENCY OF EVERY CART OPERATION SINCE §190, not only of the
+        # dine-in tests. `CartService.get_cart` asks `seated_at` whether this
+        # diner is at a table before it decides which cart is theirs, so these
+        # two are read on every add, every removal and every placement — a
+        # missing one is "no such table" on the whole cart suite.
+        "restaurant_tables",
+        "table_sittings",
+        "table_sitting_members",
         "cart_items",
         "processed_messages",
         "inbound_messages",

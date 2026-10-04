@@ -235,16 +235,29 @@ export const TAKEAWAY_STATUS_LABELS: Partial<Record<OrderStatus, string>> = {
   completed: "Collected",
 };
 
+/** And for a diner sitting in the dining room (§190).
+ *
+ *  ⚠️ `ready` IS WHERE THE THREE MODES GENUINELY DIVERGE. Telling a waiter an
+ *  order is "ready to collect" when the diner is sitting at table 7 points the
+ *  wrong person at the pass. */
+export const DINE_IN_STATUS_LABELS: Partial<Record<OrderStatus, string>> = {
+  ready: "Take to table",
+  completed: "Served",
+};
+
 /** The label for one order, in its own mode. */
 export const statusLabel = (
   status: OrderStatus,
   mode: FulfilmentMode = "delivery",
 ): string =>
-  (mode === "takeaway" ? TAKEAWAY_STATUS_LABELS[status] : undefined) ??
-  ORDER_STATUS_LABELS[status];
+  (mode === "takeaway"
+    ? TAKEAWAY_STATUS_LABELS[status]
+    : mode === "dine_in"
+      ? DINE_IN_STATUS_LABELS[status]
+      : undefined) ?? ORDER_STATUS_LABELS[status];
 
 /** How the food reaches the diner. Mirrors `app/models/order.py`. */
-export type FulfilmentMode = "delivery" | "takeaway";
+export type FulfilmentMode = "delivery" | "takeaway" | "dine_in";
 
 /** The wording on the button that moves an order one step forward. */
 export const ORDER_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
@@ -265,6 +278,14 @@ export const TAKEAWAY_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
   ready: "Collected",
 };
 
+/** And on a round for a table. Same shape as a collection — `ready` is the
+ *  last step, because the next thing that happens is a waiter carrying it. */
+export const DINE_IN_ADVANCE_LABELS: Partial<Record<OrderStatus, string>> = {
+  new: "Start cooking",
+  preparing: "Food ready",
+  ready: "Served",
+};
+
 /** One step forward, or null at the end of the line or off it.
  *
  *  ⚠️ A COLLECTION SKIPS `out_for_delivery`, AND THE BACKEND ALREADY ALLOWS IT:
@@ -276,7 +297,10 @@ export function nextStatus(
   current: OrderStatus,
   mode: FulfilmentMode = "delivery",
 ): OrderStatus | null {
-  if (mode === "takeaway" && current === "ready") return "completed";
+  // ⚠️ DINE-IN SKIPS `out_for_delivery` FOR A COLLECTION'S REASON, not by
+  // analogy: nothing goes out. `OrderService._ALLOWED` permits forward skips,
+  // so `ready -> completed` is a move the service accepts in both modes.
+  if (mode !== "delivery" && current === "ready") return "completed";
   const index = ORDER_LIFECYCLE.indexOf(current);
   if (index === -1 || index + 1 >= ORDER_LIFECYCLE.length) return null;
   return ORDER_LIFECYCLE[index + 1];
@@ -345,6 +369,10 @@ export type Order = {
    *  reading the absence as "collection" hides the rider controls on an order
    *  that needs one. */
   fulfilment_mode: FulfilmentMode;
+  /** Which table a dine-in round came from, and the sitting it belongs to.
+   *  Null on every delivery and collection order. */
+  table_label: string | null;
+  table_sitting_id: number | null;
   delivery_address_text: string | null;
   delivery_address: Record<string, string> | null;
   delivery_lat: number | null;
@@ -1260,9 +1288,26 @@ export type Table = {
    *  opens a chat with nobody, and a sticker is laminated and stuck to
    *  furniture — a wrong one is expensive to withdraw. */
   wa_link: string | null;
+  /** The open sitting at this table, if a group is there now (§190). The one
+   *  piece of live state on an otherwise static page: a row changes when an
+   *  owner renames it, this changes when diners sit down. */
+  open_sitting_id: number | null;
+  /** How many phones are at it. A count rather than the numbers — "3 seated"
+   *  is what a floor manager wants, and a list of diners' phone numbers is not
+   *  something to hand to anybody with a staff login. */
+  seated: number;
+  opened_at: string | null;
 };
 
 export const getTables = () => request<Table[]>("/api/tables");
+
+/** The group has left: close the sitting and free the table.
+ *
+ *  ⚠️ CANCELS WHATEVER NOBODY PAID FOR, and the console says so before asking.
+ *  A round left unpaid holds its portions until the hour-long payment window
+ *  expires, which is stock withheld from the next table. */
+export const closeTable = (id: number) =>
+  request<Table>(`/api/tables/${id}/close`, { method: "POST" });
 
 export const createTable = (label: string) =>
   request<Table>("/api/tables", {

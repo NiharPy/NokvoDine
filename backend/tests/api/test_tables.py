@@ -199,6 +199,79 @@ async def test_the_qr_is_refused_before_a_number_is_connected(client, owner):
     assert "WhatsApp" in refused.json()["detail"]
 
 
+# -------------------------------------------------------- occupancy and closing
+
+
+@pytest.fixture
+async def seated(db, client, owner):
+    """A table with somebody sitting at it."""
+    from app.dine_in import sittings
+    from app.models.table import RestaurantTable as T
+
+    owner.dine_in_enabled = True
+    await db.commit()
+    created = (await client.post("/api/tables", json={"label": "7"})).json()
+    row = await db.get(T, created["id"])
+    await sittings.open_at(db, row, "919000000077", display_name="Nihar")
+    await sittings.open_at(db, row, "919000000088")
+    return created
+
+
+async def test_a_free_table_reports_nobody(client, owner):
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    assert table["open_sitting_id"] is None
+    assert table["seated"] == 0
+    assert table["opened_at"] is None
+
+
+async def test_an_occupied_table_says_how_many_are_at_it(client, seated):
+    """⚠️ A COUNT, NOT THE NUMBERS. "3 seated" is what a floor manager wants;
+    a list of phone numbers is not, and publishing one to a console page would
+    be handing out diners' contact details to anybody with a staff login."""
+    listed = (await client.get("/api/tables")).json()[0]
+
+    assert listed["open_sitting_id"] is not None
+    assert listed["seated"] == 2
+    assert listed["opened_at"] is not None
+
+
+async def test_closing_a_table_frees_it(client, db, seated):
+    closed = await client.post(f"/api/tables/{seated['id']}/close")
+
+    assert closed.status_code == 200
+    assert closed.json()["open_sitting_id"] is None
+    assert closed.json()["seated"] == 0
+    # And the table itself is untouched — the code on the sticker still works
+    # for the next group.
+    assert closed.json()["code"] == seated["code"]
+
+
+async def test_closing_a_free_table_is_fine(client, owner):
+    """Two staff will tap it, and a table with nobody at it is simply a free
+    table — which is what both of them want to be told."""
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    first = await client.post(f"/api/tables/{table['id']}/close")
+    second = await client.post(f"/api/tables/{table['id']}/close")
+
+    assert (first.status_code, second.status_code) == (200, 200)
+
+
+async def test_another_tenant_cannot_close_this_table(
+    client, db, seated, make_user, sign_in
+):
+    other = Restaurant(slug="other", name="Other Kitchen", owner_phone="919000000002")
+    db.add(other)
+    await db.commit()
+    await db.refresh(other)
+    sign_in(client, await make_user("intruder", role=UserRole.owner, restaurant=other))
+
+    refused = await client.post(f"/api/tables/{seated['id']}/close")
+
+    assert refused.status_code == 404
+
+
 # ----------------------------------------------------------------- tenancy
 
 

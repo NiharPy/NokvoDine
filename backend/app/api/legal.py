@@ -111,7 +111,22 @@ DOCUMENTS: tuple[Document, ...] = (
         # 3 October 2026. §186 is the reason: the code shipped ahead of the
         # contract once and nothing failed, so a fee change now moves the
         # document with it even when the document is a few hours old.
-        version="v5",
+        #
+        # v6 covers §190 — ordering from a table. For a diner it is the most
+        # favourable version yet published: no platform fee at all, no delivery
+        # charge, and no minimum order. What it mostly ADDS rather than changes
+        # is §9, because a shared basket raises questions none of the earlier
+        # versions had to answer — who may remove somebody else's dish, who is
+        # paying when one person taps, and what happens to a round nobody paid
+        # for when the staff close the table.
+        #
+        # ⚠️ **NO NOTICE PERIOD, AND THIS ONE IS NOT EVEN A CHANGE TO ANYTHING
+        # EXISTING.** §16's notice protects a diner from a change that costs
+        # them something. Dine-in is a new way to order that nobody is currently
+        # using, and every charge in it is lower than its alternatives — so
+        # delaying it would withhold a cheaper option rather than protect
+        # anybody from a dearer one. Delivery and collection are untouched.
+        version="v6",
     ),
     Document(
         slug="customer-privacy",

@@ -48,6 +48,7 @@ from app.chat import order_flow_v2 as v2
 from app.core.config import settings
 from app.core.money import includes_phrase, rupees
 from app.models.menu_option import MAX_GROUPS
+from app.models.order import FulfilmentMode
 from app.models.whatsapp import WhatsAppAccount
 
 log = logging.getLogger("nokvo.chat.order_flow_v3")
@@ -277,6 +278,11 @@ def _collect_screen() -> dict:
     """
     return {
         "id": COLLECT,
+        # ⚠️ THE SCREEN TITLE IS LAYOUT, NOT DATA — it is baked into the Flow
+        # JSON and changing it is a republish. It stays as it is: v3 serves
+        # collections and tables from one screen, the heading slot says which,
+        # and a title that named only one of them is a cosmetic cost against an
+        # irreversible act.
         "title": "Collect your order",
         "terminal": False,
         "data": {
@@ -340,10 +346,22 @@ def collect_data(totals, policy_url: str, *, restaurant_name: str,
     address" — because a per-kilometre fee is unknowable until there is a door.
     There is no door here and no fee, so the number on this screen is the
     number on the bill.
+
+    ⚠️ **AND IT SERVES TWO MODES SINCE §190, SO THE HEADING ASKS WHICH.** This
+    screen is reached whenever nobody is delivering, which is true of a
+    collection and of a table — and "Collect from Bawarchi" told a diner sitting
+    in Bawarchi's dining room to go and fetch their own dinner. The heading is a
+    data slot, so saying which costs nothing and needs no republish; the SCREEN
+    is the same screen, which is what §169 promised dine-in would reuse.
     """
+    dine_in = getattr(totals, "mode", None) is FulfilmentMode.dine_in
     return {
-        "heading": f"Collect from {restaurant_name}" if restaurant_name
-        else "Collect your order",
+        "heading": (
+            "Your table"
+            if dine_in
+            else f"Collect from {restaurant_name}" if restaurant_name
+            else "Collect your order"
+        ),
         # `delivery=False`: this is the collection screen, and §169's whole
         # point is that a takeaway order has no delivery line to include.
         "total_line": (

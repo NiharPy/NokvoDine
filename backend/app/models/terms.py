@@ -118,8 +118,28 @@ from app.core.db import Base, as_utc
 # it shrinks the earlier this lands — which is why it landed the same day rather
 # than being batched into the next revision.
 #
+# v8 states DINE-IN's commercial terms, because §190 made a table an order
+# surface and v7 described a world with two fulfilment modes in it. Three
+# sentences in §4.3 were about to become false for a kitchen taking dine-in
+# orders: "a platform fee per order" (it is once per sitting), "you choose who
+# pays it" (on dine-in the restaurant always does), and the order minimum, which
+# the software stops applying to a table mid-meal.
+#
+# ⚠️ **THE "ONCE PER SITTING" UNIT IS THE SUBSTANTIVE CHANGE, NOT THE AMOUNT.**
+# Every version from v1 to v7 charged per order, and §4.3 said so in those words
+# — "flat, per order — not per item and not a percentage". A fee that covers a
+# whole visit is a different commercial shape, and the clause now carries a
+# `Charged` column so a reader can see which rows are which rather than having
+# to infer it.
+#
+# ⚠️ **AND IT TAKES ONE CHOICE AWAY FROM THE RESTAURANT**, which no previous
+# version has done. §185 gave them the choice of bearing the fee; on dine-in
+# they always bear it, because a diner eating in a dining room must not be shown
+# a platform fee on a bill a waiter brings them. That is a term rather than a
+# setting, and v8 says so where the choice is described rather than in a footnote.
+#
 # Previous acceptances still point at their immutable original documents.
-CURRENT_VERSION = "v7"
+CURRENT_VERSION = "v8"
 
 
 class TermsAcceptance(Base):

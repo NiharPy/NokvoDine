@@ -163,6 +163,19 @@ class FulfilmentMode(str, enum.Enum):
     #: delivery charge — and `out_for_delivery` is never reached, because
     #: nothing goes out.
     takeaway = "takeaway"
+    #: The diner is sitting in the restaurant, at a table they scanned (§190).
+    #: Like `takeaway` there is no address, no rider and no delivery charge —
+    #: and `ready` is the moment staff carry the food over rather than the
+    #: moment somebody is told to come and get it.
+    #:
+    #: ⚠️ **THIS VALUE NEEDED NO MIGRATION, AND IT IS NOT LUCK.**
+    #: `a94f1c7d3e28_takeaway_fulfilment.py` chose `native_enum=False`
+    #: specifically so that "adding `dine_in` later" would be a code change —
+    #: SQLAlchemy 2.0 defaults `create_constraint=False`, so the column is a
+    #: plain VARCHAR with no CHECK to amend. It fits because the column was
+    #: sized from `"delivery"` at 8 characters and this is 7; a longer name
+    #: would have needed an ALTER after all.
+    dine_in = "dine_in"
 
 
 class CancelledBy(str, enum.Enum):
@@ -248,6 +261,28 @@ TAKEAWAY_STATUS_LABELS: dict[OrderStatus, str] = {
 }
 
 
+#: The same states, for somebody sitting in the dining room (§190).
+#:
+#: ⚠️ **"READY" IS WHERE THE THREE MODES GENUINELY DIVERGE.** A delivery is "on
+#: its way", a collection is "ready for you to collect", and a diner at table 7
+#: is about to have it put in front of them — telling them to come and collect
+#: food they are sitting next to is the mistake this table exists to prevent.
+#:
+#: `out_for_delivery` is unreachable on this path, as it is for a collection,
+#: and carries wording for the same reason that one does: the assert below
+#: demands every state be answerable, and a state nobody can reach is still a
+#: state somebody could put an order into by hand.
+DINE_IN_STATUS_LABELS: dict[OrderStatus, str] = {
+    OrderStatus.pending_payment: "waiting for payment",
+    OrderStatus.new: "received, waiting for the kitchen to start",
+    OrderStatus.preparing: "being cooked now",
+    OrderStatus.ready: "coming to your table",
+    OrderStatus.out_for_delivery: "on its way",
+    OrderStatus.completed: "served",
+    OrderStatus.cancelled: "cancelled",
+}
+
+
 def status_label(order) -> str:
     """What to call this order's state, in the diner's own terms.
 
@@ -257,17 +292,22 @@ def status_label(order) -> str:
     learn about it. A second argument would have been a second thing for each
     call site to remember.
     """
-    labels = (
-        TAKEAWAY_STATUS_LABELS
-        if getattr(order, "fulfilment_mode", None) is FulfilmentMode.takeaway
-        else STATUS_LABELS
-    )
+    mode = getattr(order, "fulfilment_mode", None)
+    labels = {
+        FulfilmentMode.takeaway: TAKEAWAY_STATUS_LABELS,
+        FulfilmentMode.dine_in: DINE_IN_STATUS_LABELS,
+    }.get(mode, STATUS_LABELS)
     return labels[order.status]
 
 
 assert set(TAKEAWAY_STATUS_LABELS) == set(OrderStatus), (
     "every status needs collection wording too: "
     f"missing {set(OrderStatus) - set(TAKEAWAY_STATUS_LABELS)}"
+)
+
+assert set(DINE_IN_STATUS_LABELS) == set(OrderStatus), (
+    "every status needs dine-in wording too: "
+    f"missing {set(OrderStatus) - set(DINE_IN_STATUS_LABELS)}"
 )
 
 assert set(STATUS_LABELS) == set(OrderStatus), (
@@ -336,6 +376,28 @@ class Order(Base):
         index=True,
     )
 
+    #: Which sitting this round belongs to, on a dine-in order (§190).
+    #:
+    #: ⚠️ **THE ORDER STILL CARRIES ONE `diner_wa_id`, AND IT IS WHOEVER PAID.**
+    #: Different rounds at one table are legitimately paid by different friends,
+    #: so "whoever tapped Pay for this round" is the accurate answer and
+    #: inventing a fixed host would misattribute every round the host did not
+    #: pay for. This column is what groups those rounds back into one visit —
+    #: for the kitchen board, and for a bill somebody asks about afterwards.
+    #:
+    #: NULL on every delivery and collection order, which is every order placed
+    #: before §190.
+    table_sitting_id: Mapped[int | None] = mapped_column(
+        ForeignKey("table_sittings.id", ondelete="CASCADE"), index=True
+    )
+
+    #: Loaded with the order, for `table_label`'s reason directly below.
+    #: NULL on every delivery and collection order, so this costs those one
+    #: `IN ()` that matches nothing rather than a join.
+    table_sitting: Mapped["TableSitting | None"] = relationship(  # noqa: F821
+        lazy="selectin"
+    )
+
     #: ⚠️ NOKVO'S REVENUE, NOT THE RESTAURANT'S. Its own column rather than part
     #: of the total, because §65 issues the tax invoice in the RESTAURANT's name
     #: under the RESTAURANT's GSTIN — this has to be separable at invoice time
@@ -378,6 +440,22 @@ class Order(Base):
     )
 
     total_paise: Mapped[int] = mapped_column(BigInteger)
+
+    @property
+    def table_label(self) -> str | None:
+        """What the kitchen calls the table this round came from, or None.
+
+        ⚠️ **THE LABEL RATHER THAN THE ID, BECAUSE A PERSON READS IT.** "Table
+        7" is what a waiter carries a plate to; an id would make the console
+        join through two tables to render one badge, and the board is built from
+        a single query by design (`app/api/orders.py:list_orders`).
+
+        Serialised onto `OrderOut`, which is why the two relationships it walks
+        are `lazy="selectin"` — a lazy load here would raise `MissingGreenlet`
+        inside Pydantic, long after the request that caused it.
+        """
+        sitting = self.table_sitting
+        return sitting.table.label if sitting is not None else None
 
     @property
     def diner_fee_paise(self) -> int:
@@ -598,6 +676,24 @@ class OrderItem(Base):
     name: Mapped[str] = mapped_column(String(120))
     price_paise: Mapped[int] = mapped_column(BigInteger)
     qty: Mapped[int] = mapped_column(Integer, default=1)
+
+    #: Who ordered this line, on a dine-in round (§190).
+    #:
+    #: ⚠️ **SNAPSHOTTED FOR THE REASON EVERY OTHER COLUMN ON THIS ROW IS.** The
+    #: kitchen ticket prints "Biryani ×1 · Nihar" so a plate reaches the right
+    #: person at a table of six, and this row already copies `name`,
+    #: `price_paise`, `options` and `spice` rather than joining to the menu
+    #: because an order is historical. A ticket reprinted after the cart is gone
+    #: would silently lose the attribution if it were read through `cart_items`.
+    #:
+    #: The WhatsApp id as well as the name, because a profile name is whatever
+    #: the diner set it to and may be absent — the id is what a staff member can
+    #: actually match against a phone if two people at a table share a name.
+    #:
+    #: NULL on every delivery and collection line: the whole order has one
+    #: diner, named on the order itself.
+    ordered_by_name: Mapped[str | None] = mapped_column(String(120))
+    ordered_by_wa_id: Mapped[str | None] = mapped_column(String(32))
 
     # KEPT, THOUGH GROUPS SUBSUME IT. `spice` was the only customization this
     # column could ever hold, and it is read by the `order.placed` outbox

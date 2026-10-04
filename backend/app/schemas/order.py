@@ -121,6 +121,18 @@ class OrderOut(BaseModel):
     #: "collection" would hide the rider controls on an order that needs one.
     fulfilment_mode: FulfilmentMode = FulfilmentMode.delivery
 
+    #: Which table this round came from, on dine-in (§190). ⚠️ **THE LABEL, NOT
+    #: ONLY THE ID**, because the board shows it to a person: "Table 7" is what
+    #: a waiter carries a plate to, and an id would make the console join
+    #: through two tables to render one badge.
+    #:
+    #: Null on every delivery and collection order, which is every order placed
+    #: before §190.
+    table_label: str | None = None
+    #: The sitting, so the board can group a table's rounds together and offer
+    #: "Close table" from the order it is looking at.
+    table_sitting_id: int | None = None
+
     # Where it goes. Null on every order placed before 2026-08-29 and on
     # anything the stdlib demo agent still places, so the console renders the
     # absence rather than assuming a string is there.

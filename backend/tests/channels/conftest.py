@@ -77,6 +77,11 @@ _TABLES = [
         # `CartFlow.offer` reads the diner's cart to decide whether a flow
         # fits, so the fallback-reason tests need these.
         "carts",
+        # Read by `CartService.get_cart` on every call (§190) — see
+        # `tests/cart/conftest.py` for why these are cart dependencies.
+        "restaurant_tables",
+        "table_sittings",
+        "table_sitting_members",
         "cart_items",
         "notifications",
         # Read before the router on every inbound text, to decide whether the

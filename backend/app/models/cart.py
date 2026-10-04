@@ -79,13 +79,37 @@ class Cart(Base):
     __table_args__ = (
         # The race guard. Application-level "find or create" cannot be made safe
         # against concurrent webhook deliveries; this can.
+        #
+        # ⚠️ **NARROWED BY §190 TO PERSONAL CARTS ONLY.** A dine-in cart belongs
+        # to a SITTING and is shared by everyone at the table, so it has no one
+        # diner to be unique per — it carries the `''` sentinel in
+        # `diner_wa_id` and its own index below. Without the added predicate,
+        # every dine-in cart in a restaurant would collide on
+        # `(restaurant_id, '')` and the second table to seat anybody would fail.
         Index(
             "uq_active_cart_per_diner",
             "restaurant_id",
             "diner_wa_id",
             unique=True,
-            postgresql_where=text("status = 'active'"),
-            sqlite_where=text("status = 'active'"),
+            postgresql_where=text(
+                "status = 'active' AND table_sitting_id IS NULL"
+            ),
+            sqlite_where=text("status = 'active' AND table_sitting_id IS NULL"),
+        ),
+        # The dine-in counterpart: one active cart per open sitting, so the
+        # table's round is a single row no matter how many phones are adding to
+        # it. Same mechanism, same reason — two diners tapping "add" at once
+        # cannot be serialised in application code.
+        Index(
+            "uq_active_cart_per_sitting",
+            "table_sitting_id",
+            unique=True,
+            postgresql_where=text(
+                "status = 'active' AND table_sitting_id IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "status = 'active' AND table_sitting_id IS NOT NULL"
+            ),
         ),
         Index("ix_carts_restaurant_diner", "restaurant_id", "diner_wa_id"),
     )
@@ -94,8 +118,32 @@ class Cart(Base):
     restaurant_id: Mapped[int] = mapped_column(
         ForeignKey("restaurants.id", ondelete="CASCADE"), index=True
     )
-    # The WhatsApp id, same value `Order.diner_wa_id` stores.
+    #: The WhatsApp id, same value `Order.diner_wa_id` stores — and `''` on a
+    #: dine-in cart, which belongs to a table rather than to a person.
+    #:
+    #: ⚠️ **THE EMPTY STRING, NOT NULL, AND `variant_key` ONE CLASS DOWN IS THE
+    #: PRECEDENT.** A shared cart has no single diner, and the obvious fix is to
+    #: make this nullable. The sentinel is better for two reasons: it keeps a
+    #: load-bearing column NOT NULL so no reader has to become three-valued, and
+    #: `app/diagnose.py` already does `cart.diner_wa_id[-4:]` — which is `''` on
+    #: a sentinel and a `TypeError` on a null, in a diagnostic script nobody
+    #: runs until something is already wrong.
+    #:
+    #: ⚠️ **AND IT IS NEVER THE KEY FOR A DINE-IN CART.** `table_sitting_id`
+    #: below is. The two columns are mutually exclusive per row — a personal
+    #: cart has a diner and no sitting, a table's cart has a sitting and no
+    #: diner — and `app/cart/service.py` is the only writer of either.
     diner_wa_id: Mapped[str] = mapped_column(String(32))
+
+    #: The sitting this cart belongs to, on a dine-in cart (§190). NULL on every
+    #: personal cart, which is every cart placed before §190.
+    #:
+    #: This is what makes one cart shared: every diner seated at the sitting
+    #: resolves to this row, and each line records who added it. See
+    #: `CartService.get_cart`.
+    table_sitting_id: Mapped[int | None] = mapped_column(
+        ForeignKey("table_sittings.id", ondelete="CASCADE"), index=True
+    )
 
     status: Mapped[CartStatus] = mapped_column(
         Enum(CartStatus, name="cart_status", native_enum=False),
@@ -156,8 +204,17 @@ class Cart(Base):
 class CartItem(Base):
     __tablename__ = "cart_items"
     __table_args__ = (
+        # ⚠️ **`added_by_wa_id` JOINED THIS IN §190, AND IT IS WHAT MAKES A
+        # SHARED CART POSSIBLE.** Two friends at one table ordering the same
+        # dish with the same options are two lines, each attributed — without
+        # the fourth column they would merge into one line credited to whoever
+        # was first, and the plate would reach the wrong person.
         UniqueConstraint(
-            "cart_id", "menu_item_id", "variant_key", name="uq_cart_line"
+            "cart_id",
+            "menu_item_id",
+            "variant_key",
+            "added_by_wa_id",
+            name="uq_cart_line",
         ),
         # quantity 0 is not "removed", it is a bug. Removal deletes the row, so
         # a zero here would render as a free line on the diner's bill.
@@ -187,10 +244,30 @@ class CartItem(Base):
     #: nothing and block everything.
     #:
     #: SET NULL is not even available here: the column is non-nullable and
-    #: `uq_cart_line` is `(cart_id, menu_item_id, variant_key)`, so a null would
-    #: break the uniqueness that stops one dish appearing twice in a cart.
+    #: `uq_cart_line` includes this column, so a null would break the
+    #: uniqueness that stops one dish appearing twice in a cart.
     menu_item_id: Mapped[int] = mapped_column(
         ForeignKey("menu_items.id", ondelete="CASCADE"), index=True
+    )
+
+    #: Who put this line in the cart (§190).
+    #:
+    #: ⚠️ **NOT NULL, WITH `''` FOR "THE CART'S OWN DINER" — AND NULL HERE WOULD
+    #: BE A SILENT REGRESSION ON EVERY DELIVERY ORDER.** This column is part of
+    #: `uq_cart_line`, and Postgres treats NULLs as DISTINCT in a unique index.
+    #: A nullable column would therefore stop that constraint deduplicating
+    #: personal carts at all: `add_item` leans on the IntegrityError to find the
+    #: line it should increment, so instead of "biryani ×2" a diner would get
+    #: two rows of "biryani ×1", with nothing raised anywhere.
+    #:
+    #: `variant_key` made the same choice for the same reason, which is why the
+    #: sentinel is `''` rather than anything more expressive.
+    #:
+    #: On a personal cart this is the cart's one diner; on a dine-in cart it is
+    #: whichever phone added the line, and it is what the kitchen ticket prints
+    #: so the plate reaches the right person at a table of six.
+    added_by_wa_id: Mapped[str] = mapped_column(
+        String(32), default="", server_default=text("''"), nullable=False
     )
 
     quantity: Mapped[int] = mapped_column(Integer, default=1)

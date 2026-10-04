@@ -125,6 +125,10 @@ _TABLES = [
         "payout_items",
         "order_items",
         "carts",
+        # Read by `CartService.get_cart` on every call (§190) — see
+        # `tests/cart/conftest.py` for why these are cart dependencies.
+        "table_sittings",
+        "table_sitting_members",
         "cart_items",
         "catalog_products",
         "courier_accounts",

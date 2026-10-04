@@ -5,6 +5,7 @@ import { useState } from "react";
 import {
   ApiError,
   ORDER_ADVANCE_LABELS,
+  DINE_IN_ADVANCE_LABELS,
   TAKEAWAY_ADVANCE_LABELS,
   isCancellable,
   mintRiderLink,
@@ -341,6 +342,12 @@ export function OrderCard({
   arrived?: boolean;
 }) {
   const takeaway = order.fulfilment_mode === "takeaway";
+  const dineIn = order.fulfilment_mode === "dine_in";
+  // ⚠️ **"NOBODY IS DELIVERING THIS" IS TRUE OF TWO MODES SINCE §190**, and
+  // every rider control below keys off that rather than off `takeaway`. A
+  // dispatch row on a round for table 7 asks a kitchen to send a rider to a
+  // diner sitting in the room.
+  const noRider = takeaway || dineIn;
   // ⚠️ THE MODE GOES IN, BECAUSE A COLLECTION SKIPS `out_for_delivery`. Without
   // it the counter is asked to "Send out" a bag somebody is standing there to
   // collect, and then to "Mark delivered" it.
@@ -401,6 +408,14 @@ export function OrderCard({
             Takeaway
           </span>
         )}
+        {/* ⚠️ THE TABLE, NOT THE WORD "DINE-IN". A badge saying which mode this
+            is tells a kitchen nothing it can act on; the table number is the
+            whole instruction — it is where the plate goes. */}
+        {dineIn && (
+          <span className="rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-xs font-medium text-violet-700 dark:text-violet-400">
+            {order.table_label ?? "Dine-in"}
+          </span>
+        )}
         {order.is_demo && (
           <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-400">
             demo
@@ -411,7 +426,12 @@ export function OrderCard({
       {/* Where it goes, directly under who it is for — this is the line a
           rider gets read out, so it sits above the food rather than below the
           bill where it would be scrolled past. */}
-      {takeaway ? (
+      {dineIn ? (
+        <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
+          <span className="text-neutral-500">Serve at </span>
+          {order.table_label ?? "the table"}
+        </p>
+      ) : takeaway ? (
         <p className="mt-3 border-t border-black/5 pt-3 text-sm text-neutral-700 dark:border-white/5 dark:text-neutral-300">
           <span className="text-neutral-500">Customer collects</span>
         </p>
@@ -441,7 +461,7 @@ export function OrderCard({
           a collection is a third world with nobody in it. The server no longer
           writes a run for these orders either, so this is the second of two
           locks rather than the only one. */}
-      {!takeaway && <RiderRow order={order} />}
+      {!noRider && <RiderRow order={order} />}
 
       <ul className="mt-4 space-y-1.5 border-t border-black/5 pt-3 text-sm dark:border-white/5">
         {order.items.map((item) => (
@@ -490,7 +510,11 @@ export function OrderCard({
         >
           {busy
             ? "Saving…"
-            : ((takeaway ? TAKEAWAY_ADVANCE_LABELS : ORDER_ADVANCE_LABELS)[
+            : ((dineIn
+                ? DINE_IN_ADVANCE_LABELS
+                : takeaway
+                  ? TAKEAWAY_ADVANCE_LABELS
+                  : ORDER_ADVANCE_LABELS)[
                 order.status
               ] ?? "Advance")}
         </button>
@@ -507,7 +531,7 @@ export function OrderCard({
                   COLLECTION, and the reason reaches the DINER verbatim — the
                   whole argument for a fixed list rather than free text. */}
               {REJECTION_REASONS.filter(
-                ({ reason }) => !takeaway || reason !== "cannot_deliver",
+                ({ reason }) => !noRider || reason !== "cannot_deliver",
               ).map(({ reason, label }) => (
                 <button
                   key={reason}

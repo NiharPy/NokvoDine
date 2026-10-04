@@ -29,7 +29,7 @@ import logging
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -47,8 +47,9 @@ from app.cart.options import price_options
 from app.delivery.pricing import journey_km, self_delivery_fee_paise
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.menu import MenuItem
-from app.models.order import FulfilmentMode
+from app.models.order import FulfilmentMode, Order, OrderStatus
 from app.models.restaurant import Restaurant
+from app.models.table import TableSitting, TableSittingMember
 
 log = logging.getLogger("nokvo.cart")
 
@@ -79,20 +80,45 @@ DELIVERY_PLATFORM_FEE_PAISE = 750
 TAKEAWAY_PLATFORM_FEE_PAISE = 500
 
 
-def platform_fee_for(*, takeaway: bool) -> int:
+#: What NOKVO earns on a table's whole sitting, in paise. ₹5.
+#:
+#: ⚠️ **ONCE PER SITTING, NOT PER ROUND — THE ONLY FEE IN THIS MODULE THAT IS NOT
+#: PER ORDER.** A table ordering starters, mains and then dessert places three
+#: orders and owes ₹5, not ₹15. `TableSitting.fee_charged_order_id` is what makes
+#: that true: `calculate_totals` charges this only while that column is NULL and
+#: `place_order` stamps it in the same transaction.
+#:
+#: ⚠️ **AND IT IS ALWAYS THE RESTAURANT'S, WHATEVER `fee_borne_by_restaurant`
+#: SAYS.** A diner eating in is never charged a platform fee and never shown
+#: one. That is what keeps this change small: `service_paise` is 0, so
+#: `includes_phrase` names no fee, the Flow's `fee_line` falls to its published
+#: `EMPTY` sentinel, and no screen copy changes anywhere.
+DINE_IN_PLATFORM_FEE_PAISE = 500
+
+
+def platform_fee_for(mode: FulfilmentMode) -> int:
     """NOKVO's fee on one order of this mode, in paise.
 
-    ⚠️ **THE ONLY PLACE THE TWO FIGURES ARE CHOSEN BETWEEN.** `calculate_totals`
-    is the one caller in `app/`, which is the same rule the module docstring
-    states about prices: a conditional at a second site is a second answer, and
-    the day one of them is updated the bill and the payout disagree.
+    ⚠️ **THE ONLY PLACE THE THREE FIGURES ARE CHOSEN BETWEEN.**
+    `calculate_totals` is the one caller in `app/`, which is the same rule the
+    module docstring states about prices: a conditional at a second site is a
+    second answer, and the day one of them is updated the bill and the payout
+    disagree.
 
-    Keyword-only, because `platform_fee_for(True)` at a call site reads as
-    "the fee, true" and would be impossible to review. The parameter is the
-    cart's `fulfilment_mode` already reduced to a boolean by the caller that
-    read it off the row.
+    ⚠️ **IT TAKES THE MODE, NOT A BOOLEAN, AND IT USED TO TAKE
+    `*, takeaway: bool`.** §187 had two figures and a boolean expressed them;
+    §190 added a third and a boolean cannot. A reader who remembers the old
+    signature is remembering one that could not have said "dine-in".
+
+    ⚠️ **WHAT THIS DOES NOT ANSWER IS WHETHER THE FEE IS DUE AT ALL.** On
+    dine-in it is charged once per sitting, and only the caller holding the
+    sitting can know whether that has happened — see `DINE_IN_PLATFORM_FEE_PAISE`.
     """
-    return TAKEAWAY_PLATFORM_FEE_PAISE if takeaway else DELIVERY_PLATFORM_FEE_PAISE
+    if mode is FulfilmentMode.dine_in:
+        return DINE_IN_PLATFORM_FEE_PAISE
+    if mode is FulfilmentMode.takeaway:
+        return TAKEAWAY_PLATFORM_FEE_PAISE
+    return DELIVERY_PLATFORM_FEE_PAISE
 
 
 @dataclass(frozen=True)
@@ -152,6 +178,27 @@ class CartTotals:
     #: cart have identical numbers. A renderer that reads `delivery_paise == 0`
     #: and infers anything is now wrong in three ways instead of one.
     takeaway: bool = False
+
+    #: Which of the three fulfilment modes this cart is in.
+    #:
+    #: ⚠️ **`takeaway` ABOVE CANNOT ANSWER THIS, AND READING IT AS IF IT COULD
+    #: WOULD HAVE MISLABELLED EVERY DINE-IN ORDER.** `place_order` used to write
+    #: `FulfilmentMode.takeaway if totals.takeaway else delivery`, which turns a
+    #: table's round into a collection — the diner is told to come and fetch
+    #: food they are sitting next to. The flag means "nobody is delivering
+    #: this", which is true of two modes; this says which.
+    #:
+    #: Defaulted so the Flow suite's `SimpleNamespace` totals keep working —
+    #: §185's lesson about reaching for a method on this dataclass, applied to a
+    #: field: half those tests build totals by hand and a required field breaks
+    #: all of them.
+    mode: FulfilmentMode = FulfilmentMode.delivery
+
+    #: The sitting this cart belongs to, on dine-in. None otherwise.
+    #:
+    #: Carried so `place_order` can stamp the sitting's fee and group the round
+    #: without re-reading the cart it was just handed the totals for.
+    table_sitting_id: int | None = None
 
     #: The kitchen is paying NOKVO's fee instead of its diners. Frozen onto the
     #: order at placement; see `app/models/restaurant.py`.
@@ -244,6 +291,45 @@ class CartService:
             await self._db.flush()
 
     # ------------------------------------------------------------- read paths
+    async def seated_at(self, restaurant_id: int, diner_wa_id: str) -> int | None:
+        """The open sitting this diner is part of, or None.
+
+        ⚠️ **THE WHOLE OF DINE-IN'S CART SHARING HANGS OFF THIS ONE QUESTION**,
+        and it is answered here rather than passed in. Every cart mutation in
+        `app/` already routes through `get_cart`, so resolving the seat inside
+        it makes `add_item`, `remove_item`, `clear_cart`, `mark_ordered` and
+        `place_order` table-aware without a single call site changing. An
+        optional `sitting=` parameter would have been the alternative, and it
+        would mean forty-odd call sites each deciding for themselves whether a
+        diner is seated — forty chances to forget, each one silently writing to
+        the wrong cart.
+
+        ⚠️ **LOOKED UP FRESH EVERY TIME, NEVER CACHED ON THE SERVICE.** A
+        sitting can be closed by staff mid-conversation, and the next message
+        must not keep adding to a cart nobody can check out. The service is
+        constructed per request anyway (see the class docstring), so the only
+        thing a cache would buy is a stale answer.
+
+        One indexed read on `(restaurant_id, diner_wa_id)` plus a primary-key
+        join to check the sitting is still open — `ix_sitting_members_restaurant_diner`
+        exists for exactly this, because it runs on every inbound message.
+        """
+        return await self._db.scalar(
+            select(TableSittingMember.sitting_id)
+            .join(TableSitting, TableSitting.id == TableSittingMember.sitting_id)
+            .where(
+                TableSittingMember.restaurant_id == restaurant_id,
+                TableSittingMember.diner_wa_id == diner_wa_id,
+                TableSitting.closed_at.is_(None),
+            )
+            # A diner cannot be at two open sittings — `_seat` in
+            # `app/dine_in/sittings.py` leaves the old one when they scan
+            # elsewhere — but ordering makes the answer deterministic if one
+            # ever happens rather than picking whichever row came back first.
+            .order_by(TableSittingMember.joined_at.desc())
+            .limit(1)
+        )
+
     async def get_cart(
         self,
         restaurant_id: int,
@@ -252,7 +338,13 @@ class CartService:
         create: bool = False,
         for_update: bool = False,
     ) -> Cart | None:
-        """The diner's active cart.
+        """The diner's active cart — or their TABLE's, when they are seated.
+
+        ⚠️ **"THE DINER'S CART" GREW A SECOND MEANING IN §190 AND THE CONTRACT
+        DID NOT CHANGE.** A seated diner's cart is the one their whole table is
+        building: `seated_at` above decides, and the row is keyed on
+        `table_sitting_id` with `diner_wa_id` left as the `''` sentinel. A diner
+        who is not seated gets exactly what they always got.
 
         `for_update` takes a ROW LOCK, and exactly one caller wants it:
         `OrderService.place_order`. Closing the cart in the same transaction as
@@ -264,6 +356,16 @@ class CartService:
         the transition one step. Every other caller is a read and must not
         queue behind a checkout.
         """
+        sitting_id = await self.seated_at(restaurant_id, diner_wa_id)
+        # ⚠️ A SEATED DINER'S OWN CART IS NOT CONSULTED, and that is deliberate:
+        # somebody who left half a delivery order open this morning and is now
+        # sitting at table 7 must not have it dragged into the table's bill. The
+        # personal cart is untouched and waiting when they next order delivery.
+        owner = (
+            [Cart.table_sitting_id == sitting_id]
+            if sitting_id is not None
+            else [Cart.diner_wa_id == diner_wa_id, Cart.table_sitting_id.is_(None)]
+        )
         statement = (
             select(Cart)
             # Explicit eager load rather than relying on the relationship's
@@ -274,8 +376,8 @@ class CartService:
             .options(selectinload(Cart.items))
             .where(
                 Cart.restaurant_id == restaurant_id,
-                Cart.diner_wa_id == diner_wa_id,
                 Cart.status == CartStatus.active,
+                *owner,
             )
         )
         if for_update:
@@ -288,7 +390,19 @@ class CartService:
         if cart is not None or not create:
             return cart
 
-        cart = Cart(restaurant_id=restaurant_id, diner_wa_id=diner_wa_id)
+        cart = Cart(
+            restaurant_id=restaurant_id,
+            # The sentinel, not the diner: a table's cart belongs to the table.
+            # See `Cart.diner_wa_id` for why `''` rather than NULL.
+            diner_wa_id="" if sitting_id is not None else diner_wa_id,
+            table_sitting_id=sitting_id,
+            # A scan has already answered the question the greeting would ask.
+            fulfilment_mode=(
+                FulfilmentMode.dine_in if sitting_id is not None
+                else FulfilmentMode.delivery
+            ),
+            fulfilment_chosen=sitting_id is not None,
+        )
         savepoint = await self._db.begin_nested()
         self._db.add(cart)
         try:
@@ -353,9 +467,13 @@ class CartService:
         # docstring gives for keeping a quote OUT of the cart, applied in the
         # opposite direction: a quote is a third party's number with a TTL, and
         # this is the diner's own decision, which belongs on their cart.
-        takeaway = (
-            cart is not None and cart.fulfilment_mode is FulfilmentMode.takeaway
-        )
+        mode = cart.fulfilment_mode if cart is not None else FulfilmentMode.delivery
+        # ⚠️ **"NOBODY IS DELIVERING THIS" IS NOW TRUE OF TWO MODES**, and this
+        # flag means exactly that rather than naming one of them. Every renderer
+        # that reads it to suppress a delivery line is correct for dine-in with
+        # no change at all; `CartTotals.mode` is what the ones that need to say
+        # WHICH read instead.
+        takeaway = mode is not FulfilmentMode.delivery
         # `line_total_paise`, not `unit_price_paise * quantity`. The two stopped
         # being the same thing when options gained a price: the property adds
         # `options_paise`, and computing the subtotal any other way would charge
@@ -471,11 +589,61 @@ class CartService:
         # what the diner is billed, which is nothing when the kitchen has
         # chosen to cover it. Both are zero on an empty cart for delivery's
         # reason above: there is no order to charge for.
-        platform_fee = 0 if not items else platform_fee_for(takeaway=takeaway)
+        platform_fee = 0 if not items else platform_fee_for(mode)
         borne = bool(restaurant.fee_borne_by_restaurant)
+
+        if mode is FulfilmentMode.dine_in:
+            # ⚠️ **ONCE PER SITTING, AND DERIVED RATHER THAN MARKED.** A table's
+            # second round owes NOKVO nothing: the fee was taken on the first.
+            # The obvious shape is a column on the sitting that `place_order`
+            # stamps — and it was written and then removed, because such a
+            # marker has to be CLEARED by every path that undoes the round it
+            # was charged on: a staff cancellation, the sweeper's unpaid expiry,
+            # and a refund. Three writers, each of which could forget, and a
+            # table eats free when one does.
+            #
+            # Asking the orders instead cannot drift from them. A cancelled
+            # round stops counting the moment it is cancelled, with no code
+            # anywhere to remember that it should.
+            if cart is not None and cart.table_sitting_id is not None:
+                charged = await self._db.scalar(
+                    select(func.count())
+                    .select_from(Order)
+                    .where(
+                        Order.table_sitting_id == cart.table_sitting_id,
+                        Order.status != OrderStatus.cancelled,
+                        Order.service_paise > 0,
+                    )
+                )
+                if charged:
+                    platform_fee = 0
+            # ⚠️ **AND THE DINER IS NEVER CHARGED IT, WHATEVER THE KITCHEN'S
+            # SWITCH SAYS.** §185 gave a restaurant the choice of bearing the
+            # fee on delivery and collection; on dine-in there is no choice,
+            # which is a commercial term and not a bug. `borne` is forced here
+            # rather than at the call sites that read it, so the order freezes
+            # the truth and every screen stays silent about a fee nobody paid.
+            borne = True
+
         service = 0 if borne else platform_fee
 
         minimum = int(restaurant.min_order_paise or 0)
+        if mode is FulfilmentMode.dine_in:
+            # ⚠️ **NO MINIMUM ON A SITTING, AND THIS WAS FOUND BY A TEST RATHER
+            # THAN BY DESIGN.** `min_order_paise` asks whether an order is worth
+            # fulfilling: a ₹120 delivery costs more in rider than it earns.
+            # Dine-in has no dispatch to justify — the kitchen is already
+            # serving this table — and rounds are small by nature: a table that
+            # has just spent ₹440 on mains was being refused a ₹120 dessert
+            # round, which is a refusal no waiter would ever make.
+            #
+            # Zeroed here rather than branched around in `place_order`, so that
+            # `meets_minimum` is true and every renderer that would otherwise
+            # print "₹200 minimum" stays silent without being taught the mode.
+            #
+            # Collections keep their minimum: the kitchen still cooks a separate
+            # order for somebody who is not there, which is what §169 priced.
+            minimum = 0
 
         return CartTotals(
             subtotal_paise=subtotal,
@@ -495,6 +663,8 @@ class CartService:
             delivery_per_km_paise=delivery_per_km,
             delivery_km=delivery_km,
             takeaway=takeaway,
+            mode=mode,
+            table_sitting_id=cart.table_sitting_id if cart is not None else None,
             fee_borne_by_restaurant=borne,
         )
 
@@ -511,9 +681,16 @@ class CartService:
     ) -> CartItem:
         """Add a line, or increase the matching line's quantity.
 
-        Matching means same item AND same customizations, which is what
-        `variant_key` encodes — "paneer tikka mild" does not absorb into
-        "paneer tikka hot".
+        Matching means same item AND same customizations AND same diner, which
+        is what `variant_key` plus `added_by_wa_id` encodes — "paneer tikka
+        mild" does not absorb into "paneer tikka hot", and at a shared table
+        Alice's biryani does not absorb into Bob's.
+
+        ⚠️ **THAT LAST CLAUSE IS NOT COSMETIC.** Widening `uq_cart_line` alone
+        would not have been enough: the lookup below is what actually finds the
+        line to increment, and without the diner in its WHERE it would find the
+        OTHER diner's line and merge into it — crediting Bob's dish to Alice,
+        charging it once, and sending one plate to a table expecting two.
         """
         self._check_quantity(quantity)
         customizations = customizations or {}
@@ -541,12 +718,17 @@ class CartService:
         assert cart is not None  # create=True either returns or raises
         key = variant_key_for(customizations)
 
+        # On a personal cart this is the cart's one diner; on a table's cart it
+        # is whoever is adding. Either way it is the fourth column of
+        # `uq_cart_line`, so the merge must be scoped by it.
+        added_by = diner_wa_id if cart.table_sitting_id is not None else ""
         existing = (
             await self._db.execute(
                 select(CartItem).where(
                     CartItem.cart_id == cart.id,
                     CartItem.menu_item_id == menu_item_id,
                     CartItem.variant_key == key,
+                    CartItem.added_by_wa_id == added_by,
                 ).with_for_update()
             )
         ).scalar_one_or_none()
@@ -581,6 +763,7 @@ class CartService:
             options=priced.snapshot,
             variant_key=key,
             customizations=customizations,
+            added_by_wa_id=added_by,
         )
         # SAVEPOINT for the same reason as `IdempotencyGuard.claim`: losing this
         # race is expected, and a session-wide rollback would expire every object

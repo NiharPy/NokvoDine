@@ -78,3 +78,15 @@ class TableOut(BaseModel):
     #: and a second link builder in the frontend is a second thing to keep in
     #: step with `app/api/orders.py:_wa_link`.
     wa_link: str | None
+
+    #: The open sitting at this table, if a group is there now (§190).
+    #:
+    #: ⚠️ **THE CONSOLE NEEDS THIS TO OFFER "CLOSE TABLE" AT ALL**, and it is
+    #: the one piece of live state on an otherwise static page: a table row
+    #: changes when an owner renames it, and this changes when diners sit down.
+    open_sitting_id: int | None = None
+    #: How many phones are at it. Shown rather than the ids, because "3 seated"
+    #: is what a floor manager wants and a list of numbers is not.
+    seated: int = 0
+    #: When the group sat down, so staff can see a table nobody closed.
+    opened_at: datetime | None = None

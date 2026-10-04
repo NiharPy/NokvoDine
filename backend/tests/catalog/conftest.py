@@ -38,6 +38,11 @@ _TABLES = [
         "menu_options",
         "catalog_products",
         "carts",
+        # Read by `CartService.get_cart` on every call (§190) — see
+        # `tests/cart/conftest.py` for why these are cart dependencies.
+        "restaurant_tables",
+        "table_sittings",
+        "table_sitting_members",
         "cart_items",
         "processed_messages",
         "bot_sent_messages",

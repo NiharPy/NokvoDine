@@ -425,11 +425,21 @@ class CartNavigation:
         # already answered it, at the greeting or on an earlier cart message.
         # Without it this message re-asks the diner who just answered.
         cart = await self._carts.get_cart(restaurant_id, diner_wa_id)
+        # Who to name against each line, on a shared table. ⚠️ **ONE QUERY AND
+        # ONLY WHEN THE CART IS SHARED** — every delivery cart in the product
+        # renders through here, and none of them should pay for a lookup about
+        # a table they are not at.
+        orderers = None
+        if cart is not None and cart.table_sitting_id is not None:
+            from app.dine_in import sittings
+
+            orderers = await sittings.labels(self._db, cart.table_sitting_id)
         summary = render.cart_summary(
             lines,
             totals,
             modes=restaurant.fulfilment_modes if restaurant is not None else None,
             chosen=cart is not None and cart.fulfilment_chosen,
+            orderers=orderers,
         )
         if restaurant is None:
             return [summary]

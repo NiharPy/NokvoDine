@@ -2,7 +2,13 @@
 
 import { useState } from "react";
 
-import { ApiError, deleteTable, updateTable, type Table } from "@/lib/api";
+import {
+  ApiError,
+  closeTable,
+  deleteTable,
+  updateTable,
+  type Table,
+} from "@/lib/api";
 
 /**
  * One table: its name, the code printed on it, and the QR a diner scans.
@@ -94,11 +100,19 @@ export default function TableCard({
           )}
         </div>
 
-        {!table.active && (
+        {/* ⚠️ OCCUPANCY LEADS, BECAUSE IT IS THE ONLY THING ON THIS PAGE THAT
+            CHANGES BY ITSELF. Everything else here changes when the owner
+            touches it; this changes when diners sit down, and it is what a
+            floor manager opens the page to see. */}
+        {table.open_sitting_id !== null ? (
+          <span className="shrink-0 rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:text-violet-400">
+            {table.seated} seated
+          </span>
+        ) : !table.active ? (
           <span className="shrink-0 rounded-full bg-black/5 px-2 py-0.5 text-[11px] font-medium text-neutral-500 dark:bg-white/10">
             Out of service
           </span>
-        )}
+        ) : null}
       </div>
 
       <div className="mt-3 flex aspect-square w-full items-center justify-center rounded-lg border border-black/[0.06] bg-white p-3 dark:border-white/[0.08]">
@@ -127,6 +141,34 @@ export default function TableCard({
           <p className="text-xs text-neutral-400">Loading…</p>
         )}
       </div>
+
+      {table.open_sitting_id !== null && (
+        <div className="mt-3 rounded-lg border border-violet-500/25 bg-violet-500/5 p-3">
+          <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
+            A group is ordering at this table. Close it when they leave — the
+            next group starts a fresh bill.
+          </p>
+          {/* ⚠️ THE CONSEQUENCE IS NAMED BEFORE THE TAP, NOT AFTER. Closing
+              cancels a round nobody has paid for, and a member of staff who
+              learns that from a diner complaint has been ambushed by their own
+              console. §185 made the same argument about the fee switch. */}
+          <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500">
+            Anything they ordered but never paid for is cancelled, and those
+            portions go back on the menu.
+          </p>
+          <button
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                onChange(await closeTable(table.id));
+              })
+            }
+            className="mt-2.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 dark:bg-white dark:text-neutral-900"
+          >
+            Close table
+          </button>
+        </div>
+      )}
 
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
         {!renaming && (

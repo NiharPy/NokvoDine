@@ -19,6 +19,7 @@ import pytest
 
 from app.cart.service import (
     DELIVERY_PLATFORM_FEE_PAISE,
+    DINE_IN_PLATFORM_FEE_PAISE,
     TAKEAWAY_PLATFORM_FEE_PAISE,
     CartService,
     platform_fee_for,
@@ -61,18 +62,31 @@ async def _stock_cart(carts, restaurant, menu, *, takeaway: bool, db=None):
 # ------------------------------------------------------------------- the two
 
 
-def test_the_two_figures_and_the_only_place_they_are_chosen_between():
-    """⚠️ **THE RESOLVER, NOT THE CONSTANTS, IS WHAT CALLERS MUST USE.** Two
-    constants and a conditional at each call site is two answers waiting to
+def test_the_figures_and_the_only_place_they_are_chosen_between():
+    """⚠️ **THE RESOLVER, NOT THE CONSTANTS, IS WHAT CALLERS MUST USE.** Three
+    constants and a conditional at each call site is three answers waiting to
     disagree — the same argument `CartService`'s docstring makes about prices
     coming from the database and nowhere else.
 
-    ₹5 < ₹7.50 is asserted rather than only the literals: swapping the two
+    ₹5 < ₹7.50 is asserted rather than only the literals: swapping the
     constants is the one mistake here that would read as correct everywhere.
+
+    ⚠️ **IT TAKES A MODE, AND IT USED TO TAKE `*, takeaway: bool`.** §187 had two
+    figures and a boolean could express them; §190 added a third and a boolean
+    cannot. This test is where that signature change is visible.
     """
-    assert platform_fee_for(takeaway=False) == DELIVERY_PLATFORM_FEE_PAISE == 750
-    assert platform_fee_for(takeaway=True) == TAKEAWAY_PLATFORM_FEE_PAISE == 500
-    assert platform_fee_for(takeaway=True) < platform_fee_for(takeaway=False)
+    assert platform_fee_for(FulfilmentMode.delivery) == DELIVERY_PLATFORM_FEE_PAISE == 750
+    assert platform_fee_for(FulfilmentMode.takeaway) == TAKEAWAY_PLATFORM_FEE_PAISE == 500
+    assert platform_fee_for(FulfilmentMode.dine_in) == DINE_IN_PLATFORM_FEE_PAISE == 500
+    assert platform_fee_for(FulfilmentMode.takeaway) < platform_fee_for(
+        FulfilmentMode.delivery
+    )
+    # ⚠️ A COLLECTION AND A SITTING COST THE SAME AND ARE STILL NOT THE SAME
+    # THING: dine-in is charged ONCE PER SITTING and always borne by the
+    # restaurant, neither of which this function can express. Asserting the
+    # equality here stops somebody collapsing the two constants into one on the
+    # grounds that they are currently equal.
+    assert DINE_IN_PLATFORM_FEE_PAISE == TAKEAWAY_PLATFORM_FEE_PAISE
 
 
 # ----------------------------------------------------------------- the cart

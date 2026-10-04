@@ -25,6 +25,7 @@ from __future__ import annotations
 from app.channels import payloads
 from app.core.money import rupees
 from app.models.menu import MenuCategory, MenuItem
+from app.models.order import FulfilmentMode
 from app.models.restaurant import Restaurant
 
 # Reply ids this module owns. Namespaced so `is_menu_action` can recognise them
@@ -411,11 +412,48 @@ def order_cancel_button(order_code: str, body: str) -> dict:
     )
 
 
-def cart_summary(lines: list, totals, *, modes=None, chosen: bool = False) -> dict:
+def _ordered_by(line, orderers: dict[str, str] | None) -> str:
+    """" · Nihar", or nothing at all.
+
+    ⚠️ **NOTHING IS THE COMMON CASE AND MUST STAY FREE.** Every delivery and
+    collection cart in the product renders through here, and none of them has an
+    `orderers` map — so this returns an empty string and the line is byte for
+    byte what it always was.
+
+    `getattr` because half the Flow suite builds its lines with
+    `SimpleNamespace` and those stubs have no `added_by_wa_id` — the same reason
+    §185 kept `includes_phrase` a function of plain values rather than a method
+    on `CartTotals`.
+    """
+    if not orderers:
+        return ""
+    who = orderers.get(getattr(line, "added_by_wa_id", "") or "")
+    return f" · {who}" if who else ""
+
+
+def cart_summary(
+    lines: list,
+    totals,
+    *,
+    modes=None,
+    chosen: bool = False,
+    orderers: dict[str, str] | None = None,
+) -> dict:
     """The cart, with the three things anyone wants to do next.
 
     `lines` are `LineOut`-shaped: `.name`, `.quantity`, `.line_total_paise`,
     `.cart_item_id`, `.customizations`.
+
+    `orderers` maps a diner's WhatsApp id to what to call them, and is only ever
+    passed for a shared table (§190). ⚠️ **IT IS HOW A TABLE OF SIX READS ITS
+    OWN CART**: four lines of food with nobody's name against them is a list
+    nobody can check, and the diner who ordered the paneer cannot tell whether
+    it is in there.
+
+    ⚠️ **AND IT RIDES THE LINE TEXT RATHER THAN A NEW COMPONENT**, which is what
+    keeps it free. The Flow's cart screen has fixed slots and republishing a
+    published Flow is the one irreversible act in this repository — see §185 on
+    `fee_line`. A longer string in a slot that already exists needs nothing.
 
     `modes` is the restaurant's `FulfilmentModes`. None means "do not offer a
     choice", which is what every caller that has no restaurant in hand wants
@@ -432,7 +470,8 @@ def cart_summary(lines: list, totals, *, modes=None, chosen: bool = False) -> di
         )
 
     body = "\n".join(
-        f"• {line.quantity} × {_line_label(line)} — {rupees(line.line_total_paise)}"
+        f"• {line.quantity} × {_line_label(line)}"
+        f"{_ordered_by(line, orderers)} — {rupees(line.line_total_paise)}"
         for line in lines
     )
     body = f"*Your order*\n\n{body}\n\n"
@@ -452,7 +491,17 @@ def cart_summary(lines: list, totals, *, modes=None, chosen: bool = False) -> di
         # ⚠️ STATED, NOT OMITTED. A cart with no delivery line at all reads as
         # a cart that forgot one — and the diner has just chosen collection, so
         # this is the line that confirms the choice landed.
-        body += "Collect from the restaurant\n"
+        #
+        # ⚠️ **AND IT SAYS WHICH OF THE TWO, BECAUSE `takeaway` IS NOW TRUE OF
+        # BOTH (§190).** Telling somebody sitting at table 7 to "collect from
+        # the restaurant" is the same class of mistake the comment above this
+        # one guards against, pointing the other way: the line exists to
+        # confirm what the diner chose, so it has to name what they chose.
+        body += (
+            "Eating in — we'll bring it to your table\n"
+            if totals.mode is FulfilmentMode.dine_in
+            else "Collect from the restaurant\n"
+        )
     elif totals.delivery_paise:
         body += f"Delivery {rupees(totals.delivery_paise)}\n"
     elif totals.unpriced_delivery:
@@ -504,7 +553,18 @@ def cart_summary(lines: list, totals, *, modes=None, chosen: bool = False) -> di
         # these two and nothing else.
         from app.models.restaurant import FulfilmentModes
 
-        if modes is FulfilmentModes.both and chosen:
+        if totals.mode is FulfilmentMode.dine_in:
+            # ⚠️ **NO MODE SWITCH AT A TABLE, AND NOT BECAUSE IT WOULD BE
+            # UNTIDY.** The two buttons below let a diner undo a choice they
+            # made while browsing, which is right when the choice was a tap.
+            # Dine-in was not chosen by a tap — it was established by scanning
+            # the sticker on the table they are sitting at — so "Deliver
+            # instead" offers to send their dinner to an address they have not
+            # given, from a cart their friends are also adding to. The way out
+            # of a sitting is the staff closing it, not a button on one diner's
+            # cart.
+            buttons = [{"id": TAKEAWAY, "title": "Place order"}]
+        elif modes is FulfilmentModes.both and chosen:
             # ⚠️ ANSWERED ALREADY — SO THIS CONFIRMS IT, IT DOES NOT RE-ASK.
             # The diner chose at the greeting (or on an earlier cart), the bill
             # above is already priced that way, and two mode buttons here would

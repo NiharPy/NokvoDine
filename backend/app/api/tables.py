@@ -32,15 +32,17 @@ from urllib.parse import quote
 import qrcode
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from qrcode.image.svg import SvgPathImage
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import CurrentUser
 from app.core.db import get_session
 from app.core.tenancy import RestaurantId
+from app.dine_in import sittings
 from app.dine_in.codes import unique_code
 from app.models.restaurant import Restaurant
-from app.models.table import RestaurantTable
+from app.models.table import RestaurantTable, TableSitting, TableSittingMember
 from app.schemas.table import TableCreate, TableOut, TableUpdate
 
 log = logging.getLogger("nokvo.api.tables")
@@ -99,7 +101,12 @@ async def _owned(db: AsyncSession, table_id: int, rid: int) -> RestaurantTable:
     return table
 
 
-def _out(table: RestaurantTable, restaurant: Restaurant) -> TableOut:
+def _out(
+    table: RestaurantTable,
+    restaurant: Restaurant,
+    sitting: TableSitting | None = None,
+    seated: int = 0,
+) -> TableOut:
     return TableOut(
         id=table.id,
         label=table.label,
@@ -107,7 +114,53 @@ def _out(table: RestaurantTable, restaurant: Restaurant) -> TableOut:
         active=table.active,
         created_at=table.created_at,
         wa_link=wa_link(restaurant, table),
+        open_sitting_id=sitting.id if sitting is not None else None,
+        seated=seated,
+        opened_at=sitting.opened_at if sitting is not None else None,
     )
+
+
+async def _occupancy(
+    db: AsyncSession, rid: int
+) -> dict[int, tuple[TableSitting, int]]:
+    """`{table_id: (open sitting, how many are seated)}` for one restaurant.
+
+    ⚠️ **TWO QUERIES FOR THE WHOLE FLOOR, NOT TWO PER TABLE.** A restaurant with
+    forty tables would otherwise make the console page eighty round trips to
+    render a badge — the same argument `list_orders` makes for building the
+    board from one query.
+    """
+    open_sittings = (
+        (
+            await db.execute(
+                select(TableSitting).where(
+                    TableSitting.restaurant_id == rid,
+                    TableSitting.closed_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not open_sittings:
+        return {}
+
+    counts = dict(
+        (
+            await db.execute(
+                select(
+                    TableSittingMember.sitting_id, func.count(TableSittingMember.id)
+                )
+                .where(
+                    TableSittingMember.sitting_id.in_(
+                        [s.id for s in open_sittings]
+                    )
+                )
+                .group_by(TableSittingMember.sitting_id)
+            )
+        ).all()
+    )
+    return {s.table_id: (s, counts.get(s.id, 0)) for s in open_sittings}
 
 
 @router.get("", response_model=list[TableOut])
@@ -130,7 +183,11 @@ async def list_tables(db: SessionDep, rid: RestaurantId) -> list[TableOut]:
         .scalars()
         .all()
     )
-    return [_out(table, restaurant) for table in tables]
+    busy = await _occupancy(db, rid)
+    return [
+        _out(table, restaurant, *busy.get(table.id, (None, 0)))
+        for table in tables
+    ]
 
 
 @router.post("", response_model=TableOut, status_code=status.HTTP_201_CREATED)
@@ -251,3 +308,44 @@ async def table_qr(table_id: int, db: SessionDep, rid: RestaurantId) -> Response
         media_type="image/svg+xml",
         headers={"cache-control": "private, no-store"},
     )
+
+
+@router.post("/{table_id}/close", response_model=TableOut)
+async def close_table(
+    table_id: int, db: SessionDep, rid: RestaurantId, actor: CurrentUser
+) -> TableOut:
+    """The group has left. Close the sitting and free the table (§190).
+
+    ⚠️ **THIS IS THE ONLY WAY A SITTING ENDS, AND IT IS DELIBERATELY A PERSON'S
+    DECISION.** Nothing infers that a table has emptied: a group that has paid
+    for their mains may still order dessert, so an automatic close on payment
+    would split one meal into two bills and a timeout would end a slow one. The
+    staff can see the table.
+
+    ⚠️ **AND IT CANCELS WHATEVER NOBODY PAID FOR.** `place_order` reserves
+    portions at placement, so a round left unpaid holds stock until the SLA
+    sweeper expires it an hour later — on a dish with four portions left that is
+    stock withheld from the next table for diners who have gone home. See
+    `app/dine_in/sittings.py:close`.
+
+    Idempotent: a table with no open sitting is simply a free table, which is
+    what two staff tapping this at once both want to be told.
+    """
+    restaurant = await _restaurant(db, rid)
+    table = await _owned(db, table_id, rid)
+
+    sitting = await db.scalar(
+        select(TableSitting).where(
+            TableSitting.table_id == table.id, TableSitting.closed_at.is_(None)
+        )
+    )
+    if sitting is not None:
+        cancelled = await sittings.close(
+            db, sitting, restaurant, by_user_id=actor.id
+        )
+        log.info(
+            "user %s closed table %s (%s unpaid rounds cancelled)",
+            actor.id, table.label, cancelled,
+        )
+
+    return _out(table, restaurant)

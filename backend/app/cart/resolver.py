@@ -204,6 +204,30 @@ class ReferentResolver:
         if not lines:
             return Resolution(Outcome.empty_cart, strategy="empty_cart")
 
+        # ⚠️ **ON A SHARED CART THE ASKING DINER'S OWN LINES COME FIRST, AND
+        # WITHOUT THIS EVERY BRANCH BELOW IS WRONG IN THE SAME DIRECTION.**
+        #
+        # Branch 2 says "exactly one line in the cart: 'it' cannot mean anything
+        # else", which is true of one person's cart and false of a table's. Bob
+        # says "remove it" while the cart holds Alice's single paneer tikka, and
+        # it is removed — confidently, with `Outcome.resolved`, no ambiguity
+        # raised, and nothing to tell Alice her dish is gone. Branch 3 fails the
+        # same way from the other end: `remembered` is Bob's own session memory
+        # and the line it matches can be Alice's.
+        #
+        # Narrowing first makes both branches mean what they say. A diner with
+        # no lines of their own still falls through to the whole table's — at a
+        # shared bill anyone may fix anyone's order, which is a decision taken
+        # in §190 and not an accident of this filter.
+        #
+        # It also fixes branch 4 for free: the ambiguous candidate list was
+        # plain dish names, so two diners who both ordered a biryani would have
+        # produced "Chicken Biryani or Chicken Biryani?".
+        if cart is not None and cart.table_sitting_id is not None:
+            mine = [line for line in lines if line.added_by_wa_id == diner_wa_id]
+            if mine:
+                lines = mine
+
         names = await self._names_for(lines)
 
         # 1. An explicit name always wins over memory: if the diner said "naan",

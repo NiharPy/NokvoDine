@@ -72,7 +72,10 @@ from app.core.observability import MESSAGES_GATED
 from app.models.messaging import BotSentMessage, MessageStatus
 from app.models.restaurant import Restaurant
 from app.models.menu import MenuItem
+from app.cart.service import CartService
+from app.dine_in import codes, sittings
 from app.models.order import IN_FLIGHT, Order, status_label
+from app.models.table import RestaurantTable
 from app.models.whatsapp import ChannelProvider, WhatsAppAccount
 from app.router.service import get_router
 
@@ -352,6 +355,64 @@ async def _send_address(
         else await nav._checkout(restaurant, diner_wa_id)  # noqa: SLF001
     )
     await _send_all(channel, render.addressed(fallback, diner_wa_id))
+
+
+def profile_name(contacts: list[dict], wa_id: str) -> str | None:
+    """The sender's WhatsApp profile name, if Meta sent one.
+
+    ⚠️ **MATCHED ON `wa_id`, NOT TAKEN FROM `contacts[0]`.** The array is a list
+    of participants and the payload shape does not promise an order; reading the
+    first entry works until the day it does not, and the symptom would be one
+    diner's dish labelled with another's name on a shared ticket.
+    """
+    for contact in contacts or []:
+        if str(contact.get("wa_id") or "") == wa_id:
+            name = ((contact.get("profile") or {}).get("name") or "").strip()
+            return name or None
+    return None
+
+
+async def _seat_from_scan(
+    db, restaurant, diner_wa_id: str, text: str, display_name: str | None
+):
+    """Seat this diner if their message carries one of our table codes.
+
+    Returns the table, or None if the message is not a scan — in which case the
+    caller falls through to every ordinary path, which is the whole point. A
+    diner who types something resembling a code at a restaurant that does not do
+    dine-in gets the greeting, not an error.
+
+    ⚠️ **EVERY REFUSAL IS A FALL-THROUGH, NEVER A MESSAGE.** An unknown code, a
+    table taken out of service, a restaurant with dine-in off: all of them
+    return None and let the conversation proceed normally.
+    `test_an_unknown_mode_is_ignored_rather_than_raising` set that standard for
+    a diner-supplied identifier, and a code is one — it arrives in free text the
+    diner was free to edit.
+    """
+    if not restaurant.dine_in_enabled:
+        return None
+    code = codes.find(text or "")
+    if code is None:
+        return None
+
+    table = await db.scalar(
+        select(RestaurantTable).where(
+            RestaurantTable.restaurant_id == restaurant.id,
+            RestaurantTable.code == code,
+            RestaurantTable.active.is_(True),
+        )
+    )
+    if table is None:
+        return None
+
+    await sittings.open_at(db, table, diner_wa_id, display_name=display_name)
+    # ⚠️ **THE CART IS MINTED HERE, NOT LEFT TO THE FIRST "ADD".** `greeting`
+    # asks the delivery-or-collection question when nothing has answered it, and
+    # the answer lives on the cart — so without a cart the diner would be asked
+    # how they want food handed over while sitting in the dining room. Creating
+    # it is what records that the table already answered (§183).
+    await CartService(db).get_cart(restaurant.id, diner_wa_id, create=True)
+    return table
 
 
 async def _send_tracking(db, channel, restaurant, diner_wa_id: str, text: str) -> None:
@@ -934,7 +995,12 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
         # sent. See the album note at the point it is checked.
         unreadable_told: set[str] = set()
 
-        for phone_number_id, _contacts, message in routing.iter_messages(payload):
+        # ⚠️ `contacts` STOPPED BEING DISCARDED AT §190. It carries the sender's
+        # WhatsApp profile name, which is the only name this product has for a
+        # diner — `diners` has no name column — and a shared table is the first
+        # surface that needs one: "Biryani ×1" on a six-person ticket tells a
+        # waiter nothing about which chair it goes to.
+        for phone_number_id, contacts, message in routing.iter_messages(payload):
             provider_message_id = message.get("id") or ""
             diner_wa_id = message.get("from") or ""
 
@@ -1357,6 +1423,53 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                 ):
                     continue
                 await _catalog_button(db, channel, restaurant, diner_wa_id, button)
+                if provider_message_id:
+                    await IdempotencyGuard(db).complete(
+                        provider_message_id, MessageStatus.processed
+                    )
+                    await db.commit()
+                continue
+
+            # ---- a table's QR, scanned
+            #
+            # Before every language path, because `TBLK7M2P` is not language —
+            # the same argument the catalog button above makes for itself. A
+            # diner who scanned a sticker has said which table they are at, and
+            # that has to be recorded before anything decides what their cart
+            # is: `CartService.get_cart` resolves a seated diner to the TABLE's
+            # cart, so seating has to happen first or the first dish lands in a
+            # personal one.
+            #
+            # ⚠️ **AND IT ANSWERS WITH THE MENU, NOT A CHECKOUT FLOW.** The
+            # obvious reading of "a flow is sent and they order from there" is
+            # the checkout form, and it is the wrong one: that form prices a
+            # cart, and a diner who has just sat down has nothing in theirs. The
+            # greeting's own menu is what they need, and `navigation.greeting`
+            # is already the one place that decides whether that is a Flow or a
+            # category list.
+            scanned = await _seat_from_scan(
+                db,
+                restaurant,
+                diner_wa_id,
+                message_text(message) or "",
+                profile_name(contacts, diner_wa_id),
+            )
+            if scanned is not None:
+                if provider_message_id and not await IdempotencyGuard(db).claim(
+                    provider_message_id, restaurant_id, diner_wa_id
+                ):
+                    continue
+                await _send_all(channel, render.addressed(
+                    [
+                        payloads.text(
+                            "",
+                            f"You're at *{scanned.label}* — I'll send this "
+                            f"round straight to the kitchen when you're ready.",
+                        ),
+                        *await navigation.greeting(db, restaurant, diner_wa_id),
+                    ],
+                    diner_wa_id,
+                ))
                 if provider_message_id:
                     await IdempotencyGuard(db).complete(
                         provider_message_id, MessageStatus.processed

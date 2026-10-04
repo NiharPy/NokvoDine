@@ -396,6 +396,18 @@ class OrderService:
             .all()
         }
 
+        # Who to name against each line, on a dine-in round. One query for the
+        # whole sitting rather than one per line — see `sittings.labels`.
+        #
+        # ⚠️ **EMPTY OFF THE DINE-IN PATH, NOT "UNKNOWN".** A delivery order has
+        # one diner, named on the order itself, so there is no per-line question
+        # to answer and `ordered_by_*` stays NULL.
+        orderers: dict[str, str] = {}
+        if totals.table_sitting_id is not None:
+            from app.dine_in import sittings
+
+            orderers = await sittings.labels(self._db, totals.table_sitting_id)
+
         # ⚠️ **AN ORDER IS BORN UNPAID WHERE DINER PAYMENTS ARE ON, AND NO
         # KITCHEN SEES IT UNTIL CASHFREE SAYS OTHERWISE.** `payments.enabled`
         # requires the deployment switch, the pilot list AND a settlement
@@ -435,11 +447,18 @@ class OrderService:
             #: ⚠️ AND IT IS STORED RATHER THAN DERIVED FROM THE ADDRESS. A
             #: delivery nobody could geocode also lands with no address; see
             #: `FulfilmentMode`.
-            fulfilment_mode=(
-                FulfilmentMode.takeaway
-                if totals.takeaway
-                else FulfilmentMode.delivery
-            ),
+            # ⚠️ **`totals.mode`, NOT `totals.takeaway`, AND THE TWO STOPPED
+            # BEING INTERCHANGEABLE AT §190.** This read `takeaway if
+            # totals.takeaway else delivery`, which was exactly right while
+            # "nobody is delivering this" had one meaning. Dine-in is the second
+            # one, and that expression would have labelled every table's round a
+            # COLLECTION — telling a diner to come and fetch food they are
+            # sitting next to, and putting the collection wording on the ticket
+            # of somebody who never left their chair.
+            fulfilment_mode=totals.mode,
+            #: Which sitting this round belongs to, or None off the dine-in
+            #: path. Carried on the totals so this does not re-read the cart.
+            table_sitting_id=totals.table_sitting_id,
             # ⚠️ **`platform_fee_paise`, NOT `service_paise`, AND THE TWO ARE
             # DIFFERENT ON PURPOSE.** This column is NOKVO's revenue and must
             # carry the fee even when the diner was charged nothing for it —
@@ -478,6 +497,21 @@ class OrderService:
                 spice=_spice_of(line),
                 options=list(line.options or []),
                 options_paise=line.options_paise or 0,
+                # Who ordered it, snapshotted for the reason every other column
+                # on this row is: the kitchen ticket prints "Biryani ×1 · Nihar"
+                # so a plate reaches the right person at a table of six, and a
+                # ticket reprinted after the cart is gone must still say it.
+                #
+                # `None` rather than `""` off the dine-in path, because the
+                # question does not arise: the whole order has one diner, named
+                # on the order itself. The empty string is the CART's sentinel
+                # for "the cart's own diner" and means nothing here.
+                ordered_by_wa_id=line.added_by_wa_id or None,
+                ordered_by_name=(
+                    orderers.get(line.added_by_wa_id)
+                    if line.added_by_wa_id
+                    else None
+                ),
             )
             for line in cart.items
         ]

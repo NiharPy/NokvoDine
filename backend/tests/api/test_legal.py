@@ -99,11 +99,18 @@ def _prose(markdown: str) -> str:
 #: ⚠️ **AND v5 (2026-10-03) CHANGES IT AGAIN, IN THE SAME DIRECTION.** §187 made
 #: the fee on a collection ₹5, so the amount retained on a diner's cancellation
 #: of a collection is ₹5 rather than ₹7.50 — a smaller retention than either
-#: document Cashfree holds describes. **v5 is what has to be submitted, and this
-#: is still an outstanding action, not a finished one.** Their copy understating
-#: what we refund is the harmless direction and not an excuse for leaving it.
+#: document Cashfree holds describes.
+#:
+#: ⚠️ **AND v6 (2026-10-04) ADDS A WHOLE ORDERING MODE WITH A REFUND RULE OF ITS
+#: OWN.** §9.3 says a round nobody paid for is cancelled when the staff close
+#: the table. It costs a diner nothing — there is nothing to refund on an order
+#: that was never paid — so it does not change what is refunded in the sense
+#: Cashfree onboards on; what it changes is how many documents behind they are.
+#: **v6 is what has to be submitted, and this is still an outstanding action,
+#: not a finished one.** Their copy understating what we refund is the harmless
+#: direction and not an excuse for leaving it.
 @pytest.mark.parametrize("slug,version", [
-    ("customer-terms", "v5"), ("customer-privacy", "v3"),
+    ("customer-terms", "v6"), ("customer-privacy", "v3"),
     ("restaurant-privacy", "v2"),
 ])
 async def test_cashfree_versions_are_published(client, slug, version):
@@ -183,6 +190,29 @@ async def test_the_customer_terms_price_a_collection_lower(client):
     assert "no delivery charge" in body
 
 
+async def test_the_customer_terms_cover_ordering_from_a_table(client):
+    """⚠️ THE CLAUSE §190 MADE NECESSARY, AND THE REASON v6 EXISTS.
+
+    A shared basket raises three questions no earlier version had to answer, and
+    all three are things a diner will actually hit: who may remove somebody
+    else's dish, who is paying when one person taps, and what happens to a round
+    nobody paid for when the staff close the table. A document that described
+    dine-in's price and not its sharing would be the half that is easy to write.
+    """
+    body = _prose((await client.get("/api/legal/customer-terms")).json()["markdown"])
+
+    # No fee at all, which is the diner-facing half of §190's commercial term.
+    assert "You eat in**, at a table in the Restaurant | **nothing" in body
+    assert "you are not charged a platform fee at all" in body
+    # The shared basket, said plainly rather than implied.
+    assert "ordering into the same basket" in body
+    assert "anyone at the table can also change or remove anything in it" in body
+    # And what closing the table does to a round nobody paid for.
+    assert "closing the table" in body and "cancels that round" in body
+    # No minimum, so a second round can be one coffee.
+    assert "no minimum order applies" in body
+
+
 async def test_the_retained_fee_takes_effect_with_notice(client):
     """Section 15 promises notice before a material change. Retaining a charge
     that v2 refunded is material, so the effective date must be in the document
@@ -200,9 +230,9 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     from app.models.terms import CURRENT_VERSION
     from app.api import terms
 
-    assert CURRENT_VERSION == "v7"
+    assert CURRENT_VERSION == "v8"
     directory = Path(terms.__file__).resolve().parent.parent / "legal" / "terms"
-    for version in ("v1", "v2", "v3", "v4", "v5", "v6", "v7"):
+    for version in ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"):
         assert (directory / f"{version}.md").exists()
     assert "Easy Split" in (directory / "v3.md").read_text()
 
@@ -263,6 +293,27 @@ async def test_new_restaurant_agreement_keeps_previous_versions_on_disk(client):
     assert "deleted automatically" in v7
     for placeholder in ("{{monthly}}", "{{term}}", "{{contract}}"):
         assert placeholder in v7
+
+    # ⚠️ AND v7 STILL SAYS WHAT IT SAID, ONE VERSION LATER AGAIN. §190 made a
+    # table an order surface, which changed the fee's UNIT — "once per sitting"
+    # rather than per order — and took one choice away from the restaurant for
+    # the first time in eight versions. Making either change IN v7 would have
+    # rewritten the agreement of everybody who signed when every fee was per
+    # order and who paid it was always theirs to choose.
+    v8 = (directory / "v8.md").read_text()
+    assert "once per sitting" not in v7
+    assert "Eaten in" not in v7
+    assert "once per sitting" in v8
+    assert "| **Eaten in**, at a table in your premises | **₹5** | **once per sitting** |" in v8
+    # The choice survives for the two modes it still applies to, and is
+    # explicitly withdrawn for the third.
+    assert "You choose who pays it on delivery and collection" in v8
+    assert "On dine-in, you always pay it" in v8
+    # And v8 carries §182's termination text and the price template forward.
+    assert "Cancel plan in Settings" in v8
+    assert "deleted automatically" in v8
+    for placeholder in ("{{monthly}}", "{{term}}", "{{contract}}"):
+        assert placeholder in v8
 
 
 async def test_the_privacy_policy_describes_cross_restaurant_sharing(

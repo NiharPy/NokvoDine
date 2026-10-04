@@ -23260,3 +23260,288 @@ dependency chain rather than by inspection.
 
 The cascade guard was confirmed failing before `_CASCADES` was updated, which is
 how it earned its place in this entry rather than being assumed.
+
+## 190. Dine-in: one cart for a table, and a fee charged once (2026-10-04)
+
+The second half of DITA, and the half §169 promised would reuse what it built:
+*"the fulfilment type it introduces is what dine-in will reuse."* A group sits
+down, scans the sticker §189 printed, and orders from their seats. Everyone at
+the table adds to **one cart**, each line carries whose it is, each round is paid
+before the kitchen starts it, and staff close the table when the group leaves.
+
+Two hooks left earlier paid off exactly as written.
+`a94f1c7d3e28_takeaway_fulfilment.py` chose `native_enum=False` so that *"adding
+`dine_in` later"* would be a code change — and it was, with no migration for the
+enum at all. `test_an_unknown_mode_is_ignored_rather_than_raising` had already
+fired `mode:dine_in` at the navigation layer.
+
+### ⚠️ The shared cart, and the two constraints in the way
+
+A cart has been one person's since §5, enforced by the database rather than by
+convention. Both obstacles resolved to **the sentinel convention already in use
+one column over** — `variant_key` is `""`, never NULL, precisely so a unique
+index can dedupe on it.
+
+**`uq_active_cart_per_diner`** is partial-unique on
+`(restaurant_id, diner_wa_id) WHERE status='active'`. A table's cart carries
+`diner_wa_id = ''` and a `table_sitting_id`, and the index gained
+`AND table_sitting_id IS NULL` so it applies to personal carts only.
+
+⚠️ **Keying the shared cart to whoever scanned first was tried and rejected, and
+the failure is concrete rather than aesthetic.** Anyone who left items in a
+delivery cart that morning already occupies `(restaurant, their id, active)` —
+ordinary behaviour, which is why `abandon_cart` exists — so the sitting's insert
+collides, and `get_cart`'s existing race handling would hand the table **that
+diner's stale personal cart**, which has no sitting and none of the group's
+lines. The same person could also never host two tables.
+
+⚠️ **Making `diner_wa_id` nullable was rejected too, on evidence rather than
+taste.** `app/diagnose.py` reads `cart.diner_wa_id[-4:]`: `''` is `''`, and
+`None` is a `TypeError` inside a diagnostic script nobody runs until something
+else is already broken.
+
+**`uq_cart_line`** gained a fourth column, `cart_items.added_by_wa_id`, so two
+friends ordering the same dish are two attributed lines.
+
+⚠️ **NULL THERE WOULD HAVE BEEN A SILENT REGRESSION ON EVERY DELIVERY ORDER.**
+Postgres treats NULLs as distinct in a unique index, so a nullable column would
+stop that constraint deduplicating personal carts at all — and `add_item` leans
+on the IntegrityError to find the line it should increment. A diner adding a
+second biryani would get two rows of ×1 instead of one of ×2, with nothing
+raised anywhere.
+
+⚠️ **AND WIDENING THE CONSTRAINT WAS NOT ENOUGH.** `add_item`'s own lookup is
+what finds a line to increment, and without the diner in its `WHERE` it finds
+the *other* diner's line and merges into it: Bob's dish credited to Alice,
+charged once, one plate for a table expecting two.
+`test_two_diners_ordering_the_same_dish_are_two_lines` is the one that matters.
+
+The migration **backfills the real value** rather than leaving the default:
+every cart written before this had exactly one diner, so
+`UPDATE cart_items SET added_by_wa_id = carts.diner_wa_id FROM carts` recovers
+it exactly. The `server_default ''` exists only to keep the previous binary's
+blind inserts working through a deploy — unlike `b2e87a4f16d9`, where the
+default *is* what the old rows always meant. The docstring says so, because a
+reader who assumes `''` means "nobody" is reading it wrong.
+
+**No call site changed.** `CartService.seated_at` answers "is this diner at a
+table" inside `get_cart`, and every mutation in `app/` already routes through
+it. An optional `sitting=` parameter would have put that decision at forty-odd
+call sites — forty chances to forget, each silently writing to the wrong cart.
+
+### ⚠️ The bug this would have shipped: one diner deleting another's food
+
+`ReferentResolver._resolve_in_cart`'s second branch is *"exactly one line in the
+cart: 'it' cannot mean anything else"* — true of one person's cart, **false of a
+table's**. Bob says "remove it", the cart holds Alice's single paneer tikka, and
+it is removed: `Outcome.resolved`, full confidence, no ambiguity flagged, nothing
+to tell Alice. The session-memory branch fails the same way from the other end —
+`remembered` is Bob's own memory and the line it matches can be Alice's.
+
+The fix narrows to the asking diner's own lines first, widening to the table's
+only when they have none — because at a shared bill anyone may fix anyone's
+order, which is a decision and not an accident of a filter. It also fixed the
+ambiguous question for free: the candidate list was plain dish names, so two
+diners who both ordered a biryani produced *"Chicken Biryani or Chicken
+Biryani?"*
+
+This was found by a design review, not by a test. It is the kind of thing a
+shared cart breaks everywhere at once, quietly.
+
+### ⚠️ The fee: ₹5 once a sitting, always the restaurant's — and DERIVED
+
+A table ordering starters, mains and dessert places three orders and owes NOKVO
+₹5. The obvious shape is a marker on the sitting that `place_order` stamps, and
+**it was written and then removed**: a marker has to be *cleared* by every path
+that undoes the round it was charged on — a staff cancellation, the sweeper's
+unpaid expiry, and a refund. Three writers, each of which could forget, and a
+table eats free when one does.
+
+So `calculate_totals` asks the orders instead: *has any order on this sitting
+that is not cancelled already carried a fee?* That cannot drift from the orders
+it is a statement about, and a cancelled round stops counting the instant it is
+cancelled with no code anywhere to remember that it should.
+
+**The diner is never charged it**, whatever §185's switch says — a term, not a
+setting. And that is what keeps the change small, again entirely §185's doing:
+`service_paise` is 0, so `includes_phrase` names no fee, the Flow's `fee_line`
+falls to its published `EMPTY` sentinel, and **settlements, payouts, Easy Split,
+invoices and refunds need no change at all.** §19's subtraction holds a third
+time.
+
+### ⚠️ No order minimum at a table, and a test found it
+
+`min_order_paise` asks whether an order is worth fulfilling, and the answer is
+about dispatch: a ₹120 delivery costs more in rider than it earns. Dine-in has
+no dispatch — the kitchen is already serving this table — and rounds are small
+by nature. The second round of a ₹440 meal was being refused as *"below the
+minimum"*, which is a refusal no waiter would ever make. Reported as `0` rather
+than branched around at placement, so every screen that would print "₹200
+minimum" stays silent without being taught about modes.
+
+### Where the seating lives, and the name nothing had
+
+`table_sitting_members`, one row per phone per sitting — not a column on
+`DinerSession`, whose own docstring keeps cart-adjacent state out so that *"a
+stale session row can never be mistaken for a stale cart"*. A membership row
+also answers "who is at table 7", which the kitchen ticket needs.
+
+⚠️ **AND NOTHING IN THIS SCHEMA STORED A DINER'S NAME.** `diners` has no name
+column, and `app/channels/routing.py` has been yielding the inbound `contacts`
+array that carries one straight into a discarded `_contacts` since it was
+written. A shared table is the first surface that needs it: "Biryani ×1" on a
+six-person ticket tells a waiter nothing about which chair it goes to. The
+profile name is captured at seating, snapshotted onto `order_items` at
+placement for the reason every other column there is, and falls back to the last
+four digits of the number so a label is never empty.
+
+### The scan, and the first identity to come out of a diner's words
+
+⚠️ **NOTHING IN THIS CODEBASE PARSED INBOUND TEXT TO IDENTIFY ANYTHING.** The
+restaurant comes from the Meta `phone_number_id` (`resolve_tenant`, which fails
+closed); every `wa.me` handoff in the product works by phone-number targeting,
+and the prefilled text has always been just the diner's first message. The table
+is the first thing a message has had to tell us.
+
+The rung sits above every language path, for the catalog button's reason —
+`TBLK7M2P` is not language — and **above the cart resolution it enables**: seat
+first, or the first dish lands in a personal cart. Every refusal is a
+fall-through: an unknown code, a table out of service, a restaurant with dine-in
+off. `test_a_message_that_is_not_our_table_seats_nobody` asserts the message
+reached the router, which is stronger than asserting it got a reply.
+
+⚠️ **AND IT ANSWERS WITH THE MENU, NOT A CHECKOUT FLOW.** The obvious reading of
+"a flow is sent and they order from there" is the checkout form, and it is the
+wrong one: that form prices a cart, and somebody who has just sat down has
+nothing in theirs. `navigation.greeting` already decides whether that is a Flow
+or a category list.
+
+### ⚠️ No new Flow screen, and v2 is the one that matters
+
+`CartTotals.takeaway` means "nobody is delivering this", which is now true of two
+modes — so **every existing fork already routed dine-in down the no-address
+path.** That is §169's promise paying off literally. What changed is wording.
+
+The rung that serves real diners is **v2, the published Flow**
+(`ordering_flow_v3_enabled` defaults false), and publishing one is the single
+irreversible act in this repository. So "Table 7" rides a text slot v2 already
+renders, exactly as §185 removed the fee by letting `fee_line` fall to `EMPTY`.
+Per-line attribution rides the line text for the same reason.
+
+⚠️ **`place_order` READ `totals.takeaway` TO WRITE THE MODE**, which was right
+while that flag had one meaning: `takeaway if totals.takeaway else delivery`
+would have labelled every table's round a COLLECTION — telling a diner to fetch
+food they are sitting next to. `CartTotals.mode` is what it reads now.
+
+### ⚠️ A test caught the console offering to deliver somebody's dinner elsewhere
+
+The cart's mode switch exists so a diner can undo a choice they made while
+browsing. Dine-in was not chosen by a tap — it was established by the sticker on
+the table they are sitting at — so "Deliver instead" offered to send their meal
+to an address they have not given, from a cart their friends are also adding to.
+The way out of a sitting is staff closing it.
+
+### A field the renderer reads has to exist on both shapes
+
+`TotalsOut`'s own docstring said so, and warned about this exact
+`AttributeError`: *"`render.cart_summary` IS HANDED EITHER OF THESE TWO
+OBJECTS… so a field the renderer reads has to exist on both."* Reading
+`totals.mode` broke three tests immediately. The fix was to add the field to the
+schema rather than guard the read — and `LineOut` gained `added_by_wa_id` for
+the same rule.
+
+### The contracts, and the first choice ever taken back
+
+**customer-terms v6** and **restaurant terms v8**.
+
+For a diner, v6 is the most favourable version published: no platform fee, no
+delivery charge, no minimum. Most of it is **new** rather than changed — §9
+answers three questions a shared basket raises and no earlier version had to:
+who may remove somebody else's dish, who is paying when one person taps, and
+what happens to a round nobody paid for when the staff close the table.
+
+For a restaurant, v8's substantive change is **the unit, not the amount**. Every
+version from v1 to v7 charged per order and §4.3 said so — *"flat, per order —
+not per item and not a percentage"*. A fee covering a whole visit is a different
+commercial shape, so the clause now carries a `Charged` column.
+
+⚠️ **AND v8 TAKES A CHOICE AWAY, WHICH NO PREVIOUS VERSION HAS DONE.** §185 gave
+a restaurant the choice of bearing the fee; on dine-in they always bear it,
+because a diner eating in a dining room must not be shown a platform fee on a
+bill a waiter brings them. That is stated where the choice is described rather
+than in a footnote.
+
+⚠️ **THIS IS THE FOURTH `CURRENT_VERSION` BUMP IN THREE DAYS** — v6, v7, v8, and
+customer-terms v4 through v6. Every bump makes every acceptance historical and
+gates un-opened kitchens until the owner re-signs. Unlike §187 there is no
+in-flight campaign to fold this into, so it is a second ask of every restaurant.
+That cost is real and was accepted: a kitchen cannot be sold dine-in against an
+agreement describing a world with two fulfilment modes in it.
+
+### Deliberately left alone
+
+- **The checkout Flow's screens.** Dine-in adds none, and could not: v2 is
+  published. A proper dine-in screen waits for v3 to be published, which is a
+  separate irreversible decision.
+- **`out_for_delivery` on the dine-in path.** Unreachable, like a collection's —
+  and it still carries wording, because the assert in `app/models/order.py`
+  demands every state be answerable and a state nobody can reach is still one
+  somebody could set by hand.
+- **An idle backstop for a sitting nobody closed.** The plan identified it and
+  it is not here: staff-close is the only exit, so a table left open keeps
+  resolving its diners to a cart they cannot check out. ⚠️ **This is the known
+  gap in this entry** — a sweeper modelled on `app/orders/sla.py` is the next
+  thing dine-in needs, and until it exists a forgotten table is a support call.
+- **Deleting a table with an open sitting.** Still permitted, still cascades the
+  sitting with it. Deactivating is offered first, and §189's confirmation
+  already says the sticker stops working.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/models/table.py` — `TableSitting` and `TableSittingMember`, beside §189's table |
+| Added | `app/dine_in/sittings.py` — open, join, move, close, and the label a ticket prints |
+| Added | `alembic/versions/d8a2c61f4b37_dine_in_sittings.py` — two tables, five columns, three constraint rewrites |
+| Added | `app/legal/customer-terms/v6.md` — §9, and no fee at a table |
+| Added | `app/legal/terms/v8.md` — §4.3's third row, charged once per sitting |
+| Added | `tests/cart/test_dine_in.py`, `tests/cart/test_dine_in_scan.py` |
+| Changed | `app/models/cart.py` — `uq_active_cart_per_diner` narrowed, `uq_cart_line` widened, `table_sitting_id`, `added_by_wa_id` |
+| Changed | `app/models/order.py` — `FulfilmentMode.dine_in`, `table_sitting_id`, `table_label`, `ordered_by_*`, `DINE_IN_STATUS_LABELS` |
+| Changed | `app/models/restaurant.py` — `dine_in_enabled`, and why it is not a fourth `FulfilmentModes` |
+| Changed | `app/cart/service.py` — `seated_at`, the shared cart, the third fee derived per sitting, no minimum |
+| Changed | `app/cart/resolver.py` — the asking diner's own lines first |
+| Changed | `app/orders/service.py` — the mode from `totals.mode`, the sitting, the per-line attribution |
+| Changed | `app/api/webhooks.py` — the scan rung, and `contacts` stops being discarded |
+| Changed | `app/api/tables.py` — occupancy on the list, `POST /{id}/close` |
+| Changed | `app/api/diner.py` — `mode` on `TotalsOut`, `added_by_wa_id` on `LineOut` |
+| Changed | `app/chat/render.py`, `order_flow_v2.py`, `order_flow_v3.py` — the wording, the attribution, no mode switch at a table |
+| Changed | `app/api/admin.py` — both new tables join `_CASCADES` |
+| Changed | `app/models/terms.py` → `v8`, `app/api/legal.py` → customer-terms `v6` |
+| Changed | `frontend/lib/api.ts`, `components/console/OrderCard.tsx`, `components/tables/TableCard.tsx` |
+| Changed | five test conftests — the sitting tables are a dependency of every cart operation now |
+
+### Verified
+
+**4532 passed, 21 skipped** — 43 more than §189, of which 10 came from the
+authorisation sweep walking the new close route by itself. `tsc --noEmit` and
+`npm run build` clean.
+
+⚠️ **FIVE THINGS WERE CAUGHT BY TESTS OR ASSERTS DURING THIS WORK RATHER THAN
+BY REVIEW, AND THEY ARE LISTED BECAUSE THEY ARE THE EVIDENCE THAT THE GUARDS
+WORK** — not as a ritual:
+
+| Caught by | What it caught |
+|---|---|
+| `test_the_cascade_lists_match_the_actual_schema` | `table_sittings` and `table_sitting_members` missing from `_CASCADES`, so a delete would under-report |
+| `BelowMinimum` on a second round | the order minimum refusing a table its dessert — a product decision nobody had made |
+| `test_the_cart_names_who_ordered_what` | the cart offering "Deliver instead" to somebody sitting at table 7 |
+| three greeting tests | `TotalsOut` missing `mode`, which its own docstring warns about in those words |
+| `test_a_second_round_is_charged_no_fee` | a `NameError` for the `orderers` lookup that had been referenced but never written |
+
+⚠️ **AND TWO THINGS WERE NOT CAUGHT BY ANYTHING.** The `resolver.py` bug — one
+diner deleting another's dish — and `place_order` writing
+`FulfilmentMode.takeaway` from `totals.takeaway` were both found by reading, and
+both would have been invisible in production: the first reports success, the
+second produces a valid order with the wrong word on it. Their tests were
+written after the fix and do not claim otherwise.

@@ -244,6 +244,28 @@ class Restaurant(Base):
     fee_borne_by_restaurant: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
+    #: WHETHER THIS RESTAURANT TAKES DINE-IN ORDERS (§190).
+    #:
+    #: ⚠️ **NOT A FOURTH VALUE OF `fulfilment_modes`, AND THE DISTINCTION IS THE
+    #: ONE THAT ENUM'S DOCSTRING DRAWS.** That column is the restaurant's OFFER
+    #: — "what a diner may be given the choice of" — and `asks()` is true only
+    #: for `both`. Dine-in is never offered as a choice: the table answers the
+    #: question by being scanned. Adding it there would force `asks()` to
+    #: express a combinatorial offer it was built not to express.
+    #:
+    #: ⚠️ **AND A COLUMN RATHER THAN AN `ordering_*` SETTING.** Those are scoped
+    #: by `ordering_pilot_restaurant_ids`, whose own comment warns that leaving
+    #: the list empty "ships that feature to every tenant at once". A column
+    #: defaults false per row and has no such footgun — and dine-in is a thing a
+    #: restaurant HAS (tables, with stickers on them), not a rollout cohort.
+    #:
+    #: Defaults false, so this changes nothing for any existing row: a scan at a
+    #: restaurant that has not turned it on falls through to the ordinary
+    #: greeting, exactly as an unknown code does.
+    dine_in_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)
 
     # ------------------------------------------------------ operating rules
