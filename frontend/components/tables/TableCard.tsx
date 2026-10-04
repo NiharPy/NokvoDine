@@ -1,0 +1,201 @@
+"use client";
+
+import { useState } from "react";
+
+import { ApiError, deleteTable, updateTable, type Table } from "@/lib/api";
+
+/**
+ * One table: its name, the code printed on it, and the QR a diner scans.
+ *
+ * ⚠️ **THE CODE IS SHOWN, NOT HIDDEN BEHIND THE IMAGE.** It is printed on
+ * furniture and is not a secret — and an owner whose sticker is scuffed needs
+ * to be able to read it off this screen and tell a diner to type it.
+ *
+ * Same conventions as the rest of this console: plain `useState`, no optimistic
+ * updates, the server's answer is what renders.
+ */
+export default function TableCard({
+  table,
+  qr,
+  onChange,
+  onRemove,
+}: {
+  table: Table;
+  qr: string | null;
+  onChange: (updated: Table) => void;
+  onRemove: (id: number) => void;
+}) {
+  const [renaming, setRenaming] = useState(false);
+  const [label, setLabel] = useState(table.label);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  async function run(work: () => Promise<void>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await work();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "That didn't work.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-xl border border-black/10 bg-white p-4 dark:border-white/10 dark:bg-neutral-900">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          {renaming ? (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void run(async () => {
+                  onChange(await updateTable(table.id, { label }));
+                  setRenaming(false);
+                });
+              }}
+              className="flex items-center gap-2"
+            >
+              <input
+                autoFocus
+                value={label}
+                onChange={(event) => setLabel(event.target.value)}
+                maxLength={40}
+                className="w-32 rounded-lg border border-black/15 bg-transparent px-2 py-1 text-sm dark:border-white/20"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="text-xs font-medium underline underline-offset-4 disabled:opacity-60"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLabel(table.label);
+                  setRenaming(false);
+                  setError(null);
+                }}
+                className="text-xs text-neutral-500 underline underline-offset-4"
+              >
+                Cancel
+              </button>
+            </form>
+          ) : (
+            <>
+              <h3 className="truncate text-base font-semibold">{table.label}</h3>
+              <p className="mt-0.5 font-mono text-xs text-neutral-500">
+                {table.code}
+              </p>
+            </>
+          )}
+        </div>
+
+        {!table.active && (
+          <span className="shrink-0 rounded-full bg-black/5 px-2 py-0.5 text-[11px] font-medium text-neutral-500 dark:bg-white/10">
+            Out of service
+          </span>
+        )}
+      </div>
+
+      <div className="mt-3 flex aspect-square w-full items-center justify-center rounded-lg border border-black/[0.06] bg-white p-3 dark:border-white/[0.08]">
+        {qr ? (
+          // eslint-disable-next-line @next/next/no-img-element -- a blob URL
+          // from an authenticated fetch; `next/image` would re-request it
+          // server-side without the session cookie.
+          <img
+            src={qr}
+            alt={`QR code for ${table.label}`}
+            className="h-full w-full object-contain"
+          />
+        ) : table.wa_link === null ? (
+          /* ⚠️ THE GAP IS EXPLAINED WHERE THE CODE WOULD HAVE BEEN. A QR built
+             with no WhatsApp number opens a chat with nobody, and this sticker
+             gets laminated — better an empty square that says why than a code
+             that silently goes nowhere. */
+          <p className="px-2 text-center text-xs leading-relaxed text-neutral-500">
+            Connect your WhatsApp number in{" "}
+            <a href="/whatsapp" className="underline underline-offset-2">
+              WhatsApp
+            </a>{" "}
+            to print this code.
+          </p>
+        ) : (
+          <p className="text-xs text-neutral-400">Loading…</p>
+        )}
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
+        {!renaming && (
+          <button
+            onClick={() => setRenaming(true)}
+            className="font-medium underline underline-offset-4"
+          >
+            Rename
+          </button>
+        )}
+        <button
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              onChange(await updateTable(table.id, { active: !table.active }));
+            })
+          }
+          className="text-neutral-500 underline underline-offset-4 disabled:opacity-60"
+        >
+          {table.active ? "Take out of service" : "Put back in service"}
+        </button>
+
+        {confirming ? (
+          <span className="flex items-center gap-2">
+            <button
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await deleteTable(table.id);
+                  onRemove(table.id);
+                })
+              }
+              className="font-medium text-red-600 underline underline-offset-4 disabled:opacity-60"
+            >
+              Delete for good
+            </button>
+            <button
+              onClick={() => setConfirming(false)}
+              className="text-neutral-500 underline underline-offset-4"
+            >
+              Keep
+            </button>
+          </span>
+        ) : (
+          <button
+            onClick={() => setConfirming(true)}
+            className="text-neutral-500 underline underline-offset-4"
+          >
+            Delete
+          </button>
+        )}
+      </div>
+
+      {/* ⚠️ SAID WHERE THE DELETE IS, NOT IN A TOOLTIP. The sticker outlives
+          the row: deleting a table leaves a QR on the furniture that resolves
+          to nothing, and a diner scanning it gets an ordinary greeting with no
+          explanation. "Out of service" keeps the code working as a refusal. */}
+      {confirming && (
+        <p className="mt-2 text-[11px] leading-relaxed text-neutral-500">
+          The sticker already on this table will stop working. If it is only out
+          of use for now, take it out of service instead.
+        </p>
+      )}
+
+      {error && (
+        <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-300">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}

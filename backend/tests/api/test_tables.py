@@ -1,0 +1,248 @@
+"""`/api/tables` — the tables an owner adds, and the codes printed on them.
+
+README §189. The code is minted, never accepted from a request, and
+`test_a_restaurant_cannot_choose_its_own_code` is the one that matters: a
+restaurant picking its own could collide with another of its tables, pick a
+shape `codes.find` cannot recognise, or — with an `ND` prefix — have every scan
+of it swallowed by the order-code lookup in `app/api/webhooks.py`.
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+
+from app.dine_in import codes
+from app.models import Restaurant, UserRole
+from app.models.table import RestaurantTable
+
+
+@pytest.fixture
+async def owner(client, restaurant, make_user, sign_in):
+    sign_in(client, await make_user("owner", role=UserRole.owner, restaurant=restaurant))
+    return restaurant
+
+
+@pytest.fixture
+async def connected(db, owner):
+    """A restaurant whose WhatsApp number is set, so a QR has a destination."""
+    owner.whatsapp_phone = "917816002797"
+    await db.commit()
+    return owner
+
+
+# ------------------------------------------------------------------- the CRUD
+
+
+async def test_a_new_restaurant_has_no_tables(client, owner):
+    assert (await client.get("/api/tables")).json() == []
+
+
+async def test_adding_a_table_mints_a_code(client, owner):
+    created = await client.post("/api/tables", json={"label": "7"})
+
+    assert created.status_code == 201
+    body = created.json()
+    assert body["label"] == "7"
+    assert body["active"] is True
+    # ⚠️ THE SHAPE, NOT JUST THE PRESENCE. A code the scanner cannot recognise
+    # is a sticker nobody can use, and `codes.PATTERN` is the only definition
+    # of what recognisable means.
+    assert codes.PATTERN.fullmatch(body["code"]), body["code"]
+
+
+async def test_the_label_is_tidied_before_it_is_stored(client, owner):
+    """"Table  7" and "Table 7" must not both exist — they read as the same
+    table to every human and differ only to the unique constraint."""
+    first = await client.post("/api/tables", json={"label": "Table  7"})
+    assert first.json()["label"] == "Table 7"
+
+    clash = await client.post("/api/tables", json={"label": "Table 7"})
+    assert clash.status_code == 409
+
+
+async def test_two_tables_cannot_share_a_label(client, owner):
+    """⚠️ A KITCHEN WITH TWO TABLE 7s HAS A TICKET NOBODY CAN DELIVER. The
+    refusal names the label, because "409" alone does not tell an owner which
+    of the names they typed was already taken."""
+    assert (await client.post("/api/tables", json={"label": "7"})).status_code == 201
+
+    clash = await client.post("/api/tables", json={"label": "7"})
+    assert clash.status_code == 409
+    assert "7" in clash.json()["detail"]
+
+
+async def test_a_blank_label_is_refused(client, owner):
+    assert (await client.post("/api/tables", json={"label": "   "})).status_code == 422
+
+
+async def test_tables_come_back_in_the_order_they_were_added(client, owner):
+    for label in ("7", "2", "10"):
+        await client.post("/api/tables", json={"label": label})
+
+    # Not sorted by label: "10" sorts before "2" as a string, and parsing a
+    # label into a number invents a schema the owner did not agree to.
+    assert [t["label"] for t in (await client.get("/api/tables")).json()] == [
+        "7", "2", "10",
+    ]
+
+
+async def test_renaming_a_table_keeps_its_code(client, owner):
+    """⚠️ A RENAME MUST NOT BE A REPRINT. The sticker is already on the table;
+    an owner fixing a typo does not expect to walk the floor afterwards."""
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    renamed = await client.patch(
+        f"/api/tables/{table['id']}", json={"label": "Window 7"}
+    )
+
+    assert renamed.json()["label"] == "Window 7"
+    assert renamed.json()["code"] == table["code"]
+
+
+async def test_a_table_can_be_taken_out_of_service(client, owner):
+    """Deactivating rather than deleting is what an owner means for a table
+    that is out for repair — the orders that reference it survive."""
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    off = await client.patch(f"/api/tables/{table['id']}", json={"active": False})
+
+    assert off.json()["active"] is False
+    assert off.json()["label"] == "7", "a PATCH of one field must not blank the other"
+
+
+async def test_a_table_can_be_deleted(client, db, owner):
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    assert (await client.delete(f"/api/tables/{table['id']}")).status_code == 204
+    assert (await client.get("/api/tables")).json() == []
+
+
+# ----------------------------------------------------------------- the code
+
+
+async def test_a_restaurant_cannot_choose_its_own_code(client, db, owner):
+    """⚠️ A KITCHEN MUST NOT BE ABLE TO PRICE ITS OWN TABLE CODE.
+
+    Pydantic ignores unknown keys, so this does not 422 — the field is accepted
+    and discarded, which is the behaviour worth pinning. An `ND` prefix is the
+    specific danger: it would be read as an order code by
+    `app/api/webhooks.py`, and every scan of that table answered with "no such
+    order".
+    """
+    created = await client.post(
+        "/api/tables", json={"label": "7", "code": "NDTABLE1"}
+    )
+
+    assert created.json()["code"] != "NDTABLE1"
+    assert codes.PATTERN.fullmatch(created.json()["code"])
+
+
+async def test_every_table_gets_a_different_code(client, owner):
+    for label in ("1", "2", "3", "4", "5"):
+        await client.post("/api/tables", json={"label": label})
+
+    minted = [t["code"] for t in (await client.get("/api/tables")).json()]
+    assert len(set(minted)) == len(minted)
+
+
+# ------------------------------------------------------------------ the link
+
+
+async def test_the_link_carries_the_code_and_the_restaurants_number(
+    client, connected
+):
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    assert table["wa_link"].startswith("https://wa.me/917816002797?text=")
+    # The code survives URL encoding, which is the only part of the prefilled
+    # text that has to.
+    assert table["code"] in table["wa_link"]
+
+
+async def test_a_restaurant_with_no_whatsapp_number_gets_no_link(client, owner):
+    """⚠️ **NULL, NOT A LINK TO NOWHERE.** `restaurants.whatsapp_phone` is
+    nullable — "existing restaurants have none and must keep working" — and a
+    QR built without it opens a chat with nobody. A sticker is laminated and
+    put on furniture, so a wrong one is expensive to withdraw."""
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    assert table["wa_link"] is None
+
+
+# -------------------------------------------------------------------- the QR
+
+
+async def test_the_qr_renders_as_svg(client, connected):
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    image = await client.get(f"/api/tables/{table['id']}/qr.svg")
+
+    assert image.status_code == 200
+    assert image.headers["content-type"].startswith("image/svg+xml")
+    assert b"<svg" in image.content
+    # ⚠️ NOT CACHED: the code is stable but the link points at the restaurant's
+    # number, so a number change must produce a different image on the next
+    # print.
+    assert "no-store" in image.headers["cache-control"]
+
+
+async def test_the_qr_is_refused_before_a_number_is_connected(client, owner):
+    """A 409, the code `app/core/tenancy.py` uses for "this account is not
+    ready for what you asked" — there is nothing wrong with the request, and
+    the message says what to do about it."""
+    table = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    refused = await client.get(f"/api/tables/{table['id']}/qr.svg")
+
+    assert refused.status_code == 409
+    assert "WhatsApp" in refused.json()["detail"]
+
+
+# ----------------------------------------------------------------- tenancy
+
+
+async def test_another_tenant_cannot_see_or_touch_these_tables(
+    client, db, owner, make_user, sign_in
+):
+    """Scoped from the session, never from a body — the rule
+    `tests/api/test_route_authz.py` enforces on the assembled app. The intruder
+    gets a 404 rather than a 403, because a 403 would confirm the id exists in
+    somebody else's restaurant."""
+    mine = (await client.post("/api/tables", json={"label": "7"})).json()
+
+    other = Restaurant(slug="other", name="Other Kitchen", owner_phone="919000000002")
+    db.add(other)
+    await db.commit()
+    await db.refresh(other)
+    sign_in(client, await make_user("intruder", role=UserRole.owner, restaurant=other))
+
+    assert (await client.get("/api/tables")).json() == []
+    assert (await client.get(f"/api/tables/{mine['id']}/qr.svg")).status_code == 404
+    assert (
+        await client.patch(f"/api/tables/{mine['id']}", json={"label": "stolen"})
+    ).status_code == 404
+    assert (await client.delete(f"/api/tables/{mine['id']}")).status_code == 404
+
+    # And the victim's table is untouched.
+    survivor = (
+        await db.execute(
+            select(RestaurantTable).where(RestaurantTable.id == mine["id"])
+        )
+    ).scalar_one()
+    assert survivor.label == "7"
+
+
+async def test_two_restaurants_may_hold_the_same_label(client, db, owner, make_user, sign_in):
+    """Uniqueness is per restaurant, never global. Every restaurant has a
+    table 7, and the tenant is resolved from the number a scan arrives on
+    rather than from anything in the code."""
+    await client.post("/api/tables", json={"label": "7"})
+
+    other = Restaurant(slug="other", name="Other Kitchen", owner_phone="919000000002")
+    db.add(other)
+    await db.commit()
+    await db.refresh(other)
+    sign_in(client, await make_user("second", role=UserRole.owner, restaurant=other))
+
+    assert (await client.post("/api/tables", json={"label": "7"})).status_code == 201

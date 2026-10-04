@@ -748,6 +748,12 @@ _CASCADES: tuple[str, ...] = (
     # other way: a request from a business no longer on the platform describes
     # nothing either.
     "restaurant_feedback",
+    # The dining-room tables and the QR codes printed on them (§189). They go
+    # with the restaurant for `support_tickets`' reason: a code resolving to a
+    # kitchen that no longer exists resolves to nothing. Counted because an
+    # owner reading the confirmation should see that the floor goes too — the
+    # stickers outlive the rows and nothing can reach back to peel them off.
+    "restaurant_tables",
     # ⚠️ `payouts` AND `invoices` USED TO BE HERE. Both moved to `_ORPHANS`
     # in README §182 — see the argument there.
     # Permission to market to a diner, and the record of anyone who said STOP.

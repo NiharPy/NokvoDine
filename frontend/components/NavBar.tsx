@@ -56,6 +56,9 @@ const GROUPS: NavLink[][] = [
   ],
   [
     { href: "/delivery", label: "Delivery" },
+    // Ungated: a table QR is part of taking orders, not a plan feature. It sits
+    // beside Delivery because both answer "how does the food reach somebody".
+    { href: "/tables", label: "Tables" },
     { href: "/whatsapp", label: "WhatsApp" },
     { href: "/settings", label: "Settings" },
   ],

@@ -1237,6 +1237,79 @@ export const setFeeBearer = (fee_borne_by_restaurant: boolean) =>
     body: JSON.stringify({ fee_borne_by_restaurant }),
   });
 
+// ------------------------------------------------------------- dining tables
+//
+// The tables a diner can sit at, and the QR codes printed on them. README §189.
+// The code is minted by the server and is never sent from here: a code the
+// backend's scanner cannot recognise is a sticker nobody can use.
+
+export type Table = {
+  id: number;
+  /** What the restaurant calls it — "7", "Patio 2". Unique per restaurant,
+   *  because a kitchen with two Table 7s has a ticket nobody can deliver. */
+  label: string;
+  /** `TBL` + five characters. Shown so an owner can read their own code off
+   *  the screen when a sticker is scuffed. */
+  code: string;
+  active: boolean;
+  created_at: string;
+  /** The `wa.me` link this table's QR encodes.
+   *
+   *  ⚠️ NULL WHEN THE RESTAURANT HAS NOT CONNECTED A WHATSAPP NUMBER, and the
+   *  card must say so rather than print a code. A QR built without a number
+   *  opens a chat with nobody, and a sticker is laminated and stuck to
+   *  furniture — a wrong one is expensive to withdraw. */
+  wa_link: string | null;
+};
+
+export const getTables = () => request<Table[]>("/api/tables");
+
+export const createTable = (label: string) =>
+  request<Table>("/api/tables", {
+    method: "POST",
+    body: JSON.stringify({ label }),
+  });
+
+export const updateTable = (
+  id: number,
+  patch: { label?: string; active?: boolean },
+) =>
+  request<Table>(`/api/tables/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+
+export const deleteTable = (id: number) =>
+  request<void>(`/api/tables/${id}`, { method: "DELETE" });
+
+/** The QR image for one table, as a blob to point an `<img>` at.
+ *
+ *  ⚠️ **FETCHED WITH CREDENTIALS RATHER THAN PUT IN AN `<img src>`.** The route
+ *  is tenant-scoped behind the session cookie, and a cross-origin `<img>` does
+ *  not send one — the console runs on a different origin from the API in
+ *  development and in production both. So the bytes come through `fetch` and
+ *  become a blob URL, which also means the printed sheet shows an image that is
+ *  definitely the one this signed-in owner is allowed to see.
+ *
+ *  Not cached by the server: the code is stable but the link points at the
+ *  restaurant's WhatsApp number, so a number change must produce a new image.
+ */
+export async function fetchTableQr(id: number): Promise<Blob> {
+  const response = await fetch(`${API_URL}/api/tables/${id}/qr.svg`, {
+    credentials: "include",
+  });
+  if (!response.ok) {
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      // A non-JSON refusal still has a status worth reporting.
+    }
+    throw new ApiError(messageFrom(body, response.status), response.status);
+  }
+  return response.blob();
+}
+
 export type SettlementSettings = Pick<AdminRestaurantDetail,
   "bank_ifsc" | "bank_account_holder" | "cashfree_vendor_id">;
 

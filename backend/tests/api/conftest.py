@@ -96,6 +96,11 @@ _TABLES = [
         "menu_item_taste_edges",
         # WhatsApp sign-in issues and verifies codes against this.
         "login_codes",
+        # The dining-room tables (§189). A genuine dependency of the routes
+        # rather than only of their own tests: `DELETE /restaurants/{id}`
+        # counts them through `_CASCADES`, so a missing table is a 500 on the
+        # delete route — this list's stated failure mode.
+        "restaurant_tables",
         # The durable inbox. `/api/ultra/voice` reads it directly — it is the
         # only table the voice tracker has, because a finished row is all that
         # survives a transcribed voice note.
@@ -297,6 +302,11 @@ async def app(db: AsyncSession):
     # it and so `test_pricing.py` goes through the real tenancy chain rather
     # than the service behind it.
     from app.api.pricing import router as pricing_router
+    # The dining-room tables and their QR codes (§189). Mounted for
+    # `pricing`'s reason one line up: so the authorisation sweep walks it, and
+    # so `test_tables.py` goes through the real tenancy chain rather than the
+    # router behind it.
+    from app.api.tables import router as tables_router
 
     application = FastAPI()
     application.include_router(auth_router)
@@ -314,6 +324,7 @@ async def app(db: AsyncSession):
     application.include_router(billing_router)
     application.include_router(billing_hooks)
     application.include_router(pricing_router)
+    application.include_router(tables_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

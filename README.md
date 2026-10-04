@@ -23105,3 +23105,158 @@ been charged"* — and a refund promise on a payment nobody made is noise at bes
 the message is asserted against `refundable_if_diner_cancels` rather than a
 literal, so a test that passes cannot be a message naming a figure the refund
 will not pay.
+
+## 189. A table, a code, and a sticker to print (2026-10-04)
+
+The first half of dine-in, and it is console-only: an owner names their tables,
+NOKVO mints a code for each, and the console prints the QR codes to stick on
+them. **Nothing diner-facing changes.** A scan does nothing yet — recognising
+one, the shared cart, the sitting and the fee are all §190.
+
+Shipped on its own because it is useful on its own: the floor can be stickered
+before the ordering path exists, and this revision creates one empty table
+rather than touching a live ordering path.
+
+### ⚠️ The code is the opposite of every other opaque string in this schema
+
+`app/self_delivery/tokens.py` states the rule the rest of them follow — *"a link
+that reaches a phone over WhatsApp ends up in backups and screenshots, so the
+database keeps only something to compare against"* — and `terms_acceptances`,
+`orders.tracking_token_hash` and the rider links all store a hash and expire
+within hours.
+
+**A table code is printed on furniture.** Hashing something already published on
+a sticker buys nothing and costs the ability to show an owner their own code when
+a sticker is scuffed. So it is stored in plaintext, looked up directly, and
+never expires — which makes `menu_items.slug` the precedent, not `tokens.py`.
+
+What it reaches is bounded on purpose, and that is what makes the plaintext
+defensible: one table's sitting at one restaurant. Anyone who photographs a
+sticker can join that table remotely, so §190's rounds are prepaid — a stranger
+pays for food they must then come and collect — and staff can close the sitting.
+
+### ⚠️ The collision that would have been invisible
+
+`app/api/webhooks.py:363` scans **every inbound message** for
+`\bND[A-Z0-9]{4,14}\b` to catch a diner quoting an order code, and it runs on
+exactly the text a table scan arrives in. `NDT7X2K` reads perfectly well on a
+sticker and matches that pattern exactly — so every scan of that table would have
+been answered with "no such order", and nothing would have errored.
+
+The prefix `TBL` is what prevents it, so the prefix is what is pinned.
+`test_a_table_code_is_never_read_as_an_order_code` runs the order-code regex
+against 200 minted codes, and it holds a **copy** of that regex rather than
+importing it: importing would make the test pass automatically if somebody
+widened the order scan to cover `TBL…`, and "the two patterns agree with each
+other" is not the property worth having.
+
+### The alphabet excludes 0, O, 1, I and L
+
+Staff read these aloud across a service counter and type them when a sticker is
+scuffed. A code nobody can dictate is a support call, so the five characters
+anybody would misread are simply not in it — 31 characters, `TBL` plus five, 28.6
+million codes against a uniqueness requirement that is only ever per restaurant.
+
+### ⚠️ The label is unique too, and that is a product decision
+
+A kitchen with two tables called "7" has a ticket nobody can deliver: a waiter
+reading "Table 7" off the board must find exactly one table. `uq_table_restaurant_label`
+refuses the duplicate and the route turns it into a 409 naming the label — "409"
+alone does not tell an owner which of the names they typed was already taken.
+
+The label is whitespace-collapsed first, because "Table  7" and "Table 7" read
+as the same table to every human and differ only to the constraint.
+
+### ⚠️ A restaurant with no WhatsApp number has no destination
+
+`restaurants.whatsapp_phone` is nullable — *"existing restaurants have none and
+must keep working"* — and a QR built without it opens a chat with nobody. A
+sticker gets laminated and glued to furniture, so a wrong one is expensive to
+withdraw.
+
+`TableOut.wa_link` is therefore `null` rather than a link to nowhere, the QR
+route answers **409** (tenancy's code for "this account is not ready for what you
+asked"), and the card explains the gap where the code would have been, pointing
+at the WhatsApp page.
+
+⚠️ **AND CHANGING THAT NUMBER INVALIDATES EVERY STICKER ALREADY PRINTED.** The
+code is stable; the link is not. Nothing here can prevent that — what it can do
+is refuse to cache the image, so a reprint after a number change is correct.
+
+### ⚠️ The QR is fetched with credentials, not pointed at
+
+The obvious implementation is `<img src="…/qr.svg">`. That fails: the route is
+tenant-scoped behind the session cookie and the console runs on a different
+origin from the API, where a cross-origin `<img>` sends no cookie. So
+`fetchTableQr` pulls the bytes through `fetch` with `credentials: "include"` and
+the page holds blob URLs — revoked on unmount, because a blob URL is a
+document-lifetime reference and one per table per visit is a leak that only shows
+up on a long shift.
+
+**SVG, not PNG**, because this is the one image in the product whose resolution
+is chosen by a printer rather than a screen. **Error correction `M`, not `L`**:
+the code lives on a restaurant table and will be splashed, scuffed and half
+covered by a napkin.
+
+### No new dependency, at either end
+
+`qrcode==8.2` was already in `requirements.txt`, carried since
+`app/core/mfa.py:qr_ascii` rendered a TOTP secret as terminal art. Its SVG
+factory needs no Pillow. The frontend gains nothing at all: printing is
+`window.print()` over a `print:`-variant layout, the convention
+`app/h/[token]/document/[code]/page.tsx` already states — *"`window.print()` IS
+THE DOWNLOAD, and there is no PDF library anywhere in this stack"*.
+
+### ⚠️ The delete tally caught itself
+
+`restaurant_tables` cascades off `restaurants`, and
+`test_the_cascade_lists_match_the_actual_schema` walks `Base.metadata` for every
+such foreign key and diffs it against `_CASCADES`. It failed the moment the model
+existed, which is exactly what it is for: *"a table missing from them costs
+nothing at runtime and produces a response that quietly understates what was
+destroyed. Nobody would notice."*
+
+The count now includes the floor — and an owner reading that confirmation should
+see it, because the stickers outlive the rows and nothing can reach back to peel
+them off.
+
+### Deliberately left alone
+
+- **Everything a diner can see.** `FulfilmentMode` gains no `dine_in` value here,
+  no message is scanned for a code, and `app/dine_in/codes.find` is written and
+  tested but called by nothing yet. §190 is where a scan means something; a
+  half-wired diner path is worse than none.
+- **Deleting a table is still a real delete.** §190 has to guard it against an
+  open sitting. Deactivating is offered first and the confirmation says why — the
+  sticker stops working and a diner scanning it gets an ordinary greeting with no
+  explanation.
+- **The sheet carries no restaurant name.** `User` does not have one and fetching
+  the restaurant to letterhead a printout is a request for decoration. What has
+  to be legible once the page is cut up is the table's own label.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/dine_in/codes.py` — the alphabet, the pattern, the minter and the scan, in one place |
+| Added | `app/models/table.py`, `app/schemas/table.py`, `app/api/tables.py` |
+| Added | `alembic/versions/c3f1a7e49d82_dine_in_tables.py` — one empty table |
+| Added | `tests/dine_in/test_codes.py`, `tests/api/test_tables.py` |
+| Added | `frontend/app/(console)/tables/page.tsx`, `components/tables/{TableCard,PrintSheet}.tsx` |
+| Changed | `app/api/admin.py` — `restaurant_tables` joins `_CASCADES` |
+| Changed | `app/main.py`, `app/models/__init__.py` |
+| Changed | `frontend/lib/api.ts`, `components/NavBar.tsx` |
+| Changed | `tests/api/conftest.py` — the router and the table the sweep needs |
+
+### Verified
+
+**4489 passed, 21 skipped.** 24 new tests of this feature's own, plus **10 the
+authorisation sweep added by itself**: `test_route_authz.py` parametrises over
+`app.routes`, so the five new routes were walked without being named anywhere —
+and passed, which is what says `/api/tables` is tenant-scoped through the real
+dependency chain rather than by inspection.
+
+`tsc --noEmit` and `npm run build` clean, with `/tables` in the route list.
+
+The cascade guard was confirmed failing before `_CASCADES` was updated, which is
+how it earned its place in this entry rather than being assumed.

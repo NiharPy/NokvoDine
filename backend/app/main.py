@@ -40,6 +40,7 @@ from app.api import (
     pricing,
     settlement,
     subscription,
+    tables,
     terms,
     ultra,
     support,
@@ -428,6 +429,10 @@ app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
 app.include_router(pricing.router)
+# The tables a diner can sit at and the QR codes printed on them (§189).
+# Its own router rather than a corner of the menu: a table is not a dish,
+# and the only thing the two share is the console they are managed from.
+app.include_router(tables.router)
 app.include_router(settlement.router)
 # The owner's own plan, and the button that ends it. README §182. Tenant
 # scoped: it takes no `restaurant_id`, and `test_route_authz` enforces that.

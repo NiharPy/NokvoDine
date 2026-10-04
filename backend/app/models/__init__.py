@@ -105,6 +105,7 @@ from app.models.subscription import (
     SubscriptionCharge,
     SubscriptionStatus,
 )
+from app.models.table import RestaurantTable
 from app.models.terms import CURRENT_VERSION, TermsAcceptance
 from app.models.llm_call import LLMCall
 from app.models.outbox import OrderEventLog, OutboxEvent, OutboxStatus
@@ -279,6 +280,7 @@ __all__ = [
     "Restaurant",
     "RestaurantFeedback",
     "RestaurantDocument",
+    "RestaurantTable",
     "RunStatus",
     "SERVING",
     "CHARGE_TERMINAL",
