@@ -23760,3 +23760,95 @@ incident.
   handset. ⚠️ **No Flow in this entry has been published, and publishing is not
   this repository's act** — `publish-flows.yml` is a manual workflow gated on
   typing PUBLISH.
+
+## 192. `publish` names one flow, and the list it reads stops drifting (2026-10-06)
+
+Asked to publish the dine-in form, two things turned out to be true: it could
+not be published at all, and publishing it would have published something else.
+
+### ⚠️ `flows publish` could not see the flow it was asked about
+
+`_publish` takes its candidate set from `_meta_status`, which fetches each
+stored id's status from Meta — and `table_flow_id` was not in its tuple. So
+§191's form could be provisioned, sit in DRAFT, render to nobody, and be
+**unpublishable by the only command that publishes**, with its id stored so
+every counter in §68 stayed silent.
+
+The comment directly above that tuple warns about this, in these words:
+
+> *"⚠️ v2 AND v3 WERE MISSING FROM THIS TUPLE, which made every tool built on it
+> blind to them… the id was stored, so nothing looked wrong."*
+
+Which makes §191 the **third** occurrence — v2 and v3 absent from the fetch,
+then present in the fetch and absent from the printer a human reads, then the
+table flow absent from both. Every one silent in the same way.
+
+So the list now exists once, as `flows.FLOWS`, and both halves derive from it.
+
+### ⚠️ And `publish <id> --yes` published everything
+
+```python
+drafts = {k: v for k, v in live.items() if v == "DRAFT"}
+for attr in drafts:
+    ok = await meta.publish_flow(flow_id, token)
+```
+
+Every draft on the account. So an operator typing that to ship dine-in would
+also have published **`checkout_v3`** — the consolidated checkout
+`ordering_flow_v3_published` says is deliberately not ready and §103 provisioned
+as a draft on purpose — on the surface a restaurant cannot trade without.
+
+The flow name is now positional and has no default:
+
+```
+flows publish 1 table         # what it would do
+flows publish 1 table --yes   # one flow
+flows publish 1 all --yes     # every draft, said out loud
+```
+
+`publish 1 --yes` **refuses**, and the refusal lists the names. Refusing an
+under-specified irreversible command is the correct failure; `all` still exists
+and now has to be typed, which is the difference between choosing to publish
+everything and not realising you had.
+
+A typo is answered **before any connection is opened** — the check used to live
+inside `_publish`, after it had opened a session and decrypted a tenant token,
+so `publish 1 tabel` came back as a database error from production instead of
+the list of flows.
+
+And a named flow that is not in DRAFT says *which* state it is in: already
+published, not provisioned, or status unreachable. "Nothing to do" reads as
+success and is the answer to a different question — the third case is the one
+that looks like the first.
+
+### ⚠️ The first guard I wrote for this was blind to the thing it guarded
+
+The test went in asserting that every `*_flow_id` column on the model appears in
+the tools. It passed, and it was worthless: `cart_flow_v2_id` ends in `_v2_id`,
+so a filter anchored on `_flow_id` **excluded the two checkout flows this file's
+entire history is about**. A guard that cannot see what it guards reports green,
+which is worse than not having one. It now matches on `"flow" in name and
+name.endswith("_id")`, and was confirmed to fail with either checkout flow or
+the table flow removed from `FLOWS`.
+
+### Nothing was published
+
+Nor could it be, and the sequence says why: the column is in a migration not yet
+applied anywhere, the code is not deployed, no account has a `table_flow_id`, and
+publishing needs the production database plus the credentials key to read a
+tenant's token. `publish` only moves an EXISTING draft.
+
+⚠️ **AND IT SHOULD NOT BE PUBLISHED UNTIL SOMEBODY HAS WALKED IT ON A HANDSET.**
+That is what DRAFT is for (§44), and §191's form is the first in this product to
+bind a `CheckboxGroup` to a dynamic `data-source` and the first to carry inline
+base64 images — exactly the constructs Meta answers with `validation_errors` in
+a 200 body. The order is: migrate, backfill thumbnails, `repair`, read `status`,
+scan a real table from a role-holding handset, then publish.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/onboarding/flows.py` — `FLOWS` as the one list, a required flow name, validation before connecting |
+| Added | `tests/channels/test_flows_cli.py` — the refusals, and `FLOWS` against the model |
+| Changed | `tests/channels/test_flow_repair.py` — the weaker guard removed, with a note saying why |

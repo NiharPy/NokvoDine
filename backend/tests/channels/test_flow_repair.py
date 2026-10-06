@@ -842,3 +842,13 @@ async def test_a_flow_that_still_carries_its_name_is_left_alone(
     assert account.cart_flow_v2_id == "good-v2"
     assert account.cart_flow_v3_id == "good-v3"
     assert account.table_flow_id == "good-table"
+
+
+# ------------------------------------------------- every flow is reachable by the tools
+#
+# ⚠️ MOVED TO `tests/channels/test_flows_cli.py`, which walks `flows.FLOWS`
+# against the model. The version that lived here inspected the module's SOURCE
+# for each column name and anchored its model filter on `_flow_id` — which does
+# not match `cart_flow_v2_id`, so it could not see the two checkout flows this
+# file's history is entirely about. A guard blind to what it guards reports
+# green, which is worse than not having one.

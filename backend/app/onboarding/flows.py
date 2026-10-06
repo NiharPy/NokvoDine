@@ -23,15 +23,26 @@ the root it fails twice over: no such python, and no such module.
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows status
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows repair
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows repair 1
-    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1
-    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 --yes
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 table
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 table --yes
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 all --yes
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows keys
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows keys 1
 
 ⚠️ `publish` IS THE ONLY IRREVERSIBLE COMMAND HERE, and without `--yes` it only
-prints what it would do. A published flow "cannot be deleted or updated
-afterwards" in Meta's own words. `status` shows DRAFT vs PUBLISHED, which is the
+prints what it would do. `status` shows DRAFT vs PUBLISHED, which is the
 distinction that matters and the one a stored flow id does not tell you.
+
+⚠️ **IT NAMES ONE FLOW, AND `publish 1 --yes` NOW REFUSES RATHER THAN DOING
+EVERYTHING.** It used to publish every draft on the account, which meant
+shipping dine-in would have taken `checkout_v3` live with it — a flow
+deliberately held in draft. `all` still exists and has to be typed.
+
+⚠️ **AND "CANNOT BE UPDATED AFTERWARDS" IS NO LONGER TRUE**, though it is still
+close enough to treat this as one-way. Meta's Lifecycle page documents editing a
+published flow; doing so returns it to DRAFT, which renders to nobody but
+role-holders — so an edit takes the flow OUT OF SERVICE until it is published
+again, and Meta keeps only the last five versions. See `app/onboarding/meta.py`.
 
 ⚠️ `repair` IS THE SAME CALL THE RECONCILER MAKES, not a second implementation.
 Idempotent by construction — each `_provision_*` returns immediately when its id
@@ -57,6 +68,42 @@ from app.core.db import SessionLocal
 from app.models import WhatsAppAccount
 
 log = logging.getLogger("nokvo.onboarding.flows")
+
+
+#: Every flow a tenant can have: the name an operator types, and the column.
+#:
+#: ⚠️ **ONE TABLE, BECAUSE THIS FILE HAS DRIFTED FROM THE MODEL THREE TIMES.**
+#: The columns used to be retyped in two places — the tuple `_meta_status`
+#: fetches and the labels `status` prints — and each addition missed one of
+#: them: v2 and v3 were absent from the fetch, then present in the fetch and
+#: absent from the printer, then §191's table flow was absent from both. Every
+#: occurrence was silent in the same way, because the id was stored.
+#:
+#: The cost was never cosmetic. **`publish` takes its candidate set from
+#: `_meta_status`**, so a flow missing from that tuple could be provisioned, sit
+#: in DRAFT, render to nobody, and be unpublishable by the only command that
+#: publishes.
+#:
+#: The names match `repair`'s vocabulary deliberately: an operator who read
+#: "repaired checkout_v3" should be able to type `publish 1 checkout_v3`.
+FLOWS: tuple[tuple[str, str], ...] = (
+    ("cart", "cart_flow_id"),
+    ("customize", "customize_flow_id"),
+    ("tracking", "tracking_flow_id"),
+    ("menu", "menu_flow_id"),
+    ("checkout_v2", "cart_flow_v2_id"),
+    ("checkout_v3", "cart_flow_v3_id"),
+    ("table", "table_flow_id"),
+)
+
+#: What `publish` accepts in place of a name to mean "every draft", spelled out
+#: rather than implied by omission — see `_publish`.
+EVERY = "all"
+
+
+def _column(name: str) -> str | None:
+    """The column one typed flow name refers to, or None."""
+    return next((attr for label, attr in FLOWS if label == name), None)
 
 
 def _usage() -> int:
@@ -125,10 +172,9 @@ async def _meta_status(account) -> dict[str, str]:
         # tenant that has six, and `flows publish` — whose draft set comes from
         # exactly this dict — could not publish the checkout flow at all. The
         # §68 shape once more: the id was stored, so nothing looked wrong.
-        for attr in (
-            "cart_flow_id", "customize_flow_id", "tracking_flow_id",
-            "menu_flow_id", "cart_flow_v2_id", "cart_flow_v3_id",
-        ):
+        # ⚠️ FROM `FLOWS`, NOT RETYPED. Three separate occurrences of this list
+        # drifting from the model is what put that table at the top of the file.
+        for _, attr in FLOWS:
             flow_id = getattr(account, attr, None)
             if not flow_id:
                 continue
@@ -160,23 +206,15 @@ async def _status() -> int:
             # One label width for all five, so a real flow id and a NULL line
             # up — a column that shifts per row is one nobody scans.
             live = await _meta_status(a)
+            # ⚠️ **ALSO FROM `FLOWS`.** This printer is the half that drifted
+            # the second time: v2 and v3 were added to the fetch above and not
+            # here, so `Diagnose -> flows-status` reported four flows for a
+            # tenant that has six — and the two it omitted were the CHECKOUT,
+            # the one a restaurant cannot trade without.
             for label, value in (
                 ("waba_id", a.waba_id),
                 ("access_token", _token_state(a)),
-                ("cart_flow_id", a.cart_flow_id),
-                ("menu_flow_id", a.menu_flow_id),
-                ("customize_flow_id", a.customize_flow_id),
-                ("tracking_flow_id", a.tracking_flow_id),
-                # ⚠️ **THE STATUS FETCH ABOVE ALREADY ASKED ABOUT THESE TWO AND
-                # THE PRINTER NEVER SHOWED THEM.** The same bug the tuple at the
-                # top of this file carries a warning about — "v2 AND v3 WERE
-                # MISSING… the id was stored, so nothing looked wrong" — fixed
-                # in the half that fetches and left in the half a human reads.
-                # `Diagnose -> flows-status` therefore reported four flows for a
-                # tenant that has six, and the two it omitted are the CHECKOUT,
-                # which is the one a restaurant cannot trade without.
-                ("cart_flow_v2_id", a.cart_flow_v2_id),
-                ("cart_flow_v3_id", a.cart_flow_v3_id),
+                *((attr, getattr(a, attr)) for _, attr in FLOWS),
             ):
                 suffix = ""
                 if label in live:
@@ -254,7 +292,9 @@ async def _repair(restaurant_id: int | None) -> int:
         return 1 if failed else 0
 
 
-async def _publish(restaurant_id: int, *, confirmed: bool) -> int:
+async def _publish(
+    restaurant_id: int, which: str, *, confirmed: bool
+) -> int:
     """Move this tenant's DRAFT flows to PUBLISHED.
 
     ⚠️ ONE WAY, AND THE ONLY IRREVERSIBLE COMMAND IN THIS FILE. Meta's own
@@ -269,6 +309,18 @@ async def _publish(restaurant_id: int, *, confirmed: bool) -> int:
     the app and for no diner at all. Nothing detected it: the ids were set, so
     §68's `not_provisioned` counter stayed silent, and the symptom was
     indistinguishable from "the bot just does not use flows".
+
+    ⚠️ **`which` IS REQUIRED, AND THAT IS THE WHOLE POINT OF THIS ARGUMENT.**
+    This command used to publish EVERY draft on the account, so
+    `publish 1 --yes` — typed to ship one flow — would also publish
+    `checkout_v3`, which `ordering_flow_v3_published` says is deliberately not
+    ready and which §103 provisioned as a draft on purpose. An operator shipping
+    dine-in would have taken the consolidated checkout live as a side effect, on
+    the surface a restaurant cannot trade without.
+
+    So the name is positional and has no default. `all` still does what it
+    always did — but it has to be typed, which is the difference between
+    choosing to publish everything and not realising you had.
     """
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
@@ -298,6 +350,32 @@ async def _publish(restaurant_id: int, *, confirmed: bool) -> int:
 
         live = await _meta_status(account)
         drafts = {k: v for k, v in live.items() if v == "DRAFT"}
+
+        if which != EVERY:
+            # Validated in `main` before this opened a session; kept as an
+            # assertion rather than a message, so a programmatic caller cannot
+            # quietly publish nothing.
+            column = _column(which)
+            assert column is not None, which
+            if column not in drafts:
+                # ⚠️ **SAY WHAT IT IS INSTEAD, because "nothing to do" reads as
+                # success and is the answer to a different question.** A flow
+                # that is already PUBLISHED, or not provisioned at all, or whose
+                # status could not be fetched, are three situations an operator
+                # has to tell apart — and the third is the one that looks like
+                # the first.
+                state = live.get(column) or (
+                    "already published"
+                    if getattr(account, column, None)
+                    else "not provisioned"
+                )
+                print(
+                    f"restaurant {restaurant_id}: {which} is not in DRAFT "
+                    f"({state}) — nothing to do"
+                )
+                return 0
+            drafts = {column: drafts[column]}
+
         if not drafts:
             print(f"restaurant {restaurant_id}: nothing in DRAFT — nothing to do")
             return 0
@@ -443,14 +521,42 @@ def main(argv: list[str]) -> int:
         return asyncio.run(_keys(target))
     if command == "publish":
         if len(argv) < 3:
-            print("publish needs a restaurant id: ... flows publish 1")
+            print("publish needs a restaurant id: ... flows publish 1 table")
             return 2
         try:
             target = int(argv[2])
         except ValueError:
             print(f"not a restaurant id: {argv[2]!r}")
             return 2
-        return asyncio.run(_publish(target, confirmed="--yes" in argv))
+        # ⚠️ **THE NAME IS REQUIRED, AND `publish 1 --yes` NOW REFUSES.** It used
+        # to publish every draft on the account, so shipping one flow took
+        # `checkout_v3` live with it. Refusing an under-specified command is the
+        # correct failure for an irreversible one — and the refusal names the
+        # flows, so the next thing typed is right.
+        names = [a for a in argv[3:] if not a.startswith("-")]
+        if not names:
+            available = ", ".join(label for label, _ in FLOWS)
+            print(
+                "publish needs to know WHICH flow:\n"
+                f"  ... flows publish {target} <{available}>\n"
+                f"  ... flows publish {target} {EVERY}   "
+                "(every draft on the account — including any you did not mean)"
+            )
+            return 2
+        if len(names) > 1:
+            print(f"one flow at a time, or {EVERY}. Got: {' '.join(names)}")
+            return 2
+        # ⚠️ CHECKED HERE, BEFORE ANY CONNECTION. `_publish` opens a session and
+        # reads an encrypted token, so validating the name inside it meant a
+        # typo was answered with a database error from production rather than
+        # with the list of names.
+        if names[0] != EVERY and _column(names[0]) is None:
+            available = ", ".join(label for label, _ in FLOWS)
+            print(f"unknown flow {names[0]!r}. Try one of: {available}, or {EVERY}")
+            return 2
+        return asyncio.run(
+            _publish(target, names[0], confirmed="--yes" in argv)
+        )
     if command == "repair":
         target = None
         if len(argv) > 2:
