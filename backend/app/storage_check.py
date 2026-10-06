@@ -98,7 +98,7 @@ async def _image() -> bool:
     upload = UploadFile(
         file=buf, filename="check.png", headers={"content-type": "image/png"}
     )
-    url, blob = await storage.upload_image(upload, PREFIX)
+    url, blob, _thumb = await storage.upload_image(upload, PREFIX)
     try:
         async with httpx.AsyncClient(timeout=20, follow_redirects=True) as http:
             anon = await http.get(url)

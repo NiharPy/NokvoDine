@@ -495,9 +495,21 @@ async def _flow_submission(db, restaurant, diner_wa_id: str, submission: dict):
     # ⚠️ CHECKED BEFORE THE OTHERS, because its token is the one identifier a
     # callback carries and it is recorded on a column for exactly that reason.
     if session.flow_v2_token and submission.get("flow_token") == session.flow_v2_token:
-        from app.chat import order_flow_v2
+        from app.chat import order_flow_v2, table_flow
 
-        return await order_flow_v2.submitted(
+        # ⚠️ **ONE TOKEN COLUMN, AND THE SLOT IS WHAT SAYS WHICH FORM SENT IT
+        # (§191).** The dine-in form reuses `flow_v2_token` for the reason v3
+        # does — a diner is never inside two checkout forms at once — so without
+        # this a table's submission would be handed to v2's handler, which would
+        # find no `terms` tick, log a confused warning and answer with the cart
+        # instead of placing the round. `app/api/flows.py` dispatches the same
+        # way for the same reason.
+        handler = (
+            table_flow
+            if navigation._slot(session, table_flow.SLOT)  # noqa: SLF001
+            else order_flow_v2
+        )
+        return await handler.submitted(
             db, restaurant, diner_wa_id, submission, session
         )
 
@@ -1440,13 +1452,16 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
             # cart, so seating has to happen first or the first dish lands in a
             # personal one.
             #
-            # ⚠️ **AND IT ANSWERS WITH THE MENU, NOT A CHECKOUT FLOW.** The
-            # obvious reading of "a flow is sent and they order from there" is
-            # the checkout form, and it is the wrong one: that form prices a
-            # cart, and a diner who has just sat down has nothing in theirs. The
-            # greeting's own menu is what they need, and `navigation.greeting`
-            # is already the one place that decides whether that is a Flow or a
-            # category list.
+            # ⚠️ **AND THE ANSWER IS THE DINE-IN FORM, NOT THE CHAT PATH
+            # (§191).** §190 sent the ordinary greeting here and argued for it:
+            # the checkout form prices a cart, and somebody who has just sat
+            # down has nothing in theirs. That reasoning was right about the
+            # CHECKOUT form and wrong about dine-in, which has a form of its
+            # own — `table_flow` opens on a MENU screen, so there is nothing to
+            # price yet and the whole order is taken inside it.
+            #
+            # The greeting remains the fallback, and every reason for falling
+            # back to it is logged by `table_flow.offer`.
             scanned = await _seat_from_scan(
                 db,
                 restaurant,
@@ -1459,17 +1474,47 @@ async def handle_inbound(payload: dict, provider: ChannelProvider) -> None:
                     provider_message_id, restaurant_id, diner_wa_id
                 ):
                     continue
-                await _send_all(channel, render.addressed(
+                from app.chat import table_flow
+
+                # Loaded here rather than relied on: `account` is bound inside
+                # earlier branches of this loop, not for every message.
+                seated_account = (
+                    await db.execute(
+                        select(WhatsAppAccount).where(
+                            WhatsAppAccount.restaurant_id == restaurant.id
+                        )
+                    )
+                ).scalar_one_or_none()
+
+                form = None
+                try:
+                    if seated_account is not None:
+                        form = await table_flow.offer(
+                            db, seated_account, restaurant, diner_wa_id,
+                            scanned.label,
+                        )
+                except Exception:  # noqa: BLE001 — fall to the chat path
+                    log.exception("could not send the table flow; falling back")
+                replies = (
                     [
+                        payloads.text(
+                            "",
+                            f"You're at *{scanned.label}*. Here's the menu — "
+                            f"everyone at your table orders into one bill.",
+                        ),
+                        form,
+                    ]
+                    if form is not None
+                    else [
                         payloads.text(
                             "",
                             f"You're at *{scanned.label}* — I'll send this "
                             f"round straight to the kitchen when you're ready.",
                         ),
                         *await navigation.greeting(db, restaurant, diner_wa_id),
-                    ],
-                    diner_wa_id,
-                ))
+                    ]
+                )
+                await _send_all(channel, render.addressed(replies, diner_wa_id))
                 if provider_message_id:
                     await IdempotencyGuard(db).complete(
                         provider_message_id, MessageStatus.processed

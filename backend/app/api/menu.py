@@ -381,15 +381,18 @@ async def upload_item_image(
 
     # Upload first, commit second. If the DB write fails we'd rather leak one
     # blob than point a row at an image that was never stored.
-    url, blob_name = await upload_image(file, prefix=f"r{rid}")
+    stored = await upload_image(file, prefix=f"r{rid}")
 
-    item.image_url = url
-    item.image_blob = blob_name
+    item.image_url = stored.url
+    item.image_blob = stored.blob
+    # The dine-in Flow's picker carries the photo inline (§191). Set together
+    # with the URL so the two can never describe different images.
+    item.image_thumb_b64 = stored.thumb_b64
     await db.commit()
     await db.refresh(item)
 
     # Only now is the old one unreferenced.
-    if previous and previous != blob_name:
+    if previous and previous != stored.blob:
         await delete_blob(previous)
 
     return item
@@ -404,6 +407,7 @@ async def delete_item_image(
 
     item.image_url = None
     item.image_blob = None
+    item.image_thumb_b64 = None
     await db.commit()
     await db.refresh(item)
 

@@ -100,6 +100,17 @@ class Settings(BaseSettings):
     # the rehearsal audience; flipping this sends it to diners, and it can only
     # be flipped honestly once the flow has actually been published.
     ordering_flow_v3_published: bool = False
+    # README §191. The dine-in order, taken entirely inside one Flow: the menu
+    # with photographs, the table's shared cart, and the pay button. Off by
+    # default and never auto-published, for `ordering_flow_v3_*`'s reasons.
+    #
+    # ⚠️ **TWO FLAGS AGAIN, AND THE SECOND ONE IS THE HONEST ONE.** A DRAFT flow
+    # renders only to a number holding a role on the Meta app (§44), so turning
+    # the feature on sends the form to the rehearsal audience. Flipping
+    # `published` sends it to diners, and it can only be flipped truthfully once
+    # the flow has actually been published.
+    ordering_table_flow_enabled: bool = False
+    ordering_table_flow_published: bool = False
     # ⚠️ EMPTY MEANS EVERY RESTAURANT, NOT NONE. Every `ordering_*` flag above
     # and voice below is scoped by this list, so leaving it empty while turning
     # one of them on ships that feature to every tenant at once.

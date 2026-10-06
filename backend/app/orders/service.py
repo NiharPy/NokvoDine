@@ -38,6 +38,7 @@ from app.core.observability import INVOICE_FAILURES, ORDERS
 from app.cart.options import needs_customization
 from app.cart.spice import SPICE_GROUP_TITLE
 from app.cart.service import CartService
+from app.dine_in import sittings
 from app.invoicing import service as invoicing
 from app.models.address import DinerAddress
 from app.models.cart import Cart, CartStatus
@@ -404,8 +405,6 @@ class OrderService:
         # to answer and `ordered_by_*` stays NULL.
         orderers: dict[str, str] = {}
         if totals.table_sitting_id is not None:
-            from app.dine_in import sittings
-
             orderers = await sittings.labels(self._db, totals.table_sitting_id)
 
         # ⚠️ **AN ORDER IS BORN UNPAID WHERE DINER PAYMENTS ARE ON, AND NO

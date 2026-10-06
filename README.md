@@ -23416,7 +23416,16 @@ wrong one: that form prices a cart, and somebody who has just sat down has
 nothing in theirs. `navigation.greeting` already decides whether that is a Flow
 or a category list.
 
-### ⚠️ No new Flow screen, and v2 is the one that matters
+### ⚠️ No new Flow screen — and §191 reversed this for dine-in
+
+**Read §191 before trusting this section.** Everything below is true of the
+CHECKOUT flows and became the wrong shape for dine-in: a scan was answered with
+the ordinary conversational path, and dine-in's order is taken inside a form of
+its own. The money, the sitting and the shared cart are unaffected; the diner's
+entry is not.
+
+### The checkout flows, unchanged
+
 
 `CartTotals.takeaway` means "nobody is delivering this", which is now true of two
 modes — so **every existing fork already routed dine-in down the no-address
@@ -23426,7 +23435,37 @@ The rung that serves real diners is **v2, the published Flow**
 (`ordering_flow_v3_enabled` defaults false), and publishing one is the single
 irreversible act in this repository. So "Table 7" rides a text slot v2 already
 renders, exactly as §185 removed the fee by letting `fee_line` fall to `EMPTY`.
-Per-line attribution rides the line text for the same reason.
+Per-line attribution rides the `l{n}_label` slots for the same reason.
+
+⚠️ **NO FLOW WAS CREATED AND NONE WAS PUBLISHED, AND THAT IS CHECKED RATHER THAN
+ASSERTED.** `test_dine_in_changed_no_published_flow_json` pins the SHA-256 of
+all three Flow definitions at their §188 state — v2 `c92febf157c7a3c8`, v3
+`668a2c6d7d797baa`, the static cart `d5d95675cecbf4e9` — and all three are
+byte-identical with dine-in in place. `app/onboarding/` was never opened. A
+failure of that test is not a broken test; it is notice that something changed a
+Flow's **layout**, which v2 cannot accept at all.
+
+⚠️ **AND THE NAME GOES BEFORE THE PRICE IN A LINE LABEL.** These slots truncate
+on a narrow handset, so `"Biryani · Nihar — ₹320 each"` losing its tail still
+says whose it is and the other order loses exactly the part a shared table needs.
+
+Four surfaces render cart lines — the WhatsApp summary, the static Flow's cart
+screen, v3's, and the endpoint's re-render — and **a diner must not see names on
+some and not others.** `sittings.labels_at` is the one resolver all four call,
+and it returns `None` off a table, which is what lets `render.ordered_by` return
+an empty string and leave a delivery line byte for byte what it always was.
+
+⚠️ **THE HONEST COST: ONE EXTRA INDEXED QUERY PER CART RENDER, ON EVERY ORDER IN
+THE PRODUCT.** `labels_at` has to ask whether this diner is seated before it can
+know there is nothing to label, so a delivery cart pays for that one read and
+skips only the second. `ix_sitting_members_restaurant_diner` exists for it. The
+alternative was passing the answer down from each call site, which is the
+forty-chances-to-forget design the resolver was chosen over — so this is a cost
+accepted rather than one overlooked.
+
+The first pass wired only the chat summary; that was found while answering "has
+the Flow been published?", which is the kind of question that finds this sort of
+gap.
 
 ⚠️ **`place_order` READ `totals.takeaway` TO WRITE THE MODE**, which was right
 while that flag had one meaning: `takeaway if totals.takeaway else delivery`
@@ -23545,3 +23584,179 @@ diner deleting another's dish — and `place_order` writing
 both would have been invisible in production: the first reports success, the
 second produces a valid order with the wrong word on it. Their tests were
 written after the fix and do not claim otherwise.
+
+## 191. The dine-in order is taken inside the Flow (2026-10-06)
+
+§190 answered a table scan with the ordinary conversational path — greeting,
+type or tap to add, a cart summary in chat, then a checkout form — and argued
+for it in writing. **That was wrong, and the correction came from the person who
+specified the feature:** in dine-in the order is taken in the Flow, not in the
+chat. A group sitting at a table with friends is not conducting a conversation,
+it is reading a menu.
+
+So dine-in now has a form of its own. `table_flow` opens on a **MENU** screen
+listing every available dish with its photograph, the ticked dishes land in the
+table's shared cart, and a **CART** screen reviews the round and places it. The
+chat carries two things: the scan that opens the form, and the payment link that
+follows it.
+
+Nothing underneath changed. The sitting, the shared cart, per-line attribution,
+the fee, close-table, the console and the contracts are all §190's and all
+reused — what was wrong was the entry, not the plumbing.
+
+### ⚠️ Two screens, linear, because Meta refuses the alternatives
+
+A menu wants to browse: categories, then dishes, then back for another category.
+Flow JSON will not do it. `INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME` refuses
+same-screen navigation outright — *"Loop detected"* — and §119's rule refuses an
+`INIT` naming a screen with incoming edges, so a CART that navigated back to
+MENU would stop MENU being a legal entry screen.
+
+The way out is the one §119 already found for v3: **every transition is a
+`data_exchange`, so the endpoint names the next screen and `routing_model` is
+empty.** No screen navigates anywhere, so none of them can stop being a root.
+`test_no_screen_navigates_anywhere` asserts the absence rather than trusting it.
+
+And the whole menu is on **one** screen, which is what removes the need to loop
+at all: a `CheckboxGroup` takes a dynamic `data-source`, so one component lists
+every dish — unlike `menu_picker`'s eight fixed dropdowns. A diner ordering from
+two categories needs no second visit, and a second ROUND gets the form offered
+again, which is what a round is.
+
+### ⚠️ Pickers with images, not NavigationList, and that was a deliberate refusal
+
+Meta has components built for this: `NavigationList` (6.2) does rows with image,
+text and tags, and `ImageCarousel` (7.1) swipes through photographs. Neither is
+used, because **this codebase does not build on Flow constructs it has not
+proven** — §110 records three refusals of `If` on exactly that ground, and I did
+not have either component's property schema.
+
+What is used instead is `CheckboxGroup` with the `image` property Flow JSON 5.0
+added to list components. Every construct here is one Meta has already validated
+for this product. The result is a clean list with thumbnails rather than a glossy
+catalogue, and the upgrade path is real rather than a rewrite — ⚠️ **published
+Flows can now be edited** (verified against Meta's Lifecycle page; see below).
+
+### ⚠️ The photographs are base64, and the reason is a ten-second timeout
+
+A Flow list component's `image` carries the bytes **inline**. Meta does not
+fetch a URL — which is the opposite of `menu_items.image_url`, whose whole
+purpose is that the Cloud API fetches it — so the two columns describe the same
+photograph for two surfaces that disagree about how to receive it, and cannot be
+collapsed however alike they look.
+
+Flow JSON 6.0 capped those images at **100KB**, reduced from 300KB. And a Flows
+endpoint request **times out after ten seconds** while this screen shows a dozen
+dishes. Fetching a dozen photographs from object storage and re-encoding each
+one inside that budget is not something to rely on once, let alone on every
+screen exchange.
+
+So `menu_items.image_thumb_b64` holds a pre-built one, computed at upload from
+the already-processed JPEG. `storage.thumbnail_b64` **steps the quality down
+until it fits** rather than trusting a single guess: a dark photograph of a thali
+compresses far worse than a plate on white, and one fixed quality would pass for
+most dishes and fail for the ones a restaurant is proudest of. A worst case — an
+incompressible 2000×1500 frame — lands at 11KB encoded.
+
+⚠️ **AND A DISH WITH NO USABLE THUMBNAIL CARRIES NO `image` KEY AT ALL**, not an
+empty string. Flow JSON 6.0 refuses empty strings in component properties, and
+that refusal takes the whole screen down rather than one row — so the honest
+representation of "no photograph" is an absent key. A menu row without a picture
+still sells food; a Flow Meta refuses sells none.
+
+### The backfill is not in the migration
+
+`e4b7c91d5a26` adds the column and fills nothing. Filling it means fetching every
+existing dish photo over the network, and **a migration that makes HTTP calls is
+one that fails halfway through on a flaky link and leaves a schema
+half-applied.** `app/menu/thumbnails.py` does it as a separate, re-runnable,
+commit-per-dish step, and NULL is a correct intermediate state throughout.
+
+### ⚠️ The round is placed by the guarded path, not from inside an exchange
+
+CART's footer is **`complete`**, not `data_exchange`. v2's confirm footer made
+the same call with the reason written beside it: the order is placed by the
+ordinary `nfm_reply` route, *"which already carries every duplicate-order
+guard"*. Placing from inside an endpoint exchange would be a second placement
+path with none of them, reachable by a redelivered request — and on a shared
+cart that is worse than anywhere else, because a double placement charges one
+diner for a round their friends are still adding to.
+
+`submitted` clears the token **before** anything is placed, which is what makes
+a replay a no-op. `test_a_replayed_submission_places_nothing_twice` pins it.
+
+Quantity **zero is a removal**, because it is the only way this form takes
+something off the order — there is no delete control, and a dropdown that offers
+0 and then ignores it is a diner being told their tap did not register.
+
+### ⚠️ A bug §190 shipped: nobody at a table could change anything
+
+`CartService._owned_cart_item` compares the cart's `diner_wa_id` to the caller's.
+A table's cart carries the `''` sentinel, so that comparison was `'' != '919…'`
+**for everybody** — every removal and every quantity change raised
+`CartItemNotFound`, including for the diner who added the line.
+
+§190's plan said this function "changes meaning and must be rewritten
+deliberately" and **it never was.** Its tests only ever ADDED to a shared cart
+and placed it, so nothing went through that path at all, and the symptom was a
+silent refusal rather than an error anybody would see. It surfaced only when the
+Flow's quantity dropdowns became the first thing to call `remove_item` on a
+shared cart.
+
+Ownership on a shared cart is now a **seat**: any diner at the sitting may change
+any line. That is a decision, not a shortcut — people sharing one bill at one
+table are not strangers, and a form whose dropdowns only worked on your own
+dishes would silently ignore half of what somebody set.
+`test_a_diner_who_is_not_at_the_table_cannot_touch_its_cart` is the other half,
+so "anyone at the table" does not become "anyone at all".
+
+### ⚠️ A correction to this repository's oldest Flow claim
+
+Everything here and in §103, §185 and §190 rests on *"Meta cannot update a
+published flow"*. **That is no longer true**, checked against Meta's own
+documentation rather than assumed:
+
+> *"Editing a published Flow — You can modify a published Flow by updating the
+> metadata or Flow JSON. **After that, the Flow returns to the 'Draft' state.**"*
+> — Lifecycle of a Flow
+
+Meta's API reference still carries the old sentence in its status blurb, so their
+docs disagree with each other; the Lifecycle page is the specific one and two
+changelog entries corroborate it.
+
+⚠️ **THE BEHAVIOUR IS UNCHANGED ANYWAY, AND THAT IS THE POINT.** An edit returns
+the Flow to DRAFT, and a DRAFT renders only to a number holding a role on the app
+(§44) — so letting the hourly reconciler edit a live Flow would take every
+tenant's checkout out of service until somebody noticed. `ensure_order_flow`
+still refuses; what changed is that its comment now says the true reason and
+names the real cost. Meta also keeps only the last five versions, and *"some old
+Flows still don't support editing"* at all.
+
+### ⚠️ Three parallel tuples, and what that cost
+
+`repair_flows` builds its `before`, `after` and name tuples by hand. Adding the
+table flow to the `missing` table and forgetting these three made the reconciler
+**provision the flow and then report that it had fixed nothing** — which is
+exactly how an operator concludes a deploy did not take. `strict=True` on the
+`zip` catches a length mismatch; it cannot catch a missing pair. Three tests
+caught it, which is the only reason it is a paragraph here rather than an
+incident.
+
+### Deliberately left alone
+
+- **`menu_picker`.** Still the add-items form for delivery and collection. Its
+  eight dropdowns are wrong for a dine-in menu and fine for "add two more naan"
+  mid-conversation, which is a different question.
+- **Categories.** The MENU screen is one flat list in menu order — ⚠️ **capped
+  at 40 dishes, and a kitchen with more falls back to the chat path rather than
+  being shown part of its menu** (`flow.py:fits`' rule). Grouping needs either
+  `NavigationList` or an endpoint-driven second screen, and both wait for the
+  component to be proven.
+- **Photographs first in the list.** Sorting by "has a picture" would quietly
+  rearrange a kitchen's menu around which dishes somebody got round to
+  photographing, which is a different menu from the one they wrote.
+- **Publishing.** `table_flow` provisions as a DRAFT like every flow here, and
+  `ordering_table_flow_published` stays false until somebody has walked it on a
+  handset. ⚠️ **No Flow in this entry has been published, and publishing is not
+  this repository's act** — `publish-flows.yml` is a manual workflow gated on
+  typing PUBLISH.

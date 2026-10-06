@@ -122,6 +122,26 @@ class MenuItem(Base):
     image_url: Mapped[str | None] = mapped_column(String(500))
     image_blob: Mapped[str | None] = mapped_column(String(200))
 
+    #: The same photo, small enough to ride inside a WhatsApp Flow picker (§191).
+    #:
+    #: ⚠️ **STORED RATHER THAN DERIVED, AND THE REASON IS A 10-SECOND TIMEOUT.**
+    #: A Flows endpoint request times out after ten seconds, and the dine-in
+    #: menu screen shows a dozen dishes at once — fetching a dozen photographs
+    #: from blob storage and re-encoding each one inside that budget is not
+    #: something to rely on, and it would happen again on every screen exchange.
+    #: `app/core/storage.py:thumbnail_b64` computes it once, at upload.
+    #:
+    #: ⚠️ **AND IT IS BASE64, BECAUSE META DOES NOT FETCH A URL HERE.** A list
+    #: component's `image` property carries the bytes inline, capped at 100KB of
+    #: encoded payload. `image_url` above is the opposite arrangement — the Cloud
+    #: API fetches that one by URL — so the two cannot be collapsed into one
+    #: column however alike they look.
+    #:
+    #: NULL for every dish with no photo, and for a photo whose thumbnail would
+    #: not fit the cap. A menu row without a picture still sells food; a Flow
+    #: Meta refuses sells none.
+    image_thumb_b64: Mapped[str | None] = mapped_column(Text)
+
     # Nutrition, per serving. All nullable on purpose: most kitchens have no lab
     # numbers, and a 0 would read as "zero calories" rather than "unknown".
     # Numeric, not float — one decimal, exactly. (Money stays integer paise;

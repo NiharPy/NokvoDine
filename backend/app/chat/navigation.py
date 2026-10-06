@@ -39,6 +39,7 @@ from app.chat.address import (
     too_far,
 )
 from app.delivery.pricing import quote_at_checkout
+from app.dine_in import sittings
 from app.core.money import rupees
 from app.core.observability import ADDRESS_VERIFICATION_RETRIES
 from app.models.menu import MenuCategory, MenuItem
@@ -431,8 +432,6 @@ class CartNavigation:
         # a table they are not at.
         orderers = None
         if cart is not None and cart.table_sitting_id is not None:
-            from app.dine_in import sittings
-
             orderers = await sittings.labels(self._db, cart.table_sitting_id)
         summary = render.cart_summary(
             lines,
@@ -1582,6 +1581,11 @@ class CartFlow:
             saved,
             taste_consented=bool(consented),
             restaurant_name=restaurant.name,
+            # None for every delivery cart, which skips the lookup — see
+            # `sittings.labels_at`.
+            orderers=await sittings.labels_at(
+                self._db, restaurant.id, diner_wa_id
+            ),
         )
         if screen == flowmod.ADDRESS:
             # Opening ADDRESS skips CART's navigate action, so carry the actual

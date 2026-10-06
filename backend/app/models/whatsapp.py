@@ -273,6 +273,18 @@ class WhatsAppAccount(Base):
     #: time — v3 → v2 → static flow → button cart — instead of failing whole.
     cart_flow_v3_id: Mapped[str | None] = mapped_column(String(64))
 
+    #: The DINE-IN order form — the menu with photographs, the table's shared
+    #: cart, and the pay button, in one flow. README §191.
+    #:
+    #: ⚠️ **A FOURTH ID RATHER THAN REUSING v3's, AND NOT FOR v3's REASON.** v3
+    #: got its own because v2 was published and could not be edited. This one is
+    #: separate because it is a DIFFERENT FORM for a different question: v2 and
+    #: v3 price a cart somebody already built in chat, and this one is where the
+    #: cart gets built. They also cannot share screens — `MENU` must be a legal
+    #: entry screen, and §119's `INIT` refusal makes that impossible for a
+    #: screen anything else navigates into.
+    table_flow_id: Mapped[str | None] = mapped_column(String(64))
+
     #: ⚠️ THIS TENANT'S OWN FLOW ENDPOINT PATH, AND IT IS WHAT PICKS THE KEY.
     #:
     #: A Flow data-exchange request carries `{encrypted_flow_data,

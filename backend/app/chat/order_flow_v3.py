@@ -45,8 +45,10 @@ from app.cart.service import CartService
 from app.chat import customize as customizemod
 from app.chat import flow as flowmod
 from app.chat import order_flow_v2 as v2
+from app.chat import render
 from app.core.config import settings
 from app.core.money import includes_phrase, rupees
+from app.dine_in import sittings
 from app.models.menu_option import MAX_GROUPS
 from app.models.order import FulfilmentMode
 from app.models.whatsapp import WhatsAppAccount
@@ -456,7 +458,9 @@ def options_data(pairs: list) -> tuple[dict, dict]:
     return data, slots
 
 
-def cart_data(lines: list, totals) -> tuple[dict, dict]:
+def cart_data(
+    lines: list, totals, orderers: dict[str, str] | None = None
+) -> tuple[dict, dict]:
     """Screen data for the quantity dropdowns, and the slot→line map."""
     # ⚠️ THE TOTAL ON THIS SCREEN IS BEFORE DELIVERY WHEN THE KITCHEN CHARGES
     # BY THE KILOMETRE (README §146) — there is no address yet, so there is no
@@ -474,8 +478,13 @@ def cart_data(lines: list, totals) -> tuple[dict, dict]:
     for index in range(1, MAX_LINES + 1):
         line = lines[index - 1] if index <= len(lines) else None
         data[f"l{index}_visible"] = line is not None
+        # The name before the price, for `flow.screen_data`'s reason: a label
+        # that truncates should lose the price, not whose dish it is.
         data[f"l{index}_label"] = (
-            f"{line.name} — {rupees(line.unit_price_paise)} each" if line else "-"
+            f"{line.name}{render.ordered_by(line, orderers)}"
+            f" — {rupees(line.unit_price_paise)} each"
+            if line
+            else "-"
         )
         data[f"l{index}_qty"] = str(line.quantity) if line else "0"
         if line:
@@ -707,7 +716,9 @@ async def exchange(db, account, session, request) -> dict:
     # An unknown screen is a flow definition that has moved on without this
     # code. Answering with the cart is the honest recovery: it is always true.
     lines, totals = await _view(db, account.restaurant_id, diner)
-    data, _ = cart_data(lines, totals)
+    data, _ = cart_data(
+        lines, totals, await sittings.labels_at(db, account.restaurant_id, diner)
+    )
     return {"screen": CART, "data": data}
 
 
@@ -798,7 +809,9 @@ async def _entry(db, restaurant_id: int, diner: str, session, stored) -> dict:
     from app.chat.navigation import _put_slot
 
     lines, totals = await _view(db, restaurant_id, diner)
-    data, slots = cart_data(lines, totals)
+    data, slots = cart_data(
+        lines, totals, await sittings.labels_at(db, restaurant_id, diner)
+    )
     _put_slot(session, SLOT, {**(stored or {}), "screen": CART, "slots": slots})
     await db.commit()
     return {"screen": CART, "data": data}

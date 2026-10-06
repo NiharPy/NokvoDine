@@ -181,7 +181,7 @@ async def flow_endpoint(
     # Checked in this order because the tracker's lookup is a hash comparison
     # against an order and cannot be confused with a session slot, whereas the
     # reverse could be.
-    from app.chat import order_flow_v2, order_flow_v3
+    from app.chat import order_flow_v2, order_flow_v3, table_flow
     from app.models.messaging import DinerSession
 
     # ⚠️ SCOPED BY RESTAURANT AS WELL AS TOKEN. The token arrives from outside;
@@ -226,8 +226,14 @@ async def flow_endpoint(
         # screens are its business; its ADDRESS screen delegates back to v2.
         from app.chat.navigation import _slot
 
+        # ⚠️ THE TABLE FORM IS ASKED FIRST (§191), because a seated diner is in
+        # it — and because it is the only one of the three whose FIRST screen is
+        # an exchange. v2 and v3 price a cart somebody already built in chat;
+        # this one is where the cart gets built.
         handler = (
-            order_flow_v3
+            table_flow
+            if _slot(checkout_session, table_flow.SLOT)
+            else order_flow_v3
             if _slot(checkout_session, order_flow_v3.SLOT)
             else order_flow_v2
         )

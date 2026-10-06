@@ -484,6 +484,7 @@ class OnboardingService:
         await self._provision_tracking_flow(account, meta, token)
         await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
+        await self._provision_table_flow(account, meta, token)
         await self._provision_marketing_templates(account, meta, token)
         await self._transition(
             account,
@@ -575,6 +576,9 @@ class OnboardingService:
                 # gets it — the mistake §98's postscript records.
                 ("checkout_v2", "cart_flow_v2_id"),
                 ("checkout_v3", "cart_flow_v3_id"),
+                # Its own entry for `checkout_v2`'s reason: a tenant that has
+                # everything else still has to get this one.
+                ("table", "table_flow_id"),
             )
             if not getattr(account, attr, None)
         ]
@@ -620,6 +624,13 @@ class OnboardingService:
             return []
 
         meta = self._meta()
+        # ⚠️ **THREE PARALLEL TUPLES, AND §191 FOUND OUT WHAT THAT COSTS.**
+        # `before`, `after` and the name tuple below have to stay the same
+        # length and the same order; adding a fourth flow to the `missing` table
+        # above and forgetting these made `repair_flows` provision the table
+        # flow and then report that it had fixed nothing — which is precisely
+        # how an operator concludes a deploy did not take. The `strict=True` on
+        # the zip catches a LENGTH mismatch; it cannot catch a missing pair.
         before = (
             account.cart_flow_id,
             account.customize_flow_id,
@@ -627,6 +638,7 @@ class OnboardingService:
             account.flow_key_uploaded_at,
             account.cart_flow_v2_id,
             account.cart_flow_v3_id,
+            account.table_flow_id,
         )
         # ⚠️ THE KEY BEFORE THE TRACKER, whatever order `missing` was built in.
         # A tracker registered against an endpoint whose number holds no key is
@@ -643,6 +655,8 @@ class OnboardingService:
                     await self._provision_order_flow_v2(account, meta, token)
                 elif name == "checkout_v3":
                     await self._provision_order_flow_v3(account, meta, token)
+                elif name == "table":
+                    await self._provision_table_flow(account, meta, token)
                 else:
                     await self._provision_tracking_flow(account, meta, token)
             except Exception:  # noqa: BLE001
@@ -665,6 +679,9 @@ class OnboardingService:
         # be asked at all.
         await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
+        # Same blind spot, same remedy: the table flow has a NAME too, and a
+        # bumped one is set, therefore not missing, therefore never looked at.
+        await self._provision_table_flow(account, meta, token)
 
         after = (
             account.cart_flow_id,
@@ -673,11 +690,15 @@ class OnboardingService:
             account.flow_key_uploaded_at,
             account.cart_flow_v2_id,
             account.cart_flow_v3_id,
+            account.table_flow_id,
         )
         fixed = [
             name
             for name, was, now in zip(
-                ("cart", "customize", "tracking", "key", "checkout_v2", "checkout_v3"),
+                (
+                    "cart", "customize", "tracking", "key",
+                    "checkout_v2", "checkout_v3", "table",
+                ),
                 before, after, strict=True
             )
             # ⚠️ `now != was`, NOT `not was`. A flow whose id was REPLACED —
@@ -900,6 +921,63 @@ class OnboardingService:
             "restaurant %s: flow key registered on %s",
             account.restaurant_id, account.phone_number_id,
         )
+
+    async def _provision_table_flow(self, account, meta, token: str) -> None:
+        """The dine-in order form (§191). Same contract as its siblings.
+
+        ⚠️ CREATED AS A DRAFT AND NEVER PUBLISHED HERE, like every other flow.
+        A null `table_flow_id` means a table scan falls back to the ordinary
+        greeting and the chat path — which is exactly what §190 shipped, so the
+        fallback is a tested surface rather than a theoretical one.
+
+        ⚠️ **AND THE VALIDATION ERRORS ARE THE POINT OF READING THE WRITE BACK
+        HERE.** This is the first flow in the product to put an IMAGE inside a
+        list component, and the first to bind a `CheckboxGroup` to a dynamic
+        `data-source`. Meta answers 200 and puts the refusal in the body, so
+        without this the first sign of a bad menu screen would be a diner
+        staring at a form that will not open.
+        """
+        from app.chat import table_flow
+
+        if account.table_flow_id and await _flow_named(
+            account, table_flow.NAME, account.table_flow_id
+        ):
+            return
+        if account.table_flow_id:
+            log.info(
+                "restaurant %s: table flow %s is not '%s'; re-provisioning",
+                account.restaurant_id, account.table_flow_id, table_flow.NAME,
+            )
+            account.table_flow_id = None
+        endpoint = _tracking_endpoint(account)
+        if endpoint is None:
+            log.info(
+                "restaurant %s: table flow skipped — no endpoint configured",
+                account.restaurant_id,
+            )
+            return
+
+        try:
+            result = await meta.ensure_order_flow(
+                account.waba_id, token, table_flow.NAME, table_flow.flow_json(),
+                endpoint_uri=endpoint,
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: table flow not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: table flow %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.table_flow_id = result.get("id") or None
 
     async def _provision_order_flow_v3(self, account, meta, token: str) -> None:
         """The consolidated checkout flow. Same contract as its siblings.

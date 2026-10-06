@@ -182,6 +182,58 @@ async def labels(db: AsyncSession, sitting_id: int) -> dict[str, str]:
     return {wa_id: label_for(wa_id, name) for wa_id, name in rows}
 
 
+async def seated_at(
+    db: AsyncSession, restaurant_id: int, diner_wa_id: str
+) -> int | None:
+    """The open sitting this diner is part of, or None.
+
+    ⚠️ **THE ONE DEFINITION OF "IS THIS DINER AT A TABLE", AND IT LIVES HERE
+    RATHER THAN IN `CartService`.** `CartService.seated_at` delegates to it:
+    that class asks the question on every cart operation, but the question is
+    about dine-in and not about carts, and two copies of it would be two
+    answers the day the closed-sitting predicate changes.
+
+    ⚠️ **LOOKED UP FRESH EVERY TIME, NEVER CACHED.** A sitting can be closed by
+    staff mid-conversation, and the next message must not keep writing to a cart
+    nobody can check out.
+
+    One indexed read on `(restaurant_id, diner_wa_id)` plus a primary-key join
+    to check the sitting is still open — `ix_sitting_members_restaurant_diner`
+    exists for exactly this, because it runs on every inbound message.
+    """
+    return await db.scalar(
+        select(TableSittingMember.sitting_id)
+        .join(TableSitting, TableSitting.id == TableSittingMember.sitting_id)
+        .where(
+            TableSittingMember.restaurant_id == restaurant_id,
+            TableSittingMember.diner_wa_id == diner_wa_id,
+            TableSitting.closed_at.is_(None),
+        )
+        # A diner cannot be at two open sittings — `_seat` leaves the old one
+        # when they scan elsewhere — but ordering makes the answer
+        # deterministic if one ever happens rather than picking whichever row
+        # came back first.
+        .order_by(TableSittingMember.joined_at.desc())
+        .limit(1)
+    )
+
+
+async def labels_at(
+    db: AsyncSession, restaurant_id: int, diner_wa_id: str
+) -> dict[str, str] | None:
+    """`{wa_id: label}` for this diner's table, or None if they are not seated.
+
+    ⚠️ **ONE RESOLVER FOR EVERY SURFACE THAT RENDERS CART LINES**, because there
+    are four of them — the WhatsApp cart summary, the static Flow's cart screen,
+    v3's, and the endpoint's re-render — and a diner must not see names on some
+    and not others. Returning None rather than an empty dict is what lets each
+    renderer skip the work entirely for the delivery carts that are most of the
+    product.
+    """
+    sitting = await seated_at(db, restaurant_id, diner_wa_id)
+    return await labels(db, sitting) if sitting is not None else None
+
+
 async def close(
     db: AsyncSession,
     sitting: TableSitting,

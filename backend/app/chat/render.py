@@ -412,13 +412,18 @@ def order_cancel_button(order_code: str, body: str) -> dict:
     )
 
 
-def _ordered_by(line, orderers: dict[str, str] | None) -> str:
+def ordered_by(line, orderers: dict[str, str] | None) -> str:
     """" · Nihar", or nothing at all.
 
     ⚠️ **NOTHING IS THE COMMON CASE AND MUST STAY FREE.** Every delivery and
     collection cart in the product renders through here, and none of them has an
     `orderers` map — so this returns an empty string and the line is byte for
     byte what it always was.
+
+    ⚠️ **PUBLIC, BECAUSE THE FLOW SCREENS NEED THE SAME SUFFIX.** Four surfaces
+    render cart lines and a diner must not see names on some and not others —
+    `app/chat/flow.py` and `order_flow_v3.py` import this rather than composing
+    " · " themselves.
 
     `getattr` because half the Flow suite builds its lines with
     `SimpleNamespace` and those stubs have no `added_by_wa_id` — the same reason
@@ -471,7 +476,7 @@ def cart_summary(
 
     body = "\n".join(
         f"• {line.quantity} × {_line_label(line)}"
-        f"{_ordered_by(line, orderers)} — {rupees(line.line_total_paise)}"
+        f"{ordered_by(line, orderers)} — {rupees(line.line_total_paise)}"
         for line in lines
     )
     body = f"*Your order*\n\n{body}\n\n"

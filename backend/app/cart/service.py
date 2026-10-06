@@ -45,11 +45,11 @@ from app.cart.errors import (
 )
 from app.cart.options import price_options
 from app.delivery.pricing import journey_km, self_delivery_fee_paise
+from app.dine_in import sittings
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.menu import MenuItem
 from app.models.order import FulfilmentMode, Order, OrderStatus
 from app.models.restaurant import Restaurant
-from app.models.table import TableSitting, TableSittingMember
 
 log = logging.getLogger("nokvo.cart")
 
@@ -84,9 +84,9 @@ TAKEAWAY_PLATFORM_FEE_PAISE = 500
 #:
 #: ⚠️ **ONCE PER SITTING, NOT PER ROUND — THE ONLY FEE IN THIS MODULE THAT IS NOT
 #: PER ORDER.** A table ordering starters, mains and then dessert places three
-#: orders and owes ₹5, not ₹15. `TableSitting.fee_charged_order_id` is what makes
-#: that true: `calculate_totals` charges this only while that column is NULL and
-#: `place_order` stamps it in the same transaction.
+#: orders and owes ₹5, not ₹15. `calculate_totals` makes that true by ASKING THE
+#: SITTING'S ORDERS whether one has carried a fee already, rather than by
+#: reading a marker somebody has to remember to clear — see the branch there.
 #:
 #: ⚠️ **AND IT IS ALWAYS THE RESTAURANT'S, WHATEVER `fee_borne_by_restaurant`
 #: SAYS.** A diner eating in is never charged a platform fee and never shown
@@ -94,6 +94,27 @@ TAKEAWAY_PLATFORM_FEE_PAISE = 500
 #: `includes_phrase` names no fee, the Flow's `fee_line` falls to its published
 #: `EMPTY` sentinel, and no screen copy changes anywhere.
 DINE_IN_PLATFORM_FEE_PAISE = 500
+
+#: The order value a sitting has to pass before NOKVO charges its ₹5, in paise.
+#:
+#: ⚠️ **DINE-IN ONLY. A COLLECTION IS CHARGED ITS ₹5 FROM THE FIRST RUPEE**, and
+#: that is not an oversight: a takeaway order is one order, and the fee is the
+#: whole commercial arrangement for it (§187). A sitting is a VISIT, and a table
+#: whose first act is a ₹30 chai has not yet had a meal — charging ₹5 on it is a
+#: sixth of the bill, and the ₹5 is then unavailable on the ₹900 of food that
+#: follows, because the fee is once per sitting either way.
+#:
+#: ⚠️ **COMPARED AGAINST THE SUBTOTAL, NOT THE TOTAL.** "Above ₹50" is a
+#: sentence about food, and tax is the restaurant's figure at a rate they
+#: configured — a kitchen on 18% would cross this threshold on ₹43 of food while
+#: one on 5% needed ₹48, for the same plate. `meets_minimum` compares the
+#: subtotal for the same reason.
+#:
+#: ⚠️ **AND IT IS A THRESHOLD, NOT A DEFERRAL.** A sitting whose first round is
+#: under ₹50 is not charged, and the fee is still owed on the first round that
+#: clears it — see `calculate_totals`, which asks whether any order on this
+#: sitting has CARRIED a fee rather than whether one has been placed.
+DINE_IN_FEE_FROM_PAISE = 5000
 
 
 def platform_fee_for(mode: FulfilmentMode) -> int:
@@ -310,25 +331,20 @@ class CartService:
         constructed per request anyway (see the class docstring), so the only
         thing a cache would buy is a stale answer.
 
-        One indexed read on `(restaurant_id, diner_wa_id)` plus a primary-key
-        join to check the sitting is still open — `ix_sitting_members_restaurant_diner`
-        exists for exactly this, because it runs on every inbound message.
+        ⚠️ **THE QUERY ITSELF LIVES IN `app/dine_in/sittings.py`, NOT HERE.**
+        This class asks the question on every cart operation, but the question
+        is about dine-in rather than about carts — and the same answer is needed
+        by every surface that renders a cart line, so a copy here would be a
+        second answer the day the closed-sitting predicate changes.
+
+        Imported at module level, which was checked rather than assumed: this
+        comment first claimed a cycle through the order and notification layers
+        as the reason for a local import, and there is none — `sittings` reaches
+        `app/orders/notify.py`, which takes `payments` lazily and never arrives
+        back here. A deferred import that is not deferring anything is a reader
+        wondering what it is for.
         """
-        return await self._db.scalar(
-            select(TableSittingMember.sitting_id)
-            .join(TableSitting, TableSitting.id == TableSittingMember.sitting_id)
-            .where(
-                TableSittingMember.restaurant_id == restaurant_id,
-                TableSittingMember.diner_wa_id == diner_wa_id,
-                TableSitting.closed_at.is_(None),
-            )
-            # A diner cannot be at two open sittings — `_seat` in
-            # `app/dine_in/sittings.py` leaves the old one when they scan
-            # elsewhere — but ordering makes the answer deterministic if one
-            # ever happens rather than picking whichever row came back first.
-            .order_by(TableSittingMember.joined_at.desc())
-            .limit(1)
-        )
+        return await sittings.seated_at(self._db, restaurant_id, diner_wa_id)
 
     async def get_cart(
         self,
@@ -617,6 +633,15 @@ class CartService:
                 )
                 if charged:
                     platform_fee = 0
+            # ⚠️ **AND A SMALL ROUND CARRIES NOTHING AT ALL** — see
+            # `DINE_IN_FEE_FROM_PAISE`. Checked AFTER the once-per-sitting
+            # question rather than before it, so a table whose ₹900 mains
+            # already paid the fee is not asked again just because the dessert
+            # round is small. Both branches only ever zero the fee, so their
+            # order cannot produce a double charge — but it can produce a double
+            # MISS, and this is the one that would read as correct.
+            if subtotal <= DINE_IN_FEE_FROM_PAISE:
+                platform_fee = 0
             # ⚠️ **AND THE DINER IS NEVER CHARGED IT, WHATEVER THE KITCHEN'S
             # SWITCH SAYS.** §185 gave a restaurant the choice of bearing the
             # fee on delivery and collection; on dine-in there is no choice,
@@ -989,9 +1014,34 @@ class CartService:
         if (
             cart is None
             or cart.restaurant_id != restaurant_id
-            or cart.diner_wa_id != diner_wa_id
             or cart.status is not CartStatus.active
         ):
-            # Belongs to a different diner, tenant, or a closed cart.
+            # A different tenant, or a closed cart.
+            raise CartItemNotFound(f"cart item {cart_item_id} not found")
+
+        if cart.table_sitting_id is not None:
+            # ⚠️ **ON A SHARED CART, OWNERSHIP IS A SEAT — AND GETTING THIS
+            # WRONG MEANT NOBODY AT A TABLE COULD CHANGE ANYTHING.** A table's
+            # cart carries the `''` sentinel in `diner_wa_id`, so the check
+            # below compared `'' != '919…'` and raised `CartItemNotFound` for
+            # every removal and every quantity change by every diner — including
+            # the one who added the line. §190 shipped with that: its tests only
+            # ever ADDED to a shared cart and placed it, so nothing exercised
+            # the two paths that go through here, and the symptom was a silent
+            # refusal rather than an error anybody would see.
+            #
+            # ⚠️ **AND ANY DINER AT THE SITTING MAY CHANGE ANY LINE**, which is
+            # a decision and not a shortcut: people sharing one bill at one
+            # table are not strangers, and a form whose quantity dropdowns only
+            # worked on your own dishes would silently ignore half of what
+            # somebody set. `app/cart/resolver.py` makes the matching decision
+            # about what "it" means, and narrows to the asker's own lines FIRST
+            # so this permission never has to be guessed at from a pronoun.
+            if await self.seated_at(restaurant_id, diner_wa_id) != (
+                cart.table_sitting_id
+            ):
+                raise CartItemNotFound(f"cart item {cart_item_id} not found")
+        elif cart.diner_wa_id != diner_wa_id:
+            # A personal cart belonging to somebody else.
             raise CartItemNotFound(f"cart item {cart_item_id} not found")
         return line

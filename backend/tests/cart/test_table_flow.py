@@ -1,0 +1,476 @@
+"""The dine-in order form: the menu with photographs, and the round it places.
+
+⚠️ **WHAT THESE PIN FIRST IS THE JSON, BECAUSE META VALIDATES IT AND WE CANNOT.**
+`tests/cart/test_order_flow.py` says it in those words: a bad flow is "not a
+lint failure or a type error — it is a 200 response with `validation_errors` in
+the body". This file asserts the shape of every construct §191 relies on, so a
+refusal shows up here rather than as a diner staring at a form that will not
+open.
+
+⚠️ **AND THE SECOND THING IS THAT THE ORDER IS PLACED BY THE GUARDED PATH.** The
+CART footer is `complete`, not `data_exchange`, so the round goes through the
+same `nfm_reply` route as every other order — the one carrying the
+duplicate-order guards. A flow that placed orders from inside an endpoint
+exchange would have a second placement path reachable by a redelivered request.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.cart.service import CartService
+from app.chat import table_flow
+from app.models.order import FulfilmentMode
+from app.models.table import RestaurantTable
+
+from tests.cart.conftest import DINER
+
+pytestmark = pytest.mark.asyncio
+
+ALICE = DINER
+BOB = "919000000088"
+
+
+def _screen(name: str) -> dict:
+    return next(s for s in table_flow.flow_json()["screens"] if s["id"] == name)
+
+
+def _find(children: list, kind: str) -> dict | None:
+    for child in children:
+        if child.get("type") == kind:
+            return child
+        nested = child.get("children")
+        if nested:
+            found = _find(nested, kind)
+            if found is not None:
+                return found
+    return None
+
+
+# ----------------------------------------------------------------- the JSON
+
+
+async def test_the_flow_declares_two_screens_and_an_endpoint():
+    flow = table_flow.flow_json()
+
+    assert [s["id"] for s in flow["screens"]] == ["MENU", "CART"]
+    assert flow["version"] == table_flow.FLOW_VERSION
+    # Endpoint-backed, because the cart is shared: what this diner sees has to
+    # include what their friends just added.
+    assert flow["data_api_version"] == "3.0"
+
+
+async def test_no_screen_navigates_anywhere():
+    """⚠️ **THE CONSTRAINT THAT SHAPED THIS FLOW.** Meta refuses same-screen
+    navigation (`INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME`) and refuses an
+    `INIT` naming a screen with incoming edges (§119). Both are avoided by
+    having no static navigation at all — the endpoint names every next screen,
+    so `routing_model` is empty and every screen stays a legal entry."""
+    flow = table_flow.flow_json()
+
+    assert flow["routing_model"] == {"MENU": [], "CART": []}
+    rendered = str(flow)
+    assert '"navigate"' not in rendered, "the endpoint does the routing"
+
+
+async def test_the_menu_screen_is_one_checkbox_group_over_dynamic_data():
+    """One component for the whole menu, not `menu_picker`'s eight fixed
+    dropdowns — which is what lets a diner order from two categories without
+    the flow needing a loop it is not allowed to have."""
+    menu = _screen("MENU")
+    group = _find(menu["layout"]["children"], "CheckboxGroup")
+
+    assert group is not None
+    assert group["data-source"] == "${data.dishes}"
+    assert menu["data"]["dishes"]["type"] == "array"
+    # The picker's own image property — Flow JSON 5.0. Declared in the schema
+    # so a dish can carry one.
+    assert "image" in menu["data"]["dishes"]["items"]["properties"]
+    assert menu["terminal"] is False
+
+
+async def test_no_component_property_is_an_empty_string():
+    """⚠️ FLOW JSON 6.0 REFUSES ONE, and the refusal arrives as
+    `validation_errors` in a 200. `menu_picker` and `flow.py` both carry an
+    `EMPTY` sentinel for exactly this; so does this flow."""
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str):
+                    assert value != "", f"empty string at {key}"
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(table_flow.flow_json())
+
+
+async def test_the_menu_example_carries_no_undecodable_image():
+    """The schema declares `image`; the `__example__` omits it. A placeholder
+    there would be a string Meta may try to decode, and an empty one is
+    refused outright."""
+    dishes = _screen("MENU")["data"]["dishes"]
+
+    assert all("image" not in option for option in dishes["__example__"])
+
+
+async def test_the_cart_footer_completes_rather_than_exchanging():
+    """⚠️ **THE WHOLE GUARD.** `complete` sends the submission down the
+    `nfm_reply` path, "which already carries every duplicate-order guard" —
+    v2's confirm footer makes the same call for the same reason. Placing from
+    inside an exchange would be a second placement route with none of them."""
+    cart = _screen("CART")
+    footer = _find(cart["layout"]["children"], "Footer")
+
+    assert footer["on-click-action"]["name"] == "complete"
+    assert cart["terminal"] is True
+    # And the button names the amount, because a button that takes money must
+    # say what it will charge.
+    assert footer["label"] == "${data.pay_label}"
+
+
+async def test_the_menu_footer_exchanges_rather_than_completing():
+    """The other half: MENU must hand its picks to the endpoint, which adds
+    them to the shared cart and answers with CART."""
+    footer = _find(_screen("MENU")["layout"]["children"], "Footer")
+
+    assert footer["on-click-action"]["name"] == "data_exchange"
+    assert footer["on-click-action"]["payload"] == {"picked": "${form.picked}"}
+
+
+# ------------------------------------------------------------- the screen data
+
+
+async def test_the_menu_data_carries_a_photo_per_dish(db, restaurant, menu):
+    menu["chicken_biryani"].image_thumb_b64 = "QUJD"
+    await db.commit()
+    dishes = await table_flow.dishes_for(db, restaurant.id)
+
+    data = table_flow.menu_data(restaurant, "Table 7", dishes)
+
+    assert data["heading"].endswith("Table 7")
+    by_title = {o["title"]: o for o in data["dishes"]}
+    assert by_title["Chicken Biryani"]["image"] == "QUJD"
+    assert by_title["Chicken Biryani"]["description"] == "₹320"
+    # ⚠️ A DISH WITHOUT A PHOTO CARRIES NO `image` KEY AT ALL, rather than an
+    # empty string — which 6.0 refuses and which would take the whole menu down
+    # with it.
+    assert "image" not in by_title["Butter Naan"]
+
+
+async def test_a_dish_with_no_photo_still_appears(db, restaurant, menu):
+    """A menu row without a picture still sells food. Dropping it would hide
+    half a kitchen's menu for want of a photographer."""
+    dishes = await table_flow.dishes_for(db, restaurant.id)
+
+    titles = [o["title"] for o in table_flow.menu_data(restaurant, "T", dishes)["dishes"]]
+
+    assert "Butter Naan" in titles
+
+
+async def test_the_cart_data_names_who_ordered_what(db, restaurant, menu):
+    carts = CartService(db)
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 2)
+    cart = await carts.get_cart(restaurant.id, ALICE)
+    totals = await carts.calculate_totals(cart, restaurant.id)
+    lines = [
+        SimpleNamespace(
+            name="Chicken Biryani",
+            quantity=2,
+            unit_price_paise=32000,
+            cart_item_id=cart.items[0].id,
+            added_by_wa_id=ALICE,
+        )
+    ]
+
+    data, slots = table_flow.cart_data(
+        "Table 7", lines, totals, {ALICE: "Alice"}
+    )
+
+    assert "Chicken Biryani · Alice" in data["l1_label"]
+    assert data["l1_qty"] == "2"
+    assert data["l1_visible"] is True
+    assert data["l2_visible"] is False
+    assert data["l2_label"] == table_flow.EMPTY, "never an empty string"
+    assert slots == {"q1": cart.items[0].id}
+    assert data["pay_label"].startswith("Pay ₹")
+
+
+# ------------------------------------------------------------------ the offer
+
+
+@pytest.fixture
+async def seated(db, restaurant, monkeypatch):
+    """A restaurant with dine-in on, one table, and Alice sitting at it."""
+    from app.core.config import settings
+    from app.dine_in import sittings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
+    restaurant.dine_in_enabled = True
+    row = RestaurantTable(restaurant_id=restaurant.id, code="TBLK7M2P", label="7")
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    await sittings.open_at(db, row, ALICE, display_name="Alice")
+    return row
+
+
+async def test_the_offer_falls_back_when_nothing_is_provisioned(
+    db, restaurant, menu, seated
+):
+    """⚠️ EVERY FALLBACK IS A LOGGED REASON, not a silent None — §68's rule.
+    An account with no `table_flow_id` has no form to send, and the chat path
+    §190 shipped is the tested surface underneath."""
+    account = SimpleNamespace(table_flow_id=None)
+
+    assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None
+
+
+async def test_the_offer_refuses_a_menu_it_cannot_fit(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """Refused, not truncated — `flow.py:fits`' rule. A form showing part of a
+    menu is worse than a list showing all of it."""
+    monkeypatch.setattr(table_flow, "MAX_DISHES", 2)
+    account = SimpleNamespace(table_flow_id="flow-1")
+
+    assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None
+
+
+async def test_the_offer_sends_a_live_draft_form(db, restaurant, menu, seated):
+    account = SimpleNamespace(table_flow_id="flow-1")
+
+    sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
+
+    assert sent is not None
+    action = sent["interactive"]["action"]["parameters"]
+    assert action["flow_id"] == "flow-1"
+    assert action["flow_action"] == "data_exchange"
+    # ⚠️ DRAFT UNTIL SOMEBODY HAS WALKED IT ON A HANDSET (§103), and the flag
+    # that lifts it is separate from the one that enables the feature.
+    assert action["mode"] == "draft"
+    assert "Table" in sent["interactive"]["body"]["text"] or "7" in str(sent)
+
+
+# ------------------------------------------------------- the two exchanges
+
+
+async def _only_order(db):
+    """The one order, with its lines eagerly loaded.
+
+    ⚠️ `selectinload`, because a lazy load on `order.items` here is a
+    `MissingGreenlet` — the same trap `CartService.get_cart` documents for its
+    own eager load, met from the test side.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.models.order import Order
+
+    return (
+        await db.execute(select(Order).options(selectinload(Order.items)))
+    ).scalars().one()
+
+
+def _request(action: str, screen: str | None, data: dict):
+    """One decrypted call, in `flow_crypto.Request`'s shape."""
+    from app.chat.flow_crypto import Request
+
+    return Request(
+        action=action,
+        screen=screen,
+        data=data,
+        flow_token="tok",
+        version="3.0",
+        aes_key=b"0" * 16,
+        iv=b"0" * 16,
+    )
+
+
+@pytest.fixture
+async def opened(db, restaurant, menu, seated):
+    """Alice has the form open, with its slot recorded."""
+    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    await table_flow.offer(db, account, restaurant, ALICE, "7")
+    from app.chat.navigation import _session
+
+    return account, await _session(db, restaurant.id, ALICE)
+
+
+async def test_init_opens_on_the_menu(db, restaurant, menu, opened):
+    account, session = opened
+
+    answer = await table_flow.exchange(
+        db, account, session, _request("INIT", None, {})
+    )
+
+    assert answer["screen"] == "MENU"
+    assert answer["data"]["dishes"], "a menu with no dishes is not a menu"
+    assert "Table 7" in answer["data"]["heading"] or "7" in answer["data"]["heading"]
+
+
+async def test_picking_dishes_fills_the_tables_cart_and_answers_with_it(
+    db, restaurant, menu, opened
+):
+    """⚠️ **QUANTITY ONE, AND THE REVIEW SCREEN IS WHERE IT CHANGES.** A
+    checkbox says "I want this", not "how many" — asking both on one control is
+    the overloaded screen Meta's own guidance warns against."""
+    account, session = opened
+    picks = [str(menu["chicken_biryani"].id), str(menu["butter_naan"].id)]
+
+    answer = await table_flow.exchange(
+        db, account, session, _request("data_exchange", "MENU", {"picked": picks})
+    )
+
+    assert answer["screen"] == "CART"
+    cart = await CartService(db).get_cart(restaurant.id, ALICE)
+    # ⚠️ THE TABLE'S CART, not Alice's own — the whole point of dine-in.
+    assert cart.table_sitting_id is not None
+    assert cart.fulfilment_mode is FulfilmentMode.dine_in
+    assert {line.quantity for line in cart.items} == {1}
+    assert len(cart.items) == 2
+    # The labels name her, because the cart is shared.
+    assert " · Alice" in answer["data"]["l1_label"]
+
+
+async def test_a_dish_that_cannot_be_added_does_not_lose_the_round(
+    db, restaurant, menu, opened
+):
+    """One sold-out dish must not take the other two with it. The review
+    screen is the diner's own check on what landed."""
+    account, session = opened
+    menu["butter_naan"].available = False
+    await db.commit()
+    picks = [str(menu["chicken_biryani"].id), str(menu["butter_naan"].id)]
+
+    answer = await table_flow.exchange(
+        db, account, session, _request("data_exchange", "MENU", {"picked": picks})
+    )
+
+    assert answer["screen"] == "CART"
+    cart = await CartService(db).get_cart(restaurant.id, ALICE)
+    assert [line.menu_item_id for line in cart.items] == [
+        menu["chicken_biryani"].id
+    ]
+
+
+async def test_rubbish_in_the_picks_is_ignored(db, restaurant, menu, opened):
+    """A submitted id is diner-supplied by the time it returns through Meta."""
+    account, session = opened
+
+    answer = await table_flow.exchange(
+        db,
+        account,
+        session,
+        _request("data_exchange", "MENU", {"picked": ["not-a-number", "999999"]}),
+    )
+
+    assert answer["screen"] == "CART"
+
+
+async def test_two_diners_pick_into_one_cart(db, restaurant, menu, seated):
+    """The feature, through the form: two phones, two picks, one bill."""
+    from app.dine_in import sittings
+
+    table = seated
+    await sittings.open_at(db, table, BOB, display_name="Bob")
+    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    from app.chat.navigation import _session
+
+    for diner, dish in ((ALICE, "chicken_biryani"), (BOB, "butter_naan")):
+        await table_flow.offer(db, account, restaurant, diner, "7")
+        session = await _session(db, restaurant.id, diner)
+        await table_flow.exchange(
+            db, account, session,
+            _request("data_exchange", "MENU", {"picked": [str(menu[dish].id)]}),
+        )
+
+    cart = await CartService(db).get_cart(restaurant.id, ALICE)
+    assert {line.added_by_wa_id for line in cart.items} == {ALICE, BOB}
+    assert len(cart.items) == 2
+
+
+# ------------------------------------------------------------ the submission
+
+
+async def test_the_submission_sets_quantities_and_places_the_round(
+    db, restaurant, menu, opened
+):
+    account, session = opened
+    await table_flow.exchange(
+        db, account, session,
+        _request("data_exchange", "MENU", {"picked": [str(menu["chicken_biryani"].id)]}),
+    )
+
+    replies = await table_flow.submitted(
+        db, restaurant, ALICE, {"q1": "3"}, session
+    )
+
+    assert replies, "the diner is told what happened"
+    order = await _only_order(db)
+    assert order.fulfilment_mode is FulfilmentMode.dine_in
+    assert order.table_sitting_id is not None
+    assert [(i.name, i.qty) for i in order.items] == [("Chicken Biryani", 3)]
+    assert order.items[0].ordered_by_name == "Alice"
+
+
+async def test_zero_removes_a_line(db, restaurant, menu, opened):
+    """⚠️ THE ONLY WAY THIS FORM TAKES SOMETHING OFF THE ORDER. A dropdown that
+    offers 0 and then ignores it is a diner being told their tap did not
+    register."""
+    account, session = opened
+    picks = [str(menu["chicken_biryani"].id), str(menu["butter_naan"].id)]
+    await table_flow.exchange(
+        db, account, session, _request("data_exchange", "MENU", {"picked": picks})
+    )
+
+    await table_flow.submitted(db, restaurant, ALICE, {"q1": "0", "q2": "2"}, session)
+
+    order = await _only_order(db)
+    assert [(i.name, i.qty) for i in order.items] == [("Butter Naan", 2)]
+
+
+async def test_everything_zeroed_places_nothing(db, restaurant, menu, opened):
+    """Saying so beats placing an empty order or failing silently."""
+    account, session = opened
+    await table_flow.exchange(
+        db, account, session,
+        _request("data_exchange", "MENU", {"picked": [str(menu["coke"].id)]}),
+    )
+
+    replies = await table_flow.submitted(db, restaurant, ALICE, {"q1": "0"}, session)
+
+    from sqlalchemy import select
+
+    from app.models.order import Order
+
+    assert (await db.execute(select(Order))).scalars().all() == []
+    assert replies
+
+
+async def test_a_replayed_submission_places_nothing_twice(
+    db, restaurant, menu, opened
+):
+    """⚠️ **THE TOKEN IS CLEARED BEFORE ANYTHING IS PLACED**, which is what
+    stops a redelivered submission ordering twice. On a shared cart it matters
+    more than anywhere else: a double placement would charge one diner for a
+    round their friends are still adding to."""
+    account, session = opened
+    await table_flow.exchange(
+        db, account, session,
+        _request("data_exchange", "MENU", {"picked": [str(menu["chicken_biryani"].id)]}),
+    )
+
+    await table_flow.submitted(db, restaurant, ALICE, {"q1": "1"}, session)
+    await table_flow.submitted(db, restaurant, ALICE, {"q1": "1"}, session)
+
+    from sqlalchemy import select
+
+    from app.models.order import Order
+
+    assert len((await db.execute(select(Order))).scalars().all()) == 1

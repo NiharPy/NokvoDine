@@ -1,0 +1,536 @@
+"""The dine-in order, taken entirely inside one WhatsApp Flow (§191).
+
+⚠️ **THIS IS WHAT MAKES DINE-IN DIFFERENT FROM DELIVERY AND COLLECTION, AND
+§190 GOT IT WRONG.** That entry routed a table scan into the ordinary
+conversational path — greeting, type or tap to add, a cart summary in chat, then
+a checkout form. For a diner sitting at a table with friends that is the wrong
+shape: they are not conducting a conversation, they are reading a menu. So the
+whole order happens in the Flow — browse, add, review, place — and the chat
+carries only the scan that opens it and the payment link that follows.
+
+⚠️ **TWO SCREENS, LINEAR, NO LOOPS, AND EVERY COMPONENT ALREADY PROVEN.**
+`MENU` lists the dishes with photographs, `CART` reviews the table's order and
+places it. Nothing navigates backwards and nothing navigates to itself, because
+Meta refuses both: `INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME` ("Same screen
+navigation is not allowed") and §119's rule that an entry screen may have no
+incoming edges in `routing_model`. Every transition is a `data_exchange`, so
+the endpoint names the next screen and `routing_model` stays empty — the same
+trick §119 made v3 use to avoid an `If`.
+
+⚠️ **THE WHOLE MENU IS ON ONE SCREEN, WHICH IS WHY THERE IS NO "ADD MORE".** A
+`CheckboxGroup` takes a dynamic `data-source`, so one component lists every
+dish — unlike `menu_picker`'s eight fixed dropdowns. A diner picking from two
+categories needs no second visit, and a diner wanting a SECOND ROUND gets the
+Flow offered again after this one is placed, which is what a round is.
+
+⚠️ **PHOTOGRAPHS TRAVEL AS BASE64, NOT AS URLS.** Flow JSON 5.0 added images to
+list components; Meta does not fetch them, it renders bytes carried inline, and
+6.0 capped those at 100KB. `menu_items.image_thumb_b64` holds a pre-built one
+per dish because a Flows endpoint request times out after ten seconds and this
+screen shows a dozen dishes — see `app/core/storage.py:thumbnail_b64`.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+
+from app.channels import payloads
+from app.core.config import settings
+from app.core.money import rupees
+from app.models.order import FulfilmentMode
+
+log = logging.getLogger("nokvo.chat.table_flow")
+
+#: ⚠️ THE NAME IS THE VERSION, as it is for every other flow here. A published
+#: flow can be edited back to DRAFT but not edited in place while live, so
+#: replacing one means a new name — see `app/onboarding/meta.py`.
+NAME = "NOKVO Dine table v1"
+FLOW_VERSION = "7.0"
+
+#: Where this flow's state lives on `DinerSession.pending_flow`. Its own slot
+#: rather than v2's or v3's, because the endpoint dispatches on which slot is
+#: populated (`app/api/flows.py`) and a seated diner is in THIS form.
+SLOT = "table"
+
+MENU = "MENU"
+CART = "CART"
+
+#: Fixed quantity slots on the review screen, for `flow.py:MAX_LINES`' reason:
+#: Flow JSON has no repeater, so a form field needs a name at build time. The
+#: MENU screen needs no such cap — a `CheckboxGroup`'s `data-source` is dynamic.
+MAX_LINES = 10
+MAX_QTY = 10
+
+#: How many dishes one menu screen will carry.
+#:
+#: ⚠️ **A CAP, AND A REFUSAL RATHER THAN A TRUNCATION.** `flow.py:fits` and
+#: `order_flow_v3.offer` both make this call the same way: a form that silently
+#: omits part of a diner's menu is worse than no form, so a restaurant with more
+#: dishes than this falls back to the conversational path and the gap is logged.
+#: Meta's own guidance — "don't use too many components per screen" — is the
+#: other half of the reason.
+MAX_DISHES = 40
+
+#: Flow JSON 6.0 rejects an empty string in a component property. The repo's
+#: sentinel, reused.
+EMPTY = "-"
+
+
+def enabled(restaurant_id: int) -> bool:
+    return settings.ordering_table_flow_enabled and (
+        not settings.ordering_pilot_restaurant_ids
+        or restaurant_id in settings.ordering_pilot_restaurant_ids
+    )
+
+
+def flow_json() -> dict:
+    """The two screens, as Meta validates them.
+
+    ⚠️ **`routing_model` IS EMPTY ON PURPOSE.** It describes STATIC navigation,
+    and this flow has none: both transitions are `data_exchange`, so the
+    endpoint names the next screen. That is also what keeps `MENU` a legal entry
+    screen — §119's `INIT` refusal is about incoming edges declared here.
+    """
+    dish_item = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            # Declared but absent from `__example__` below: a one-character
+            # placeholder is not a decodable image and Flow JSON 6.0 refuses an
+            # empty string, so the honest example is no key at all.
+            "image": {"type": "string"},
+        },
+    }
+
+    quantities: dict = {}
+    rows: list[dict] = []
+    for index in range(1, MAX_LINES + 1):
+        quantities[f"l{index}_visible"] = {"type": "boolean", "__example__": False}
+        quantities[f"l{index}_label"] = {"type": "string", "__example__": EMPTY}
+        quantities[f"l{index}_qty"] = {"type": "string", "__example__": "0"}
+        rows.append(
+            {
+                "type": "Dropdown",
+                "name": f"q{index}",
+                "label": f"${{data.l{index}_label}}",
+                "visible": f"${{data.l{index}_visible}}",
+                "data-source": [
+                    {"id": str(q), "title": str(q)} for q in range(MAX_QTY + 1)
+                ],
+            }
+        )
+
+    return {
+        "version": FLOW_VERSION,
+        "data_api_version": "3.0",
+        "routing_model": {MENU: [], CART: []},
+        "screens": [
+            {
+                "id": MENU,
+                "title": "Menu",
+                "terminal": False,
+                "data": {
+                    "heading": {
+                        "type": "string",
+                        "__example__": "Bawarchi · Table 7",
+                    },
+                    "note": {
+                        "type": "string",
+                        "__example__": "Everyone at your table adds to one order.",
+                    },
+                    "dishes": {
+                        "type": "array",
+                        "items": dish_item,
+                        "__example__": [
+                            {
+                                "id": "1",
+                                "title": "Chicken Biryani",
+                                "description": "₹320",
+                            }
+                        ],
+                    },
+                },
+                "layout": {
+                    "type": "SingleColumnLayout",
+                    "children": [
+                        {"type": "TextHeading", "text": "${data.heading}"},
+                        {"type": "TextBody", "text": "${data.note}"},
+                        {
+                            "type": "Form",
+                            "name": "menu",
+                            "children": [
+                                {
+                                    "type": "CheckboxGroup",
+                                    "name": "picked",
+                                    "label": "Tap what you'd like",
+                                    "data-source": "${data.dishes}",
+                                    "required": False,
+                                },
+                                {
+                                    "type": "Footer",
+                                    "label": "Review order",
+                                    "on-click-action": {
+                                        "name": "data_exchange",
+                                        "payload": {"picked": "${form.picked}"},
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+            {
+                "id": CART,
+                "title": "Your order",
+                "terminal": True,
+                "success": True,
+                "data": {
+                    "heading": {"type": "string", "__example__": "Table 7"},
+                    "total_line": {
+                        "type": "string",
+                        "__example__": "Total ₹462, including tax",
+                    },
+                    "pay_label": {"type": "string", "__example__": "Pay ₹462"},
+                    **quantities,
+                },
+                "layout": {
+                    "type": "SingleColumnLayout",
+                    "children": [
+                        {"type": "TextHeading", "text": "${data.heading}"},
+                        {
+                            "type": "Form",
+                            "name": "order",
+                            "init-values": {
+                                f"q{n}": f"${{data.l{n}_qty}}"
+                                for n in range(1, MAX_LINES + 1)
+                            },
+                            "children": [
+                                *rows,
+                                {"type": "TextBody", "text": "${data.total_line}"},
+                                {
+                                    "type": "Footer",
+                                    # ⚠️ THE LABEL NAMES THE AMOUNT, because a
+                                    # button that takes money must say what it
+                                    # will charge — the rule §103 wrote for v2's
+                                    # footer, which is why this slot is data.
+                                    "label": "${data.pay_label}",
+                                    # ⚠️ **`complete`, NOT `data_exchange`, AND
+                                    # THAT IS NOT A STYLE CHOICE.** v2's confirm
+                                    # footer made the same call for the reason
+                                    # written beside it: the order is placed by
+                                    # the ordinary `nfm_reply` path, "which
+                                    # already carries every duplicate-order
+                                    # guard". Placing it from inside an endpoint
+                                    # exchange would be a second placement route
+                                    # with none of those guards, reachable by a
+                                    # redelivered request.
+                                    "on-click-action": {
+                                        "name": "complete",
+                                        "payload": {
+                                            f"q{n}": f"${{form.q{n}}}"
+                                            for n in range(1, MAX_LINES + 1)
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        ],
+    }
+
+
+def menu_data(restaurant, table_label: str, dishes: list) -> dict:
+    """What the MENU screen shows: the table, and every dish with its photo.
+
+    `dishes` are `MenuItem` rows. A dish with no thumbnail simply carries no
+    `image` key — the row still sells food, and Meta refuses an empty string.
+    """
+    options = []
+    for dish in dishes:
+        option = {
+            "id": str(dish.id),
+            "title": dish.name[:60],
+            "description": rupees(dish.price_paise),
+        }
+        if dish.image_thumb_b64:
+            option["image"] = dish.image_thumb_b64
+        options.append(option)
+
+    return {
+        "heading": f"{restaurant.name} · {table_label}",
+        "note": "Everyone at your table adds to one order.",
+        "dishes": options,
+    }
+
+
+def cart_data(table_label: str, lines: list, totals, orderers=None) -> tuple[dict, dict]:
+    """The review screen, and the slot→line map its quantities submit under.
+
+    The map is what turns a submitted `q3` back into a cart line —
+    `flow.py:screen_data` makes the same argument: "without it the submitted
+    `q3` is an anonymous number".
+    """
+    from app.chat import render
+
+    data: dict = {
+        "heading": f"{table_label} — your table's order",
+        "total_line": (
+            f"Total {rupees(totals.total_paise)}, including tax"
+            if totals.tax_paise
+            else f"Total {rupees(totals.total_paise)}"
+        ),
+        "pay_label": f"Pay {rupees(totals.total_paise)}",
+    }
+    slots: dict[str, int] = {}
+    for index in range(1, MAX_LINES + 1):
+        line = lines[index - 1] if index <= len(lines) else None
+        data[f"l{index}_visible"] = line is not None
+        if line is None:
+            data[f"l{index}_label"] = EMPTY
+            data[f"l{index}_qty"] = "0"
+            continue
+        # The name rides the label, as it does on every other surface — one
+        # definition in `render.ordered_by`, so a table reads the same thing
+        # wherever it looks.
+        data[f"l{index}_label"] = (
+            f"{line.name}{render.ordered_by(line, orderers)}"
+            f" — {rupees(line.unit_price_paise)} each"
+        )
+        data[f"l{index}_qty"] = str(min(line.quantity, MAX_QTY))
+        slots[f"q{index}"] = line.cart_item_id
+    return data, slots
+
+
+async def dishes_for(db, restaurant_id: int) -> list:
+    """Every available dish, in menu order, capped at `MAX_DISHES`.
+
+    ⚠️ **PHOTOGRAPHS FIRST IS NOT THE ORDER — THE MENU'S OWN IS.** Sorting by
+    "has a picture" would quietly rearrange a kitchen's menu around which dishes
+    somebody got round to photographing, which is a different menu from the one
+    they wrote.
+    """
+    from sqlalchemy import select
+
+    from app.models.menu import MenuCategory, MenuItem
+
+    return list(
+        (
+            await db.execute(
+                select(MenuItem)
+                .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
+                .where(
+                    MenuItem.restaurant_id == restaurant_id,
+                    MenuItem.available.is_(True),
+                )
+                .order_by(
+                    MenuCategory.sort_order, MenuItem.sort_order, MenuItem.id
+                )
+                .limit(MAX_DISHES + 1)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+async def offer(db, account, restaurant, diner: str, table_label: str):
+    """The dine-in order form, or None to fall back to the chat path.
+
+    ⚠️ **EVERY `return None` IS LOGGED, for §68's reason and v3's.** "Why did
+    the table get a menu list instead of the form" has to be answerable, and
+    four silent returns is exactly how that became unanswerable the first time.
+    Falling back to the conversational path is correct behaviour; falling back
+    for a reason nobody can name is not.
+    """
+    from app.chat.navigation import _flow_skipped, _put_slot, _session
+
+    if not enabled(restaurant.id):
+        _flow_skipped("table_flow", "not_enabled", restaurant.id)
+        return None
+    if not getattr(account, "table_flow_id", None):
+        _flow_skipped("table_flow", "not_provisioned", restaurant.id)
+        return None
+
+    dishes = await dishes_for(db, restaurant.id)
+    if not dishes:
+        # ⚠️ A `data-source` BOUND TO AN EMPTY ARRAY behind a visible component
+        # is one of the refusals §44 records. A kitchen with nothing available
+        # has nothing to put on this screen anyway.
+        _flow_skipped("table_flow", "no_dishes", restaurant.id)
+        return None
+    if len(dishes) > MAX_DISHES:
+        # Refused, not truncated — `flow.py:fits`' rule. A form showing part of
+        # a menu is worse than a list showing all of it.
+        _flow_skipped("table_flow", "menu_too_large", restaurant.id)
+        return None
+
+    session = await _session(db, restaurant.id, diner)
+    token = secrets.token_urlsafe(24)
+    # One token column, three forms now. The SLOT is what says which is open —
+    # see `app/api/flows.py`, and v3's note on why a diner is never in two.
+    session.flow_v2_token = token
+    _put_slot(
+        session,
+        SLOT,
+        {
+            "flow_token": token,
+            "screen": MENU,
+            "slots": {},
+            "table": table_label,
+            # The flow object this message was sent against. A flow message
+            # lives in the chat forever and embeds its id, so a tap months later
+            # must be distinguishable from a bug — §120.
+            "flow_id": str(account.table_flow_id),
+        },
+    )
+    await db.commit()
+
+    return payloads.flow(
+        "",
+        flow_id=account.table_flow_id,
+        flow_token=token,
+        cta="See the menu",
+        body=f"{restaurant.name} — order from {table_label}",
+        screen=MENU,
+        data={},
+        # ⚠️ NO BAKED DATA, for v3's reason: a `data_exchange` open carries none
+        # and the endpoint answers with it. Sending both renders the stale copy
+        # first and then replaces it.
+        live=True,
+        draft=not settings.ordering_table_flow_published,
+    )
+
+
+async def exchange(db, account, session, request) -> dict:
+    """Answer one screen exchange: open the menu, review the cart, or place it.
+
+    ⚠️ **THE ENDPOINT IS THE ROUTING, which is what lets this flow have no
+    static edges at all.** `INIT` opens MENU; MENU's submission adds the ticked
+    dishes and answers with CART; CART's submission sets quantities, places the
+    round and completes. No screen navigates to another, so none of them can
+    stop being a legal entry screen.
+    """
+    from app.cart.service import CartService
+    from app.chat.navigation import CartNavigation, _put_slot, _slot
+    from app.dine_in import sittings
+
+    stored = _slot(session, SLOT) or {}
+    table_label = str(stored.get("table") or "your table")
+    diner = session.diner_wa_id
+    restaurant_id = account.restaurant_id
+
+    from app.models.restaurant import Restaurant
+
+    restaurant = await db.get(Restaurant, restaurant_id)
+
+    if request.action == "INIT" or request.screen is None:
+        dishes = await dishes_for(db, restaurant_id)
+        return {
+            "screen": MENU,
+            "data": menu_data(restaurant, table_label, dishes[:MAX_DISHES]),
+        }
+
+    if request.screen == MENU:
+        picked = request.data.get("picked") or []
+        carts = CartService(db)
+        for raw in picked if isinstance(picked, list) else [picked]:
+            try:
+                dish_id = int(str(raw))
+            except (TypeError, ValueError):
+                continue
+            try:
+                # ⚠️ **QUANTITY ONE, AND THE REVIEW SCREEN IS WHERE IT CHANGES.**
+                # A checkbox says "I want this", not "how many" — asking both on
+                # one control is the overloaded screen Meta's own guidance warns
+                # against, and the dropdowns on CART already answer it.
+                await carts.add_item(restaurant_id, diner, dish_id, 1)
+            except Exception:  # noqa: BLE001 — one dish must not lose the round
+                # A dish that sold out between the send and the tap, or one whose
+                # options this screen cannot ask about. The others still land,
+                # and the review screen is the diner's own check on what did.
+                log.exception("could not add dish %s from the table flow", dish_id)
+
+        lines, totals = await CartNavigation(db)._view(restaurant_id, diner)  # noqa: SLF001
+        orderers = await sittings.labels_at(db, restaurant_id, diner)
+        data, slots = cart_data(table_label, lines[:MAX_LINES], totals, orderers)
+        _put_slot(session, SLOT, {**stored, "screen": CART, "slots": slots})
+        await db.commit()
+        return {"screen": CART, "data": data}
+
+    # ⚠️ CART NEVER REACHES HERE. Its footer is `complete`, so the quantities
+    # arrive as an `nfm_reply` and `submitted` below places the round.
+    #
+    # A screen this build does not know is a flow definition that has moved on.
+    # Answering with the menu is the honest recovery: it is always true.
+    dishes = await dishes_for(db, restaurant_id)
+    return {
+        "screen": MENU,
+        "data": menu_data(restaurant, table_label, dishes[:MAX_DISHES]),
+    }
+
+
+async def submitted(db, restaurant, diner: str, response: dict, session) -> list[dict]:
+    """The CART screen's `complete`: set the quantities, place the round.
+
+    ⚠️ **THE TOKEN IS CLEARED BEFORE ANYTHING IS PLACED**, which is what stops
+    a redelivered submission ordering twice. `order_flow_v2.submitted` and
+    `CartFlow.submitted` both clear before the mutation rather than after, and
+    for this flow it matters more: the whole table shares the cart, so a double
+    placement would charge one diner for a round their friends are still
+    adding to.
+    """
+    from app.cart.service import CartService
+    from app.chat.navigation import CartNavigation, _drop_slot, _slot
+
+    pending = _slot(session, SLOT)
+    session.flow_v2_token = None
+    _drop_slot(session, SLOT)
+    await db.commit()
+
+    if not pending:
+        # Replayed, or from a form we no longer remember sending. The cart is
+        # still the honest answer — it is what the table actually has.
+        log.warning("table flow submission with no pending state")
+        return await CartNavigation(db).summary(restaurant.id, diner)
+
+    carts = CartService(db)
+    slots = {str(k): int(v) for k, v in (pending.get("slots") or {}).items()}
+    for name, cart_item_id in slots.items():
+        raw = response.get(name)
+        if raw is None:
+            continue
+        try:
+            quantity = int(str(raw))
+        except (TypeError, ValueError):
+            continue
+        try:
+            if quantity <= 0:
+                # ⚠️ ZERO IS A REMOVAL, which is the only way this form can
+                # take something OFF the order — there is no delete control, and
+                # a dropdown that offers 0 and then ignores it is a diner being
+                # told their tap did not register.
+                await carts.remove_item(restaurant.id, diner, cart_item_id)
+            else:
+                await carts.update_item_quantity(
+                    restaurant.id, diner, cart_item_id, quantity
+                )
+        except Exception:  # noqa: BLE001 — one line must not lose the round
+            log.exception("could not set quantity for line %s", cart_item_id)
+
+    cart = await carts.get_cart(restaurant.id, diner)
+    if cart is None or not cart.items:
+        # Everything was set to zero. Nothing to place, and saying so beats
+        # placing an empty order or failing silently.
+        return await CartNavigation(db).summary(restaurant.id, diner)
+
+    # ⚠️ **THE ORDINARY PLACEMENT PATH, ADDRESSLESS.** `place(address=None)` has
+    # been safe since it was written — "two of the three placement paths never
+    # ask for an address" — and it is what carries the payment handoff, the
+    # admission checks, the portion reservation and the outbox event. A dine-in
+    # round must not get a private copy of any of that.
+    return await CartNavigation(db).place(restaurant, diner, None)

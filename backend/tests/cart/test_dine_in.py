@@ -10,13 +10,15 @@ without the diner in its WHERE it merges Bob's biryani into Alice's — one line
 one charge, one plate for a table expecting two, and nothing raised anywhere.
 
 The second is the fee. ₹5 is per SITTING, not per round, so a table ordering
-starters then mains then dessert owes ₹5 and not ₹15. `calculate_totals` reads
-`TableSitting.fee_charged_order_id` and `place_order` stamps it in the same
-transaction — a test that only ever placed one round would pass against a fee
-charged every time.
+starters then mains then dessert owes ₹5 and not ₹15. `calculate_totals` DERIVES
+that from the sitting's own orders rather than reading a marker — a marker would
+have needed clearing by every path that undoes a round, and a test that only
+ever placed one round would pass against a fee charged every time.
 """
 
 from __future__ import annotations
+
+from decimal import Decimal
 
 import pytest
 
@@ -177,6 +179,77 @@ async def test_a_diner_who_is_not_seated_is_unaffected(
     assert cart.items[0].added_by_wa_id == "", "the sentinel, not the diner"
 
 
+# ------------------------------------------- changing what is in a shared cart
+
+
+async def test_anyone_at_the_table_can_change_any_line(
+    carts, db, restaurant, menu, seated
+):
+    """⚠️ **THE BUG §190 SHIPPED, AND THE TEST THAT WAS MISSING.**
+
+    `_owned_cart_item` compared the cart's `diner_wa_id` to the caller's. A
+    table's cart carries the `''` sentinel, so that comparison was `'' != '919…'`
+    for everybody — and every removal and every quantity change raised
+    `CartItemNotFound`, including for the diner who added the line. §190's own
+    tests only ever ADDED to a shared cart and placed it, so nothing went
+    through here at all and the symptom was a silent refusal.
+
+    Ownership on a shared cart is a SEAT, and any diner at the sitting may
+    change any line — people sharing one bill at one table are not strangers,
+    and a quantity dropdown that only worked on your own dishes would ignore
+    half of what somebody set.
+    """
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    cart = await carts.get_cart(restaurant.id, ALICE)
+    alices_line = cart.items[0].id
+
+    # Bob, at the same table, raises the quantity on Alice's dish.
+    await carts.update_item_quantity(restaurant.id, BOB, alices_line, 3)
+    assert (await carts.get_cart(restaurant.id, BOB)).items[0].quantity == 3
+
+    # And removes it.
+    await carts.remove_item(restaurant.id, BOB, alices_line)
+    assert (await carts.get_cart(restaurant.id, ALICE)) is None or not (
+        await carts.get_cart(restaurant.id, ALICE)
+    ).items
+
+
+async def test_a_diner_who_is_not_at_the_table_cannot_touch_its_cart(
+    carts, db, restaurant, menu, seated
+):
+    """⚠️ **AND THE PERMISSION IS A SEAT, NOT A FREE-FOR-ALL.** Somebody who
+    scanned nothing — or whose own table was closed — must not reach a stranger's
+    bill. This is the half of the fix that stops "anyone at the table" becoming
+    "anyone at all"."""
+    from app.cart.errors import CartItemNotFound
+
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    line = (await carts.get_cart(restaurant.id, ALICE)).items[0].id
+    stranger = "919000000099"
+
+    with pytest.raises(CartItemNotFound):
+        await carts.update_item_quantity(restaurant.id, stranger, line, 5)
+    with pytest.raises(CartItemNotFound):
+        await carts.remove_item(restaurant.id, stranger, line)
+
+
+async def test_a_personal_cart_is_still_only_its_own_diners(
+    carts, db, restaurant, menu
+):
+    """The regression guard for every delivery order: ownership of a personal
+    cart is unchanged, and one diner still cannot reach another's."""
+    from app.cart.errors import CartItemNotFound
+
+    await carts.add_item(restaurant.id, BOB, menu["chicken_biryani"].id, 1)
+    line = (await carts.get_cart(restaurant.id, BOB)).items[0].id
+
+    with pytest.raises(CartItemNotFound):
+        await carts.remove_item(restaurant.id, ALICE, line)
+    # And its own diner still can.
+    await carts.update_item_quantity(restaurant.id, BOB, line, 2)
+    assert (await carts.get_cart(restaurant.id, BOB)).items[0].quantity == 2
+
+
 # ---------------------------------------------------- "it" at a shared table
 
 
@@ -291,6 +364,58 @@ async def test_a_personal_cart_names_nobody(carts, db, restaurant, menu):
     assert " · " not in body
 
 
+async def test_the_flow_cart_screen_names_them_too(
+    carts, db, restaurant, menu, seated
+):
+    """⚠️ **FOUR SURFACES RENDER CART LINES, AND A DINER MUST NOT SEE NAMES ON
+    SOME AND NOT OTHERS.** The chat summary had them first; the checkout Flow's
+    own cart screen is where somebody actually taps Place order, and a form
+    listing four unattributed dishes is the one screen a table cannot check.
+
+    The label is a data slot, so this needed no republish — which is the only
+    reason it was possible at all. See §190.
+    """
+    from app.chat import flow as flowmod
+    from app.chat.navigation import CartNavigation
+    from app.dine_in import sittings as s
+
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    await carts.add_item(restaurant.id, BOB, menu["butter_naan"].id, 1)
+    lines, totals = await CartNavigation(db)._view(restaurant.id, ALICE)
+
+    built = flowmod.screen_data(
+        lines,
+        totals,
+        [],
+        orderers=await s.labels_at(db, restaurant.id, ALICE),
+    )
+
+    labels = [built["data"][f"l{n}_label"] for n in (1, 2)]
+    assert any("Chicken Biryani · Alice" in label for label in labels), labels
+    assert any("Butter Naan · Bob" in label for label in labels), labels
+    # ⚠️ THE NAME BEFORE THE PRICE: these labels truncate on a narrow handset,
+    # and losing the tail must not lose whose dish it is.
+    assert labels[0].index("·") < labels[0].index("—")
+
+
+async def test_the_flow_cart_screen_names_nobody_on_a_delivery(
+    carts, db, restaurant, menu
+):
+    """`labels_at` returns None off a table, so the common path does not even
+    run the lookup — and the label is byte for byte what it always was."""
+    from app.chat import flow as flowmod
+    from app.chat.navigation import CartNavigation
+    from app.dine_in import sittings as s
+
+    await carts.add_item(restaurant.id, BOB, menu["chicken_biryani"].id, 1)
+    lines, totals = await CartNavigation(db)._view(restaurant.id, BOB)
+
+    assert await s.labels_at(db, restaurant.id, BOB) is None
+    built = flowmod.screen_data(lines, totals, [], orderers=None)
+
+    assert " · " not in built["data"]["l1_label"]
+
+
 # ------------------------------------------------------------------- the fee
 
 
@@ -328,6 +453,111 @@ async def test_the_diner_is_never_charged_even_when_the_kitchen_passes_it_on(
 
     assert totals.service_paise == 0
     assert totals.platform_fee_paise == 500
+
+
+async def test_a_round_under_fifty_rupees_carries_no_fee(
+    carts, db, restaurant, menu, seated
+):
+    """⚠️ **A TABLE WHOSE FIRST ACT IS A ₹40 COKE HAS NOT HAD A MEAL.** ₹5 on it
+    is an eighth of the bill — and because the fee is once per sitting either
+    way, taking it there means NOT taking it on the ₹900 of food that follows.
+
+    Takeaway is deliberately different: one order, charged from the first rupee
+    (§187). The threshold is a dine-in term because a sitting is a visit.
+    """
+    await carts.add_item(restaurant.id, ALICE, menu["coke"].id, 1)
+
+    totals = await carts.calculate_totals(
+        await carts.get_cart(restaurant.id, ALICE), restaurant.id
+    )
+
+    assert totals.subtotal_paise == 4000
+    assert totals.platform_fee_paise == 0
+    assert totals.service_paise == 0
+
+
+async def test_fifty_exactly_is_under_the_line(carts, db, restaurant, menu, seated):
+    """"Above ₹50" is above, not at. Pinned because a `>=` here would be
+    invisible — nobody orders exactly ₹50 often enough to notice."""
+    await carts.add_item(restaurant.id, ALICE, menu["coke"].id, 1)
+    cart = await carts.get_cart(restaurant.id, ALICE)
+    cart.items[0].unit_price_paise = 5000
+    await db.commit()
+
+    totals = await carts.calculate_totals(
+        await carts.get_cart(restaurant.id, ALICE), restaurant.id
+    )
+
+    assert totals.subtotal_paise == 5000
+    assert totals.platform_fee_paise == 0, "₹50 is not above ₹50"
+
+
+async def test_the_threshold_is_the_subtotal_and_not_the_total(
+    carts, db, restaurant, menu, seated
+):
+    """⚠️ **"ABOVE ₹50" IS A SENTENCE ABOUT FOOD, AND THIS IS THE CASE THAT CAN
+    ONLY PASS IF IT IS READ THAT WAY.** ₹48 of food at 18% is ₹56.64 all in —
+    over the line on the total, under it on the subtotal. Comparing the total
+    would make the threshold depend on the kitchen's own tax rate, so the same
+    plate would be charged at one restaurant and not at another.
+    """
+    restaurant.tax_rate = Decimal("0.18")
+    await db.commit()
+    await carts.add_item(restaurant.id, ALICE, menu["coke"].id, 1)
+    cart = await carts.get_cart(restaurant.id, ALICE)
+    cart.items[0].unit_price_paise = 4800
+    await db.commit()
+
+    totals = await carts.calculate_totals(
+        await carts.get_cart(restaurant.id, ALICE), restaurant.id
+    )
+
+    assert totals.subtotal_paise == 4800
+    assert totals.total_paise > 5000, "over the line on the total"
+    assert totals.platform_fee_paise == 0, "under it on the food, which is what counts"
+
+
+async def test_a_small_first_round_leaves_the_fee_for_the_next_one(
+    orders, carts, db, restaurant, menu, seated
+):
+    """⚠️ **A THRESHOLD, NOT A WAIVER FOR THE WHOLE SITTING.** A table that
+    starts with drinks and then orders food still owes NOKVO its ₹5 — the fee is
+    charged on the first round that clears ₹50, which falls out of asking
+    whether any order has CARRIED a fee rather than whether one was placed."""
+    await carts.add_item(restaurant.id, ALICE, menu["coke"].id, 1)
+    small = await orders.place_order(restaurant.id, ALICE)
+    assert small.subtotal_paise == 4000
+    assert small.service_paise == 0, "under the threshold"
+
+    await carts.add_item(restaurant.id, BOB, menu["chicken_biryani"].id, 1)
+    proper = await orders.place_order(restaurant.id, BOB)
+
+    assert proper.subtotal_paise > 5000
+    assert proper.service_paise == 500, "the first round that cleared ₹50"
+
+    # And a third round is free again, because the sitting has now paid.
+    await carts.add_item(restaurant.id, ALICE, menu["gulab_jamun"].id, 2)
+    dessert = await orders.place_order(restaurant.id, ALICE)
+    assert dessert.subtotal_paise > 5000
+    assert dessert.service_paise == 0
+
+
+async def test_a_collection_is_charged_from_the_first_rupee(
+    carts, db, restaurant, menu
+):
+    """The other side of the threshold, so it stays a dine-in term rather than
+    drifting into a platform-wide rule. §187 priced a collection per order."""
+    await carts.add_item(restaurant.id, BOB, menu["coke"].id, 1)
+    cart = await carts.get_cart(restaurant.id, BOB)
+    cart.fulfilment_mode = FulfilmentMode.takeaway
+    await db.commit()
+
+    totals = await carts.calculate_totals(
+        await carts.get_cart(restaurant.id, BOB), restaurant.id
+    )
+
+    assert totals.subtotal_paise == 4000
+    assert totals.platform_fee_paise == 500, "a collection has no threshold"
 
 
 async def test_a_second_round_is_charged_no_fee(
@@ -568,3 +798,46 @@ async def test_a_closed_sitting_stops_sharing_a_cart(
     cart = await carts.get_cart(restaurant.id, ALICE)
     assert cart.table_sitting_id is None
     assert cart.diner_wa_id == ALICE
+
+
+# ------------------------------------------------- the Flow that was not touched
+
+
+def test_dine_in_changed_no_published_flow_json():
+    """⚠️ **THE GUARD ON THE ONE IRREVERSIBLE ACT IN THIS REPOSITORY.**
+
+    `onboarding/meta.ensure_order_flow` refuses to touch a PUBLISHED Flow and
+    `publish-flows.yml` is a manual workflow gated on typing the word PUBLISH.
+    ⚠️ Meta DOES now allow editing a published Flow — the older "cannot be
+    updated" claim was checked and corrected on 2026-10-04 — but an edit returns
+    the Flow to DRAFT, and a DRAFT reaches nobody without a role on the app
+    (§44). So the guard stands and dine-in arrived entirely in the DATA that
+    travels in each send:
+    the table's name, the per-line attribution and the "eating in" wording all
+    ride slots the published JSON already declares.
+
+    These digests are the state at §188, before dine-in existed. **A failure
+    here is not a broken test — it is notice that something changed a Flow's
+    LAYOUT**, which means every restaurant's provisioned Flow is now out of date
+    and v2's cannot be updated at all. If that is genuinely intended, the name
+    constant is what gets bumped (`order_flow_v2.NAME`), a new Flow is created
+    beside the old one, and this pin moves with it.
+
+    v3's digest is its own: §187 changed one `__example__` on the collection
+    screen, which is safe only because v3 is provisioned as a DRAFT and never
+    auto-published (§103).
+    """
+    import hashlib
+    import json
+
+    from app.chat import flow as flowmod
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+
+    def digest(payload) -> str:
+        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+        return hashlib.sha256(blob).hexdigest()[:16]
+
+    assert digest(v2.flow_json()) == "c92febf157c7a3c8", "v2 is PUBLISHED"
+    assert digest(v3.flow_json()) == "668a2c6d7d797baa"
+    assert digest(flowmod.flow_json()) == "d5d95675cecbf4e9"

@@ -16,8 +16,11 @@ That does mean anything written here is world-readable — never put anything bu
 a processed menu image in this container.
 """
 
+import base64
 import io
+import logging
 import uuid
+from typing import NamedTuple
 
 from azure.core.exceptions import ResourceNotFoundError
 from azure.storage.blob import ContentSettings
@@ -26,6 +29,8 @@ from fastapi import HTTPException, UploadFile, status
 from PIL import Image, UnidentifiedImageError
 
 from app.core.config import settings
+
+log = logging.getLogger("nokvo.storage")
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_EDGE_PX = 1000
@@ -123,6 +128,77 @@ def _to_jpeg(raw: bytes) -> bytes:
         ) from exc
 
 
+#: The longest edge of a dish thumbnail for a WhatsApp Flow picker, in pixels.
+#:
+#: ⚠️ **SMALL BECAUSE META'S CAP IS ON BYTES, NOT PIXELS.** A list component's
+#: image may not exceed 100KB (Flow JSON 6.0 reduced it from 300KB), and it
+#: travels as inline base64 — which is 4 bytes for every 3 — so the JPEG itself
+#: has to come in under about 74KB. 320px at quality 70 lands well inside that
+#: for a photograph of a plate, and `thumbnail_b64` steps the quality down
+#: until it fits rather than trusting one guess.
+THUMB_EDGE_PX = 320
+
+#: Where the stepping starts, and where it is allowed to stop.
+THUMB_QUALITY = 70
+THUMB_MIN_QUALITY = 35
+
+#: Meta's hard limit on a list component's image, in bytes of BASE64 — which is
+#: what actually travels. Checked against the encoded string rather than the
+#: JPEG, because the encoded string is what Meta measures.
+THUMB_MAX_B64_BYTES = 100 * 1024
+
+
+def thumbnail_b64(raw: bytes) -> str | None:
+    """A dish photo small enough to ride inside a Flow picker option.
+
+    ⚠️ **PRECOMPUTED AND STORED, NEVER BUILT ON DEMAND.** The Flows endpoint has
+    a 10-second timeout, and a menu screen shows a dozen dishes — fetching and
+    re-encoding a dozen photographs inside that budget is not a thing to rely on
+    once, let alone on every screen exchange. `menu_items.image_thumb_b64` holds
+    the answer from the moment the photo is uploaded.
+
+    ⚠️ **AND IT STEPS THE QUALITY DOWN UNTIL IT FITS.** 100KB is a hard refusal
+    from Meta, and a dark photograph of a thali compresses far worse than a plate
+    on white — a single fixed quality would pass for most dishes and fail for the
+    ones a restaurant is proudest of. Returning None rather than an oversized
+    string is deliberate: a menu row without a picture still sells food, and a
+    Flow that Meta refuses sells none.
+
+    Returns the bare base64, no `data:` prefix — the picker's `image` property
+    wants the payload alone.
+    """
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.mode in ("RGBA", "LA", "P"):
+                image = image.convert("RGBA")
+                flat = Image.new("RGB", image.size, (255, 255, 255))
+                flat.paste(image, mask=image.split()[-1])
+                image = flat
+            else:
+                image = image.convert("RGB")
+            image.thumbnail(
+                (THUMB_EDGE_PX, THUMB_EDGE_PX), Image.Resampling.LANCZOS
+            )
+
+            for quality in range(THUMB_QUALITY, THUMB_MIN_QUALITY - 1, -10):
+                out = io.BytesIO()
+                image.save(
+                    out, format="JPEG", quality=quality, optimize=True
+                )
+                encoded = base64.b64encode(out.getvalue()).decode()
+                if len(encoded) <= THUMB_MAX_B64_BYTES:
+                    return encoded
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        # ⚠️ NO RAISE. This runs alongside an upload that has ALREADY succeeded
+        # its own `_to_jpeg` check, so a failure here is not the diner's or the
+        # owner's fault and must not fail their upload — it costs a thumbnail,
+        # not a menu photograph.
+        log.exception("could not build a flow thumbnail")
+        return None
+    log.warning("no flow thumbnail fits 100KB even at quality %s", THUMB_MIN_QUALITY)
+    return None
+
+
 #: Cached hard, because the name is a random uuid and therefore immutable —
 #: the same bytes can never appear under it twice.
 CACHE_CONTROL = "public, max-age=31536000, immutable"
@@ -180,13 +256,35 @@ def public_url(blob_name: str) -> str:
     return _public_url(blob_name)
 
 
-async def upload_image(upload: UploadFile, prefix: str) -> tuple[str, str]:
-    """Store a processed image. Returns (public_url, blob_name)."""
+class StoredImage(NamedTuple):
+    """What storing one image produced.
+
+    ⚠️ **A NAMED TUPLE RATHER THAN A WIDER TUPLE**, because §191 added a third
+    value and `url, blob = await upload_image(...)` at two call sites would have
+    kept unpacking cleanly right up until it did not. Attributes make the new
+    one visible at the call site instead of silently shifting positions.
+    """
+
+    url: str
+    blob: str
+    #: A ≤100KB base64 JPEG for a WhatsApp Flow picker, or None — see
+    #: `thumbnail_b64`. Built from the PROCESSED jpeg rather than the raw
+    #: upload, so it inherits the alpha flattening and the EXIF stripping
+    #: `_to_jpeg` already did and costs one decode instead of two.
+    thumb_b64: str | None
+
+
+async def upload_image(upload: UploadFile, prefix: str) -> StoredImage:
+    """Store a processed image, and a thumbnail for a Flow picker."""
     raw = await _read_capped(upload)
     if not raw:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Empty upload.")
 
     jpeg = _to_jpeg(raw)
+    # From the PROCESSED bytes, so the thumbnail inherits the alpha flattening
+    # and EXIF stripping `_to_jpeg` just did. Built before either upload path
+    # below, because both of them return.
+    thumb = thumbnail_b64(jpeg)
 
     # Random name: a user-supplied filename is a path-traversal and
     # overwrite-someone-else's-image vector.
@@ -206,7 +304,7 @@ async def upload_image(upload: UploadFile, prefix: str) -> tuple[str, str]:
                 # is stored here — only processed menu photographs.
                 ACL="public-read",
             )
-        return _public_url(blob_name), blob_name
+        return StoredImage(_public_url(blob_name), blob_name, thumb)
 
     service = _client()
     async with service:
@@ -223,7 +321,7 @@ async def upload_image(upload: UploadFile, prefix: str) -> tuple[str, str]:
         )
         url = f"{service.primary_endpoint.rstrip('/')}/{settings.blob_container}/{blob_name}"
 
-    return url, blob_name
+    return StoredImage(url, blob_name, thumb)
 
 
 async def delete_blob(blob_name: str) -> None:

@@ -37,6 +37,7 @@ codebase has already had Meta accept (`validation_errors: []` on flow
 
 from __future__ import annotations
 
+from app.chat import render
 from app.core.money import includes_phrase, rupees
 
 # Flow JSON version. Pinned rather than tracking latest: a version bump can
@@ -455,6 +456,7 @@ def screen_data(
     *,
     taste_consented: bool = False,
     restaurant_name: str = "",
+    orderers: dict[str, str] | None = None,
 ) -> dict:
     """The per-diner payload: this cart and these addresses, in the flow's slots.
 
@@ -493,7 +495,15 @@ def screen_data(
         spice = (line.customizations or {}).get("spice")
         name = f"{line.name} ({spice})" if spice else line.name
         data[f"l{index}_visible"] = True
-        data[f"l{index}_label"] = f"{name} — {rupees(line.unit_price_paise)} each"
+        # ⚠️ THE NAME GOES BEFORE THE PRICE, NOT AFTER IT. These labels truncate
+        # on a narrow handset, and "Biryani · Nihar — ₹320 each" losing its tail
+        # still says whose it is; the other order loses exactly the part a
+        # shared table needs. `render.ordered_by` is the one definition of the
+        # suffix, so this screen and the chat summary cannot disagree.
+        data[f"l{index}_label"] = (
+            f"{name}{render.ordered_by(line, orderers)}"
+            f" — {rupees(line.unit_price_paise)} each"
+        )
         # Clamped: a line above the dropdown's ceiling would have no matching
         # option and the control would open with nothing selected.
         data[f"l{index}_qty"] = str(min(line.quantity, MAX_QTY))

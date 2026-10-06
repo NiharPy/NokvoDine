@@ -106,7 +106,12 @@ async def test_a_live_account_missing_every_flow_is_repaired(
 
     assert set(fixed) == {
         "cart", "customize", "tracking", "key", "checkout_v2", "checkout_v3",
+        # §191's dine-in form. Named here rather than left out, because
+        # `repair_flows` reporting a flow it did not provision — or provisioning
+        # one it does not report — is the drift this assertion exists to catch.
+        "table",
     }
+    assert account.table_flow_id is not None
     assert account.cart_flow_id is not None
     assert account.customize_flow_id is not None
     assert account.tracking_flow_id is not None
@@ -128,7 +133,7 @@ async def test_repair_only_touches_what_is_missing(
 
     # "key" too: the account has flows but has never had an encryption key,
     # which is exactly the production state this feature was written for.
-    assert set(fixed) == {"tracking", "key", "checkout_v2", "checkout_v3"}
+    assert set(fixed) == {"tracking", "key", "checkout_v2", "checkout_v3", "table"}
     assert account.cart_flow_id == "already-here", "must not be repointed"
     # ⚠️ THE CONSTANTS, NOT THE STRINGS. A flow's NAME IS ITS VERSION — bumping
     # it is how a published flow gets replaced, because Meta cannot update one —
@@ -137,7 +142,11 @@ async def test_repair_only_touches_what_is_missing(
     from app.chat import order_flow_v2 as v2
     from app.chat import order_flow_v3 as v3
 
-    assert meta.calls == ["NOKVO Dine tracking", v2.NAME, v3.NAME], (
+    from app.chat import table_flow
+
+    assert meta.calls == [
+        "NOKVO Dine tracking", v2.NAME, v3.NAME, table_flow.NAME,
+    ], (
         "only the two that were missing"
     )
 
@@ -152,6 +161,8 @@ async def test_an_account_with_everything_makes_no_api_call(
     account.flow_key_uploaded_at = datetime.now(UTC)
     account.cart_flow_v2_id = "d"
     account.cart_flow_v3_id = "e"
+    # §191 added a fourth flow; an account without it IS missing one.
+    account.table_flow_id = "f"
     await db.commit()
 
     meta = FakeMeta()
@@ -662,6 +673,8 @@ async def test_a_tracker_pointing_somewhere_stale_is_repointed(
     account.customize_flow_id = "b"
     account.cart_flow_v2_id = "d"
     account.cart_flow_v3_id = "e"
+    # §191 added a fourth flow; an account without it IS missing one.
+    account.table_flow_id = "f"
     await db.commit()
 
     meta = FakeMeta()
@@ -689,6 +702,8 @@ async def test_a_tracker_already_pointing_correctly_is_left_alone(
     account.customize_flow_id = "b"
     account.cart_flow_v2_id = "d"
     account.cart_flow_v3_id = "e"
+    # §191 added a fourth flow; an account without it IS missing one.
+    account.table_flow_id = "f"
     await db.commit()
 
     meta = FakeMeta()
@@ -725,6 +740,8 @@ async def test_the_reconciler_revisits_an_account_with_nothing_missing(
     account.flow_key_uploaded_at = datetime.now(UTC)
     account.cart_flow_v2_id = "d"
     account.cart_flow_v3_id = "e"
+    # §191 added a fourth flow; an account without it IS missing one.
+    account.table_flow_id = "f"
     await db.commit()
 
     meta = FakeMeta()
@@ -767,6 +784,7 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     account.flow_key_uploaded_at = datetime.now(UTC)
     account.cart_flow_v2_id = "old-v2-object"
     account.cart_flow_v3_id = "old-v3-object"
+    account.table_flow_id = "old-table-object"
     await db.commit()
 
     # Meta says neither stored id carries the current name any more — which is
@@ -785,10 +803,13 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     meta = FakeMeta()
     fixed = await _service(db, meta).repair_flows(account)
 
-    assert set(fixed) >= {"checkout_v2", "checkout_v3"}
-    assert meta.calls == [v2.NAME, v3.NAME]
+    from app.chat import table_flow
+
+    assert set(fixed) >= {"checkout_v2", "checkout_v3", "table"}
+    assert meta.calls == [v2.NAME, v3.NAME, table_flow.NAME]
     assert account.cart_flow_v2_id != "old-v2-object"
     assert account.cart_flow_v3_id != "old-v3-object"
+    assert account.table_flow_id != "old-table-object"
 
 
 async def test_a_flow_that_still_carries_its_name_is_left_alone(
@@ -806,6 +827,7 @@ async def test_a_flow_that_still_carries_its_name_is_left_alone(
     account.flow_key_uploaded_at = datetime.now(UTC)
     account.cart_flow_v2_id = "good-v2"
     account.cart_flow_v3_id = "good-v3"
+    account.table_flow_id = "good-table"
     await db.commit()
 
     async def _named(acct, name, flow_id):
@@ -819,3 +841,4 @@ async def test_a_flow_that_still_carries_its_name_is_left_alone(
     assert meta.calls == []
     assert account.cart_flow_v2_id == "good-v2"
     assert account.cart_flow_v3_id == "good-v3"
+    assert account.table_flow_id == "good-table"

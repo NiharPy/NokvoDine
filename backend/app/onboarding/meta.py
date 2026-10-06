@@ -584,12 +584,30 @@ class MetaOnboardingProvider:
         flow_id = str(existing.get("id") or "")
         status = str(existing.get("status") or "").upper()
         if status == "PUBLISHED":
-            # Refused rather than attempted. Meta rejects the update anyway, and
-            # a caller that silently swallowed that would leave the tenant on an
-            # old layout while reporting success.
+            # ⚠️ **REFUSED, AND THE REASON CHANGED UNDER US — THE REFUSAL DID
+            # NOT.** This said Meta "rejects the update anyway". It no longer
+            # does: the Lifecycle of a Flow page documents editing a published
+            # Flow by updating its metadata or Flow JSON, and the API reference's
+            # own status blurb ("cannot be deleted or updated afterwards") is
+            # stale. Checked against Meta's docs on 2026-10-04, not assumed.
+            #
+            # ⚠️ **AND EDITING IS STILL THE WRONG THING FOR THIS CALLER TO DO,
+            # WHICH IS WHY THE BEHAVIOUR IS UNCHANGED.** An edit returns the
+            # Flow to DRAFT — "After that, the Flow returns to the 'Draft'
+            # state" — and a DRAFT renders only to numbers holding a role on the
+            # app (§44). This function is reached by the hourly reconciler, so
+            # letting it edit a live Flow would take every tenant's checkout out
+            # of service until somebody noticed and republished. Meta also keeps
+            # only the last 5 versions.
+            #
+            # Editing a published Flow is therefore a deliberate, human act:
+            # `python -m app.onboarding.flows publish`, behind the manual
+            # workflow gated on typing PUBLISH. Note "some old Flows still don't
+            # support editing" either — those have to be cloned.
             raise OnboardingError(
-                f"flow {flow_id} is PUBLISHED and cannot be updated; "
-                "clone or deprecate it instead",
+                f"flow {flow_id} is PUBLISHED; this reconciler will not edit it "
+                "(an edit returns it to DRAFT and stops it reaching diners). "
+                "Publish deliberately, or clone it.",
                 permanent=True,
             )
 
@@ -635,9 +653,11 @@ class MetaOnboardingProvider:
         became per tenant — a flow that exists, validates and cannot be
         answered.
 
-        Safe on a DRAFT. A published flow's JSON cannot be updated; whether its
-        endpoint can is untested here, which is one more reason to get this
-        right before publishing.
+        Safe on a DRAFT. A published flow CAN now be edited — see
+        `ensure_order_flow` above, which checked Meta's docs rather than
+        trusting the older "cannot be updated" claim — but an edit returns it to
+        DRAFT and so stops it reaching diners, which is one more reason to get
+        this right before publishing.
         """
         result = await self._request(
             "POST", flow_id, token=token, data={"endpoint_uri": endpoint_uri}
