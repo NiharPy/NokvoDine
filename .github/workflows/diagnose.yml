@@ -30,6 +30,7 @@ on:
           - bot            # why is the bot not answering
           - riders         # can an order actually reach a door: rosters, runs, and whether the rider was tracked
           - flows-status   # per-tenant flow ids and their live status
+          - dine-in        # per-tenant table ordering: the column, the gates, the open sittings
           - flows-keys     # per-tenant Flow encryption key, as Meta sees it
           - settings       # would the production safety check let this boot
           - checkout       # which rung of the checkout ladder "Place order" reaches
@@ -80,6 +81,15 @@ jobs:
             # and whether a single position was ever recorded.
             riders)       CMD="python -m app.diagnose riders" ;;
             flows-status) CMD="python -m app.onboarding.flows status" ;;
+            # ⚠️ READ-ONLY, WHICH IS WHY ITS SIBLING LIVES IN `repair.yml`.
+            # `app.dine_in.enable` has a `set` that writes a column; `status`
+            # only reads, so the read belongs here and the write belongs there —
+            # this file's contract is that every task in it is read-only.
+            #
+            # It answers the question the column alone cannot: dine-in needs
+            # `ordering_table_flow_enabled`, a `whatsapp_phone` and an active
+            # table as well, and reports which of them a tenant is missing.
+            dine-in)      CMD="python -m app.dine_in.enable status" ;;
             flows-keys)   CMD="python -m app.onboarding.flows keys" ;;
             settings)     CMD="python -m app.diagnose settings" ;;
             # ⚠️ STATE, NOT LOGS, AND THAT IS THE POINT. `pidge` below reads

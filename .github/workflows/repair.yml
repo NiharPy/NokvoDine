@@ -36,6 +36,7 @@ on:
           - new-order-template  # create the owner's "an order is waiting" template
           - fulfilment     # set ONE restaurant's delivery/takeaway modes
           - thumbnails     # build the dine-in menu thumbnails any dish with a photo is missing
+          - dine-in        # set ONE restaurant's table ordering on or off
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
@@ -51,6 +52,17 @@ on:
           - both
           - delivery_only
           - takeaway_only
+      dine_in:
+        # ⚠️ A CLOSED CHOICE FOR THE SAME REASON, and `on`/`off` rather than a
+        # boolean: "0", "1", "true" and "no" all read as plausible in a form
+        # field, and `app/dine_in/enable.py` refuses to guess between them.
+        description: For `dine-in` only - whether that restaurant takes table orders
+        required: false
+        default: 'on'
+        type: choice
+        options:
+          - 'on'
+          - 'off'
 
 permissions:
   contents: read
@@ -139,6 +151,25 @@ jobs:
               else
                 CMD="python -m app.menu.thumbnails"
               fi
+              ;;
+            # ⚠️ ONE RESTAURANT, NEVER ALL OF THEM, FOR `fulfilment`'S REASON
+            # EXACTLY. A blank id looping over every tenant would turn table
+            # ordering on for kitchens that never agreed to it — and dine-in
+            # charges a ₹5 platform fee per sitting and changes what a diner is
+            # sent on scanning a QR, so it is a wider change than `fulfilment`,
+            # not a narrower one.
+            #
+            # ⚠️ **AND THE COLUMN IS ONLY ONE OF FOUR GATES.** The CLI reports
+            # the others rather than claiming success — `ordering_table_flow_enabled`,
+            # a `whatsapp_phone` for the QR to point at, and at least one active
+            # table. §196 is the section about a switch that nothing could set;
+            # this is the switch, and it says what it has not accomplished.
+            dine-in)
+              if ! printf %s "${{ inputs.restaurant_id }}" | grep -qE "^[0-9]+$"; then
+                echo "::error::dine-in needs ONE restaurant_id - it must never run over every tenant" >&2
+                exit 2
+              fi
+              CMD="python -m app.dine_in.enable set ${{ inputs.restaurant_id }} ${{ inputs.dine_in }}"
               ;;
             *) echo "unknown task"; exit 2 ;;
           esac

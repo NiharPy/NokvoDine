@@ -24305,3 +24305,89 @@ RECONCILER RE-MINT** — and there is no console toggle, API field or workflow
 task that writes `table_flow_id`, so today that is a hand-written UPDATE against
 production. Which is precisely the thing §193 established this repository had
 already moved away from.
+
+## 197. The dine-in switch, and a test for the two lists that keep drifting (2026-10-07)
+
+The table flow was published from the Builder — `flows-status` reads
+`table_flow_id 1656591375866017 [PUBLISHED]` and the *"never reaches a diner"*
+warning is gone. §196 left one gate with no mechanism at all, and this is it.
+
+### `app/dine_in/enable.py`
+
+`restaurants.dine_in_enabled` was read in `api/webhooks.py` and written
+**nowhere** — no console toggle, no API field, no workflow task — so the only
+route was an UPDATE typed by hand against production. Modelled closely on
+`app/fulfilment.py`, deliberately: same job, neighbouring column, and the same
+trust boundary `app/mfa.py` names — whoever can run it can already read every
+row, so it grants nothing new. What it grants is a spelling that cannot be
+mistyped.
+
+| | |
+|---|---|
+| `Diagnose / dine-in` | read-only: the column, the gates, active tables, open sittings |
+| `Repair / dine-in` | sets ONE restaurant's column, `on` or `off` |
+
+⚠️ **IT REPORTS WHAT IT HAS NOT ACCOMPLISHED.** Four things gate a table scan —
+the column, `ordering_table_flow_enabled`, a `whatsapp_phone` for the QR to point
+at, and one active table — so a tool that printed only the boolean would produce
+exactly the report that makes somebody turn it on, see nothing happen, and go
+looking in the wrong place. Turning it on with the deployment flag false answers:
+
+```
+Bawarchi: dine-in off -> on
+  ⚠️ AND IT WILL STILL NOT WORK: ordering_table_flow_enabled is false …
+     A scan falls back to the ordinary greeting (§190's chat path).
+```
+
+⚠️ **`on`/`off`, NOT A BOOLEAN PARSE.** `"0"`, `"1"`, `"true"` and `"no"` all
+read as plausible in a form field, and a tool that guesses between them guesses
+wrong on a production row eventually. ⚠️ **And the YAML quoting is load-bearing**
+— unquoted, `on` and `off` are `True` and `False` in YAML 1.1, GitHub would
+interpolate `True` into the shell, and the CLI would correctly refuse it.
+
+⚠️ **TURNING IT OFF LEAVES AN OPEN SITTING ALONE**, which §190 settled: it must
+not strand a paid round, so a sitting runs to its close and it is the next *scan*
+that stops. Pinned by a test that asserts `closed_at` is still NULL.
+
+### ⚠️ And a guard for the bug this repository keeps writing
+
+`repair.yml` has the shape that has now failed four times: two lists that must
+agree, and no code that makes them. §192 found the third occurrence in
+`flows.py` alone — v2 and v3 absent from the fetch, then from the printer, then
+the table flow absent from both — and §194 found a *test* pinning the broken half
+of such a pair. In YAML it is a `choice` on a form and a `case` arm in a shell
+script, connected by nothing.
+
+⚠️ **AND IT FAILS EXPENSIVELY RATHER THAN LOUDLY.** A missing arm falls through
+to `*) echo "unknown task"; exit 2` — *after* a self-hosted runner has picked the
+job up. An operator reaching for a repair mid-incident queues, starts, and is
+told the task does not exist.
+
+`tests/deployment/test_workflow_tasks.py` walks both dispatchable workflows in
+both directions: every offered task has an arm, and no arm is unreachable from
+the form. It also pins the contract that makes `diagnose.yml` safe to hand to
+anyone — *"anything that FIXES something belongs in its own workflow with its own
+approval"* — by asserting the dine-in pair is split along it: `status` in
+diagnose, `set` in repair.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/dine_in/enable.py` — `status` and `set`, with the gates reported |
+| Added | `.github/workflows/repair.yml` — `dine-in` task, refusing a blank restaurant id |
+| Added | `.github/workflows/diagnose.yml` — `dine-in` task, read-only |
+| Added | `tests/api/test_dine_in_cli.py` (10), `tests/deployment/test_workflow_tasks.py` (7) |
+
+### Verified
+
+Suite **4595 passed / 21 skipped**. The workflow guard was confirmed failing
+against a deliberately drifted option (`repair.yml offers ['resync-menu'] … with
+no branch to run them`) before being kept, and both workflows parse with 10/10
+and 17/17 options matched to arms.
+
+⚠️ **STILL NOT TURNED ON ANYWHERE.** This section builds the switch; it does not
+throw it. `ordering_table_flow_enabled` and `ordering_table_flow_published` are
+environment variables on the droplet and remain false — and the second is now
+actively wrong, since `draft=not published` asks Meta for a draft that the
+published flow no longer has.

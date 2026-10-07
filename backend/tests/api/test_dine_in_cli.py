@@ -1,0 +1,173 @@
+"""The dine-in enablement CLI. One column, and §196 is the section about that
+column having had nothing able to write it — so the tool that writes it to
+production gets tests, the same argument `test_fulfilment_cli.py` makes."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.dine_in.enable import set_state, status
+from app.models.table import RestaurantTable, TableSitting
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _table(db, restaurant, *, code="TBLK7M2P", active=True):
+    row = RestaurantTable(
+        restaurant_id=restaurant.id, label="7", code=code, active=active
+    )
+    db.add(row)
+    await db.commit()
+    return row
+
+
+async def test_status_changes_nothing(db, restaurant, capsys):
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert restaurant.name[:36] in out
+    assert "dine-in off" in out
+    await db.refresh(restaurant)
+    assert restaurant.dine_in_enabled is False
+
+
+async def test_status_names_the_deployment_gate_before_any_row(db, restaurant, capsys):
+    """⚠️ THE REPORT THAT WOULD OTHERWISE SEND SOMEBODY LOOKING IN THE WRONG
+    PLACE. `ordering_table_flow_enabled` defaults false, so a listing of
+    columns alone would show dine-in "on" for a tenant where no scan reaches
+    the Flow at all."""
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "ordering_table_flow_enabled is FALSE" in out
+    assert "whatever the column below says" in out
+
+
+async def test_turning_it_on_says_it_still_will_not_work(db, restaurant, capsys):
+    """The write succeeds and the feature does not. Both get said."""
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    await db.refresh(restaurant)
+    assert restaurant.dine_in_enabled is True
+
+    out = capsys.readouterr().out
+    assert "off -> on" in out
+    assert "ordering_table_flow_enabled is false" in out
+    assert "falls back to the ordinary greeting" in out
+
+
+async def test_turning_it_on_warns_about_a_missing_phone_and_tables(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ A TABLE QR WITH NO `whatsapp_phone` OPENS A CHAT WITH NOBODY, which
+    §189 made the console refuse to render — so the tool that turns the feature
+    on has to say it too, or codes get printed that cannot work."""
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    restaurant.whatsapp_phone = None
+    await db.commit()
+
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    out = capsys.readouterr().out
+    assert "No whatsapp_phone" in out
+    assert "No active tables" in out
+
+
+async def test_a_ready_restaurant_is_told_it_is_ready_and_in_draft(
+    db, restaurant, capsys, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_published", False
+    )
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_pilot_restaurant_ids", []
+    )
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+    await _table(db, restaurant)
+
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    out = capsys.readouterr().out
+    assert "now opens the Flow" in out
+    # ⚠️ DRAFT IS NAMED, because §44 is the difference between "it works" and
+    # "it works for four people in the company".
+    assert "DRAFT" in out
+    assert "role on the Meta app" in out
+
+
+async def test_an_inactive_table_does_not_count_as_one_to_scan(
+    db, restaurant, capsys, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+    await _table(db, restaurant, active=False)
+
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    assert "No active tables" in capsys.readouterr().out
+
+
+async def test_turning_it_off_leaves_an_open_sitting_alone(db, restaurant, capsys):
+    """⚠️ §190 SETTLED THIS: turning the capability off must not strand a paid
+    round, so an open sitting runs to its close. It is the next SCAN that
+    stops."""
+    restaurant.dine_in_enabled = True
+    await db.commit()
+    table = await _table(db, restaurant)
+    sitting = TableSitting(restaurant_id=restaurant.id, table_id=table.id)
+    db.add(sitting)
+    await db.commit()
+
+    assert await set_state(db, restaurant.id, "off") == 0
+
+    await db.refresh(restaurant)
+    assert restaurant.dine_in_enabled is False
+
+    await db.refresh(sitting)
+    assert sitting.closed_at is None, "closing sittings is the staff's action"
+
+    out = capsys.readouterr().out
+    assert "1 sitting(s) still open" in out
+    assert "run to their close" in out
+
+
+async def test_a_misspelt_state_is_refused_rather_than_written(
+    db, restaurant, capsys
+):
+    """⚠️ THE WHOLE REASON THIS IS A CLI AND NOT AN UPDATE. `"0"`, `"true"` and
+    `"no"` all read as plausible in a form field, and a tool that guesses
+    between them guesses wrong on a production row eventually."""
+    for value in ("true", "1", "yes", "enabled", ""):
+        assert await set_state(db, restaurant.id, value) == 1
+
+    await db.refresh(restaurant)
+    assert restaurant.dine_in_enabled is False
+
+
+async def test_an_unknown_restaurant_is_refused(db, restaurant):
+    assert await set_state(db, 9999, "on") == 1
+
+
+async def test_setting_what_is_already_set_still_reports_the_gaps(
+    db, restaurant, capsys
+):
+    """"Already on" is the most likely thing to be typed by somebody wondering
+    why dine-in is not working, so it must not answer with only "nothing to
+    do"."""
+    restaurant.dine_in_enabled = True
+    await db.commit()
+
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    out = capsys.readouterr().out
+    assert "Nothing to do" in out
+    assert "ordering_table_flow_enabled is false" in out
