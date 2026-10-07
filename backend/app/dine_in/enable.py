@@ -179,12 +179,22 @@ async def status(db) -> int:
         # `thumbnails` prints "0 built, 0 still without a thumbnail" both when no
         # dish has a photograph and when every photographed dish already has a
         # thumbnail.
+        #
+        # ⚠️ **AND THE COUNT IS ALWAYS PRINTED, NOT ONLY AT THE EXTREMES.** The
+        # first version of this flagged "none photographed" and "photographed but
+        # no thumbnail" and said nothing in between — so one photograph on a menu
+        # of twelve produced the same silent row as twelve of twelve. That is the
+        # THIRD time this file reported by exception and had to be read by
+        # noticing which line failed to appear (§198 for the phone, §199 for the
+        # thumbnails, this for the proportion). State it.
         notes = []
+        if dishes:
+            notes.append(f"{photos}/{dishes} photographed")
         if dishes and not photos:
-            notes.append(f"none of {dishes} dish(es) has a photo — menu is text-only")
-        elif thumbs < photos:
+            notes.append("menu is text-only")
+        if thumbs < photos:
             notes.append(
-                f"{photos - thumbs} of {photos} photo(s) has no thumbnail "
+                f"{photos - thumbs} photo(s) without a thumbnail "
                 "— run Repair / thumbnails"
             )
 

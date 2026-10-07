@@ -24544,14 +24544,42 @@ the right amount of machinery for a one-time migration.
 
 The photographs themselves are the restaurant's to take. Restaurant 1 has none.
 
+### ⚠️ And then it reported by exception for the third time
+
+One dish was photographed through the console to prove the path, and the report
+answered:
+
+```
+1  Nihar's Biriyani   dine-in on   phone set   1 table(s)  1 open
+```
+
+The upload had worked — `api/menu.py:390` computed the thumbnail in the same
+request, so there was nothing to warn about. But **that conclusion was reached
+from a line failing to appear**, which is the exact defect §198 was written to
+fix, and the version above could not have distinguished one photograph out of
+one from one out of twelve: the `thumbs < photos` branch is false either way.
+
+Three occurrences in one file in two days — §198 the phone, §199 the thumbnail
+ambiguity, this the proportion. The pattern is reporting a *state* by listing
+only its faults. So the count is now always printed:
+
+```
+· 1/3 photographed
+· 0/1 photographed; menu is text-only
+· 1/1 photographed; 1 photo(s) without a thumbnail — run Repair / thumbnails
+```
+
+Still a note and never a blocker: two unphotographed dishes sell food.
+
 ### Changed
 
 | | |
 |---|---|
-| Changed | `app/dine_in/enable.py` — `_menu()`, and the note/blocker split in `status` |
-| Added | `tests/api/test_dine_in_cli.py` — five more, 20 in the file |
+| Changed | `app/dine_in/enable.py` — `_menu()`, the note/blocker split, and the proportion always stated |
+| Added | `tests/api/test_dine_in_cli.py` — six more, 21 in the file |
 
 ### Verified
 
-Suite **4605 passed / 21 skipped**. Dine-in confirmed working on a real handset
-against the live tenant: published flow, a scan, a menu, a placed round.
+Suite **4606 passed / 21 skipped**. Dine-in confirmed working on a real handset
+against the live tenant: published flow, a scan, a menu, a placed round — and a
+dish photographed through the console carried its thumbnail with no backfill.

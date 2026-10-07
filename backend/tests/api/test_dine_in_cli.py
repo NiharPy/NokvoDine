@@ -318,7 +318,7 @@ async def test_status_says_a_menu_with_no_photos_is_text_only(
     assert await status(db) == 0
 
     out = capsys.readouterr().out
-    assert "none of 1 dish(es) has a photo" in out
+    assert "0/1 photographed" in out
     assert "text-only" in out
 
 
@@ -351,7 +351,8 @@ async def test_status_distinguishes_a_photo_without_a_thumbnail(
     assert await status(db) == 0
 
     out = capsys.readouterr().out
-    assert "1 of 1 photo(s) has no thumbnail" in out
+    assert "1/1 photographed" in out
+    assert "1 photo(s) without a thumbnail" in out
     assert "Repair / thumbnails" in out
     assert "text-only" not in out
 
@@ -370,6 +371,7 @@ async def test_a_photographed_and_thumbnailed_menu_says_nothing(
     assert await status(db) == 0
 
     out = capsys.readouterr().out
+    assert "1/1 photographed" in out
     assert "text-only" not in out
     assert "thumbnail" not in out
     assert "would block" not in out
@@ -389,3 +391,36 @@ async def test_an_unavailable_dish_is_not_counted(db, restaurant, capsys):
     out = capsys.readouterr().out
     assert "no available dishes" in out
     assert "thumbnail" not in out
+
+
+async def test_status_states_the_proportion_photographed_not_just_the_extremes(
+    db, restaurant, capsys
+):
+    """⚠️ **THE THIRD TIME THIS FILE REPORTED BY EXCEPTION.** The first version
+    flagged "none photographed" and "photographed but no thumbnail", and said
+    nothing in between — so one photograph on a menu of three produced the same
+    silent row as three of three, and the only way to tell them apart was to
+    know which line would have appeared. §198 was the phone, §199 the
+    thumbnails; this is the proportion. State it.
+    """
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+    await _table(db, restaurant)
+    await _dish(
+        db, restaurant, slug="biryani",
+        photo="https://example.test/b.jpg", thumb="QUJD",
+    )
+    await _dish(db, restaurant, slug="kebab")
+    await _dish(db, restaurant, slug="naan")
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "1/3 photographed" in out
+    # Not "text-only" — one dish does carry a picture — and not a thumbnail
+    # warning either, since the photographed one has its thumbnail.
+    assert "text-only" not in out
+    assert "thumbnail" not in out
+    # And still not a blocker: two unphotographed dishes sell food.
+    assert "would block" not in out
+    assert "⚠️" not in out
