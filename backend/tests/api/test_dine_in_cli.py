@@ -171,3 +171,102 @@ async def test_setting_what_is_already_set_still_reports_the_gaps(
     out = capsys.readouterr().out
     assert "Nothing to do" in out
     assert "ordering_table_flow_enabled is false" in out
+
+
+async def test_status_lists_blockers_even_when_dine_in_is_off(
+    db, restaurant, capsys
+):
+    """⚠️ **THE FIRST VERSION OF `status` GOT THIS BACKWARDS AND THIS TEST IS
+    WHY IT CHANGED.** It showed blockers only when the column was already true,
+    reasoning that a restaurant not doing dine-in is not "missing" a phone
+    number. The command is read to find out what is blocking *before* the switch
+    is thrown, so suppressing the answer until after inverts its purpose.
+    """
+    assert restaurant.dine_in_enabled is False
+    assert restaurant.whatsapp_phone is None
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "would block" in out
+    assert "no whatsapp_phone" in out
+    assert "no active tables" in out
+
+
+async def test_status_marks_an_enabled_restaurant_louder_than_a_disabled_one(
+    db, restaurant, capsys
+):
+    """The original worry was real — warnings against every uninterested
+    restaurant would bury the row that matters — and it is answered by saying
+    it differently, not by not saying it. `⚠️` means on and broken; a
+    parenthetical means it would not work if turned on."""
+    assert await status(db) == 0
+    off = capsys.readouterr().out
+    assert "would block" in off
+    assert "⚠️ no whatsapp_phone" not in off
+
+    restaurant.dine_in_enabled = True
+    await db.commit()
+
+    assert await status(db) == 0
+    on = capsys.readouterr().out
+    assert "⚠️" in on
+    assert "would block" not in on
+
+
+async def test_status_states_the_phone_rather_than_implying_it(
+    db, restaurant, capsys
+):
+    """⚠️ **READING "NO WARNING" AS "IT IS SET" REQUIRES KNOWING EVERY WARNING
+    THIS COMMAND CAN EMIT.** §197 recorded concluding that `whatsapp_phone` was
+    set from a line that did not appear — a correct conclusion reached
+    unreliably. The state is now printed either way."""
+    assert await status(db) == 0
+    assert "phone MISSING" in capsys.readouterr().out
+
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+
+    assert await status(db) == 0
+    out = capsys.readouterr().out
+    assert "phone set" in out
+    assert "phone MISSING" not in out
+
+
+async def test_enabling_names_what_is_already_in_place(
+    db, restaurant, capsys, monkeypatch
+):
+    """The same defect in `set`: three conditional warnings, and the reader
+    works out what passed from which one is absent."""
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    out = capsys.readouterr().out
+    assert "No active tables" in out
+    assert "Already in place:" in out
+    assert "ordering_table_flow_enabled" in out
+    assert "whatsapp_phone" in out
+
+
+async def test_a_ready_restaurant_is_not_told_what_is_already_in_place(
+    db, restaurant, capsys, monkeypatch
+):
+    """Nothing is blocking, so the list would be noise — the positive line
+    about what a scan now does says it better."""
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+    await _table(db, restaurant)
+
+    assert await set_state(db, restaurant.id, "on") == 0
+
+    out = capsys.readouterr().out
+    assert "now opens the Flow" in out
+    assert "Already in place:" not in out

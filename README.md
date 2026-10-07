@@ -24429,3 +24429,67 @@ have appeared.
 that the images work; restaurant 1 has no dish `image_url` at all, so there is
 nothing to render. Dish photographs, then `Repair / thumbnails`, and no deploy is
 needed for the pictures to appear.
+
+## 198. The readiness report showed blockers only after you were blocked (2026-10-07)
+
+§197's `status` listed a restaurant's dine-in blockers — no `whatsapp_phone`, no
+active tables — **only when `dine_in_enabled` was already true.** The reasoning
+written beside it:
+
+> *"A restaurant with dine-in off is not missing a phone number — it is simply
+> not doing dine-in, and listing three faults against it would bury the one row
+> that matters."*
+
+True in the abstract, and backwards for what the command is for. `status` is read
+to find out what is blocking **before** the switch is thrown; suppressing the
+answer until afterwards inverts its purpose exactly. The live tenant's row
+proved it:
+
+```
+1  Nihar's Biriyani    dine-in off  0 table(s)
+```
+
+Dine-in off, so no gap list — and therefore no way to tell whether
+`whatsapp_phone` was set. It was, but the only way to find out was to turn
+dine-in **on** and read the warning that then failed to appear.
+
+⚠️ **THE ORIGINAL WORRY WAS REAL AND IS ANSWERED BY SAYING IT DIFFERENTLY.**
+Warnings against every uninterested restaurant would bury the row that matters,
+so severity now carries that distinction instead of silence: `⚠️` for a
+restaurant that is **on and cannot work**, and `(would block: …)` for one that
+would not work if it were turned on.
+
+### ⚠️ And "no warning" is not a report
+
+`whatsapp_phone` was concluded to be set, correctly, from a line that **did not
+print** — which only works if the reader knows the full set of warnings the
+command can emit. A correct conclusion reached unreliably is a bug in the report,
+not a success. Both halves now state what is present rather than implying it:
+
+```
+1  Nihar's Biriyani    dine-in on   phone set    1 table(s)
+2  Some Other Place    dine-in off  phone MISSING  0 table(s)  (would block: …)
+```
+
+and `set` names what it found already done whenever something is still blocking:
+
+```
+  ⚠️ No active tables. Add one in the console, then print its code.
+  Already in place: ordering_table_flow_enabled, whatsapp_phone.
+```
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/dine_in/enable.py` — blockers listed regardless of the column, severity split, phone state stated |
+| Added | `tests/api/test_dine_in_cli.py` — five tests, 15 in the file |
+
+### Verified
+
+Suite **4600 passed / 21 skipped**. Four of the five new tests were confirmed
+failing against the committed implementation — the strings they assert
+(`would block`, `phone MISSING`, `phone set`, `Already in place`) appear zero
+times in it. The fifth asserts an **absence**, so it passes either way by design:
+it guards the new line from firing when nothing is blocking, which is a different
+job from catching the old bug.

@@ -109,20 +109,42 @@ async def status(db) -> int:
         tables, open_sittings = await _counts(db, r.id)
         state = "on " if r.dine_in_enabled else "off"
 
-        # Only the blockers that apply. A restaurant with dine-in off is not
-        # missing a phone number — it is simply not doing dine-in, and listing
-        # three faults against it would bury the one row that matters.
+        # ⚠️ **THE BLOCKERS ARE LISTED WHETHER OR NOT DINE-IN IS ON, AND THE
+        # FIRST VERSION OF THIS GOT IT BACKWARDS.** It showed them only when the
+        # column was already true, reasoning that a restaurant not doing dine-in
+        # is not "missing" a phone number. True in the abstract, and wrong for
+        # what this command is FOR: it is read to find out what is blocking
+        # *before* the switch is thrown, and suppressing the answer until after
+        # inverts exactly that.
+        #
+        # The original worry — that warnings against every uninterested
+        # restaurant would bury the row that matters — is handled by saying it
+        # differently rather than not saying it. `⚠️` is for a restaurant that is
+        # ON and cannot work; a parenthetical is for one that would not work if
+        # it were turned on.
         gaps = []
-        if r.dine_in_enabled:
-            if not r.whatsapp_phone:
-                gaps.append("no whatsapp_phone, so a table QR points nowhere")
-            if not tables:
-                gaps.append("no active tables to scan")
-        note = f"  ⚠️ {'; '.join(gaps)}" if gaps else ""
+        if not r.whatsapp_phone:
+            gaps.append("no whatsapp_phone, so a table QR points nowhere")
+        if not tables:
+            gaps.append("no active tables to scan")
+
+        if not gaps:
+            note = ""
+        elif r.dine_in_enabled:
+            note = f"  ⚠️ {'; '.join(gaps)}"
+        else:
+            note = f"  (would block: {'; '.join(gaps)})"
+
+        # ⚠️ **STATED, NOT IMPLIED BY ITS ABSENCE.** Reading "no warning about
+        # the phone" as "the phone is set" requires the reader to know which
+        # warnings this command can emit — which is how a report gets believed
+        # for the wrong reason. §197 recorded working out that `whatsapp_phone`
+        # was set that exact way, from a line that did not appear.
+        phone = "phone set" if r.whatsapp_phone else "phone MISSING"
         sitting = f"  {open_sittings} open" if open_sittings else ""
 
         print(
-            f"  {r.id:>4}  {r.name[:36]:<36} dine-in {state}  "
+            f"  {r.id:>4}  {r.name[:36]:<36} dine-in {state}  {phone:<13}"
             f"{tables} table(s){sitting}{note}"
         )
     return 0
@@ -197,13 +219,36 @@ async def _report(db, restaurant: Restaurant, enabled: bool) -> int:
         print(
             "  ⚠️ No active tables. Add one in the console, then print its code."
         )
-    if settings.ordering_table_flow_enabled and restaurant.whatsapp_phone and tables:
+
+    ready = (
+        settings.ordering_table_flow_enabled
+        and bool(restaurant.whatsapp_phone)
+        and bool(tables)
+    )
+    if ready:
         mode = (
             "every diner"
             if settings.ordering_table_flow_published
             else "WhatsApp numbers holding a role on the Meta app (DRAFT, §44)"
         )
         print(f"  A scan of one of its {tables} table(s) now opens the Flow for {mode}.")
+        return 0
+
+    # ⚠️ **WHAT IS ALREADY IN PLACE, SAID OUT LOUD, FOR THE SAME REASON `status`
+    # NOW NAMES THE PHONE.** Above this line the output is three conditional
+    # warnings, so a reader works out what passed by noticing which warning did
+    # NOT appear — and that only works if you know the full set this command can
+    # print. §197 recorded reaching a correct conclusion about `whatsapp_phone`
+    # that way, which is a correct conclusion reached unreliably.
+    done = []
+    if settings.ordering_table_flow_enabled:
+        done.append("ordering_table_flow_enabled")
+    if restaurant.whatsapp_phone:
+        done.append("whatsapp_phone")
+    if tables:
+        done.append(f"{tables} active table(s)")
+    if done:
+        print(f"  Already in place: {', '.join(done)}.")
     return 0
 
 
