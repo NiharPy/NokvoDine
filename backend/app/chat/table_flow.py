@@ -77,6 +77,34 @@ MAX_DISHES = 40
 #: sentinel, reused.
 EMPTY = "-"
 
+#: A real 48×48 JPEG, 473 bytes, base64'd — the `image` in the MENU screen's
+#: `__example__`.
+#:
+#: ⚠️ **A DECODABLE IMAGE, NOT A PLACEHOLDER, AND NOT NOTHING.** This example
+#: used to omit `image` entirely, reasoning that "a one-character placeholder is
+#: not a decodable image and Flow JSON 6.0 refuses an empty string". Both halves
+#: of that were true and the conclusion was still wrong: the third option is a
+#: small VALID image, and it is the only one that makes Meta's Builder preview
+#: render the menu the way a diner will see it. An example with no image previews
+#: as a list of bare titles, which is indistinguishable from the images being
+#: broken — the exact thing a rehearsal on a handset is supposed to rule out.
+#:
+#: ⚠️ **A LITERAL, NOT GENERATED AT IMPORT.** Encoding it with Pillow on the fly
+#: would make `flow_json()` vary with the Pillow version, and §191 pins flow JSON
+#: by SHA-256 digest precisely so a silent change to a published form is caught.
+#: Never sent to a diner — `menu_data` only ever emits real dish thumbnails.
+EXAMPLE_IMAGE = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA4KCw0LCQ4NDA0QDw4RFiQXFhQUFiwgIRokNC43"
+    "NjMuMjI6QVNGOj1OPjIySGJJTlZYXV5dOEVmbWVabFNbXVn/2wBDAQ8QEBYTFioXFypZOzI7"
+    "WVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVn/wAAR"
+    "CAAwADADASIAAhEBAxEB/8QAGQABAQEAAwAAAAAAAAAAAAAABQAEAQID/8QAIBAAAgICAgMB"
+    "AQAAAAAAAAAAAQIAAwQRIUESMVFhgf/EABcBAQEBAQAAAAAAAAAAAAAAAAADBQL/xAAbEQEB"
+    "AAIDAQAAAAAAAAAAAAAAAQIRAxITMf/aAAwDAQACEQMRAD8A3SlN+HiKyCy0b36WY7Wt0xrW"
+    "7jaozD6BuTVWKNtWwH0iNgAAADQHUoT9AMollYaMhapfFhzodw2FJdu9Sh7UU+mIEbAAAAGg"
+    "OoJUwW5GPADAmNwnyKUpQmoPlIEyXVfW9xiEZjBsqwj7qFMPrwiWFkq1Yrc6ZeBvuGyhSzZ6"
+    "UHTJuRfFXOv3mctl3sNGw/wAQn0rflZK0oQDuw8ADr9hMpQ7xx0//9k="
+)
+
 
 def enabled(restaurant_id: int) -> bool:
     return settings.ordering_table_flow_enabled and (
@@ -114,9 +142,10 @@ def flow_json() -> dict:
             "id": {"type": "string"},
             "title": {"type": "string"},
             "description": {"type": "string"},
-            # Declared but absent from `__example__` below: a one-character
-            # placeholder is not a decodable image and Flow JSON 6.0 refuses an
-            # empty string, so the honest example is no key at all.
+            # Carried in `__example__` below as a real JPEG — see EXAMPLE_IMAGE.
+            # Meta's changelog confirms the property: "maximum image size for
+            # list components (Checkbox Group, Radio Buttons Group, Dropdown)",
+            # which is the 100KB `storage.THUMB_MAX_B64_BYTES` is sized against.
             "image": {"type": "string"},
         },
     }
@@ -165,6 +194,7 @@ def flow_json() -> dict:
                                 "id": "1",
                                 "title": "Chicken Biryani",
                                 "description": "₹320",
+                                "image": EXAMPLE_IMAGE,
                             }
                         ],
                     },

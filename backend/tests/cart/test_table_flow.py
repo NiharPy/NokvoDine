@@ -22,6 +22,7 @@ import pytest
 
 from app.cart.service import CartService
 from app.chat import table_flow
+from app.core import storage
 from app.models.order import FulfilmentMode
 from app.models.table import RestaurantTable
 
@@ -140,13 +141,43 @@ async def test_no_component_property_is_an_empty_string():
     walk(table_flow.flow_json())
 
 
-async def test_the_menu_example_carries_no_undecodable_image():
-    """The schema declares `image`; the `__example__` omits it. A placeholder
-    there would be a string Meta may try to decode, and an empty one is
-    refused outright."""
-    dishes = _screen("MENU")["data"]["dishes"]
+async def test_the_menu_example_image_is_a_real_decodable_jpeg():
+    """⚠️ **THE EXAMPLE CARRIES A GENUINE IMAGE, AND THAT IS THE POINT.** This
+    test used to assert the opposite — that `__example__` omits `image`, because
+    "a one-character placeholder is not a decodable image and Flow JSON 6.0
+    refuses an empty string". Both true; the conclusion missed the third option.
+    A small VALID JPEG is what makes Meta's Builder preview render the menu as a
+    diner sees it, instead of a list of bare titles that looks exactly like
+    images being broken.
 
-    assert all("image" not in option for option in dishes["__example__"])
+    So this asserts what Meta will actually try to do with the string: decode it.
+    A literal mangled by a line break would otherwise pass any length or prefix
+    check and fail silently in the Builder.
+    """
+    import base64
+    import io
+
+    from PIL import Image
+
+    dishes = _screen("MENU")["data"]["dishes"]
+    examples = dishes["__example__"]
+
+    assert examples, "the menu example must show at least one dish"
+    for option in examples:
+        encoded = option["image"]
+        assert not encoded.startswith("data:"), (
+            "list-component images want the bare payload, no data: URI — "
+            "storage.thumbnail_b64 says so and produces the same shape"
+        )
+        raw = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
+            assert image.format == "JPEG"
+
+        # Meta's cap for Checkbox Group / Radio Buttons Group / Dropdown, which
+        # `storage.THUMB_MAX_B64_BYTES` is sized against. An example that broke
+        # it would refuse the whole flow.
+        assert len(encoded) <= storage.THUMB_MAX_B64_BYTES
 
 
 async def test_the_cart_footer_completes_rather_than_exchanging():

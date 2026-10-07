@@ -24166,3 +24166,69 @@ on restaurant 1 has an `image_url`.** `menu_data()` omits the key rather than
 sending a broken one, so the screen degrades to text correctly; but "the menu
 shown beautifully with images" needs dish photographs that this tenant does not
 have.
+
+## 195. The menu's example dish carries a real photograph (2026-10-07)
+
+§194 got the flow accepted; the next question was whether it actually shows
+pictures. Three things had to be true, and the third was not.
+
+**Meta's changelog settles the component**, stated twice in it:
+
+> *"Maximum image size for list components (**Checkbox Group**, Radio Buttons
+> Group, Dropdown) is reduced from 300KB to 100KB."*
+
+So `CheckboxGroup` does render an `image` per `data-source` item, and §191's
+100KB `THUMB_MAX_B64_BYTES` is sized against exactly that number rather than a
+guess. The user's choice of proven pickers over `NavigationList` cost no
+pictures.
+
+**The wiring was already right**, verified end to end: `storage.thumbnail_b64`
+returns bare base64 with no `data:` prefix and steps JPEG quality down until it
+fits the cap, and `menu_data` sets `option["image"]` whenever a dish has one.
+
+### ⚠️ But the `__example__` had no image, and that is not a cosmetic gap
+
+The MENU screen's example dish omitted `image` deliberately, and said why:
+
+> *"a one-character placeholder is not a decodable image and Flow JSON 6.0
+> refuses an empty string, so the honest example is no key at all"*
+
+Both halves true, conclusion wrong: the third option is a **small valid image.**
+And `__example__` is what Meta's Builder previews, so an example with no image
+previews the menu as a list of bare titles — **indistinguishable from the images
+being broken**, which is precisely what walking it on a handset is meant to rule
+out. Somebody would have rehearsed this flow, seen no pictures, and filed a bug
+against a working feature.
+
+`EXAMPLE_IMAGE` is now a real 48×48 JPEG, 473 bytes, 632 of base64.
+
+⚠️ **A LITERAL, NOT GENERATED AT IMPORT.** Encoding it with Pillow at module
+load would make `flow_json()` vary with the Pillow version, and §191 pins flow
+JSON by SHA-256 digest precisely so a silent change to a published form is
+caught. It is never sent to a diner; `menu_data` only ever emits real thumbnails.
+
+⚠️ **AND THE TEST ASSERTS WHAT META WILL DO WITH IT — DECODE IT.** A literal
+split across source lines at the wrong column still passes a length check and a
+prefix check, then fails silently in the Builder. Confirmed failing with one
+character removed (`binascii.Error: Incorrect padding`) before being kept.
+
+### ⚠️ Still no pictures on the live tenant, and this does not fix that
+
+`Repair / thumbnails` reported *"0 built, 0 still without a thumbnail"*. The
+column had only just been added, so nothing could already have held one — the
+only reading is that **no dish on restaurant 1 has an `image_url`.** The example
+makes the Builder preview honest; it does nothing for a real table, because the
+restaurant has uploaded no dish photographs. That is content, not code.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/chat/table_flow.py` — `EXAMPLE_IMAGE`, and the comment that argued for omitting it |
+| Changed | `tests/cart/test_table_flow.py` — the absence assertion replaced by a decode-it-and-open-it guard |
+
+### Verified
+
+Suite **4578 passed / 21 skipped**. The literal decodes to a 473-byte 48×48 JPEG
+and the guard was confirmed failing against a one-character corruption. Meta's
+acceptance of the changed flow JSON re-checked by `Repair / flows` after deploy.
