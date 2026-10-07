@@ -24386,8 +24386,46 @@ against a deliberately drifted option (`repair.yml offers ['resync-menu'] … wi
 no branch to run them`) before being kept, and both workflows parse with 10/10
 and 17/17 options matched to arms.
 
-⚠️ **STILL NOT TURNED ON ANYWHERE.** This section builds the switch; it does not
-throw it. `ordering_table_flow_enabled` and `ordering_table_flow_published` are
-environment variables on the droplet and remain false — and the second is now
-actively wrong, since `draft=not published` asks Meta for a draft that the
-published flow no longer has.
+### Then it was turned on, the same day
+
+The section above said *"still not turned on anywhere"*, and that stopped being
+true an hour later. For the record, because the order mattered and the next
+tenant will need it:
+
+| | |
+|---|---|
+| 1 | Flow published at Meta — from the **Builder**, not `publish-flows.yml`, so what went live is the JSON Meta already held (§196) |
+| 2 | Two vault secrets created, `ordering-table-flow-enabled` and `ordering-table-flow-published`, tagged `nokvo-environment=production` |
+| 3 | `gh run rerun` on the last Deploy run — **not** a new commit, see below |
+| 4 | `Repair / dine-in 1 on` wrote the column: `Nihar's Biriyani: dine-in off -> on` |
+
+⚠️ **A SECRET CAN BE SYNCED WITHOUT SHIPPING A COMMIT, AND THE PROJECT NOTES SAID
+OTHERWISE.** `deploy.yml` has no `workflow_dispatch`, so the standing belief was
+that its only trigger is a green CI run on `main` and therefore that every secret
+change needs a commit. Re-running an existing Deploy run re-executes
+`sync-secrets.sh` against the same commit and rewrites `/opt/nokvo/.env.prod`.
+Verified by the gate: `Diagnose / dine-in` read `ordering_table_flow_enabled is
+FALSE` before and `is true for restaurants [1], sending in published` after, with
+`main` untouched.
+
+⚠️ **AND `ordering_pilot_restaurant_ids` WAS ALREADY `[1]`, NOT EMPTY** — so
+turning the flag on did *not* ship dine-in to every tenant, which is the trap
+that setting's own comment warns about ("EMPTY MEANS EVERY RESTAURANT, NOT
+NONE"). Worth knowing it was already scoped, and worth re-checking rather than
+assuming the next time.
+
+### ⚠️ What is still not done, and it is not a flag
+
+`0 table(s)`. No `restaurant_tables` row exists for the live tenant, so **there
+is no QR code in existence to scan** — every gate is open onto a surface nobody
+can reach. Creating one is a console action on §189's tables page.
+
+`whatsapp_phone` IS set, established by absence: the CLI prints that warning only
+when the field is empty and it did not print. ⚠️ Which is a weakness of reading
+this tool's output — "no warning" requires the reader to know which warning would
+have appeared.
+
+⚠️ **AND THE MENU WILL BE TEXT-ONLY** when somebody does scan it. §195 settled
+that the images work; restaurant 1 has no dish `image_url` at all, so there is
+nothing to render. Dish photographs, then `Repair / thumbnails`, and no deploy is
+needed for the pictures to appear.
