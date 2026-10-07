@@ -13,9 +13,10 @@ carries only the scan that opens it and the payment link that follows.
 places it. Nothing navigates backwards and nothing navigates to itself, because
 Meta refuses both: `INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME` ("Same screen
 navigation is not allowed") and §119's rule that an entry screen may have no
-incoming edges in `routing_model`. Every transition is a `data_exchange`, so
-the endpoint names the next screen and `routing_model` stays empty — the same
-trick §119 made v3 use to avoid an `If`.
+incoming edges in `routing_model`. Every transition is a `data_exchange`, so the
+endpoint names the next screen — the same trick §119 made v3 use to avoid an
+`If`. ⚠️ **That does NOT make `routing_model` empty**, which this file believed
+and Meta refused: see `flow_json`, and §194.
 
 ⚠️ **THE WHOLE MENU IS ON ONE SCREEN, WHICH IS WHY THERE IS NO "ADD MORE".** A
 `CheckboxGroup` takes a dynamic `data-source`, so one component lists every
@@ -87,10 +88,25 @@ def enabled(restaurant_id: int) -> bool:
 def flow_json() -> dict:
     """The two screens, as Meta validates them.
 
-    ⚠️ **`routing_model` IS EMPTY ON PURPOSE.** It describes STATIC navigation,
-    and this flow has none: both transitions are `data_exchange`, so the
-    endpoint names the next screen. That is also what keeps `MENU` a legal entry
-    screen — §119's `INIT` refusal is about incoming edges declared here.
+    ⚠️ **`routing_model` DECLARES `MENU -> CART` EVEN THOUGH NOTHING NAVIGATES.**
+    This file used to say the opposite — that the model describes only STATIC
+    navigation, so a flow whose every transition is `data_exchange` could leave
+    it empty — and Meta refused the upload for it:
+
+        INVALID_ROUTING_MODEL / FLOW_JSON_ERROR
+        "Following screens are not connected with the rest of the screens:
+         [CART]. All screens should be connected."
+
+    The model is the SCREEN GRAPH, not a list of `navigate` actions. An endpoint
+    that returns `CART` still needs the edge declared, exactly as
+    `order_flow_v2` has always declared `{ADDRESS: [CONFIRM], CONFIRM: []}` for
+    two screens joined by `data_exchange` — a published flow in this repository
+    disproving the comment that used to be here.
+
+    ⚠️ **AND `MENU` IS STILL A LEGAL ENTRY SCREEN**, which is what the old
+    comment was really protecting. §119's refusal is about an entry screen with
+    INCOMING edges; `MENU` has none, because the one edge declared here points
+    away from it. Same shape as v2's `ADDRESS`.
     """
     dish_item = {
         "type": "object",
@@ -126,7 +142,7 @@ def flow_json() -> dict:
     return {
         "version": FLOW_VERSION,
         "data_api_version": "3.0",
-        "routing_model": {MENU: [], CART: []},
+        "routing_model": {MENU: [CART], CART: []},
         "screens": [
             {
                 "id": MENU,

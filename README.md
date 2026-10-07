@@ -23852,3 +23852,286 @@ scan a real table from a role-holding handset, then publish.
 | Changed | `app/onboarding/flows.py` — `FLOWS` as the one list, a required flow name, validation before connecting |
 | Added | `tests/channels/test_flows_cli.py` — the refusals, and `FLOWS` against the model |
 | Changed | `tests/channels/test_flow_repair.py` — the weaker guard removed, with a note saying why |
+
+## 193. The dine-in migration, rehearsed on a real Postgres (2026-10-07)
+
+§192 ended with an order of operations — *"migrate, backfill thumbnails,
+`repair`, read `status`, scan a real table from a role-holding handset, then
+publish"* — and asked for it to be run. None of it was. What came out instead is
+worth more than the run would have been: the dangerous migration got its first
+rehearsal against data, a production prompt turned out to be unable to refuse,
+and four of those six steps turned out not to belong on a laptop at all.
+
+### What could not be run, and why that is the correct outcome
+
+`scripts/with-db.sh` asks for the word `prod` on every production call, and its
+own comment says what the prompt is for: *"the two names differ by four
+characters and the commands run against them are identical, which is exactly the
+shape of mistake that only announces itself afterwards."* The documented way
+past it is `WITH_DB_CONFIRMED=1`, which exists so a **human** can say so
+deliberately. An agent setting it to get its own work done has deleted the
+safety question rather than answered it, so it was not set.
+
+⚠️ **AND `repair`/`publish` COULD NOT HAVE WORKED ANYWAY.** `whatsapp_credentials_key`
+is absent from this environment — verified, not assumed — and `config.py:975`
+defaults it to `""`. Every tenant's Meta token is encrypted under it, so the two
+steps that talk to Meta have nothing to decrypt and would fail on the first
+line. The gap between "built" and "published" is not a missing command; it is a
+missing credential and a missing handset.
+
+### What was rehearsed instead
+
+The migration is the one genuinely dangerous step — it drops and rebuilds
+`uq_cart_line` and `uq_active_cart_per_diner` on a live orders table — and until
+now it had only ever run against an empty schema. So it ran against a throwaway
+Postgres **with cart data already in it**: upgrade to `c3f1a7e49d82`, insert two
+carts belonging to two different diners with a line each, then `upgrade head`.
+
+| Claim | Result |
+|---|---|
+| The backfill recovers the real adder, not the `''` sentinel | both lines came out carrying their own cart's `diner_wa_id` |
+| `added_by_wa_id` is NOT NULL with `server_default ''` | `nullable=NO`, `default=''::character varying` |
+| A delivery cart still dedupes — §190's feared silent regression | second identical line **refused** by `uq_cart_line` |
+| A shared cart holds the same dish from two adders | accepted |
+| One open sitting per table | second open sitting **refused**; accepted once the first was closed |
+
+That fourth and fifth row are the pair the plan said had to be confirmed *"on a
+real Postgres, not SQLite"*, because they are partial-index semantics the test
+suite's SQLite cannot speak for.
+
+### ⚠️ The rollback window closes on the first shared dish
+
+Not previously known, and found by trying it. `downgrade` recreates the narrow
+three-column `uq_cart_line`, which **cannot exist** once one cart holds the same
+dish from two different diners — precisely what dine-in is for. With a shared
+line present:
+
+```
+sqlalchemy.exc.IntegrityError: could not create unique index "uq_cart_line"
+DETAIL:  Key (cart_id, menu_item_id, variant_key)=(1, 1, ) is duplicated.
+```
+
+It **fails safely** — transactional DDL rolled the whole downgrade back and the
+database stayed at head, not half-way. And with no shared line present the
+downgrade is clean, both revisions, verified. So the window is exact: *this
+migration is reversible until the first table shares a dish, and not after.*
+Plan the deploy knowing that rolling back is a thing to do within minutes, not
+days.
+
+### Two smaller corrections
+
+⚠️ **`flows status` TAKES NO RESTAURANT ID.** `main` answers it with a bare
+`_status()` and never reads `argv[2]`, so the `flows status 1` written into
+§192's own closing paragraph is not "tenant 1" — it is every tenant, with the
+`1` silently discarded. Harmless, and wrong in a way that would have had someone
+reading the wrong row.
+
+⚠️ **The migration chain needs `pgvector` to apply at all.** `CREATE EXTENSION
+vector` sits early in it, so a stock `postgres:16` container dies there; the
+rehearsal needs `pgvector/pgvector:pg16`. The chain also cannot be checked
+against SQLite at all — `menu_items.customizable` is `JSONB` and the compiler
+refuses.
+
+### ⚠️ And the production prompt could not refuse properly
+
+Found by the first real run of the script, which died at step 1 with:
+
+```
+=== 1/5  schema — sittings, the shared cart, thumbnails, table_flow_id ===
+../scripts/with-db.sh: line 51: /dev/tty: Device not configured
+```
+
+`with-db.sh` guards its prompt with `[ ! -t 0 ] && [ ! -e /dev/tty ]`, and
+**`-e` is the wrong test**: inside a process with no controlling terminal the
+device node still *exists*, so the guard fell through to a `printf > /dev/tty`
+that then failed. The script had a correct refusal written for exactly this
+case — *"production needs a confirmation and there is no terminal"* — and could
+not reach it.
+
+The failure is legible once you know, and badly misleading otherwise: it names a
+line number inside the database wrapper, immediately after announcing a
+migration, so it reads as *the migration broke*. Nothing had run. Nothing had
+even connected — `doctl` is three lines further down.
+
+Both guards now attempt the open instead of testing for the file, which is the
+question the prompt actually depends on:
+
+```sh
+if ! { : <>/dev/tty; } 2>/dev/null; then
+```
+
+⚠️ **AND THIS IS WHY THE `!` PREFIX CANNOT RUN THIS SEQUENCE.** Claude Code's
+`!` hands its output straight into the conversation, which is genuinely useful
+here — Meta's `validation_errors` would land where they can be read. But it runs
+with no controlling terminal, so the production confirmation has nowhere to
+happen. `dine-in-golive.sh` now checks for a terminal *before* announcing any
+step and says so plainly. The sequence wants a real terminal window.
+
+### ⚠️ And then the whole shape of the sequence turned out to be wrong
+
+A `scripts/dine-in-golive.sh` was written to run the five steps from a laptop,
+and it has been **deleted**, because four of the five do not belong on a laptop
+and the repository already says so in three places.
+
+`publish-flows.yml`, on *why* publishing is a workflow input rather than a shell:
+
+> *"the alternative was SSH steps on a laptop"*
+
+`deploy.yml` already runs `alembic upgrade head` on the droplet, behind a
+concurrency group whose comment warns about *"two `alembic upgrade head`"*
+racing one database. ⚠️ **A laptop running the migration through `with-db.sh` is
+that second racer** — the deleted script's step 1 was a hazard the deploy was
+built to prevent, and the prompt it asked five times would not have prevented
+it.
+
+`repair.yml`, on what a hand-run repair even is:
+
+> *"WHAT THIS DOES IS BRING A SCHEDULED THING FORWARD, NOTHING MORE… the same
+> idempotent `repair_flows`… Running it by hand costs an hour of waiting, not a
+> different outcome."*
+
+So `flows repair` is not a deployment step at all. `OnboardingReconciler` runs it
+hourly, which means **the dine-in flow provisions itself within an hour of the
+code being deployed** — there was never a command to run for it.
+
+The real sequence, on the rails that already exist:
+
+| Step | Where it actually belongs |
+|---|---|
+| Schema | `deploy.yml` — runs `alembic upgrade head` after `sync-secrets.sh`, one at a time |
+| Thumbnails | **had no home at all** — see below |
+| `flows repair` | hourly, by `OnboardingReconciler`; `Repair / flows` only to not wait |
+| `flows status` | `Diagnose / flows-status`, read-only |
+| Walk it on a handset | a person, a phone, and a role on the Meta app (§44) |
+| Publish | `Publish flows`, with `PUBLISH` typed by a human |
+
+⚠️ **AND THE THUMBNAIL BACKFILL HAD NOWHERE TO RUN**, which is the one real gap
+this section found. `e4b7c91d5a26` kept it out of the migration on purpose — it
+fetches every dish photograph over the network, and *"a migration that makes HTTP
+calls is one that fails halfway through on a flaky link"* — and `deploy.yml` runs
+migrations but no backfills. So the only remaining way to fill
+`menu_items.image_thumb_b64` was a laptop pointed at production, and §191's menu
+screen renders a picture per dish.
+
+It is now a `repair.yml` task, where writes live: `Repair / thumbnails`, blank
+`restaurant_id` for every tenant.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `.github/workflows/repair.yml` — a `thumbnails` task, so the one step with no home has one |
+| Fixed | `scripts/with-db.sh` — the TTY guard tests whether `/dev/tty` opens, not whether it exists |
+| Deleted | `scripts/dine-in-golive.sh` — four of its five steps belonged in workflows, and its first raced the deploy |
+| Changed | `README.md` — this section |
+
+`with-db.sh` still does not set `WITH_DB_CONFIRMED`, and nothing here sets it
+either. A wrapper that answers its own safety question has removed the safety
+question rather than satisfied it.
+
+### Verified
+
+Migration chain applied forward over seeded cart data and rolled back, on
+`pgvector/pgvector:pg16`; the five claims above checked against
+`information_schema` and `pg_indexes` rather than against the migration source.
+Both TTY predicates were run against each other in a no-terminal process: the old
+one falls through to the `printf` that dies, the new one refuses. `repair.yml`
+parsed with `yaml.safe_load` and all nine `task` options checked against the nine
+`case` arms — including `thumbnails` in both of its branches — because a choice
+the form offers and the script has no arm for exits 2 at the end of a queue on a
+self-hosted runner. Suite **4577 passed / 21 skipped**, measured rather than
+carried over: `addopts = -q` hides the summary line, so it takes `-o addopts=''`
+to report at all. This section adds no application code.
+
+## 194. `routing_model` is the screen graph, not a list of navigations (2026-10-07)
+
+§193 established that the dine-in sequence had already half-run itself: `0ea05ff`
+deployed on 2026-10-06 at 07:32Z, and the deploy ran all three dine-in
+migrations at 07:38:48Z. So the schema was live, the code was live, and
+`OnboardingReconciler` had been running `repair_flows` hourly for a day — and
+`table_flow_id` was still **NULL**. A read-only `Diagnose / flows-status` said so
+from production:
+
+```
+restaurant 1  (meta_cloud, live)
+  cart_flow_v2_id   2386916785460746  [PUBLISHED]
+  cart_flow_v3_id   1595516492078993  [PUBLISHED]
+  table_flow_id     NULL
+```
+
+`Repair / flows` said why:
+
+```
+INVALID_ROUTING_MODEL / FLOW_JSON_ERROR
+"Following screens are not connected with the rest of the screens: [CART].
+ All screens should be connected."                    path: screens[1].id
+```
+
+### ⚠️ The flow was refused for a belief written in its own docstring
+
+`table_flow.py` declared `routing_model: {MENU: [], CART: []}` and explained
+itself at length:
+
+> *"⚠️ **`routing_model` IS EMPTY ON PURPOSE.** It describes STATIC navigation,
+> and this flow has none: both transitions are `data_exchange`, so the endpoint
+> names the next screen."*
+
+That is wrong. **`routing_model` is the screen graph.** An endpoint that returns
+`CART` still needs the edge declared, or Meta calls `CART` unreachable and
+refuses the upload.
+
+⚠️ **AND THE DISPROOF WAS ALREADY IN THE REPOSITORY, ONE FILE OVER.**
+`order_flow_v2` declares `{ADDRESS: [CONFIRM], CONFIRM: []}` for two screens
+joined by `data_exchange` — and it is PUBLISHED, serving every real diner. The
+rule even had a test, `test_the_routing_model_covers_every_screen_that_is_navigated_to`,
+whose docstring states it exactly: *"a screen reachable in the layout but absent
+here fails at UPLOAD rather than on a phone."* The table flow never got that
+test. It got the opposite one — `assert flow["routing_model"] == {"MENU": [],
+"CART": []}` — which **pinned the bug** and passed for two days.
+
+`{MENU: [CART], CART: []}` now, and `MENU` stays a legal §119 entry screen
+because the single edge points away from it. Same shape as v2's `ADDRESS`.
+
+### ⚠️ The provisioning failure was silent by design, and that design is right
+
+`_provision_table_flow` logs validation errors at ERROR and returns, leaving the
+column NULL. So the flow object exists at Meta (`1656591375866017`, carrying its
+error) while the database says "not provisioned", and a table scan falls back to
+§190's chat path. That is the correct failure — *"a null `table_flow_id` means a
+table scan falls back to the ordinary greeting"* — but it is invisible without
+reading production logs, which is what made a day pass.
+
+⚠️ **THE HOURLY RECONCILER CANNOT FIX A BROKEN FLOW JSON.** It is idempotent
+against things a tenant is *missing*; a tenant whose flow is refused is missing
+it every hour, forever, at ERROR, with nothing counting the retries. A
+provisioning error that repeats identically 24 times is not a transient.
+
+### ⚠️ And `checkout_v3` is published, which §192 said it was not
+
+§192 justified requiring a flow name by calling `checkout_v3` *"a flow held in
+draft on purpose, on the surface a restaurant cannot trade without."* Meta says
+`cart_flow_v3_id` is **PUBLISHED**. The config flags are the things still false —
+`ordering_flow_v3_enabled` and `ordering_flow_v3_published`, both defaulting
+`False` — so the code does not *send* v3, but the flow is not a draft and has not
+been for some time. The requirement to name one flow stands on its own; the
+reason given for it was stale.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `app/chat/table_flow.py` — `routing_model: {MENU: [CART], CART: []}`, and both comments that argued for the empty one |
+| Fixed | `tests/cart/test_table_flow.py` — the assertion that pinned the bug, replaced by v2's guard |
+| Added | `tests/cart/test_table_flow.py::test_the_routing_model_connects_every_screen` — edges, reachability, and the entry screen being a root |
+
+### Verified
+
+`Diagnose / flows-status` and `Repair / flows` dispatched against production and
+read; the error above is Meta's own text, not a reconstruction. The new guard was
+confirmed failing with the old `routing_model` restored (`assert [] ==
+['CART']`), then passing. Suite **4578 passed / 21 skipped**.
+
+⚠️ **NOT YET PROVEN: that this was the only refusal.** Meta reports validation
+errors one upload at a time, and this flow still carries two constructs nothing
+here has used before — an image inside a list component, and a `CheckboxGroup`
+over a dynamic `data-source`. The next `Repair / flows` is the test.

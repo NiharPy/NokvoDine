@@ -35,6 +35,7 @@ on:
           - rider-app-waba      # read-only: what the platform token is and which WABAs it can reach
           - new-order-template  # create the owner's "an order is waiting" template
           - fulfilment     # set ONE restaurant's delivery/takeaway modes
+          - thumbnails     # build the dine-in menu thumbnails any dish with a photo is missing
       restaurant_id:
         description: Restaurant id, or blank for every live tenant
         required: false
@@ -114,6 +115,30 @@ jobs:
                 exit 2
               fi
               CMD="python -m app.fulfilment set ${{ inputs.restaurant_id }} ${{ inputs.fulfilment_mode }}"
+              ;;
+            # ⚠️ A WRITE, SO IT LIVES HERE RATHER THAN IN `diagnose.yml`. It
+            # fills `menu_items.image_thumb_b64` for every dish that has a photo
+            # and no thumbnail. Idempotent and re-runnable by construction —
+            # `app/menu/thumbnails.py` only looks at rows still missing one and
+            # commits per dish, so an interrupted run is a rerun and not a
+            # repair.
+            #
+            # ⚠️ AND IT IS HERE BECAUSE IT HAD NOWHERE ELSE TO BE. §191's menu
+            # screen renders a picture per dish, `deploy.yml` runs migrations but
+            # no backfills, and `e4b7c91d5a26` deliberately kept this out of the
+            # migration because it fetches every photograph over the network. So
+            # the only remaining way to fill the column was a laptop pointed at
+            # production — which is the thing this repository moved away from,
+            # and which §193 recorded going wrong.
+            #
+            # A blank `restaurant_id` means every tenant, which is right for a
+            # backfill: the cost of a dish that already has one is a skipped row.
+            thumbnails)
+              if printf %s "${{ inputs.restaurant_id }}" | grep -qE "^[0-9]+$"; then
+                CMD="python -m app.menu.thumbnails --restaurant ${{ inputs.restaurant_id }}"
+              else
+                CMD="python -m app.menu.thumbnails"
+              fi
               ;;
             *) echo "unknown task"; exit 2 ;;
           esac

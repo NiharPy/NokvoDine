@@ -66,13 +66,43 @@ async def test_no_screen_navigates_anywhere():
     """⚠️ **THE CONSTRAINT THAT SHAPED THIS FLOW.** Meta refuses same-screen
     navigation (`INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME`) and refuses an
     `INIT` naming a screen with incoming edges (§119). Both are avoided by
-    having no static navigation at all — the endpoint names every next screen,
-    so `routing_model` is empty and every screen stays a legal entry."""
+    having no static `navigate` action at all — the endpoint names every next
+    screen."""
     flow = table_flow.flow_json()
 
-    assert flow["routing_model"] == {"MENU": [], "CART": []}
     rendered = str(flow)
     assert '"navigate"' not in rendered, "the endpoint does the routing"
+
+
+async def test_the_routing_model_connects_every_screen():
+    """⚠️ **THIS TEST PINNED THE BUG IT NOW GUARDS.** It asserted
+    `{MENU: [], CART: []}`, because the flow believed a `data_exchange`
+    transition needed no declared edge. Meta refused the upload:
+
+        INVALID_ROUTING_MODEL — "Following screens are not connected with the
+        rest of the screens: [CART]. All screens should be connected."
+
+    `routing_model` is the screen GRAPH, not a list of `navigate` actions. The
+    proof was already in the repository: `order_flow_v2` declares
+    `{ADDRESS: [CONFIRM], CONFIRM: []}` for two screens joined by
+    `data_exchange`, and it is PUBLISHED. This is `test_order_flow_v2.py`'s
+    `test_the_routing_model_covers_every_screen_that_is_navigated_to`, which
+    this flow should have had from the start.
+    """
+    declared = table_flow.flow_json()["routing_model"]
+
+    assert set(declared) == {table_flow.MENU, table_flow.CART}
+    assert declared[table_flow.MENU] == [table_flow.CART]
+    assert declared[table_flow.CART] == [], "nothing follows the terminal screen"
+
+    # Every screen reachable, and the entry screen a root — §119. Meta checks
+    # both, and names neither until upload.
+    reachable = {t for targets in declared.values() for t in targets}
+    assert set(declared) - reachable == {table_flow.MENU}, (
+        "MENU must be the only screen with no incoming edge"
+    )
+    ids = {s["id"] for s in table_flow.flow_json()["screens"]}
+    assert ids == set(declared), "a screen Meta renders but the graph omits"
 
 
 async def test_the_menu_screen_is_one_checkbox_group_over_dynamic_data():

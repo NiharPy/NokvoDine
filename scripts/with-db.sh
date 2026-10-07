@@ -43,9 +43,18 @@ if [ "$DB" = "nokvo_prod" ] && [ -z "${WITH_DB_CONFIRMED:-}" ]; then
     # need stdin itself — `app.promote --create` reads the password from it
     # precisely so it never becomes an argument — and a prompt that consumed
     # that line would eat the password and then refuse to run. Verified: it did.
-    if [ ! -t 0 ] && [ ! -e /dev/tty ]; then
+    # ⚠️ OPENABLE, NOT MERELY PRESENT. `[ ! -e /dev/tty ]` was the test here and
+    # it asks the wrong question: the device node exists inside a process that
+    # has no controlling terminal — Claude Code's `!` prefix, a CI step, a
+    # launchd job — so this guard passed and the `printf` below then died with
+    # "Device not configured", *after* the caller had announced what it was
+    # about to do and before it could ask anything. Verified: that is exactly
+    # how it failed. Attempting the open answers the question the prompt
+    # actually depends on, and the refusal below is then the thing you read.
+    if ! { : <>/dev/tty; } 2>/dev/null; then
         echo "refused: production needs a confirmation and there is no terminal." >&2
-        echo "         Set WITH_DB_CONFIRMED=1 to say so deliberately." >&2
+        echo "         Run it from a terminal, or set WITH_DB_CONFIRMED=1 to say" >&2
+        echo "         so deliberately." >&2
         exit 1
     fi
     printf 'About to run against PRODUCTION (%s):\n  %s\ntype "prod" to continue: ' "$DB" "$*" > /dev/tty
