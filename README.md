@@ -24131,7 +24131,38 @@ read; the error above is Meta's own text, not a reconstruction. The new guard wa
 confirmed failing with the old `routing_model` restored (`assert [] ==
 ['CART']`), then passing. Suite **4578 passed / 21 skipped**.
 
-⚠️ **NOT YET PROVEN: that this was the only refusal.** Meta reports validation
-errors one upload at a time, and this flow still carries two constructs nothing
-here has used before — an image inside a list component, and a `CheckboxGroup`
-over a dynamic `data-source`. The next `Repair / flows` is the test.
+**It was the only refusal.** `2fb840b` deployed, and `Repair / flows` answered:
+
+```
+updated order flow 1656591375866017 on waba 4399441257052944: errors=0
+restaurant 1: repaired ['table']; still missing nothing
+```
+
+So Meta accepts both constructs this product had never used — **an image inside a
+list component, and a `CheckboxGroup` bound to a dynamic `data-source`** — and
+`flows-status` now reads `table_flow_id 1656591375866017 [DRAFT]`. §191's design
+is validated by Meta rather than by argument.
+
+### ⚠️ Three things stand between that DRAFT and a diner, and one has no switch
+
+- `ordering_table_flow_enabled` is `False`, so `table_flow.enabled()` returns
+  false and a scan falls back to the chat path. ⚠️ Turning it on means reading
+  `ordering_pilot_restaurant_ids` first, whose own comment warns *"EMPTY MEANS
+  EVERY RESTAURANT, NOT NONE"*.
+- ⚠️ **`restaurants.dine_in_enabled` CANNOT BE TURNED ON BY ANYONE.** It is read
+  in `webhooks.py` and written **nowhere** — no console toggle, no API field, no
+  `repair.yml` task. The capability column §190 added has no mechanism to set it,
+  so dine-in is unreachable by construction until one exists. The house pattern
+  is there to copy: `repair.yml`'s `fulfilment` task sets one restaurant's modes
+  and refuses a blank id for a stated reason.
+- `restaurants.whatsapp_phone` is nullable, and a table QR without it opens a
+  chat with nobody — §189 made the page refuse to render a code, which is the
+  right failure and still a precondition.
+
+⚠️ **AND THE MENU WILL HAVE NO PICTURES.** `Repair / thumbnails` reported *"0
+built, 0 still without a thumbnail"* — and since `image_thumb_b64` had just been
+added, nothing could already have had one, so the only reading is that **no dish
+on restaurant 1 has an `image_url`.** `menu_data()` omits the key rather than
+sending a broken one, so the screen degrades to text correctly; but "the menu
+shown beautifully with images" needs dish photographs that this tenant does not
+have.
