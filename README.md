@@ -24230,5 +24230,78 @@ restaurant has uploaded no dish photographs. That is content, not code.
 ### Verified
 
 Suite **4578 passed / 21 skipped**. The literal decodes to a 473-byte 48×48 JPEG
-and the guard was confirmed failing against a one-character corruption. Meta's
-acceptance of the changed flow JSON re-checked by `Repair / flows` after deploy.
+and the guard was confirmed failing against a one-character corruption.
+
+⚠️ **AND THE CHANGED JSON NEVER REACHED META, WHICH THIS LINE FIRST CLAIMED IT
+HAD.** `1a2a041` deployed and `Repair / flows` answered `repaired nothing; still
+missing nothing` — with no `errors=` line at all, because it never uploaded
+anything. See §196: `repair` is idempotent on a flow's EXISTENCE, not its
+CONTENT. The images themselves are unaffected — `image` has been declared in the
+`dishes` item schema since §191 and went up with the `errors=0` upload, so a dish
+with a photograph renders with one. It is the Builder preview that is still
+showing the old example.
+
+## 196. `repair` cannot change a flow's JSON, only mint a missing one (2026-10-07)
+
+§195 was deployed and `Repair / flows` was dispatched to push the new flow JSON.
+It answered:
+
+```
+restaurant 1: repaired nothing; still missing nothing
+```
+
+No `errors=` line, because nothing was uploaded. The first branch of
+`_provision_table_flow` is the reason, and its two siblings have it too:
+
+```python
+if account.table_flow_id and await _flow_named(
+    account, table_flow.NAME, account.table_flow_id
+):
+    return
+```
+
+⚠️ **SO THE WINDOW TO CHANGE A FLOW'S JSON IS EXACTLY "WHILE ITS COLUMN IS
+NULL".** Once an id is stored and the flow at that id still carries the expected
+name, the reconciler returns without looking at the JSON at all. This is not
+specific to dine-in — `_flow_named` has three call sites, `table_flow_id`,
+`cart_flow_v3_id` and `cart_flow_v2_id`, and every one of them skips the same
+way.
+
+This is why §194 worked and §195 did not. §194's upload happened *because* the
+column was NULL — the validation error had left it unset, which sent the next
+repair down the provisioning path, where `ensure_order_flow` found the flow by
+name and updated its JSON. The fix landing cleared the error, the column was
+written, and the door closed behind it.
+
+⚠️ **AND IT CLOSES BEFORE THE REHEARSAL, WHICH IS THE WRONG ORDER.** §193
+through §195 all end with the same instruction: walk the flow on a role-holding
+handset before publishing. The entire purpose of that walk is to find things Meta
+cannot — an unreadable thumbnail, a truncated label, a dropdown that will not set
+zero. **There is currently no way to act on anything it finds.** A correction can
+be deployed, pass CI, and sit in the repository while the DRAFT a diner would see
+keeps the old layout, reporting `repaired nothing` each time it is asked.
+
+`prepare-ordering` is not the escape hatch: it handles `cart_flow_id` and
+`menu_flow_id` only — the legacy pair — and is gated on fast checkout being
+enabled for the restaurant.
+
+### Deliberately not fixed in this section
+
+A `flows refresh <id> <name>` that re-uploads one flow's JSON is the obvious
+mechanism, and it is **not** written here, because it needs a decision this
+section should not make quietly: what it does when the flow is **PUBLISHED**.
+
+Meta permits editing a published flow — the changelog is explicit, and §193
+corrected the repository's long-standing belief otherwise — but *"the edit
+returns it to DRAFT"*, which renders to nobody. So a refresh aimed at
+`checkout_v2` would take the surface every real diner orders through out of
+service until somebody publishes again, and Meta keeps only the last five
+versions. That is the same irreversibility `publish-flows.yml` exists to gate,
+pointing the other way, and it wants the same kind of human confirmation rather
+than a flag chosen by whoever is writing the tool.
+
+⚠️ **UNTIL IT EXISTS, THE ONLY ROUTE IS TO NULL THE COLUMN AND LET THE
+RECONCILER RE-MINT** — and there is no console toggle, API field or workflow
+task that writes `table_flow_id`, so today that is a hand-written UPDATE against
+production. Which is precisely the thing §193 established this repository had
+already moved away from.
