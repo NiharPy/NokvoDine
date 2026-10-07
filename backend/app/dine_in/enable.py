@@ -72,6 +72,42 @@ async def _counts(db, restaurant_id: int) -> tuple[int, int]:
     return tables, open_sittings
 
 
+async def _menu(db, restaurant_id: int) -> tuple[int, int, int]:
+    """(dishes the Flow would list, how many have a photo, how many a thumbnail).
+
+    ⚠️ **THE SAME PREDICATE `table_flow.dishes()` USES, OR THE NUMBER MEANS
+    NOTHING.** That query takes available dishes joined to their category, in
+    menu order, capped at `MAX_DISHES`. Counting *all* menu rows instead would
+    report photographs on dishes the menu screen never shows, which is a
+    reassuring number and the wrong one.
+
+    ⚠️ **AND THIS EXISTS BECAUSE "0 built, 0 still without a thumbnail" IS
+    AMBIGUOUS.** `app/menu/thumbnails.py` selects dishes that have an
+    `image_url` and no thumbnail, so a count of zero means *either* no dish has
+    a photograph *or* every photographed dish already has one — opposite
+    situations with opposite fixes, and §198's report could not tell them apart.
+    A dine-in menu that renders as bare titles is the symptom of the first.
+    """
+    from app.models.menu import MenuCategory, MenuItem
+
+    from app.chat.table_flow import MAX_DISHES
+
+    listed = (
+        select(MenuItem.id, MenuItem.image_url, MenuItem.image_thumb_b64)
+        .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
+        .where(
+            MenuItem.restaurant_id == restaurant_id,
+            MenuItem.available.is_(True),
+        )
+        .order_by(MenuCategory.sort_order, MenuItem.sort_order, MenuItem.id)
+        .limit(MAX_DISHES)
+    )
+    rows = (await db.execute(listed)).all()
+    photos = sum(1 for _, url, _ in rows if url)
+    thumbs = sum(1 for _, _, thumb in rows if thumb)
+    return len(rows), photos, thumbs
+
+
 def _setting_note() -> str:
     """The deployment-wide gate, said once at the top of `status`.
 
@@ -122,11 +158,35 @@ async def status(db) -> int:
         # differently rather than not saying it. `⚠️` is for a restaurant that is
         # ON and cannot work; a parenthetical is for one that would not work if
         # it were turned on.
+        dishes, photos, thumbs = await _menu(db, r.id)
+
         gaps = []
         if not r.whatsapp_phone:
             gaps.append("no whatsapp_phone, so a table QR points nowhere")
         if not tables:
             gaps.append("no active tables to scan")
+        if not dishes:
+            gaps.append("no available dishes, so the menu screen is empty")
+
+        # ⚠️ **A SEPARATE LIST, BECAUSE A MISSING PHOTOGRAPH BLOCKS NOTHING.** A
+        # menu of bare titles orders food perfectly well — `menu_data` omits the
+        # key rather than sending a broken image — so filing these under
+        # "would block" would be false, and the one label this report must not
+        # get wrong is the one that says whether dine-in works.
+        #
+        # They are reported at all because "it works but there are no pictures"
+        # was raised as a bug and the answer was invisible in every report:
+        # `thumbnails` prints "0 built, 0 still without a thumbnail" both when no
+        # dish has a photograph and when every photographed dish already has a
+        # thumbnail.
+        notes = []
+        if dishes and not photos:
+            notes.append(f"none of {dishes} dish(es) has a photo — menu is text-only")
+        elif thumbs < photos:
+            notes.append(
+                f"{photos - thumbs} of {photos} photo(s) has no thumbnail "
+                "— run Repair / thumbnails"
+            )
 
         if not gaps:
             note = ""
@@ -134,6 +194,8 @@ async def status(db) -> int:
             note = f"  ⚠️ {'; '.join(gaps)}"
         else:
             note = f"  (would block: {'; '.join(gaps)})"
+        if notes:
+            note += f"  · {'; '.join(notes)}"
 
         # ⚠️ **STATED, NOT IMPLIED BY ITS ABSENCE.** Reading "no warning about
         # the phone" as "the phone is set" requires the reader to know which

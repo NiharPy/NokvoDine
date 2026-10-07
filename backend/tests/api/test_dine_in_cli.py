@@ -5,6 +5,7 @@ production gets tests, the same argument `test_fulfilment_cli.py` makes."""
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 
 from app.dine_in.enable import set_state, status
 from app.models.table import RestaurantTable, TableSitting
@@ -270,3 +271,121 @@ async def test_a_ready_restaurant_is_not_told_what_is_already_in_place(
     out = capsys.readouterr().out
     assert "now opens the Flow" in out
     assert "Already in place:" not in out
+
+
+async def _dish(db, restaurant, *, slug, photo=None, thumb=None, available=True):
+    """One available dish in one category, the shape `table_flow.dishes()` reads."""
+    from app.models.menu import MenuCategory, MenuItem
+
+    category = (
+        await db.execute(
+            select(MenuCategory).where(MenuCategory.restaurant_id == restaurant.id)
+        )
+    ).scalars().first()
+    if category is None:
+        category = MenuCategory(
+            restaurant_id=restaurant.id, slug="mains", title="Mains"
+        )
+        db.add(category)
+        await db.commit()
+        await db.refresh(category)
+
+    item = MenuItem(
+        category_id=category.id,
+        restaurant_id=restaurant.id,
+        slug=slug,
+        name=slug.replace("-", " ").title(),
+        price_paise=32000,
+        available=available,
+        image_url=photo,
+        image_thumb_b64=thumb,
+    )
+    db.add(item)
+    await db.commit()
+    return item
+
+
+async def test_status_says_a_menu_with_no_photos_is_text_only(
+    db, restaurant, capsys
+):
+    """⚠️ **"IT WORKS BUT THERE ARE NO PICTURES" WAS RAISED AS A BUG AND NO
+    REPORT COULD ANSWER IT.** `app/menu/thumbnails.py` prints "0 built, 0 still
+    without a thumbnail" both when no dish has a photograph and when every
+    photographed dish already has one — opposite situations, opposite fixes.
+    """
+    await _dish(db, restaurant, slug="biryani")
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "none of 1 dish(es) has a photo" in out
+    assert "text-only" in out
+
+
+async def test_a_missing_photo_is_not_reported_as_blocking(db, restaurant, capsys):
+    """⚠️ **THE ONE LABEL THIS REPORT MUST NOT GET WRONG.** A menu of bare
+    titles orders food perfectly well — `menu_data` omits the key rather than
+    sending a broken image — so a missing photograph must never be filed under
+    "would block"."""
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+    await _table(db, restaurant)
+    await _dish(db, restaurant, slug="biryani")
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "text-only" in out
+    assert "would block" not in out
+    assert "⚠️" not in out
+
+
+async def test_status_distinguishes_a_photo_without_a_thumbnail(
+    db, restaurant, capsys
+):
+    """The other half of the ambiguity: a dish photographed but never
+    thumbnailed is a `Repair / thumbnails` away, and that is a different
+    instruction from "go and take photographs"."""
+    await _dish(db, restaurant, slug="biryani", photo="https://example.test/b.jpg")
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "1 of 1 photo(s) has no thumbnail" in out
+    assert "Repair / thumbnails" in out
+    assert "text-only" not in out
+
+
+async def test_a_photographed_and_thumbnailed_menu_says_nothing(
+    db, restaurant, capsys
+):
+    restaurant.whatsapp_phone = "919000000000"
+    await db.commit()
+    await _table(db, restaurant)
+    await _dish(
+        db, restaurant, slug="biryani",
+        photo="https://example.test/b.jpg", thumb="QUJD",
+    )
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "text-only" not in out
+    assert "thumbnail" not in out
+    assert "would block" not in out
+
+
+async def test_an_unavailable_dish_is_not_counted(db, restaurant, capsys):
+    """⚠️ THE SAME PREDICATE `table_flow.dishes()` USES. Counting a dish the
+    menu screen never shows would report a photograph gap that no diner can
+    see, or hide one they can."""
+    await _dish(
+        db, restaurant, slug="off-menu", available=False,
+        photo="https://example.test/b.jpg",
+    )
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "no available dishes" in out
+    assert "thumbnail" not in out

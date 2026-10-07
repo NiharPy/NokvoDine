@@ -24493,3 +24493,65 @@ failing against the committed implementation — the strings they assert
 times in it. The fifth asserts an **absence**, so it passes either way by design:
 it guards the new line from firing when nothing is blocking, which is a different
 job from catching the old bug.
+
+## 199. "0 built, 0 still without a thumbnail" meant two opposite things (2026-10-08)
+
+Dine-in was walked end to end on a handset and worked — a scan opened a sitting,
+the Flow listed the menu, a round was placed. With no pictures. And no report in
+the system could say why, because the only number available was ambiguous.
+
+`app/menu/thumbnails.py` selects dishes that **have an `image_url` and no
+thumbnail**, so `0 built, 0 still without a thumbnail` is printed in two
+situations with opposite fixes:
+
+| The count says | It could mean | The fix is |
+|---|---|---|
+| `0 built, 0 left` | no dish has a photograph at all | upload photographs |
+| `0 built, 0 left` | every photographed dish already has a thumbnail | nothing — look elsewhere |
+
+§198's readiness report could not tell them apart either; it never looked at the
+menu. It does now, and names which one:
+
+```
+none of 12 dish(es) has a photo — menu is text-only
+3 of 7 photo(s) has no thumbnail — run Repair / thumbnails
+```
+
+⚠️ **THE SAME PREDICATE `table_flow.dishes()` USES, OR THE NUMBER MEANS
+NOTHING** — available dishes joined to their category, in menu order, capped at
+`MAX_DISHES`. Counting every menu row instead would report photographs on dishes
+the menu screen never shows: a reassuring number, and the wrong one. Pinned by a
+test that marks a dish unavailable and expects it uncounted.
+
+⚠️ **AND A MISSING PHOTOGRAPH IS REPORTED AS A NOTE, NEVER AS A BLOCKER.** A
+menu of bare titles orders food perfectly well — `menu_data` omits the key
+rather than sending a broken image — so filing this under §198's `would block`
+would be false, and whether dine-in *works* is the one label this report must
+not get wrong. Blockers take `⚠️` / `(would block: …)`; this takes a `·`.
+
+### ⚠️ Nothing needed building for the pictures themselves
+
+Worth stating, because the instinct was to go and write something.
+`POST /api/menu/items/{item_id}/image` already sets `image_thumb_b64` from
+`storage.upload_image` **in the same request** (`api/menu.py:390`), and the
+console menu page already calls it (`app/(console)/menu/page.tsx:323`). So a dish
+photographed through the console gets its Flow thumbnail immediately — no
+deploy, no backfill, no repair task.
+
+`Repair / thumbnails` exists only for dishes photographed **before** §191 added
+the column. For a kitchen photographing dishes today it is dead weight, which is
+the right amount of machinery for a one-time migration.
+
+The photographs themselves are the restaurant's to take. Restaurant 1 has none.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/dine_in/enable.py` — `_menu()`, and the note/blocker split in `status` |
+| Added | `tests/api/test_dine_in_cli.py` — five more, 20 in the file |
+
+### Verified
+
+Suite **4605 passed / 21 skipped**. Dine-in confirmed working on a real handset
+against the live tenant: published flow, a scan, a menu, a placed round.
