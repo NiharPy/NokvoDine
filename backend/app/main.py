@@ -54,6 +54,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.core import deployment, observability
 from app.core.db import SessionLocal
 from app.billing.cancellation import CancellationSweeper
+from app.dine_in.sweeper import SittingSweeper
 from app.payouts.loop import PayoutBuilder
 from app.events.publisher import build_publisher
 from app.events.relay import OutboxRelay
@@ -359,10 +360,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                       "RESTAURANT WILL KEEP TRADING past its term end until "
                       "this process is restarted")
 
+    # ⚠️ A SAFETY NET UNDER THE STAFF BUTTON, AND THE DINER PAYS IF IT IS
+    # ABSENT. A table sitting nobody closed keeps resolving every phone that
+    # scanned it to the table's shared cart, so those diners cannot order
+    # delivery or collection at all — §190 named this before dine-in shipped
+    # and §200 found an open sitting in production the day it did.
+    sitting_sweeper = SittingSweeper(SessionLocal)
+    app.state.sitting_sweeper = sitting_sweeper
+    try:
+        await sitting_sweeper.start()
+    except Exception:  # noqa: BLE001
+        log.exception("sitting sweeper failed to start; A TABLE NOBODY CLOSES "
+                      "WILL KEEP ITS DINERS ON THE DINE-IN PATH, unable to "
+                      "order delivery, until this process is restarted")
+
     try:
         yield
     finally:
         await inbox.stop()
+        # Cancels unpaid rounds, so it stops before the loops that move money.
+        # A tick interrupted mid-teardown runs again next start: `close()` is
+        # idempotent and `closed_at` makes a second pass a no-op.
+        await sitting_sweeper.stop()
         # Writes no orders either, and a tick interrupted mid-teardown simply
         # runs again next start — `ended_at` makes both passes idempotent.
         await cancellation_sweeper.stop()

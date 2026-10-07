@@ -111,6 +111,25 @@ class Settings(BaseSettings):
     # the flow has actually been published.
     ordering_table_flow_enabled: bool = False
     ordering_table_flow_published: bool = False
+    # How long a table sitting may sit untouched before the sweeper closes it.
+    #
+    # ⚠️ **NOT `ordering_idle_reset_minutes`, WHICH IS 15.** §190 said to model
+    # the backstop on that setting and it meant the pattern, not the number: a
+    # fifteen-minute timeout closes a table between courses, destroying the
+    # shared cart of people who are still eating. Three hours is a long meal
+    # plus lingering.
+    #
+    # ⚠️ **AND IT IS DELIBERATELY GENEROUS, BECAUSE THE TWO FAILURES ARE NOT
+    # EQUAL.** Closing too late leaves a diner unable to order delivery until
+    # the sweeper catches up (§190's failure mode, which is why this exists).
+    # Closing too early takes a cart away from people mid-meal and cancels a
+    # round they were about to pay for. The second is worse, so err long.
+    #
+    # ⚠️ **NO `ordering_` PREFIX ON PURPOSE.** Every `ordering_*` flag is scoped
+    # by `ordering_pilot_restaurant_ids` below, and a safety net must not be
+    # pilot-scoped: the tenants it protects are exactly the ones with dine-in
+    # turned on, which is a per-restaurant column and not a rollout cohort.
+    dine_in_sitting_idle_minutes: int = 180
     # ⚠️ EMPTY MEANS EVERY RESTAURANT, NOT NONE. Every `ordering_*` flag above
     # and voice below is scoped by this list, so leaving it empty while turning
     # one of them on ships that feature to every tenant at once.

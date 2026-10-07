@@ -24583,3 +24583,94 @@ Still a note and never a blocker: two unphotographed dishes sell food.
 Suite **4606 passed / 21 skipped**. Dine-in confirmed working on a real handset
 against the live tenant: published flow, a scan, a menu, a placed round — and a
 dish photographed through the console carried its thumbnail with no backfill.
+
+## 200. A table nobody closed, closed (2026-10-08)
+
+§190 named this before dine-in shipped, and the first real sitting demonstrated
+it within the hour:
+
+> *"A diner seated at a sitting nobody closed can never order delivery again."*
+
+`CartService.get_cart` resolves a seated diner to their table's shared cart, and
+seating lives in a `table_sitting_members` row that only `sittings.close()`
+clears. So a table left open does not merely clutter a console list — it
+silently takes the ordinary ordering path away from every phone that scanned it.
+The walkthrough on 2026-10-07 left one open, and `Diagnose / dine-in` reported
+`1 open` with that phone unable to order delivery at all.
+
+`app/dine_in/sweeper.py`, `SittingSweeper`, every five minutes.
+
+### ⚠️ Three hours, and NOT `ordering_idle_reset_minutes`
+
+§190 said to model the backstop on that setting. It meant the pattern, not the
+number: **`ordering_idle_reset_minutes` is 15**, and a fifteen-minute timeout
+closes a table between courses — destroying the shared cart of people who are
+still eating and cancelling a round they were about to pay for.
+
+`dine_in_sitting_idle_minutes` defaults to **180**, and the asymmetry is the
+reason:
+
+| Too late | Too early |
+|---|---|
+| a diner cannot order delivery until the next tick | a cart vanishes mid-meal and an unpaid round is cancelled |
+
+The second is far worse, so err long. ⚠️ **AND IT CARRIES NO `ordering_` PREFIX
+ON PURPOSE** — every `ordering_*` flag is scoped by
+`ordering_pilot_restaurant_ids`, and a safety net must not be pilot-scoped: the
+tenants it protects are the ones with `dine_in_enabled` set, which is a
+per-restaurant column, not a rollout cohort.
+
+### ⚠️ Four sources of activity, and leaving any out closes a live table
+
+`_last_activity` takes the maximum of `opened_at`, the latest member's
+`joined_at`, the shared cart's `updated_at`, and the latest order's
+`created_at`. Each covers a real table the others miss:
+
+- `opened_at` alone closes four friends who have been ordering for three hours
+- the cart alone closes a table that has paid every round and is waiting for
+  dessert to arrive
+- a diner who joins late is activity, and so is a round placed an hour after the
+  last cart edit
+
+Confirmed by reducing `_last_activity` to `opened_at` alone: the late-arrival
+and recent-cart tests both fail. **Most of this suite tests that the sweeper does
+nothing** — its dangerous direction is closing a table where people are still
+eating, so each source of activity gets a test proving it holds the sitting open.
+
+### Deliberately the same `close()` the console calls
+
+Not a private copy. It is idempotent, takes the sitting `FOR UPDATE`, cancels
+unpaid rounds and restores their portions — so a staff tap landing in the same
+second is safe, and a second tick is a no-op. §190's argument for *deriving* the
+once-per-sitting fee rather than stamping it was that a second writer is how two
+definitions drift apart; a sweeper with its own closing logic would be exactly
+that.
+
+⚠️ **NO `closed_by_user_id`.** A sweeper is not a person, and recording one would
+put a staff member's name on something they did not do.
+
+⚠️ **ONE ADVISORY LOCK FOR THE WHOLE TICK, NOT ONE PER RESTAURANT** — a departure
+from `orders/sla.py`, which §190 pointed at. That sweeper locks per restaurant
+because it holds row locks on orders and one large tenant must not block the
+rest. This one reads a handful of open sittings and closes the stale ones; the
+contention it would protect against does not exist.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/dine_in/sweeper.py` — `SittingSweeper` |
+| Added | `app/core/config.py` — `dine_in_sitting_idle_minutes = 180` |
+| Changed | `app/main.py` — started and stopped with the other loops, before the ones that move money |
+| Added | `tests/cart/test_sitting_sweeper.py` (10) |
+
+### Verified
+
+Suite **4616 passed / 21 skipped**. The two "leaves a live table alone" tests
+were confirmed failing against a `_last_activity` reduced to `opened_at`, which
+is the mistake worth catching. Registered as `sitting_sweeper`, so a loop that
+dies on its first tick is a stale heartbeat rather than an absent metric.
+
+⚠️ **THE OPEN SITTING IN PRODUCTION IS STILL OPEN** until this deploys — and
+then for up to five minutes more, since it has been idle well past three hours.
+Staff closing it from the kitchen board is still the faster route.
