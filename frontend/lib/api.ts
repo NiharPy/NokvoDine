@@ -1253,6 +1253,34 @@ export type PricingSettings = {
   takeaway_platform_fee_paise: number;
 };
 
+/** When this kitchen takes orders (README §206).
+ *
+ *  ⚠️ **`hours` IS READ-ONLY AND DERIVED.** It is the sentence a diner is shown
+ *  in the greeting; the server builds it from the two times so the line a diner
+ *  reads and the window the bot enforces cannot disagree. A field for it would
+ *  let a restaurant advertise hours it does not keep. */
+export type HoursSettings = {
+  /** "HH:MM:SS", or null for "not configured" — which means always open. */
+  opens_at: string | null;
+  closes_at: string | null;
+  /** "11am – 11pm", "24 hours", or null. Derived; never sent. */
+  hours: string | null;
+  /** Whether the kitchen is open at this moment, in its own timezone. */
+  open_now: boolean;
+  timezone: string;
+};
+
+export const getHours = () => request<HoursSettings>("/api/hours");
+
+/** ⚠️ **BOTH OR NEITHER — the server refuses one alone.** One time cannot
+ *  answer "is it open?", and `admission.is_open_at` reads a half-saved pair as
+ *  always open, so it would look configured and behave as though it were not. */
+export const setHours = (opens_at: string | null, closes_at: string | null) =>
+  request<HoursSettings>("/api/hours", {
+    method: "PATCH",
+    body: JSON.stringify({ opens_at, closes_at }),
+  });
+
 export const getPricing = () => request<PricingSettings>("/api/pricing");
 
 /** Move the fee between the diner and the kitchen.

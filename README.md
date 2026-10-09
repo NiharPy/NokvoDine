@@ -25453,3 +25453,87 @@ reachable. Cashfree accepting a `tk…` order id is unproven — the prefix rout
 is proven for `dk`, `mk`, `nk` and `xk`, and there is no reason an id's text
 would matter to it, but that is an inference and not a measurement. A sandbox
 settle is what would settle it, in §203's spirit.
+
+## 206. An owner can change their own opening hours (2026-10-10)
+
+Onboarding asked for them once, on a rep's laptop, and `PATCH
+/api/admin/restaurants/{id}` is staff-only — so a kitchen that started closing
+an hour earlier had to ask NOKVO to change it. `/api/hours` and a card on the
+Settings page.
+
+⚠️ **AND THE SALES RUNBOOK HAS BEEN PROMISING THIS SINCE IT WAS WRITTEN.**
+`docs/sales-runbook.html` tells reps that Settings covers "hours, prep time,
+bank details, and the switch that pauses the bot". Bank details and the pause
+were true; hours is true as of this section; **prep time still is not.** That is
+the second false claim found in that document — §201 found it advertising a
+`tags` field the onboarding wizard does not have.
+
+### ⚠️ Two columns describe "open" and only one of them is enforced
+
+| column | what it is | who reads it |
+|---|---|---|
+| `opens_at` / `closes_at` | clock times | `admission.is_open_at`, which REFUSES an order outside them |
+| `hours` | a sentence | `render._hours`, which puts "open 11am – 11pm" in the greeting |
+
+Nothing can read the sentence back. So times changed without rebuilding it
+leave a kitchen **advertising hours it no longer keeps**, and the diner finds
+out by being refused — which is why this route writes three columns from two
+inputs and will not accept the sentence from a caller.
+
+`admission.sentence_for` is the one writer, and it uses `_friendly` so the
+advertisement and the refusal agree: `closed_now` says "we open at 11am" in
+those words, and a sentence built with `%H:%M` would put "11:00 – 23:00" on the
+greeting for the same pair of times.
+
+⚠️ **THE BROWSER BUILDS THAT STRING TOO, AND THE TWO DO NOT MATCH.**
+`onboarding/draft.ts:draftToInput` assembles `"{opens}–{closes}"` from the raw
+inputs — 24-hour times, no spaces. Left alone rather than reached into:
+onboarding POSTs the sentence it built to `POST /restaurants`, so converging
+them means changing what that route accepts, which is wider than a settings
+form. Recorded so the disagreement is known rather than discovered.
+
+### Three things the form has to say out loud
+
+⚠️ **CLEARING BOTH MEANS ALWAYS OPEN, NOT CLOSED.** `is_open_at` returns True on
+NULLs, and its own comment says why: "every restaurant row that exists today has
+NULLs here, and this feature must not retroactively close any of them". An owner
+who reads an empty form as "closed" would discover the opposite from a 3am
+order, so the card says it in those words.
+
+⚠️ **BOTH OR NEITHER.** One time cannot answer "is it open?", and a half-saved
+pair reads as always open — configured-looking and behaving as though it were
+not. The button refuses it and `HoursIn` refuses it again, because the wizard's
+version of that refusal is not reachable from here.
+
+⚠️ **PAST MIDNIGHT IS AN ORDINARY KITCHEN.** 18:00–02:00 is the case
+`is_open_at` exists for — "the obvious `opens <= now <= closes` says it is
+*never* open" — and it is the setting an owner is most likely to think is a
+mistake, so the card says it is fine before they try it.
+
+The card also shows **Open now / Closed now**, asked of `admission` rather than
+re-derived in the browser: a console that worked it out from two times and a
+clock would be a second answer to "are we open", and the one a diner does not
+get.
+
+### Its own router
+
+For `pricing.py`'s stated reason: opening hours are not a delivery setting, and
+`/api/delivery` is documented as "a restaurant's own delivery setup".
+Tenant-scoped through `app/core/tenancy.py`, never from a body — and mounted in
+the test app so `tests/api/test_route_authz.py` walks it on the assembled app.
+
+⚠️ **AUDITED, LIKE THE FEE SWITCH.** Narrowing the window refuses every order
+outside it and widening it accepts orders at an hour nobody is in the kitchen.
+Either direction is a "who did that, and when" question, and `admin_audit_log`
+is the only place with an answer. The row records the sentence as well as the
+times, so it says what the greeting read afterwards.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/api/hours.py`, `app/schemas/hours.py` — `GET`/`PATCH /api/hours` |
+| Added | `app/orders/admission.py` — `sentence_for`, the one writer of `restaurants.hours` |
+| Added | `frontend/components/console/HoursCard.tsx`; wired into the Settings page and `lib/api.ts` |
+| Changed | `app/main.py`, `tests/api/conftest.py` — the router, and the authorisation sweep |
+| Added | `tests/api/test_hours.py` (6) |

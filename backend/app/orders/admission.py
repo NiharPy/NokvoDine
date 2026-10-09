@@ -105,6 +105,39 @@ def _friendly(t: time) -> str:
     return f"{hour}:{t.minute:02d}{suffix}" if t.minute else f"{hour}{suffix}"
 
 
+def sentence_for(opens_at: time | None, closes_at: time | None) -> str | None:
+    """`restaurants.hours`, built from the two clock times. None when unset.
+
+    ⚠️ **TWO COLUMNS DESCRIBE THIS KITCHEN'S HOURS AND ONLY ONE OF THEM IS
+    ENFORCED, WHICH IS WHY THIS EXISTS.** `opens_at`/`closes_at` are what
+    `is_open_at` reads to refuse an order; `hours` is a SENTENCE a diner is
+    shown — `render._hours` puts it in the greeting as "open 11am – 11pm" and
+    nothing can read it back. Changing the times without rebuilding the sentence
+    leaves the greeting advertising hours the kitchen no longer keeps, and the
+    diner finds out by being refused.
+
+    ⚠️ **AND IT USES `_friendly`, SO THE ADVERTISEMENT AND THE REFUSAL AGREE.**
+    `closed_now` tells somebody "we open at 11am" in those words; a sentence
+    built with `%H:%M` here would say "11:00 – 23:00" on the greeting and
+    "11am" on the refusal, for one pair of times.
+
+    ⚠️ **THE BROWSER BUILDS THIS STRING TOO**, in
+    `frontend/.../onboarding/draft.ts:draftToInput`, as `"{opens}–{closes}"` off
+    the raw inputs. That is a second definition and the two do not match — it
+    renders 24-hour times. Left alone here rather than reached into: onboarding
+    posts the sentence it built to `POST /restaurants`, so converging them means
+    changing what that route accepts, which is a wider change than a settings
+    form. Recorded so the next reader knows the disagreement is known.
+    """
+    if opens_at is None or closes_at is None:
+        return None
+    if opens_at == closes_at:
+        # The 24-hour kitchen `is_open_at` already recognises. "11am – 11am"
+        # reads as a mistake; this says what it means.
+        return "24 hours"
+    return f"{_friendly(opens_at)} – {_friendly(closes_at)}"
+
+
 def short_portions(shortfalls: list["Shortfall"]) -> Admission:
     """The refusal for "we have some, but not that many".
 

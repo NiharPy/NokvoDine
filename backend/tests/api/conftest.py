@@ -311,6 +311,10 @@ async def app(db: AsyncSession):
     # so `test_tables.py` goes through the real tenancy chain rather than the
     # router behind it.
     from app.api.tables import router as tables_router
+    # When the kitchen takes orders (§206). Mounted for `pricing`'s reason: so
+    # the authorisation sweep walks it, and so `test_hours.py` goes through the
+    # real tenancy chain rather than the router behind it.
+    from app.api.hours import router as hours_router
 
     application = FastAPI()
     application.include_router(auth_router)
@@ -329,6 +333,7 @@ async def app(db: AsyncSession):
     application.include_router(billing_hooks)
     application.include_router(pricing_router)
     application.include_router(tables_router)
+    application.include_router(hours_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 

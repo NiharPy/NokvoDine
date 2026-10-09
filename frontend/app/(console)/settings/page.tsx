@@ -7,6 +7,7 @@ import PlacesAutocomplete from "@/components/PlacesAutocomplete";
 import PlanCard from "@/components/PlanCard";
 import SettlementCard from "@/components/admin/SettlementCard";
 import FeeCard from "@/components/console/FeeCard";
+import HoursCard from "@/components/console/HoursCard";
 import {
   ApiError,
   getDeliverySettings,
@@ -17,6 +18,8 @@ import {
   type SettlementSettings,
   getPricing,
   type PricingSettings,
+  getHours,
+  type HoursSettings,
 } from "@/lib/api";
 
 /**
@@ -47,6 +50,8 @@ export default function SettingsPage() {
   const [settlementAttempt, setSettlementAttempt] = useState(0);
   const [pricing, setPricing] = useState<PricingSettings | null>(null);
   const [pricingError, setPricingError] = useState<string | null>(null);
+  const [hours, setHoursState] = useState<HoursSettings | null>(null);
+  const [hoursError, setHoursError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -54,6 +59,16 @@ export default function SettingsPage() {
       if (active) setPricing(next);
     }).catch((err) => {
       if (active) setPricingError(errorMessage(err, "Could not load the platform fee setting."));
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getHours().then((next) => {
+      if (active) setHoursState(next);
+    }).catch((err) => {
+      if (active) setHoursError(errorMessage(err, "Could not load your opening hours."));
     });
     return () => { active = false; };
   }, []);
@@ -115,7 +130,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        subtitle="Your delivery area, platform fee, settlement bank account and plan."
+        subtitle="Your opening hours, delivery area, platform fee, settlement bank account and plan."
       />
 
       {error && (
@@ -203,6 +218,21 @@ export default function SettingsPage() {
           )}
         </div>
       )}
+      {/* ⚠️ ABOVE THE DELIVERY AND FEE CARDS, BECAUSE IT IS THE ONE AN OWNER
+          COMES HERE TO CHANGE. Hours move with the seasons and a festival; a
+          settlement account is set once. §182's argument for putting the
+          destructive control last, applied to ordering the useful ones. */}
+      <div className="mt-8 max-w-xl">
+        {hours ? (
+          <HoursCard hours={hours} onChange={setHoursState} />
+        ) : hoursError ? (
+          <p role="alert" className="text-sm text-red-700 dark:text-red-300">
+            {hoursError}
+          </p>
+        ) : (
+          <p className="text-sm text-neutral-500">Loading your opening hours…</p>
+        )}
+      </div>
       <div className="mt-8 max-w-xl">
         {pricing ? (
           <FeeCard pricing={pricing} onChange={setPricing} />

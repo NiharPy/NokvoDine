@@ -37,6 +37,7 @@ from app.api import (
     places,
     rider_app,
     self_delivery,
+    hours,
     pricing,
     settlement,
     subscription,
@@ -448,6 +449,9 @@ app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
 app.include_router(pricing.router)
+# README §206. When the kitchen takes orders — its own router for
+# `pricing.py`'s reason: opening hours are not a delivery setting.
+app.include_router(hours.router)
 # The tables a diner can sit at and the QR codes printed on them (§189).
 # Its own router rather than a corner of the menu: a table is not a dish,
 # and the only thing the two share is the console they are managed from.
