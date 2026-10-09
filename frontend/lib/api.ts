@@ -1309,6 +1309,28 @@ export const getTables = () => request<Table[]>("/api/tables");
 export const closeTable = (id: number) =>
   request<Table>(`/api/tables/${id}/close`, { method: "POST" });
 
+/** What settling a table answers with. ⚠️ **NO PAYMENT LINK IN IT, AND THAT IS
+ *  DELIBERATE** — the link goes to the diners over WhatsApp. A link on a console
+ *  screen is one a staff member can tap, and a table's bill paid from behind the
+ *  counter is a card payment nobody at the table authorised. */
+export type Bill = {
+  sitting_id: number;
+  total_paise: number;
+  /** Round codes, oldest first — what the itemised bill was built from. */
+  rounds: string[];
+  /** How many phones were sent the bill. All of them; first to pay settles. */
+  told: number;
+};
+
+/** Bill this table for its whole visit (README §205).
+ *
+ *  ⚠️ **SETTLING IS NOT CLOSING.** Money and furniture are different decisions —
+ *  a group that has paid for its mains may still order dessert — so this sends
+ *  the bill and leaves the table open. `closeTable` refuses until the tab is
+ *  paid, which is the only ordering between the two the server enforces. */
+export const settleTable = (id: number) =>
+  request<Bill>(`/api/tables/${id}/settle`, { method: "POST" });
+
 export const createTable = (label: string) =>
   request<Table>("/api/tables", {
     method: "POST",

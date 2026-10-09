@@ -136,6 +136,29 @@ class TableSitting(Base):
         ForeignKey("users.id", ondelete="SET NULL")
     )
 
+    #: The `tk…` gateway id minted when staff hit Settle (§205). NULL until then.
+    #:
+    #: ⚠️ **STORED RATHER THAN DECODED BACK OUT OF ITSELF.** `tk<id>-…` encodes
+    #: the sitting, so the webhook could read it off the string — and a forged
+    #: `tk7-2610-deadbeef` would then settle table 7 for nothing. Matching the id
+    #: we minted is what makes an incoming verdict provably ours.
+    #: `orders.payment_txnid` holds its `dk…` for the same reason.
+    settlement_txnid: Mapped[str | None] = mapped_column(String(64))
+
+    #: When the money actually arrived. NULL while a bill is outstanding.
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    #: What the table was billed, in paise, frozen at the moment of billing.
+    #:
+    #: ⚠️ **THIS DOES NOT MAKE `sittings.tab()` REDUNDANT, AND THE TWO ANSWER
+    #: DIFFERENT QUESTIONS.** The tab is "what does this table owe right now",
+    #: which must follow the rounds and self-heal when one is cancelled — the
+    #: argument the missing `fee_charged_order_id` above is made of. This is
+    #: "what did we actually ask them for", which is a receipt and has to keep
+    #: saying so even if a round is voided afterwards. `Order.tax_included` is
+    #: frozen beside the money it describes on the same reasoning.
+    settled_paise: Mapped[int | None] = mapped_column(Integer)
+
     #: ⚠️ **THERE IS NO `fee_charged_order_id` COLUMN, AND THAT WAS A DECISION
     #: TAKEN AFTER WRITING ONE.** The platform fee is charged once per sitting
     #: (§190), so the obvious shape is a marker stamped by `place_order`. It was

@@ -61,6 +61,63 @@ def _page(title: str, body: str, *, script: str = "") -> HTMLResponse:
     )
 
 
+async def _pay_table(txnid: str, db: AsyncSession) -> HTMLResponse:
+    """Open Cashfree's checkout for one table's bill.
+
+    ⚠️ **NO PAYMENT WINDOW, UNLIKE AN ORDER'S.** `PAYMENT_WINDOW_MINUTES` exists
+    because an unpaid delivery holds reserved portions somebody else wants, and
+    sixty minutes later the stock comes back. A table's food has been eaten:
+    there is nothing to release, so a bill that expired would only be a bill
+    staff have to re-issue.
+
+    ⚠️ **AND IT REVEALS NO LESS AND NO MORE THAN THE ORDER PAGE.** Same bargain:
+    the link is forwardable, so anyone holding it can pay this table's bill and
+    learn an amount. No items, no phone numbers, nothing to change.
+    """
+    from app.models.table import TableSitting
+
+    sitting = await db.scalar(
+        select(TableSitting).where(TableSitting.settlement_txnid == txnid)
+    )
+    if sitting is None:
+        return _page("Not found", "<h1>We couldn't find that bill</h1>"
+                     "<p>The link may be out of date. Send a message on "
+                     "WhatsApp and we'll sort it out.</p>")
+    if sitting.settled_at is not None:
+        return _page("Already done", "<h1>This one's settled</h1>"
+                     "<p>Your table's bill has been paid. Thanks!</p>")
+
+    try:
+        body = await cashfree.get_order(txnid)
+        session = str(body.get("payment_session_id") or "")
+    except cashfree.CashfreeError:
+        log.exception("could not read table bill %s for payment", txnid)
+        session = ""
+
+    if not session:
+        return _page("Try again", "<h1>The payment page didn't open</h1>"
+                     "<p>Nothing has been charged. Ask the restaurant to send "
+                     "the bill again.</p>")
+
+    amount = html.escape(rupees(int(sitting.settled_paise or 0)))
+    mode = "production" if settings.cashfree_mode == "production" else "sandbox"
+    return _page(
+        f"Pay {amount}",
+        f"<h1>Your table</h1><p>Opening a secure payment page for "
+        f"<b>{amount}</b>…</p><p id=e></p>",
+        script=(
+            '<script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script>'
+            "<script>(async()=>{try{"
+            f'const cf=await Cashfree({{mode:"{mode}"}});'
+            f'await cf.checkout({{paymentSessionId:"{html.escape(session)}",'
+            'redirectTarget:"_self"});'
+            '}catch(e){document.getElementById("e").textContent='
+            '"Couldn\'t open the payment page. Nothing has been charged — "+'
+            '"ask the restaurant to send the bill again.";}})();</script>'
+        ),
+    )
+
+
 @router.get("/{txnid}", response_class=HTMLResponse)
 async def pay(txnid: str, db: AsyncSession = Depends(get_session)) -> HTMLResponse:
     """Open Cashfree's checkout for one unpaid order.
@@ -72,6 +129,15 @@ async def pay(txnid: str, db: AsyncSession = Depends(get_session)) -> HTMLRespon
     them money and tells them an amount and an order code, and nothing else. No
     address, no phone number, no items, and no way to change anything.
     """
+    # ⚠️ **A `tk…` ID IS A TABLE'S WHOLE VISIT, NOT AN ORDER (README §205), AND
+    # IT HAS TO BE CHECKED FIRST.** Falling through to the order lookup would
+    # find nothing and tell a diner holding a perfectly good bill that we
+    # cannot find their order.
+    from app.dine_in.settle import is_settlement_txnid
+
+    if is_settlement_txnid(txnid):
+        return await _pay_table(txnid, db)
+
     order = await db.scalar(select(Order).where(Order.payment_txnid == txnid))
     if order is None:
         return _page("Not found", "<h1>We couldn't find that order</h1>"

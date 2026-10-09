@@ -271,6 +271,18 @@ def flow_json() -> dict:
                                     # button that takes money must say what it
                                     # will charge — the rule §103 wrote for v2's
                                     # footer, which is why this slot is data.
+                                    #
+                                    # ⚠️ **AND SINCE §205 IT TAKES NO MONEY, SO
+                                    # IT NO LONGER SAYS "Pay".** A round goes to
+                                    # the kitchen and the table settles once, at
+                                    # the end, when staff hit Settle. A button
+                                    # promising to charge ₹462 and then charging
+                                    # nothing is the worse half of the old
+                                    # wording: the diner waits for a payment
+                                    # page that never comes. The slot stays
+                                    # DATA because the amount is still worth
+                                    # naming — it is what is being added to the
+                                    # table's bill.
                                     "label": "${data.pay_label}",
                                     # ⚠️ **`complete`, NOT `data_exchange`, AND
                                     # THAT IS NOT A STYLE CHOICE.** v2's confirm
@@ -339,7 +351,15 @@ def cart_data(table_label: str, lines: list, totals, orderers=None) -> tuple[dic
             if totals.tax_paise
             else f"Total {rupees(totals.total_paise)}"
         ),
-        "pay_label": f"Pay {rupees(totals.total_paise)}",
+        # ⚠️ NOT "Pay" SINCE §205 — see the footer's note. With the running tab
+        # off this label is still the truth for a round that IS paid for
+        # individually, so the wording has to be honest in both worlds: it names
+        # the amount and what happens, and promises no payment page.
+        "pay_label": (
+            f"Send to the kitchen · {rupees(totals.total_paise)}"
+            if settings.dine_in_running_tab
+            else f"Pay {rupees(totals.total_paise)}"
+        ),
     }
     slots: dict[str, int] = {}
     for index in range(1, MAX_LINES + 1):

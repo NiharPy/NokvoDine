@@ -51,6 +51,15 @@ class NotificationKind(str, enum.Enum):
     """What happened. Drives the wording, and makes the log readable."""
 
     order_accepted = "order_accepted"
+    #: A table's whole visit, itemised, when staff hit Settle (§205).
+    #:
+    #: ⚠️ **TWO KINDS FOR ONE ACT, AND THEY ARE NOT INTERCHANGEABLE.** The bill
+    #: is something to read against what arrived at the table; the link is one
+    #: button. A single message carrying both gets skimmed past the itemisation
+    #: to the link — which is the half somebody disputes afterwards. Separate
+    #: kinds also mean the log says which of the two failed to send.
+    table_bill = "table_bill"
+    table_payment_link = "table_payment_link"
     #: The diner's money arrived and the order is now with the kitchen.
     #:
     #: ⚠️ **THE CONFIRMATION THAT PLACEMENT USED TO CARRY.** Before diner

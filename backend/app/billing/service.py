@@ -249,6 +249,23 @@ async def apply_response(
         await apply_cancellation(db, txnid, dict(fields))
         return None
 
+    # ⚠️ **FIVE PRODUCTS NOW. `tk…` IS A TABLE SETTLING ITS WHOLE VISIT
+    # (README §205), AND IT IS THE FIRST ID HERE THAT COVERS MORE THAN ONE
+    # ORDER.** `dk…` names one order and the capture moves that row; this names
+    # a SITTING and the capture stamps every round behind it. Routing it as an
+    # order would find no `payment_txnid` match and log it as unknown — so the
+    # money would arrive, a table of four would have paid, and every one of
+    # their rounds would still read as owed.
+    #
+    # ⚠️ AND IT RETURNS None LIKE THE THREE BRANCHES ABOVE: a table's bill is
+    # not a subscription, and this function's return value is read as one.
+    from app.dine_in.settle import apply_payment as apply_settlement
+    from app.dine_in.settle import is_settlement_txnid
+
+    if is_settlement_txnid(txnid):
+        await apply_settlement(db, txnid, fields)
+        return None
+
     # The consent transaction is recorded on the subscription itself; a
     # recurring debit is recorded on its charge row. One lookup each, in the
     # order that makes the common case one query.

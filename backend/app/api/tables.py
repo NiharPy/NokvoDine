@@ -43,7 +43,7 @@ from app.dine_in import sittings
 from app.dine_in.codes import unique_code
 from app.models.restaurant import Restaurant
 from app.models.table import RestaurantTable, TableSitting, TableSittingMember
-from app.schemas.table import TableCreate, TableOut, TableUpdate
+from app.schemas.table import BillOut, TableCreate, TableOut, TableUpdate
 
 log = logging.getLogger("nokvo.api.tables")
 router = APIRouter(prefix="/api/tables", tags=["tables"])
@@ -349,3 +349,64 @@ async def close_table(
         )
 
     return _out(table, restaurant)
+
+
+@router.post("/{table_id}/settle", response_model=BillOut)
+async def settle_table(
+    table_id: int, db: SessionDep, rid: RestaurantId, actor: CurrentUser
+) -> BillOut:
+    """Bill this table for its whole visit (README §205).
+
+    ⚠️ **THIS IS THE ONLY WAY A TABLE PAYS, AND IT IS DELIBERATELY A PERSON'S
+    DECISION — THE SAME ARGUMENT `close` MAKES ABOUT ENDING ONE.** Nothing
+    infers that a group has finished eating: a table that has had its mains may
+    well order dessert, and a bill sent on a timer or on the last round being
+    served would split one meal into two. Staff can see the table.
+
+    ⚠️ **IT DOES NOT CLOSE THE TABLE.** Settling is about money and closing is
+    about furniture; §190's rule is that an automatic close on payment would end
+    a meal that is not over. `close` refuses until this has happened, which is
+    the only ordering between the two that the system enforces.
+
+    ⚠️ **AND THE LINK IS NOT IN THE RESPONSE.** It goes to the diners over
+    WhatsApp. A payment link on a console screen is one a staff member can tap,
+    and a table's bill paid from behind the counter is a card payment nobody at
+    the table authorised.
+    """
+    from app.dine_in import settle as settlement
+
+    restaurant = await _restaurant(db, rid)
+    table = await _owned(db, table_id, rid)
+
+    sitting = await db.scalar(
+        select(TableSitting).where(
+            TableSitting.table_id == table.id, TableSitting.closed_at.is_(None)
+        )
+    )
+    if sitting is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Nobody is sitting at this table."
+        )
+
+    try:
+        bill = await settlement.settle(
+            db, sitting, restaurant, by_user_id=actor.id
+        )
+    except settlement.AlreadySettled as exc:
+        # 409 rather than 200: two staff tapping Settle must not both believe
+        # they sent a bill, because the second would go looking for why the
+        # diner got two links.
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except settlement.NothingToSettle as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+
+    log.info(
+        "user %s billed table %s — %s across %s round(s)",
+        actor.id, table.label, bill.total_paise, len(bill.rounds),
+    )
+    return BillOut(
+        sitting_id=bill.sitting_id,
+        total_paise=bill.total_paise,
+        rounds=[r.code for r in bill.rounds],
+        told=len(bill.members),
+    )

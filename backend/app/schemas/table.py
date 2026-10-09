@@ -90,3 +90,22 @@ class TableOut(BaseModel):
     seated: int = 0
     #: When the group sat down, so staff can see a table nobody closed.
     opened_at: datetime | None = None
+
+
+class BillOut(BaseModel):
+    """What staff are told when they settle a table (§205).
+
+    ⚠️ **IT NAMES THE AMOUNT AND THE ROUNDS, NOT THE LINK.** The payment link
+    goes to the diners over WhatsApp and nowhere else: a link on a console
+    screen is one a staff member can tap, and a table's bill paid from behind
+    the counter is a card payment nobody at the table authorised.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    sitting_id: int
+    total_paise: int
+    #: Round codes, oldest first — what the itemised bill was built from.
+    rounds: list[str]
+    #: How many phones were sent the bill. All of them; first to pay settles.
+    told: int

@@ -6,9 +6,12 @@ import {
   ApiError,
   closeTable,
   deleteTable,
+  settleTable,
   updateTable,
+  type Bill,
   type Table,
 } from "@/lib/api";
+import { formatPaise } from "@/lib/money";
 
 /**
  * One table: its name, the code printed on it, and the QR a diner scans.
@@ -36,6 +39,9 @@ export default function TableCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  //: What the last Settle answered with. Kept on the card rather than toasted:
+  //: staff read the amount back to the table, so it has to stay on screen.
+  const [billed, setBilled] = useState<Bill | null>(null);
 
   async function run(work: () => Promise<void>) {
     setBusy(true);
@@ -145,28 +151,60 @@ export default function TableCard({
       {table.open_sitting_id !== null && (
         <div className="mt-3 rounded-lg border border-violet-500/25 bg-violet-500/5 p-3">
           <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
-            A group is ordering at this table. Close it when they leave — the
-            next group starts a fresh bill.
+            A group is ordering at this table. Settle the bill when they ask for
+            it, then close the table when they leave — the next group starts a
+            fresh bill.
           </p>
-          {/* ⚠️ THE CONSEQUENCE IS NAMED BEFORE THE TAP, NOT AFTER. Closing
-              cancels a round nobody has paid for, and a member of staff who
-              learns that from a diner complaint has been ambushed by their own
-              console. §185 made the same argument about the fee switch. */}
+          {/* ⚠️ THE CONSEQUENCE IS NAMED BEFORE THE TAP, NOT AFTER. A member of
+              staff who learns what a button did from a diner complaint has been
+              ambushed by their own console. §185 made the same argument about
+              the fee switch.
+
+              ⚠️ **AND SINCE §205 THE TWO BUTTONS SAY DIFFERENT THINGS.**
+              Settle sends the bill to every phone at the table; Close is
+              refused by the server until that bill is paid, so the old warning
+              about cancelling unpaid rounds no longer describes what happens —
+              and a warning that is no longer true is worse than no warning. */}
           <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500">
-            Anything they ordered but never paid for is cancelled, and those
-            portions go back on the menu.
+            Settling sends an itemised bill and a payment link to everyone at
+            the table. Whoever pays first settles the whole thing.
           </p>
-          <button
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                onChange(await closeTable(table.id));
-              })
-            }
-            className="mt-2.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 dark:bg-white dark:text-neutral-900"
-          >
-            Close table
-          </button>
+          {billed !== null && (
+            <p
+              role="status"
+              className="mt-2 rounded-md bg-violet-500/10 px-2 py-1.5 text-[11px] text-violet-900 dark:text-violet-200"
+            >
+              Bill sent to {billed.told}{" "}
+              {billed.told === 1 ? "phone" : "phones"} —{" "}
+              {formatPaise(billed.total_paise)} across {billed.rounds.length}{" "}
+              {billed.rounds.length === 1 ? "round" : "rounds"}. They pay on
+              their own phone; it is not payable from here.
+            </p>
+          )}
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            <button
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  setBilled(await settleTable(table.id));
+                })
+              }
+              className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 dark:bg-white dark:text-neutral-900"
+            >
+              Settle bill
+            </button>
+            <button
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  onChange(await closeTable(table.id));
+                })
+              }
+              className="rounded-lg border border-black/15 px-3 py-1.5 text-xs font-medium disabled:opacity-60 dark:border-white/15"
+            >
+              Close table
+            </button>
+          </div>
         </div>
       )}
 

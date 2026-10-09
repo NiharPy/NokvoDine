@@ -25254,3 +25254,203 @@ already walk — rather than byte equality. Not fixed here.
 |---|---|
 | Changed | §201's, §202's and §202's addendum claims that the flags "stay false" and that "no diner is affected yet" — all three were wrong when written |
 | Changed | `app/core/config.py` — the two v3 flags now say what production holds and when it was set, beside the defaults |
+
+## 205. A table runs a tab, and staff settle it (2026-10-09)
+
+Dine-in was paid for a round at a time: `place_order` produced a
+`pending_payment` order, `CartNavigation.place` sent a payment link instead of a
+confirmation, and the kitchen saw the food only once Cashfree said so. A table
+ordering starters, mains and dessert paid three times, each one before the
+cooking started.
+
+It now runs a tab. Rounds reach the kitchen unpaid, they accumulate on the
+sitting, and staff hit **Settle** when the table asks for the bill — which sends
+an itemised bill to every phone at the table and then a payment link. Whoever
+pays first settles the lot.
+
+### ⚠️ The sweeper would have eaten a served dinner, and that is why this is one change
+
+`close()` cancelled every unpaid round, and its own comment gave the reason:
+*"an unpaid round dies now, not in an hour"* — `place_order` reserves portions
+at placement, and holding them for the rest of the payment window is "stock
+withheld from the next table for diners who have gone home".
+
+That is exactly right while money arrives BEFORE the kitchen sees a round:
+nothing has been cooked, so cancelling costs a diner nothing. **A tab inverts
+it.** An unpaid round is food that was cooked, carried out and eaten, so
+cancelling one restores portions somebody has finished and tells them they
+"haven't been charged" for the meal they just had.
+
+And `SittingSweeper` runs `close()` on a **three-hour timer that a long meal
+reaches by design** — §200 chose 180 minutes precisely because "a fifteen-minute
+timeout closes a table between courses". So shipping the payment half alone
+would have written off real dinners on a loop.
+
+| | before | now |
+|---|---|---|
+| `close()` on an owed table | cancels every unpaid round | raises `Unsettled`, naming the amount |
+| sweeper on an owed table | closes it | skips it, counts it, logs what is owed |
+
+The refusal is checked **inside the existing lock and before anything is
+cancelled or abandoned**, so a refusal leaves the sitting exactly as it was.
+
+### The tab is derived; the bill is frozen
+
+`sittings.tab()` sums the sitting's owed rounds. ⚠️ **DERIVED, WHICH IS §190's
+RULE FOR THE ₹5 FEE APPLIED TO THE WHOLE BILL** — that section refused to stamp
+the fee and has no `fee_charged_order_id` for a stated reason: a marker has to
+be cleared by every path that undoes the round it was charged on, "and one that
+forgot would let a table eat for free".
+
+`table_sittings.settled_paise` **is** stamped, and the two are not in conflict
+because they answer different questions. The tab is *what does this table owe
+right now*, which must follow the rounds and self-heal when one is cancelled.
+`settled_paise` is *what did we actually ask them for*, which is a receipt and
+has to keep saying so even if a round is voided afterwards —
+`Order.tax_included` is frozen beside the money it describes on the same
+reasoning.
+
+⚠️ **AND THE ₹5 IS ALREADY INSIDE THE ROUND TOTALS.** It is the restaurant's
+cost: "a diner eating in is never charged a platform fee and never shown one". A
+bill that appended it would be charging the diner for something §190 says is not
+theirs.
+
+⚠️ **`OWED` IS `COUNTED`, NOT A TUPLE WRITTEN OUT.** `app/models/order.py`
+records what the hand-written version of that list cost — `(new, completed)`
+silently left `preparing` and `out_for_delivery` out of revenue for weeks after
+they were added. "A literal tuple cannot notice a new state; a derivation cannot
+miss one." It also excludes `pending_payment`, which is the legacy split: a
+pre-§205 round in that state was never cooked, so `_cancel_unpaid_rounds` is
+still exactly right for it, and that is the only kind of row it can now find.
+
+### One gateway order over many kitchen orders
+
+The first id in this codebase that covers more than one order. Every other
+payment is per-`Order`: `payments.txnid_for` mints `dk<order_id>-…` and the
+webhook comes back to that row. A visit is three rounds and one bill, so
+`tk<sitting_id>-…` names the **sitting** and the capture stamps every round
+behind it.
+
+⚠️ **`tk` IS THE FIFTH PREFIX ON ONE WEBHOOK** — `nk` a subscription, `mk` a
+campaign, `dk` an order, `xk` a cancellation. Routing a settlement as an order
+would match no `payment_txnid`, log it as unknown, and leave a table of four
+having paid with every round still reading as owed.
+
+⚠️ **THE TXNID IS STORED, NOT DECODED BACK OUT OF ITSELF.** `tk<id>-…` encodes
+the sitting, so a handler could read it straight off the string — and a forged
+`tk7-2610-deadbeef` would then settle table 7 for nothing. Matching the id we
+minted is what makes a verdict provably ours. There is a test for exactly that
+string.
+
+⚠️ **ONE CAPTURE, EVERY ROUND, ONE TRANSACTION.** A partial application is a
+table that still owes according to `tab()` and has paid according to the bank.
+
+⚠️ **AND NO PAYMENT WINDOW.** `PAYMENT_WINDOW_MINUTES` exists because an unpaid
+delivery holds portions somebody else wants and sixty minutes later the stock
+comes back. A table's food has been eaten; a bill that expired would only be one
+staff have to re-issue.
+
+### Two messages, in that order, to everyone
+
+⚠️ **THE BILL BEFORE THE LINK, AS SEPARATE KINDS.** What a diner checks is not
+what they tap: an itemised bill is read against what arrived at the table, and a
+link is one button. A single message carrying both gets skimmed past the
+itemisation to the link — which is the half somebody disputes afterwards.
+Separate `NotificationKind`s also mean the log says which of the two failed.
+
+⚠️ **EVERY PHONE AT THE TABLE, FIRST TO PAY SETTLES.** A table is several people
+and whoever scanned the sticker is not reliably the one holding a card. No
+splitting: one id, one amount.
+
+⚠️ **QUEUED, NOT SENT.** `Notifier` owns the 24-hour customer service window and
+the STOP list, and a console route sending directly would be a second sender
+with neither — which README §5 names as what App Review assesses. The cost is
+that an undeliverable bill reads as `skipped_window` in the log rather than an
+error on a staff screen.
+
+⚠️ **AND THE BILL NAMES WHO ORDERED WHAT**, from `OrderItem.ordered_by_name`
+frozen at placement rather than a name read from the sitting now — a profile
+updated between the round and the bill must not restate a receipt.
+
+### Settling is not closing
+
+Two buttons, two decisions. §190's rule stands: nothing infers a table has
+emptied, because "a group that has paid for their mains may still order
+dessert". Settle sends the bill and leaves the table open; `close()` refuses
+until the bill is paid. That refusal is the only ordering between them the
+system enforces.
+
+⚠️ **THE LINK IS NOT IN THE SETTLE RESPONSE.** It goes to the diners over
+WhatsApp and nowhere else. A payment link on a console screen is one a staff
+member can tap, and a table's bill paid from behind the counter is a card
+payment nobody at the table authorised.
+
+### ⚠️ Gated off, and the gate is the whole reason stage one could ship alone
+
+`dine_in_running_tab`, default false. Half of this change is worse than either
+end of it: rounds reaching the kitchen with no way to collect, and `close()`
+then refusing every table forever because they all owe.
+
+The switch is on the **birth status alone**, and that is what makes the rest
+inert. With it off a dine-in round is born `pending_payment`, which `OWED`
+excludes — so the tab is always zero, the refusal never arms, and the sweeper
+behaves exactly as §200 built it. One switch, one behaviour, asserted by a test.
+
+### What this changes about who carries the risk
+
+The restaurant now serves before it is paid. That is how restaurants work, and
+it is still a change in posture worth naming: §124's terms were written for a
+model where the diner always paid first, and NOKVO is the party collecting. A
+table that walks out is a loss that lands somewhere, and nothing here decides
+where. ⚠️ **It is also why `close()` REFUSES rather than writing off** — a
+walk-out should be a recorded decision by a person, and there is deliberately no
+path for one yet.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/dine_in/settle.py` — `txnid_for`, `settle`, `apply_payment`, the bill and link bodies |
+| Added | `alembic/versions/a3f1c82d9e45_table_settlement.py` — `settlement_txnid` (unique), `settled_at`, `settled_paise` |
+| Added | `app/api/tables.py` — `POST /{id}/settle`; `app/schemas/table.py` — `BillOut` |
+| Added | `app/models/notification.py` — `table_bill`, `table_payment_link` |
+| Changed | `app/orders/service.py` — a dine-in round is never born `pending_payment` |
+| Changed | `app/dine_in/sittings.py` — `tab()`, `OWED`, `Unsettled`, and `close()` refusing |
+| Changed | `app/dine_in/sweeper.py` — skips an owed table, counts it in `owing` |
+| Changed | `app/billing/service.py` — the `tk` branch; `app/api/pay.py` — the table bill page |
+| Changed | `app/chat/table_flow.py` — the footer stops promising a payment |
+| Changed | `frontend/.../TableCard.tsx`, `lib/api.ts` — Settle beside Close, and the old warning replaced |
+| Added | `tests/cart/test_table_settle.py` (11), `tests/dine_in/test_settlement_migration.py` (3), plus the sweeper and dine-in rewrites |
+
+### Verified
+
+Suite **4658 passed / 21 skipped** with the settlement path in, and the three
+migration tests green on their own run — they were written after that figure and
+exercise `a3f1c82d9e45` up and down against a real engine, including the unique
+index and the named-index downgrade §124 warns about. Single alembic head.
+Frontend `tsc --noEmit` clean.
+
+Four of the tests are written against behaviour this change could lose, and each
+fails if the thing it guards is reverted:
+
+- the sweeper leaves an owed table alone and cancels nothing — the three-hour
+  write-off this section exists to prevent;
+- a forged `tk<id>-2610-deadbeef` settles nothing, which is why the txnid is
+  stored rather than decoded;
+- a redelivered capture settles once, and a failed one leaves the bill standing;
+- with the flag off, every one of these paths behaves exactly as §200 built it.
+
+⚠️ **NOTHING HAS BEEN SETTLED BY A REAL DINER, AND TWO THINGS STAND IN THE WAY
+BEFORE ONE COULD BE.** `dine_in_running_tab` is false, so production is still on
+pay-per-round; and §116's blocked WABA — a payment method, open since
+2026-09-11 — means the kitchen cannot send a flow message at all, which is what
+§204 found. The bill and the link are ordinary notifications and would go out,
+but the round that creates the tab is placed from a Flow nobody can be sent.
+
+⚠️ **AND `_open_checkout` IS THE ONE PATH NO TEST COVERS**, deliberately: it is
+the only network call in the settle path and the tests stub it, so every
+assertion above is about this state machine rather than about a sandbox being
+reachable. Cashfree accepting a `tk…` order id is unproven — the prefix routing
+is proven for `dk`, `mk`, `nk` and `xk`, and there is no reason an id's text
+would matter to it, but that is an inference and not a measurement. A sandbox
+settle is what would settle it, in §203's spirit.
