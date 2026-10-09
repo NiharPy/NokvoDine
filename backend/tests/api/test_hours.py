@@ -36,7 +36,7 @@ async def test_setting_the_times_rebuilds_the_diner_facing_sentence(
     keeps — and the diner finds out by being refused."""
     answer = await client.patch(
         "/api/hours",
-        json={"opens_at": "11:00", "closes_at": "23:00"},
+        json={"opens_at": "11:00", "closes_at": "23:00", "prep_time_minutes": 30},
     )
 
     assert answer.status_code == 200
@@ -56,6 +56,7 @@ async def test_the_sentence_is_not_settable(client, owner):
         json={
             "opens_at": "11:00",
             "closes_at": "23:00",
+            "prep_time_minutes": 30,
             "hours": "open whenever you like",
         },
     )
@@ -70,7 +71,7 @@ async def test_one_time_alone_is_refused(client, owner):
     onboarding wizard refuses the same pair, and that refusal must not be the
     only one — this route is reachable without it."""
     answer = await client.patch(
-        "/api/hours", json={"opens_at": "11:00"}
+        "/api/hours", json={"opens_at": "11:00", "prep_time_minutes": 30}
     )
 
     assert answer.status_code == 422
@@ -81,12 +82,12 @@ async def test_clearing_both_means_always_open(client, owner):
     and this feature must not retroactively close any of them"."""
     await client.patch(
         "/api/hours",
-        json={"opens_at": "11:00", "closes_at": "23:00"},
+        json={"opens_at": "11:00", "closes_at": "23:00", "prep_time_minutes": 30},
     )
 
     answer = await client.patch(
         "/api/hours",
-        json={"opens_at": None, "closes_at": None},
+        json={"opens_at": None, "closes_at": None, "prep_time_minutes": 30},
     )
 
     assert answer.status_code == 200
@@ -105,7 +106,7 @@ async def test_it_reports_whether_the_kitchen_is_open_right_now(
     # 24-hour case `is_open_at` recognises.
     await client.patch(
         "/api/hours",
-        json={"opens_at": "09:00", "closes_at": "09:00"},
+        json={"opens_at": "09:00", "closes_at": "09:00", "prep_time_minutes": 30},
     )
 
     answer = await client.get("/api/hours")
@@ -120,3 +121,85 @@ def test_an_overnight_window_reads_as_a_sentence_people_say():
     `is_open_at` exists because the obvious comparison says it is never open."""
     assert admission.sentence_for(time(18, 30), time(2, 0)) == "6:30pm – 2am"
     assert admission.is_open_at(time(23, 0), time(18, 30), time(2, 0))
+
+
+async def test_prep_time_is_settable_and_bounded(client, owner):
+    """⚠️ **IT IS NOT ONLY A SENTENCE — IT BOOKS A COURIER.** `app/couriers.py`
+    asks for a pickup at `now + prep_time_minutes`, `delivery/dispatcher.py`
+    computes `ready_at` from it and `delivery/pricing.py` quotes against it. So
+    this number moves when a rider is asked to arrive, which is why it is here
+    and why it is audited.
+
+    Bounded as `onboarding/draft.ts` bounds it, so the wizard and the settings
+    form refuse the same thing.
+    """
+    answer = await client.patch(
+        "/api/hours",
+        json={"opens_at": None, "closes_at": None, "prep_time_minutes": 45},
+    )
+
+    assert answer.status_code == 200
+    assert answer.json()["prep_time_minutes"] == 45
+
+    over = await client.patch(
+        "/api/hours",
+        json={"opens_at": None, "closes_at": None, "prep_time_minutes": 601},
+    )
+    assert over.status_code == 422
+
+    # ⚠️ ZERO IS LEGAL. A counter that hands food over instantly is a real
+    # kitchen, and a `gt=0` here would refuse it.
+    instant = await client.patch(
+        "/api/hours",
+        json={"opens_at": None, "closes_at": None, "prep_time_minutes": 0},
+    )
+    assert instant.status_code == 200
+    assert instant.json()["prep_time_minutes"] == 0
+
+
+async def test_prep_time_is_required_so_a_body_is_the_whole_picture(client, owner):
+    """⚠️ THE ASYMMETRY THIS AVOIDS: `null` would have to mean "clear" for a time
+    and "keep" for a number, in one schema. `prep_time_minutes` is non-nullable
+    on the row — there is no clearing it — so requiring it means one rule."""
+    answer = await client.patch(
+        "/api/hours", json={"opens_at": None, "closes_at": None}
+    )
+
+    assert answer.status_code == 422
+
+
+async def test_changing_only_the_hours_still_records_the_prep_time(
+    client, owner, db
+):
+    """⚠️ The audit row has to answer "what was this kitchen's turnaround when
+    somebody changed its hours" — a courier ETA is computed from it, and the two
+    are read together during an incident."""
+    from sqlalchemy import select
+
+    from app.models.audit import AdminAuditEvent
+
+    await client.patch(
+        "/api/hours",
+        json={"opens_at": None, "closes_at": None, "prep_time_minutes": 25},
+    )
+    await client.patch(
+        "/api/hours",
+        json={"opens_at": "11:00", "closes_at": "23:00", "prep_time_minutes": 25},
+    )
+
+    rows = list(
+        (
+            await db.execute(
+                select(AdminAuditEvent)
+                .where(AdminAuditEvent.action == "restaurant.hours_changed")
+                .order_by(AdminAuditEvent.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(rows) == 2
+    latest = rows[-1].detail
+    assert latest["opens_at"] == {"from": None, "to": "11:00:00"}
+    assert latest["prep_time_minutes"] == {"from": 25, "to": 25}
+    assert latest["hours"] == "11am – 11pm"

@@ -25456,6 +25456,9 @@ settle is what would settle it, in §203's spirit.
 
 ## 206. An owner can change their own opening hours (2026-10-10)
 
+*(Prep time followed the same day — §207. The route and the card below cover
+both; this section is the half that shipped first.)*
+
 Onboarding asked for them once, on a rep's laptop, and `PATCH
 /api/admin/restaurants/{id}` is staff-only — so a kitchen that started closing
 an hour earlier had to ask NOKVO to change it. `/api/hours` and a card on the
@@ -25464,9 +25467,10 @@ Settings page.
 ⚠️ **AND THE SALES RUNBOOK HAS BEEN PROMISING THIS SINCE IT WAS WRITTEN.**
 `docs/sales-runbook.html` tells reps that Settings covers "hours, prep time,
 bank details, and the switch that pauses the bot". Bank details and the pause
-were true; hours is true as of this section; **prep time still is not.** That is
-the second false claim found in that document — §201 found it advertising a
-`tags` field the onboarding wizard does not have.
+were true; hours is true as of this section, and **prep time as of §207** —
+which closes the claim rather than leaving two thirds of it standing. §201 found
+the same document advertising a `tags` field the onboarding wizard does not
+have, and that one is still open.
 
 ### ⚠️ Two columns describe "open" and only one of them is enforced
 
@@ -25537,3 +25541,67 @@ times, so it says what the greeting read afterwards.
 | Added | `frontend/components/console/HoursCard.tsx`; wired into the Settings page and `lib/api.ts` |
 | Changed | `app/main.py`, `tests/api/conftest.py` — the router, and the authorisation sweep |
 | Added | `tests/api/test_hours.py` (6) |
+
+## 207. Prep time, beside the hours (2026-10-10)
+
+The third of the three things `docs/sales-runbook.html` has been promising reps
+that Settings covers. `prep_time_minutes` joins `/api/hours` and its card.
+
+### ⚠️ It is not a cosmetic default — it books a courier
+
+| reader | what it does with it |
+|---|---|
+| `app/chat/composer.py` | tells the diner "about 30 minutes from order to ready" |
+| `app/couriers.py` | asks for a **pickup at `now + prep_time_minutes`** |
+| `app/delivery/dispatcher.py` | computes `ready_at` from it |
+| `app/delivery/pricing.py` | quotes a delivery against it |
+
+So a number changed here moves when a rider is asked to arrive, not only what a
+diner is told — which is why it is audited beside the hours and why the card
+says so. An owner tuning "how long we take" is not expecting to reschedule a
+courier, and this is the only place they can learn that before they do.
+
+### ⚠️ The path is narrower than the scope, deliberately
+
+§206 shipped `/api/hours` as opening hours, and prep time is not an opening
+hour. A third router for one integer would be a third place to look for "what
+time does this kitchen work to", and repointing a deployed path costs a frontend
+change for a name. The two belong together because they are one question to the
+person setting them — when can a diner get food — and because both are quoted
+to a diner and both are audited. The router's docstring records that the name
+understates it.
+
+### ⚠️ Required where the times are nullable, and that asymmetry is the design
+
+`restaurants.prep_time_minutes` is **not** nullable — it defaults to 30 — so
+there is no "clear it" to express. An optional field would have had to mean
+"leave it alone", which puts two different meanings of `null` in one schema:
+*clear* for a time, *keep* for a number. Requiring it means a body is always the
+whole picture, and the only caller already knows the value because the route
+returns it.
+
+### ⚠️ And a test caught me writing `or 30`
+
+`_out` first read the column as `restaurant.prep_time_minutes or 30`. A fallback
+is genuinely needed — a row written before the column's default can hold NULL —
+but `or` supplies it for NULL **and for zero**, and zero is a real answer here:
+a counter that hands food over instantly. The kitchen would have been quietly
+told it takes half an hour.
+
+`test_prep_time_is_settable_and_bounded` asserts the zero, which is the only
+reason this is a paragraph rather than a bug. ⚠️ `couriers.py`'s `or 0` is safe
+only because its fallback and the falsy value coincide — the spelling is not
+transferable, so `_prep` is one reader and the mistake cannot be made twice in
+one file.
+
+Bounded 0–600, as `onboarding/draft.ts` bounds it, so the wizard and the
+settings form refuse the same thing.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/schemas/hours.py` — `prep_time_minutes`, required and bounded, on both shapes |
+| Changed | `app/api/hours.py` — `_prep`, the widened audit row, and the docstring on the name |
+| Changed | `frontend/components/console/HoursCard.tsx`, `lib/api.ts`, the Settings page copy |
+| Added | `tests/api/test_hours.py` (+3) — the bounds, the required field, and the audit row |

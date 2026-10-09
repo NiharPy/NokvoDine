@@ -130,7 +130,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        subtitle="Your opening hours, delivery area, platform fee, settlement bank account and plan."
+        subtitle="Your hours and prep time, delivery area, platform fee, settlement bank account and plan."
       />
 
       {error && (
@@ -230,7 +230,7 @@ export default function SettingsPage() {
             {hoursError}
           </p>
         ) : (
-          <p className="text-sm text-neutral-500">Loading your opening hours…</p>
+          <p className="text-sm text-neutral-500">Loading your hours…</p>
         )}
       </div>
       <div className="mt-8 max-w-xl">

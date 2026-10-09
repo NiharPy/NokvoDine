@@ -1253,7 +1253,8 @@ export type PricingSettings = {
   takeaway_platform_fee_paise: number;
 };
 
-/** When this kitchen takes orders (README §206).
+/** The kitchen's clock: when it takes orders, and how long it takes
+ *  (README §206, §207).
  *
  *  ⚠️ **`hours` IS READ-ONLY AND DERIVED.** It is the sentence a diner is shown
  *  in the greeting; the server builds it from the two times so the line a diner
@@ -1265,6 +1266,8 @@ export type HoursSettings = {
   closes_at: string | null;
   /** "11am – 11pm", "24 hours", or null. Derived; never sent. */
   hours: string | null;
+  /** Minutes from accepting an order to the food being ready. */
+  prep_time_minutes: number;
   /** Whether the kitchen is open at this moment, in its own timezone. */
   open_now: boolean;
   timezone: string;
@@ -1272,13 +1275,21 @@ export type HoursSettings = {
 
 export const getHours = () => request<HoursSettings>("/api/hours");
 
-/** ⚠️ **BOTH OR NEITHER — the server refuses one alone.** One time cannot
+/** ⚠️ **BOTH TIMES OR NEITHER — the server refuses one alone.** One time cannot
  *  answer "is it open?", and `admission.is_open_at` reads a half-saved pair as
- *  always open, so it would look configured and behave as though it were not. */
-export const setHours = (opens_at: string | null, closes_at: string | null) =>
+ *  always open, so it would look configured and behave as though it were not.
+ *
+ *  ⚠️ **AND `prep_time_minutes` IS ALWAYS SENT**, because the row cannot hold
+ *  null for it — so the body is the whole picture rather than a patch with two
+ *  different meanings of null. */
+export const setHours = (
+  opens_at: string | null,
+  closes_at: string | null,
+  prep_time_minutes: number,
+) =>
   request<HoursSettings>("/api/hours", {
     method: "PATCH",
-    body: JSON.stringify({ opens_at, closes_at }),
+    body: JSON.stringify({ opens_at, closes_at, prep_time_minutes }),
   });
 
 export const getPricing = () => request<PricingSettings>("/api/pricing");
