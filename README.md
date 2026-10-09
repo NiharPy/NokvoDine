@@ -25424,8 +25424,7 @@ path for one yet.
 
 ### Verified
 
-Suite **4658 passed / 21 skipped** with the settlement path in, and the three
-migration tests green on their own run — they were written after that figure and
+Suite **4661 passed / 21 skipped**, the whole thing in one run. Three of those
 exercise `a3f1c82d9e45` up and down against a real engine, including the unique
 index and the named-index downgrade §124 warns about. Single alembic head.
 Frontend `tsc --noEmit` clean.
