@@ -101,8 +101,13 @@ def test_the_name_was_bumped_for_this():
     """⚠️ META CANNOT UPDATE A PUBLISHED FLOW. Changed JSON needs a NEW OBJECT,
     and `_provision_order_flow_v3` decides it needs one by noticing the stored
     id carries the previous name. Editing the JSON without bumping this ships a
-    change that can never reach a diner."""
-    assert v3.NAME == "NOKVO Dine order v3.3"
+    change that can never reach a diner.
+
+    ⚠️ **v3.4 IS THE MENU SCREEN**, and it is the larger of the two bumps this
+    pin has caught: the screen graph gained a ROOT, so every tenant needs the
+    new object and the old one can never be corrected into it.
+    """
+    assert v3.NAME == "NOKVO Dine order v3.4"
 
 
 # ----------------------------------------------------------------- the data

@@ -45,6 +45,7 @@ from app.core.observability import ADDRESS_VERIFICATION_RETRIES
 from app.models.menu import MenuCategory, MenuItem
 from app.models.order import FulfilmentMode
 from app.models.restaurant import FulfilmentModes, Restaurant
+from app.models.whatsapp import WhatsAppAccount
 
 log = logging.getLogger("nokvo.chat.navigation")
 
@@ -103,6 +104,53 @@ async def unanswered_fulfilment(
     return cart is None or not cart.fulfilment_chosen
 
 
+async def _menu_flow(
+    db: AsyncSession, restaurant: Restaurant, diner_wa_id: str, page: int = 0
+) -> list[dict] | None:
+    """The best menu FORM this tenant can render, or None for the category list.
+
+    ⚠️ **ONE LADDER, AND IT IS THE ONE `order_from` ALREADY DESCRIBED.** v3's
+    MENU screen shows the kitchen's own categories with a photograph on every
+    row and carries the order all the way to a placed one; `menu_picker` shows
+    eight dishes a page as dropdown labels and hands back to the chat. Newer
+    rung first, and each rung works without the one above it.
+
+    ⚠️ **EVERY CALLER MUST TREAT `None` AS "SEND THE LIST", NOT AS AN ERROR.**
+    Both rungs decline for ordinary reasons — a flag, a menu too large for one
+    screen, a WABA with no flow provisioned — and each one records which, so
+    "why did this restaurant get a list" stays answerable (§68).
+
+    ⚠️ AND IT IS CALLED EXACTLY WHERE `menu_picker.offer` WAS CALLED, which is
+    deliberate: `offer` MINTS A FLOW TOKEN and commits, so a caller that invokes
+    it and drops the result leaves a token for a form nobody was sent.
+    """
+    from app.chat import order_flow_v3
+    from app.chat.menu_picker import offer as picker
+
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one_or_none()
+
+    if account is not None:
+        try:
+            browsed = await order_flow_v3.browse(
+                db, account, restaurant, diner_wa_id
+            )
+            if browsed is not None:
+                return [browsed]
+        except Exception:  # noqa: BLE001 — fall to the rung below
+            # The rung below is a working menu. An exception here must cost the
+            # diner a nicer form, never the ability to order — `webhooks.py`
+            # wraps the checkout rungs the same way and for the same reason.
+            log.exception("could not send the v3 menu; falling back")
+
+    return await picker(db, restaurant, diner_wa_id, page)
+
+
 async def greeting(
     db: AsyncSession, restaurant: Restaurant, diner_wa_id: str
 ) -> list[dict]:
@@ -115,8 +163,6 @@ async def greeting(
     carrying that question is the one the Flow displaced. The welcome goes out
     either way now; what the Flow replaces is the category LIST beneath it.
     """
-    from app.chat.menu_picker import offer
-
     # ⚠️ **ASKED BEFORE THE FLOW IS EVEN OFFERED, AND THE ORDER IS LOAD-BEARING.**
     # Since README §183 a greeting that asks the fulfilment question sends
     # nothing else — the menu follows the answer. `offer()` is not merely
@@ -128,7 +174,7 @@ async def greeting(
     if ask:
         return render.welcome(restaurant, [], ask_mode=True)
 
-    offered = await offer(db, restaurant, diner_wa_id)
+    offered = await _menu_flow(db, restaurant, diner_wa_id)
     if offered is None:
         return await welcome(db, restaurant, diner_wa_id)
     # No categories: the Flow IS the menu here, so `render.welcome` returns its
@@ -154,9 +200,7 @@ async def order_from(
     question has to land where a greeting itself would have left them — not on a
     poorer menu because a second function forgot the Flow existed.
     """
-    from app.chat.menu_picker import offer
-
-    offered = await offer(db, restaurant, diner_wa_id)
+    offered = await _menu_flow(db, restaurant, diner_wa_id)
     return offered if offered is not None else await menu(db, restaurant)
 
 
@@ -173,12 +217,16 @@ class MenuNavigation:
         action, args = render.parse(reply_id)
 
         if action == render.MORE:
-            from app.chat.menu_picker import offer
             session = await _session(self._db, restaurant.id, diner_wa_id)
             picker_page = _slot(session, "menu").get("page", 0)
             if len(args) == 2 and args[0] == "page" and args[1].isdigit():
                 picker_page = int(args[1])
-            offered = await offer(self._db, restaurant, diner_wa_id, picker_page)
+            # The page is `menu_picker`'s idea and v3 has no use for it: its
+            # MENU screen carries every category at once, so "see more" is
+            # answered by the whole menu rather than by the next eight dishes.
+            offered = await _menu_flow(
+                self._db, restaurant, diner_wa_id, picker_page
+            )
             if offered is not None:
                 return offered
             if args == ["last"]:

@@ -24674,3 +24674,204 @@ dies on its first tick is a stale heartbeat rather than an absent metric.
 ⚠️ **THE OPEN SITTING IN PRODUCTION IS STILL OPEN** until this deploys — and
 then for up to five minutes more, since it has been idle well past three hours.
 Staff closing it from the kitchen board is still the faster route.
+
+## 201. The order starts inside the form (2026-10-09)
+
+Delivery and collection ordering began in the chat and arrived at a Flow only to
+pay: a greeting, a category list, a dish list, a cart summary, then
+`order_flow_v3`. Two interactive lists before one dish is in a cart, and a third
+message when §183's fulfilment question is outstanding. §191 had already argued
+the other shape for a table — *"they are not conducting a conversation, they are
+reading a menu"* — and nothing in that argument was about tables.
+
+So `order_flow_v3` gained a **MENU** screen and the order now starts there. The
+chat is not demoted; it is specialised. Three doors, one cart:
+
+| door | for | state |
+|---|---|---|
+| the form | explore the menu and order | this section |
+| the chat | "what's good, under ₹300?" | live |
+| a voice note | a regular one-shotting their usual | built, `ORDERING_BATCH_ENABLED` off |
+
+### ⚠️ It is four screens the repository had already proven, plus one
+
+Nothing new was invented. `CheckboxGroup` with a dynamic `data-source` and a
+picture per row is `table_flow`'s, the pooled option slots are
+`_options_screen`'s, the quantity dropdowns are `flow.py`'s, and ADDRESS and
+CONFIRM are v2's, delegated as before. What is new is one screen and the
+routing into it.
+
+⚠️ **ONE `CheckboxGroup` PER CATEGORY, NOT ONE FOR THE WHOLE MENU.** `table_flow`
+puts every dish in a single group because a table menu is short. Sixty
+checkboxes in one flat list is a *worse* menu than the category list it replaces
+— it throws away the only structure the kitchen gave it. Flow JSON has no
+repeater, so the groups are `MAX_CATEGORIES = 8` fixed slots with `visible` bound
+to a boolean and `data-source` bound to data: the same trick as the quantity rows
+and the option pool, pointed at the thing that actually varies per restaurant.
+
+### ⚠️ `CART` IS NO LONGER A ROOT, AND THERE IS NO SHAPE THAT KEEPS BOTH
+
+The routing model is now `{MENU: [CART], CART: [OPTIONS, ADDRESS, COLLECT], …}`,
+so `CART` has an incoming edge — and Meta refuses an INIT reply naming a screen
+that has one:
+
+    The first screen -[CART] that was provided with response already have
+    incoming nodes found in the routing model
+
+A second root reachable from MENU is a contradiction, and `CART -> MENU -> CART`
+is a cycle, which §191 records Meta refusing. **So a diner who built their cart
+in the chat or by voice now opens on the menu rather than on their order.**
+`menu_data` answers that in the only place it can be answered: the note and the
+footer both count what is already in the order, so the screen reads as "add more,
+or review" rather than as a form that lost their dishes.
+
+⚠️ **AND NOTHING IS PRE-TICKED.** A tick means *add one*, never *is in my order* —
+`table_flow`'s rule. Pre-ticking the cart would add every one of those dishes a
+second time.
+
+### ⚠️ The bug this would have shipped: the diner's biryani disappearing
+
+`table_flow` adds each ticked dish with `add_item(..., 1)` inside a blanket
+`except` and says so in its own comment — *"a dish whose options this screen
+cannot ask about"*. A required option group is refused by `price_options`, so
+such a dish **vanishes between the tap and the next screen**. Survivable on a
+short table menu where the diner can see their own round; not survivable as the
+front door for delivery, where half-and-full plates and spice levels are the
+norm.
+
+The fix was already written down, in `app/catalog/intake.py`: it adds a catalog
+line **first**, with `require_complete=False`, and asks the dish's questions
+afterwards, because *"the payload already carried the items"*. A checkbox is that
+payload. `price_options` states the invariant that actually matters:
+
+> *"not 'no cart line is incomplete' but 'no ORDER is placed with a required
+> question unanswered'"* — held by `place_order`.
+
+⚠️ **DEFAULTS GO TO OPTIONAL GROUPS ONLY.** `default_selection([g for g in groups
+if not g.required])`, because its own docstring forbids the other reading: *"a
+required group's default is a convenience for pre-ticking the flow, never a
+substitute for asking"*. Handing it the whole list would answer a required
+question on the diner's behalf, and `place_order` would then wave it through.
+
+### ⚠️ Which made the pool's "refuse, never subset" rule half wrong
+
+`fits` refuses a pool over `MAX_GROUPS = 6` rather than showing a subset, because
+*"showing a diner four of their six questions and silently keeping the rest is
+worse than showing none"*. That reasoning assumed every group was a
+**re-selection** — true while every cart was built in the chat, which is why the
+screen says "your picks are already selected".
+
+An unanswered **required** question is not a nicety: unasked, `place_order`
+refuses the whole order on the last screen, after the address and the consent
+ticks, with nothing on screen naming the dish that did it. So `Questions` splits
+the two and `pool()` holds both rules:
+
+- nothing outstanding → `fits` decides, and an overflow is refused. Unchanged.
+- something outstanding → outstanding first, truncated to `MAX_GROUPS`. What
+  truncation drops is a re-selection of something already answered, which costs
+  the diner nothing.
+
+And when the outstanding questions *alone* overflow the pool, `_drop_unaskable`
+removes those lines — **newest picks first**, since everything older was answered
+elsewhere — and the quantity screen names them. ⚠️ Dropping a dish and saying so
+costs the diner one dish; keeping it costs them the order.
+
+⚠️ **NAMED, NEVER COUNTED.** "1 item could not be added" is the message that
+generates a phone call; the dish is what the diner is looking for.
+
+### The fulfilment question moved inside the form
+
+§183 spends a whole round trip on it before the menu appears, because the bill
+has to be right the first time the diner sees it. A `RadioButtonsGroup` on MENU
+keeps that guarantee — the answer lands before CART renders a total — one message
+cheaper. Hidden, with an empty `data-source`, on a kitchen that only does one of
+the two, which is exactly what `options_data` does with the slots it is not using.
+
+⚠️ **THE ANSWER STILL GOES ON THE CART, and the kitchen's offer is re-checked.**
+`navigation._choose_mode`'s rules, not a second copy: `calculate_totals` reads
+the mode off the cart, and a `mode` arriving in a form submission is
+diner-supplied by the time it gets here — a kitchen that switched to
+`takeaway_only` while the form sat open must not be handed a delivery.
+
+### Two entries, one form
+
+`offer` is the checkout entry and still refuses an empty cart; `browse` is the
+menu entry and must not, because a diner with no cart is exactly who the menu is
+for (the minimum is enforced where it always was, in `v2.submitted`). Everything
+from the token down is `_send`, **once** — two copies of the reuse-don't-rotate
+rule is how one of them starts rotating again.
+
+⚠️ **AND TOKEN REUSE IS NOW ALSO THE WAY BACK TO THE MENU.** Nothing can navigate
+to MENU twice, so "close it and tap the button again" is the only route — and it
+works only because the message in the chat still resolves to this session.
+
+`navigation._menu_flow` is the ladder: v3's MENU, then `menu_picker`, then the
+category list. ⚠️ **`menu_picker` HAS BEEN STANDING ON THIS RUNG ALL ALONG** —
+`order_from` has always preferred a Flow to the list (*"the Flow IS the menu
+here"*) and the flow in that slot shows eight dishes a page as bare dropdown
+labels, because it predates a `CheckboxGroup` that takes a dynamic data-source.
+Same rung, a better screen, and the whole order behind it.
+
+### ⚠️ A transfer budget for photographs, and it is ours rather than Meta's
+
+`storage.THUMB_MAX_B64_BYTES` bounds **one** thumbnail at Meta's documented
+100KB. Sixty of those is a reply measured in megabytes and the Flows endpoint has
+ten seconds to answer, so `THUMB_BUDGET_B64_BYTES` caps the lot at 1MB. Nothing
+here claims a limit Meta publishes — it is a stated ceiling in `app/kyc/bank.py`'s
+spirit, better than an invented rule. When it runs out, **pictures are dropped and
+dishes are not**: *"a menu row without a picture still sells food, and a Flow that
+Meta refuses sells none"*.
+
+### Deliberately left alone
+
+- **The baked English labels on the other screens.** "Next: quantities" and the
+  OptIn text are still layout, so the form speaks English while the chat answers
+  in five registers (`app/chat/language.py`). Every string on the NEW screen is a
+  data slot, so it does not add to that debt — it does not pay it off either.
+- **`MAX_LINES = 10`.** A diner who ticks eleven dishes gets ten reviewable
+  lines, which is the next cap to feel.
+- ⚠️ **`_options_screen` DECLARES `g{n}_init` AND WIRES IT TO NOTHING.** Its Form
+  has no `init-values`, so "your picks are already selected" is a claim the
+  screen does not keep. Found while reading, not caused here, and not fixed here:
+  it is a layout change to a screen this section had no other reason to touch.
+- **The flags.** `ORDERING_FLOW_V3_ENABLED` and `_PUBLISHED` are still false. A
+  DRAFT renders only to a number holding a role on the Meta app, which is the
+  rehearsal, and it is the only one available.
+- **The photographs.** §195 ends the same way: no dish on restaurant 1 has an
+  `image_url`. A picture-led menu with no pictures is a long checkbox list. That
+  is content, not code, and it gates the value of this section rather than its
+  correctness.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/chat/order_flow_v3.py` — `_menu_screen`, `menu_data`, `menu_sections`, `Questions`/`cart_questions`, `browse`, `_send`, `_choose_mode`, `_add_picked`, `_drop_unaskable`, `_to_cart` |
+| Changed | `app/chat/order_flow_v3.py` — `NAME` → `v3.4`, the routing model's root, `_entry`, the CART fork, `cart_data`'s subheading |
+| Added | `app/cart/options.py` — `unanswered_required`; `needs_customization` is now its first element |
+| Changed | `app/chat/navigation.py` — `_menu_flow`, used by `greeting`, `order_from` and the "more" tap |
+| Changed | `app/diagnose.py` — the menu gates, and the rehearsal starts on MENU |
+| Changed | `tests/cart/test_order_flow_v3.py` (+13), `test_collect_screen.py` and `test_dine_in.py` — the name pin and the JSON digest, both of which caught this |
+
+### Verified
+
+**4651 collected, exit 0**, the whole suite. The two guards that matter caught
+this change rather than waving it through: `test_the_name_was_bumped_for_this`
+refused the new JSON under the old name, and
+`test_dine_in_changed_no_published_flow_json` refused the new layout under the
+old digest — v2's and the static flow's digests are untouched, which is the half
+of that assertion that still protects a PUBLISHED flow.
+
+Three of the new tests were written against the behaviour they forbid:
+
+- the ticked dish with a required question is in the cart, and the question
+  reaches OPTIONS — the `table_flow` shape drops it silently;
+- the outstanding question outranks five re-selections in a pool of six;
+- a forged dish id is refused WITHOUT naming the stranger's dish.
+
+⚠️ **AND NOTHING IS IN FRONT OF A DINER.** `ORDERING_FLOW_V3_ENABLED` and
+`ORDERING_FLOW_V3_PUBLISHED` are both still false, and the object is provisioned
+as a DRAFT — which renders only to a number holding a role on the Meta app
+(§44). Rehearsing it is `flows status`, then `flows repair 1`, then walking it on
+a handset; `flows publish 1 checkout_v3 --yes` is the irreversible half and is
+not part of this section.

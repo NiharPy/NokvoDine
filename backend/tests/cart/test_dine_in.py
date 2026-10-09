@@ -826,6 +826,12 @@ def test_dine_in_changed_no_published_flow_json():
     v3's digest is its own: §187 changed one `__example__` on the collection
     screen, which is safe only because v3 is provisioned as a DRAFT and never
     auto-published (§103).
+
+    ⚠️ **AND v3's HAS MOVED AGAIN, DELIBERATELY: the MENU screen.** That is a new
+    LAYOUT — the thing this test exists to refuse quietly — so it came with the
+    name bump this docstring prescribes (`order_flow_v3.NAME`, now v3.4), which
+    mints a new object beside the old one rather than editing anything. v2 and
+    the static flow are untouched, which is the assertion that still matters.
     """
     import hashlib
     import json
@@ -839,5 +845,6 @@ def test_dine_in_changed_no_published_flow_json():
         return hashlib.sha256(blob).hexdigest()[:16]
 
     assert digest(v2.flow_json()) == "c92febf157c7a3c8", "v2 is PUBLISHED"
-    assert digest(v3.flow_json()) == "668a2c6d7d797baa"
+    # v3.4 — the MENU screen. See the note above; the name was bumped with it.
+    assert digest(v3.flow_json()) == "0d9b135872beb23e"
     assert digest(flowmod.flow_json()) == "d5d95675cecbf4e9"

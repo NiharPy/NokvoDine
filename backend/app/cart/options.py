@@ -247,6 +247,31 @@ async def price_options(
 LEGACY_KEYS = frozenset({"spice"})
 
 
+async def unanswered_required(
+    db: AsyncSession, menu_item_id: int, customizations: dict | None
+) -> list[MenuOptionGroup]:
+    """Every required group this selection has not answered, in display order.
+
+    ⚠️ **ONE PREDICATE, TWO READINGS, AND THE SECOND ONE IS WHY THIS EXISTS.**
+    The chat and catalog paths ask one question per turn, so
+    `needs_customization` below — which is now a thin reading of this — is all
+    they ever needed. A FORM asks several at once and has a fixed number of
+    slots to ask them in (`order_flow_v3.MAX_GROUPS`), so it has to know HOW
+    MANY are outstanding, not merely whether any are.
+
+    Two copies of a two-term condition is how one of them ends up with one
+    term, which is the reason this is a function rather than a comprehension
+    repeated in `order_flow_v3`.
+    """
+    chosen = {str(k): v for k, v in (customizations or {}).items()}
+    return [
+        group
+        for group in await groups_for(db, menu_item_id)
+        if group.required
+        and len(parse_selection(chosen.get(str(group.id)))) < group.min_select
+    ]
+
+
 async def needs_customization(
     db: AsyncSession, menu_item_id: int, customizations: dict | None
 ) -> MenuOptionGroup | None:
@@ -261,13 +286,8 @@ async def needs_customization(
     Returns the group so a caller can ask about that one specifically — the
     chat and catalog paths both ask one question per turn.
     """
-    chosen = {str(k): v for k, v in (customizations or {}).items()}
-    for group in await groups_for(db, menu_item_id):
-        if not group.required:
-            continue
-        if len(parse_selection(chosen.get(str(group.id)))) < group.min_select:
-            return group
-    return None
+    outstanding = await unanswered_required(db, menu_item_id, customizations)
+    return outstanding[0] if outstanding else None
 
 
 def default_selection(groups: list[MenuOptionGroup]) -> dict[str, str]:

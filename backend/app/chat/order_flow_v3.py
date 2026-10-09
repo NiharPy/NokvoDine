@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import logging
 
+from dataclasses import dataclass
+
 from sqlalchemy import select
 
 from app.cart.service import CartService
@@ -46,9 +48,11 @@ from app.chat import customize as customizemod
 from app.chat import flow as flowmod
 from app.chat import order_flow_v2 as v2
 from app.chat import render
+from app.chat import table_flow
 from app.core.config import settings
 from app.core.money import includes_phrase, rupees
 from app.dine_in import sittings
+from app.models.menu import MenuCategory, MenuItem
 from app.models.menu_option import MAX_GROUPS
 from app.models.order import FulfilmentMode
 from app.models.whatsapp import WhatsAppAccount
@@ -68,12 +72,17 @@ log = logging.getLogger("nokvo.chat.order_flow_v3")
 #:
 #: Bumped for: consent ticks (§143), inherited from v2's ADDRESS screen.
 #: Bumped again for: the COLLECT screen and `taste`/`save` becoming required.
-NAME = "NOKVO Dine order v3.3"
+#: Bumped again for: the MENU screen — the order now STARTS inside the form, so
+#: the screen graph gained a root and every tenant needs the new object.
+NAME = "NOKVO Dine order v3.4"
 SLOT = "order_v3"
 
 FLOW_VERSION = v2.FLOW_VERSION
 DATA_API_VERSION = v2.DATA_API_VERSION
 
+#: ⚠️ THE ENTRY SCREEN, AND THE ONLY ROOT — see `flow_json`. The order used to
+#: begin in the chat, two interactive lists deep, and arrive here already built.
+MENU = "MENU"
 OPTIONS = "OPTIONS"
 CART = "CART"
 ADDRESS = v2.ADDRESS
@@ -94,6 +103,325 @@ EMPTY = v2.EMPTY
 #: hidden slots are declared but not rendered, and a per-cart-size flow would
 #: be a separate published object for every possible cart.
 MAX_LINES = flowmod.MAX_LINES
+
+#: Categories the MENU screen can carry, each its own `CheckboxGroup`.
+#:
+#: ⚠️ **FIXED SLOTS, BECAUSE FLOW JSON HAS NO REPEATER.** The same constraint
+#: that makes the quantity rows and the option groups fixed: a component needs
+#: a name at build time, so the COUNT is static and only its `visible` flag and
+#: its `data-source` vary per restaurant.
+MAX_CATEGORIES = 8
+
+#: Dishes the MENU screen can carry in total, across every category.
+#:
+#: ⚠️ **HIGHER THAN `table_flow.MAX_DISHES` ON PURPOSE, AND STILL A REFUSAL.**
+#: 40 was sized for a table menu; a delivery menu clears it easily, and a flow
+#: that silently stops firing for a real tenant is worse than one that never
+#: fired. Grouping by category is what buys the headroom — this is a budget for
+#: one screen's worth of rows, not a claim about any limit Meta publishes.
+MAX_DISHES = 60
+
+#: Base64 of dish photographs one MENU reply will carry, across every category.
+#:
+#: ⚠️ **A BUDGET FOR THE WHOLE SCREEN, NOT ONLY A CAP PER PICTURE.**
+#: `storage.THUMB_MAX_B64_BYTES` bounds ONE thumbnail at Meta's documented
+#: 100KB; sixty of those is a reply measured in megabytes, and the Flows
+#: endpoint has ten seconds to answer. Nothing here claims a documented limit —
+#: it is a self-imposed ceiling, in the spirit of `app/kyc/bank.py`: better a
+#: stated budget than an invented rule.
+THUMB_BUDGET_B64_BYTES = 1024 * 1024
+
+
+def _menu_screen() -> dict:
+    """The kitchen's menu, with photographs, as the form's first screen.
+
+    ⚠️ **THIS IS WHERE THE ORDER NOW STARTS, AND EVERY SCREEN BELOW USED TO
+    ASSUME IT DID NOT.** They price a cart somebody had already built by tapping
+    through two interactive lists — categories, then dishes, then a summary.
+    §191 made the argument for a table: a diner reading a menu is reading, not
+    conducting a conversation. That argument was never about tables.
+
+    ⚠️ **ONE `CheckboxGroup` PER CATEGORY, NOT ONE FOR THE WHOLE MENU.**
+    `table_flow` puts every dish in a single group because a table menu is
+    short. A delivery menu is not, and sixty checkboxes in one flat list is a
+    worse menu than the category list it replaces — it throws away the only
+    structure the kitchen gave it. So the groups are fixed slots with `visible`
+    bound to a plain boolean and `data-source` bound to data: `_options_screen`'s
+    trick and `_cart_screen`'s, pointed at the one thing that really does vary
+    per restaurant.
+
+    ⚠️ **EVERY HUMAN-READABLE STRING HERE IS A DATA SLOT, INCLUDING THE FOOTER.**
+    The rest of this flow bakes its labels ("Next: quantities"), which is why
+    the form speaks only English while the chat answers in five registers
+    (`app/chat/language.py`). A published flow cannot be edited, so a baked
+    label is a republish later; this screen does not add to that debt, though it
+    does not pay off the existing one either.
+
+    ⚠️ **THE FULFILMENT QUESTION RIDES HERE WHEN THE KITCHEN ASKS ONE.** §183
+    spends a whole round trip on it before the menu appears, because the bill
+    has to be right the first time the diner sees it. Inside the form the answer
+    arrives before CART renders a total — the same guarantee, one message
+    cheaper. On a kitchen that only does one of the two the radio is hidden with
+    an empty `data-source`, which is exactly what `options_data` does with the
+    group slots it is not using.
+    """
+    dish_item = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            # Meta's changelog caps an image on a list component at 100KB, which
+            # is what `storage.THUMB_MAX_B64_BYTES` is sized against. The example
+            # is `table_flow`'s — SHARED rather than copied, because §195's
+            # lesson (an example with no image previews as bare titles, which is
+            # indistinguishable from the pictures being broken) is one lesson and
+            # should not be learned twice.
+            "image": {"type": "string"},
+        },
+    }
+    dish_example = [
+        {
+            "id": "1",
+            "title": "Chicken Biryani",
+            "description": "₹320",
+            "image": table_flow.EXAMPLE_IMAGE,
+        }
+    ]
+
+    data: dict = {
+        "heading": {"type": "string", "__example__": "Bawarchi"},
+        "note": {
+            "type": "string",
+            "__example__": "Tap what you'd like — you can set quantities next.",
+        },
+        "mode_visible": {"type": "boolean", "__example__": True},
+        "mode_label": {
+            "type": "string",
+            "__example__": (
+                "Are you having it delivered, or collecting it yourself?"
+            ),
+        },
+        "mode_options": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                },
+            },
+            "__example__": [
+                {"id": render.DELIVERY, "title": "Delivery"},
+                {"id": render.TAKEAWAY_MODE, "title": "Takeaway"},
+            ],
+        },
+        # A radio's pre-selection, or `EMPTY` when there is none —
+        # `customize._group_data`'s rule: "referencing an id no option carries
+        # simply leaves the control unselected, which is exactly what no default
+        # should look like".
+        "mode_init": {"type": "string", "__example__": EMPTY},
+        "review_label": {"type": "string", "__example__": "Review order"},
+    }
+
+    children: list[dict] = [
+        {"type": "TextHeading", "text": "${data.heading}"},
+        {"type": "TextBody", "text": "${data.note}"},
+        {
+            "type": "RadioButtonsGroup",
+            "name": "mode",
+            "label": "${data.mode_label}",
+            # ⚠️ NEVER `required`, AND NOT FOR POLITENESS. A kitchen offering one
+            # mode renders no radio at all, and a required component nobody can
+            # see is a form nobody can submit. `_choose_mode` refuses an answer
+            # the kitchen does not offer, which is where that belongs — the same
+            # split `_options_screen` states for per-dish requiredness.
+            "required": False,
+            "visible": "${data.mode_visible}",
+            "data-source": "${data.mode_options}",
+        },
+    ]
+    for n in range(1, MAX_CATEGORIES + 1):
+        data[f"c{n}_visible"] = {"type": "boolean", "__example__": n == 1}
+        data[f"c{n}_label"] = {"type": "string", "__example__": "Biryani"}
+        data[f"c{n}_dishes"] = {
+            "type": "array",
+            "items": dish_item,
+            "__example__": dish_example,
+        }
+        children.append(
+            {
+                "type": "CheckboxGroup",
+                "name": f"d{n}",
+                "label": f"${{data.c{n}_label}}",
+                # ⚠️ NOT `required`, EVEN THOUGH AN EMPTY SUBMISSION IS USUALLY A
+                # MISTAKE. A diner whose cart is already full opens on this
+                # screen too — it is the only root — and must be able to submit
+                # nothing and go straight to reviewing. `_to_cart` says so when
+                # the cart turns out to be empty, because nothing can navigate
+                # back here to try again.
+                "required": False,
+                "visible": f"${{data.c{n}_visible}}",
+                "data-source": f"${{data.c{n}_dishes}}",
+            }
+        )
+
+    children.append(
+        {
+            "type": "Footer",
+            # ⚠️ THE LABEL COUNTS WHAT IS ALREADY IN THE ORDER, which is why it
+            # is a data slot — `table_flow`'s pay button makes the same call for
+            # the stronger version of the same reason.
+            "label": "${data.review_label}",
+            "on-click-action": {
+                "name": "data_exchange",
+                "payload": {
+                    **{f"d{n}": f"${{form.d{n}}}" for n in range(1, MAX_CATEGORIES + 1)},
+                    "mode": "${form.mode}",
+                },
+            },
+        }
+    )
+
+    return {
+        "id": MENU,
+        "title": "Menu",
+        "data": data,
+        "layout": {
+            "type": "SingleColumnLayout",
+            "children": [
+                {
+                    "type": "Form",
+                    "name": "menu",
+                    "init-values": {"mode": "${data.mode_init}"},
+                    "children": children,
+                }
+            ],
+        },
+    }
+
+
+def menu_data(restaurant, sections: list, *, asks_mode: bool, mode: str, in_cart: int) -> dict:
+    """What the MENU screen shows: the kitchen's own menu, in its own order.
+
+    ⚠️ **THE NOTE AND THE FOOTER SAY WHAT IS ALREADY IN THE ORDER, BECAUSE
+    NOBODY CAN COME BACK HERE.** Meta allows one root and refuses a backwards
+    edge, so a cart built by voice or in the chat still opens on this screen —
+    and a menu that said nothing about the three dishes already in it would read
+    as though the form had thrown them away.
+
+    ⚠️ **NOTHING IS PRE-TICKED, AND A TICK MEANS "ADD ONE".** `table_flow`'s
+    rule: a checkbox says "I want this", not "how many", and the quantity is the
+    next screen's business. Pre-ticking what is already in the cart would add
+    every one of those dishes a second time.
+    """
+    budget = THUMB_BUDGET_B64_BYTES
+    data: dict = {
+        # ⚠️ NEVER AN EMPTY STRING. Flow JSON 6.0 refuses one in a component
+        # property, and a heading bound to "" is the shape that finds that out
+        # on a handset rather than at upload.
+        "heading": getattr(restaurant, "name", None) or "Menu",
+        "note": (
+            f"Tap what you'd like. {in_cart} already in your order."
+            if in_cart
+            else "Tap what you'd like — you can set quantities next."
+        ),
+        "mode_visible": bool(asks_mode),
+        # ⚠️ THE CHAT ASKS THIS IN THESE WORDS (`render.welcome`). One question
+        # in two voices is how a diner starts wondering which one is the product.
+        "mode_label": "Are you having it delivered, or collecting it yourself?",
+        "mode_options": (
+            [
+                {"id": render.DELIVERY, "title": "Delivery"},
+                {"id": render.TAKEAWAY_MODE, "title": "Takeaway"},
+            ]
+            if asks_mode
+            # ⚠️ EMPTY ONLY WHERE THE COMPONENT IS HIDDEN. "A `data-source` bound
+            # to an empty array behind a VISIBLE component is one of the refusals
+            # §44 records" — `options_data` leaves its unused slots empty on
+            # exactly this rule.
+            else []
+        ),
+        "mode_init": mode or EMPTY,
+        "review_label": (
+            f"Review order · {in_cart} item{'' if in_cart == 1 else 's'}"
+            if in_cart
+            else "Review order"
+        ),
+    }
+
+    for n in range(1, MAX_CATEGORIES + 1):
+        section = sections[n - 1] if n <= len(sections) else None
+        data[f"c{n}_visible"] = section is not None
+        data[f"c{n}_label"] = section[0][:60] if section else EMPTY
+        dishes = []
+        for dish in section[1] if section else []:
+            option = {
+                "id": str(dish.id),
+                "title": dish.name[:60],
+                "description": rupees(dish.price_paise),
+            }
+            # ⚠️ PICTURES ARE DROPPED, NEVER DISHES. The budget is a transfer
+            # budget, and the house direction when one runs out is already
+            # written in `storage.thumbnail_b64`: "a menu row without a picture
+            # still sells food, and a Flow that Meta refuses sells none".
+            thumb = dish.image_thumb_b64
+            if thumb and len(thumb) <= budget:
+                option["image"] = thumb
+                budget -= len(thumb)
+            dishes.append(option)
+        data[f"c{n}_dishes"] = dishes
+    return data
+
+
+async def menu_sections(db, restaurant_id: int) -> list[tuple[str, list]]:
+    """The available menu, grouped by category, in the kitchen's own order.
+
+    ⚠️ **ONE QUERY, GROUPED HERE, AND NOT `navigation.categories_of`.** That
+    eager-loads every item including the unavailable ones, which is right for a
+    list that renders a category header and wrong for a screen that must not
+    offer a sold-out dish. `table_flow.dishes_for` is the shape this follows;
+    the only difference is that the CATEGORY survives the trip, because this
+    screen is the one that keeps it.
+
+    ⚠️ **PHOTOGRAPHS REORDER NOTHING** — `dishes_for`'s rule, and it matters more
+    here: sorting by "has a picture" rearranges a kitchen's menu around which
+    dishes somebody got round to photographing, which is a different menu from
+    the one they wrote.
+
+    Reads one dish past `MAX_DISHES` so the caller can tell a menu that fits
+    from one that was truncated.
+    """
+    rows = (
+        await db.execute(
+            select(MenuCategory.id, MenuCategory.title, MenuItem)
+            .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
+            .where(
+                MenuItem.restaurant_id == restaurant_id,
+                MenuItem.available.is_(True),
+            )
+            .order_by(
+                MenuCategory.sort_order,
+                MenuCategory.id,
+                MenuItem.sort_order,
+                MenuItem.id,
+            )
+            .limit(MAX_DISHES + 1)
+        )
+    ).all()
+
+    sections: list[tuple[str, list]] = []
+    # ⚠️ GROUPED ON THE CATEGORY ID, NOT ITS TITLE. Two categories may carry the
+    # same words — "Specials" twice, on a menu imported in two passes — and
+    # grouping on the title would silently fold them into one section whose rows
+    # come from two.
+    current = None
+    for category_id, title, item in rows:
+        if category_id != current:
+            sections.append((title, []))
+            current = category_id
+        sections[-1][1].append(item)
+    return sections
 
 
 def _options_screen() -> dict:
@@ -233,7 +561,7 @@ def flow_json() -> dict:
         # flow avoid an `If` construct entirely, is only expressible when every
         # candidate entry is a root. One of them was not.
         #
-        # So CART is the single root and the fork moved one screen later: the
+        # So CART was the single root and the fork moved one screen later: the
         # endpoint sends CART -> OPTIONS when the cart asks questions and
         # CART -> ADDRESS when it does not. The conditional still lives in the
         # endpoint rather than in Flow JSON, which was the point.
@@ -241,12 +569,28 @@ def flow_json() -> dict:
         # It reads better too. Quantities, then "how would you like it", then
         # where it goes — rather than being asked about spice before seeing
         # what is in the order.
+        #
+        # ⚠️ **AND THE ROOT IS NOW `MENU`, WHICH COST CART ITS ENTRY AND IS NOT
+        # A CHOICE.** The menu moved inside the form, so MENU -> CART is a
+        # declared edge and CART therefore has an incoming node — Meta will
+        # refuse it in an INIT reply from this day on. There is no shape that
+        # keeps both: a second root reachable from MENU is a contradiction, and
+        # CART -> MENU -> CART is a cycle, which §191 records Meta refusing
+        # ("nothing navigates backwards and nothing navigates to itself").
+        #
+        # What that costs is one screen for a diner who built their cart in the
+        # chat or by voice: they open on the menu rather than on their order.
+        # `menu_data` answers it in the only place it can be answered — the
+        # note and the footer both say what is already in the order, so the
+        # screen reads as "add more, or review" rather than as a form that lost
+        # their dishes.
         # ⚠️ EVERY EDGE DECLARED, OR META REFUSES AT UPLOAD. v2's own note on
         # this structure: "a screen reachable in the layout but absent here
         # fails at UPLOAD rather than on a phone". COLLECT is reachable from
         # both CART and OPTIONS for the same reason ADDRESS is — a takeaway
         # cart may or may not ask a question about a dish.
         "routing_model": {
+            MENU: [CART],
             CART: [OPTIONS, ADDRESS, COLLECT],
             OPTIONS: [ADDRESS, COLLECT],
             ADDRESS: [CONFIRM],
@@ -254,6 +598,7 @@ def flow_json() -> dict:
             CONFIRM: [],
         },
         "screens": [
+            _menu_screen(),
             _cart_screen(),
             _options_screen(),
             v2._address_screen(),
@@ -388,21 +733,83 @@ def enabled(restaurant_id: int) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class Questions:
+    """The cart's option groups, split by whether anybody still owes an answer.
+
+    ⚠️ **THE SPLIT IS NEW AND IT IS THE MENU SCREEN'S DOING.** While every cart
+    was built in the chat, every group on the OPTIONS screen was a
+    RE-selection — the diner had answered when the dish went in, which is why
+    the screen's own subheading says "your picks are already selected". A dish
+    ticked on MENU arrives with its required question still open, and that
+    question is the difference between an order that can be placed and one
+    `place_order` refuses on the last screen.
+    """
+
+    #: `(line, group)` for required groups nobody has answered yet.
+    outstanding: list[tuple]
+    #: `(line, group)` for everything else — answered, or optional.
+    answered: list[tuple]
+
+    def all(self) -> list[tuple]:
+        """Every question, outstanding ones first."""
+        return [*self.outstanding, *self.answered]
+
+    def pool(self) -> list[tuple]:
+        """What OPTIONS should ask, or an empty list to skip the screen.
+
+        TWO RULES, AND ONLY THE SECOND ONE IS NEW.
+
+        Nothing outstanding means every pair here is a re-selection, so `fits`
+        decides and an overflowing pool is REFUSED rather than subset — "showing
+        a diner four of their six questions and silently keeping the rest is
+        worse than showing none". Unchanged, and it is still the common case.
+
+        ⚠️ **SOMETHING OUTSTANDING AND THE POOL TRUNCATES INSTEAD, OUTSTANDING
+        FIRST.** Refusing would leave a required question unasked, and
+        `place_order` then refuses the whole order after the address and the
+        consent ticks with no way back. What truncation drops is a re-selection
+        of something the diner has ALREADY answered, which costs them nothing —
+        so the old rule is kept exactly where its reasoning still holds.
+        """
+        if not self.outstanding:
+            return self.answered if fits(self.answered) else []
+        return self.all()[:MAX_GROUPS]
+
+
+async def cart_questions(db, restaurant_id: int, diner: str) -> Questions:
+    """Every question the current cart asks, in cart order, split by urgency.
+
+    Flattened across lines, because the screen is one pool. `unanswered_required`
+    is asked per line rather than re-derived here: two copies of that condition
+    is how one of them ends up with one term.
+    """
+    from app.cart.options import groups_for, unanswered_required
+
+    lines, _ = await _view(db, restaurant_id, diner)
+    outstanding: list[tuple] = []
+    answered: list[tuple] = []
+    for line in lines:
+        open_ids = {
+            group.id
+            for group in await unanswered_required(
+                db, line.menu_item_id, line.customizations
+            )
+        }
+        for group in await groups_for(db, line.menu_item_id):
+            target = outstanding if group.id in open_ids else answered
+            target.append((line, group))
+    return Questions(outstanding=outstanding, answered=answered)
+
+
 async def cart_groups(db, restaurant_id: int, diner: str) -> list[tuple]:
     """`(line, group)` for every question the current cart asks, in cart order.
 
-    Flattened across lines, because the screen is one pool. Capped by the
-    caller via `fits` rather than truncated here: showing a diner four of their
-    six questions and silently keeping the rest is worse than showing none.
+    Kept as the plain reading of `cart_questions` — the pool rules live on
+    `Questions`, and a caller that only wants the list should not have to know
+    about them.
     """
-    from app.cart.options import groups_for
-
-    lines, _ = await _view(db, restaurant_id, diner)
-    found: list[tuple] = []
-    for line in lines:
-        for group in await groups_for(db, line.menu_item_id):
-            found.append((line, group))
-    return found
+    return (await cart_questions(db, restaurant_id, diner)).all()
 
 
 async def _view(db, restaurant_id: int, diner: str):
@@ -458,8 +865,46 @@ def options_data(pairs: list) -> tuple[dict, dict]:
     return data, slots
 
 
+def _subheading(lines: list, refused: list | tuple) -> str:
+    """What the quantity screen says above the dropdowns.
+
+    ⚠️ **A DISH THAT COULD NOT BE ADDED IS NAMED HERE, NOT COUNTED AND NOT
+    SWALLOWED.** `table_flow` logs a refused pick and moves on — survivable
+    when a table menu is short and the diner can see their own round, and not
+    survivable as the front door, where "I tapped four things and three
+    arrived" is the whole experience. "1 item could not be added" is the
+    message that generates a phone call; the dish name is what the diner is
+    actually looking for.
+
+    ⚠️ **AND AN EMPTY ORDER SAYS HOW TO GET BACK**, because nothing can
+    navigate to MENU a second time. Re-opening the form is the way, and it
+    works precisely because `_send` REUSES a live token rather than rotating
+    it — the message in the chat still resolves.
+    """
+    base = "Set quantities, then choose where to deliver."
+    note = ""
+    if refused:
+        names = ", ".join(refused[:3])
+        if len(refused) > 3:
+            names += f" and {len(refused) - 3} more"
+        note = (
+            f"{names} could not be added — tell us in the chat and we will sort "
+            "it out. "
+        )
+    if not lines:
+        return (
+            f"{note}Nothing in your order yet. Close this and tap the button "
+            "again to pick a dish."
+        )
+    return f"{note}{base}"
+
+
 def cart_data(
-    lines: list, totals, orderers: dict[str, str] | None = None
+    lines: list,
+    totals,
+    orderers: dict[str, str] | None = None,
+    *,
+    refused: list | tuple = (),
 ) -> tuple[dict, dict]:
     """Screen data for the quantity dropdowns, and the slot→line map."""
     # ⚠️ THE TOTAL ON THIS SCREEN IS BEFORE DELIVERY WHEN THE KITCHEN CHARGES
@@ -471,7 +916,7 @@ def cart_data(
         total += f" + delivery, {rupees(totals.delivery_per_km_paise)}/km"
     data: dict = {
         "heading": "Your order",
-        "subheading": "Set quantities, then choose where to deliver.",
+        "subheading": _subheading(lines, refused),
         "total_line": total,
     }
     slots: dict[str, int] = {}
@@ -495,17 +940,18 @@ def cart_data(
 async def offer(db, account, restaurant, diner: str):
     """The whole checkout as one form, or None to fall to the surface below.
 
-    ⚠️ THE ENTRY SCREEN IS CHOSEN HERE, AND THAT IS THE ROUTING. "Options if
-    applicable" is a conditional, and a conditional inside Flow JSON is the
-    `If` construct this codebase has twice refused as unproven and permanent.
-    Picking the first screen at send time needs no construct at all: a cart
-    whose dishes ask nothing simply opens on CART.
+    ⚠️ **THE CHECKOUT ENTRY. `browse` IS THE OTHER ONE, AND THEY SEND THE SAME
+    FORM.** This is reached from the cart — a diner who has already built one,
+    in the chat or by voice, and asked to pay. Its gates are about a cart;
+    `browse`'s are not, because a diner with no cart is exactly who the menu
+    screen is for. Everything from the token down is `_send`, once, so the two
+    cannot drift apart on the one rule that bit hardest (reuse, not rotate).
+
+    ⚠️ THE ENTRY SCREEN IS NO LONGER CHOSEN ANYWHERE. It is MENU, the routing
+    model's only root since the menu moved inside the form. Whether the cart
+    asks any questions is decided two screens later, in `exchange`.
     """
-    from app.chat.navigation import CartNavigation, _session
-    from app.chat.address import AddressBook
-    from app.legal import policy_link
-    from app.channels import payloads
-    import secrets as _secrets
+    from app.chat.navigation import CartNavigation
 
     # ⚠️ EVERY `return None` IS RECORDED, and this file shipped without that.
     # §68's rule is one function so the reasons stay a closed set — four silent
@@ -535,13 +981,83 @@ async def offer(db, account, restaurant, diner: str):
         _flow_skipped("checkout_v3", "cart_too_large", restaurant.id)
         return None
 
-    # ⚠️ ALWAYS CART. The entry screen is no longer a choice — Meta requires
-    # the first screen to be a root, and CART is the only one. Whether the
-    # cart asks any questions is decided one screen later, in `exchange`.
-    screen = CART
+    return await _send(
+        db, account, restaurant, diner,
+        cta="Place order",
+        body=f"{restaurant.name} — confirm your order",
+        caller="checkout_v3",
+    )
+
+
+async def browse(db, account, restaurant, diner: str):
+    """The menu-first entry: the same form, opened to order rather than to pay.
+
+    ⚠️ **THIS IS THE RUNG `menu_picker.offer` HAS BEEN STANDING ON.**
+    `navigation.order_from` has always preferred a Flow to the category list —
+    "the Flow IS the menu here" — and the flow in that slot shows eight dishes
+    a page as bare dropdown labels, because it predates a `CheckboxGroup` that
+    takes a dynamic `data-source` with a picture on every row. Same rung, the
+    screen §191 proved, and the whole order behind it instead of a hand-back to
+    the chat.
+
+    ⚠️ **AND IT REQUIRES NO CART, WHICH IS THE POINT.** `offer` refuses an empty
+    one because a checkout needs something to check out. A menu is precisely
+    what a diner with no cart wants, and the minimum is still enforced where it
+    has always been enforced — `order_flow_v2.submitted` refuses to PLACE an
+    order that is empty or below it.
+    """
+    from app.chat.navigation import _flow_skipped
+
+    if not enabled(restaurant.id):
+        _flow_skipped("browse_v3", "not_enabled", restaurant.id)
+        return None
+    if not getattr(account, "cart_flow_v3_id", None):
+        _flow_skipped("browse_v3", "not_provisioned", restaurant.id)
+        return None
+
+    return await _send(
+        db, account, restaurant, diner,
+        cta="See the menu",
+        body=f"{restaurant.name} — see the menu and order",
+        caller="browse_v3",
+    )
+
+
+async def _send(
+    db, account, restaurant, diner: str, *, cta: str, body: str, caller: str
+):
+    """The form message itself: the menu gates, the token, the slot, the send.
+
+    ⚠️ **THE MENU GATES LIVE HERE BECAUSE BOTH ENTRIES OPEN ON MENU.** A form
+    whose first screen cannot be built is a form that opens on "Something went
+    wrong", so neither entry may skip them — and `_flow_skipped` names which
+    entry declined, because "why did this restaurant get a list instead of the
+    form" has to stay answerable (§68).
+    """
+    from app.chat.navigation import _flow_skipped, _put_slot, _session, _slot
+    from app.channels import payloads
+    import secrets as _secrets
+
+    sections = await menu_sections(db, restaurant.id)
+    dishes = sum(len(items) for _, items in sections)
+    if not dishes:
+        # ⚠️ A `data-source` BOUND TO AN EMPTY ARRAY behind a visible component
+        # is one of §44's refusals, and a kitchen with nothing available has
+        # nothing to put on this screen anyway.
+        _flow_skipped(caller, "no_dishes", restaurant.id)
+        return None
+    if dishes > MAX_DISHES:
+        # Refused, not truncated — `flow.py:fits`' rule. A form showing part of
+        # a menu is worse than a list showing all of it.
+        _flow_skipped(caller, "menu_too_large", restaurant.id)
+        return None
+    if len(sections) > MAX_CATEGORIES:
+        # Same rule, the other dimension: the ninth category would simply not
+        # render, and a menu missing a whole section is the subset this refuses.
+        _flow_skipped(caller, "too_many_categories", restaurant.id)
+        return None
 
     session = await _session(db, restaurant.id, diner)
-    from app.chat.navigation import _put_slot, _slot
 
     # ⚠️ THE LIVE TOKEN IS REUSED WHILE A CHECKOUT IS STILL OPEN, AND MINTING A
     # NEW ONE PER SEND IS WHAT MADE OLD MESSAGES DEAD ENDS.
@@ -559,6 +1075,11 @@ async def offer(db, account, restaurant, diner: str):
     # drops it on a reset. What it costs is that a stale button opens the
     # CURRENT cart — which is right, because every screen is built from live
     # state when Meta opens the form and none of it was baked into the send.
+    #
+    # ⚠️ AND IT IS NOW ALSO WHAT MAKES THE MENU RE-OPENABLE. Nothing can
+    # navigate back to MENU once the form has left it, so "close it and tap the
+    # button again" is the only way back — and that only works because the
+    # message in the chat still resolves to this session.
     #
     # Reused only when a v3 form is the one already open. The slot, not the
     # token, is what tells the endpoint which handler owns a request, so
@@ -586,7 +1107,7 @@ async def offer(db, account, restaurant, diner: str):
     # fix. See §120.
     _put_slot(session, SLOT, {
         "flow_token": token,
-        "screen": screen,
+        "screen": MENU,
         "slots": {},
         "flow_id": str(account.cart_flow_v3_id),
     })
@@ -596,9 +1117,9 @@ async def offer(db, account, restaurant, diner: str):
         "",
         flow_id=account.cart_flow_v3_id,
         flow_token=token,
-        cta="Place order",
-        body=f"{restaurant.name} — confirm your order",
-        screen=screen,
+        cta=cta,
+        body=body,
+        screen=MENU,
         data={},
         live=True,
         # ⚠️ DRAFT UNTIL SOMEBODY HAS WALKED IT ON A HANDSET. §103's rule, and
@@ -650,6 +1171,19 @@ async def exchange(db, account, session, request) -> dict:
         # record the slot map the submission will be read against.
         return await _entry(db, account.restaurant_id, diner, session, stored)
 
+    if screen == MENU:
+        # ⚠️ **THE MODE BEFORE THE DISHES, AND BOTH BEFORE ANYTHING IS PRICED.**
+        # `calculate_totals` reads the mode off the cart, so an answer applied
+        # after the lines would price the very first total the diner sees with
+        # the old one — which is §183's entire reason for asking before the menu
+        # rather than at checkout.
+        await _choose_mode(db, account.restaurant_id, diner, answers)
+        refused = await _add_picked(db, account.restaurant_id, diner, answers)
+        refused += await _drop_unaskable(db, account.restaurant_id, diner)
+        return await _to_cart(
+            db, account.restaurant_id, diner, session, stored, refused
+        )
+
     if screen == CART:
         await _apply_quantities(db, account.restaurant_id, diner, stored, answers)
         # ⚠️ THE FORK, AND IT LIVES HERE RATHER THAN IN THE FLOW JSON. "Options
@@ -657,8 +1191,8 @@ async def exchange(db, account, session, request) -> dict:
         # the `If` construct this codebase has refused three times as unproven
         # and permanent. The endpoint naming the next screen is the proven way
         # to express it — it is what `data_api_version` is for.
-        pairs = await cart_groups(db, account.restaurant_id, diner)
-        if fits(pairs):
+        pairs = (await cart_questions(db, account.restaurant_id, diner)).pool()
+        if pairs:
             data, slots = options_data(pairs)
             _put_slot(session, SLOT, {**stored, "screen": OPTIONS, "slots": slots})
             await db.commit()
@@ -720,6 +1254,177 @@ async def exchange(db, account, session, request) -> dict:
         lines, totals, await sittings.labels_at(db, account.restaurant_id, diner)
     )
     return {"screen": CART, "data": data}
+
+
+async def _choose_mode(db, restaurant_id: int, diner: str, answers) -> None:
+    """Record the fulfilment answer the menu screen asked for, if it asked one.
+
+    ⚠️ **THE ANSWER GOES ON THE CART, AND THIS IS `navigation._choose_mode`'S
+    RULE RATHER THAN A SECOND COPY OF IT.** "`calculate_totals` reads the mode
+    off the cart and every screen the diner sees is rendered from that, so an
+    answer parked anywhere else is an answer six surfaces would each have to
+    remember to look up."
+
+    ⚠️ **AND THE KITCHEN'S OFFER IS RE-CHECKED, EVEN THOUGH WE RENDERED THE
+    RADIO.** A `mode` in a form submission is diner-supplied by the time it
+    arrives here, exactly as a reply id is, and a kitchen that switched to
+    `takeaway_only` while the form sat open must not be handed a delivery —
+    `navigation._offers` refuses a stale tap for the same reason.
+    """
+    from app.chat.navigation import _mode, _offers
+    from app.models.restaurant import Restaurant
+
+    raw = str(answers.get("mode") or "").strip()
+    if not raw or raw == EMPTY:
+        return
+    mode = _mode(raw)
+    restaurant = await db.get(Restaurant, restaurant_id)
+    if (
+        mode is None
+        or restaurant is None
+        or not _offers(restaurant.fulfilment_modes, mode)
+    ):
+        log.info(
+            "ignored fulfilment mode %r for restaurant %s", raw, restaurant_id
+        )
+        return
+
+    cart = await CartService(db).get_cart(restaurant_id, diner, create=True)
+    if cart is None:  # pragma: no cover — `create=True` returns or raises
+        return
+    cart.fulfilment_mode = mode
+    # ⚠️ `chosen`, UNCONDITIONALLY, AND THAT IS NOT `navigation._answered`'S
+    # CASE. That helper withholds the claim when nobody was offered a choice —
+    # a lone "Place order" button is a checkout, not an answer. This radio is
+    # only rendered where the kitchen asks, so reaching here with a legal mode
+    # IS a diner choosing.
+    cart.fulfilment_chosen = True
+    await db.commit()
+
+
+async def _add_picked(db, restaurant_id: int, diner: str, answers) -> list[str]:
+    """Add every ticked dish, one each. Returns the names nothing could add.
+
+    ⚠️ **ADDED INCOMPLETE ON PURPOSE, WHICH IS `app/catalog/intake.py`'S
+    PRECEDENT AND NOT A NEW LIBERTY.** A checkbox cannot ask what spice level a
+    biryani is, so a dish carrying a required question is refused by
+    `price_options` and vanishes between the tap and the next screen —
+    `table_flow` logs exactly that and moves on, which is survivable for a short
+    table menu and is not survivable for a delivery menu full of half-and-full
+    plates. `price_options` states the invariant that actually matters: "not 'no
+    cart line is incomplete' but 'no ORDER is placed with a required question
+    unanswered'", held by `place_order`. The OPTIONS screen is where this flow
+    answers it, one screen later.
+
+    ⚠️ **DEFAULTS GO TO OPTIONAL GROUPS ONLY.** `default_selection`'s own rule —
+    "a required group's default is a convenience for pre-ticking the flow, never
+    a substitute for asking" — and handing it the whole list would answer a
+    required question on the diner's behalf, which `unanswered_required` would
+    then report as answered and `place_order` would wave straight through.
+
+    ⚠️ **QUANTITY ONE, EVERY TIME.** `table_flow`'s rule: a checkbox says "I want
+    this", not "how many", and the CART screen's dropdowns already ask.
+    """
+    from app.cart.errors import CartError
+    from app.cart.options import default_selection, groups_for
+
+    carts = CartService(db, autocommit=False)
+    refused: list[str] = []
+    for n in range(1, MAX_CATEGORIES + 1):
+        raw = answers.get(f"d{n}")
+        if raw in (None, "", EMPTY):
+            continue
+        for value in raw if isinstance(raw, list) else [raw]:
+            try:
+                dish_id = int(str(value))
+            except (TypeError, ValueError):
+                continue
+            groups = await groups_for(db, dish_id)
+            try:
+                await carts.add_item(
+                    restaurant_id,
+                    diner,
+                    dish_id,
+                    1,
+                    default_selection([g for g in groups if not g.required]),
+                    require_complete=False,
+                )
+            except CartError as exc:
+                # Sold out between the send and the tap, a portion cap, or an id
+                # this restaurant does not own — `_owned_menu_item` refuses that
+                # last one, which is why nothing here checks ownership itself.
+                log.info(
+                    "could not add dish %s from the menu screen: %s", dish_id, exc
+                )
+                refused.append(await _dish_name(db, restaurant_id, dish_id))
+    await db.commit()
+    return refused
+
+
+async def _dish_name(db, restaurant_id: int, dish_id: int) -> str:
+    """What to call a dish that could not be added. Never raises.
+
+    ⚠️ **ONLY EVER THIS RESTAURANT'S OWN DISH.** The ids arrive in a form
+    submission, so a forged one is reachable — `_owned_menu_item` is what
+    refuses to ADD it, and naming it anyway on the next screen would turn a
+    refusal into a way to read another tenant's menu one dish at a time.
+    """
+    dish = await db.get(MenuItem, dish_id)
+    if dish is None or dish.restaurant_id != restaurant_id:
+        return "One dish"
+    return dish.name
+
+
+async def _drop_unaskable(db, restaurant_id: int, diner: str) -> list[str]:
+    """Remove lines whose required questions the form cannot fit. Names them.
+
+    ⚠️ **BECAUSE THE ALTERNATIVE IS AN ORDER THAT CAN NEVER BE PLACED.** The
+    OPTIONS pool holds `MAX_GROUPS` questions. A cart whose OUTSTANDING ones
+    overflow that keeps lines nobody will ever be shown a question for, and
+    `place_order` then refuses the whole order on the last screen — after the
+    address, after the consent ticks, with no way back and nothing on screen
+    explaining which dish did it. Dropping a dish and SAYING SO costs the diner
+    one dish; keeping it costs them the order.
+
+    ⚠️ **AND IT DROPS THE NEWEST PICKS FIRST.** Everything that was already in
+    the cart had its questions answered somewhere else — in the chat, by voice,
+    on an earlier pass — so the lines overflowing the pool are the ones this
+    screen just added, and they are the ones still fresh in the diner's mind to
+    ask us about.
+    """
+    from app.cart.errors import CartError
+    from app.cart.options import unanswered_required
+
+    lines, _ = await _view(db, restaurant_id, diner)
+    outstanding = {
+        line.cart_item_id: len(
+            await unanswered_required(db, line.menu_item_id, line.customizations)
+        )
+        for line in lines
+    }
+    if sum(outstanding.values()) <= MAX_GROUPS:
+        return []
+
+    carts = CartService(db, autocommit=False)
+    dropped: list[str] = []
+    for line in reversed(lines):
+        if sum(outstanding.values()) <= MAX_GROUPS:
+            break
+        if not outstanding.get(line.cart_item_id):
+            continue
+        try:
+            await carts.remove_item(restaurant_id, diner, line.cart_item_id)
+        except CartError:  # pragma: no cover — it was read a moment ago
+            continue
+        outstanding.pop(line.cart_item_id, None)
+        dropped.append(line.name)
+    await db.commit()
+    log.info(
+        "restaurant %s: dropped %s from the menu screen — more required "
+        "questions than the options pool holds",
+        restaurant_id, dropped,
+    )
+    return dropped
 
 
 async def _apply_options(db, restaurant_id: int, diner: str, stored, answers) -> None:
@@ -803,14 +1508,66 @@ async def submitted(db, restaurant, diner: str, response: dict, session) -> list
 async def _entry(db, restaurant_id: int, diner: str, session, stored) -> dict:
     """The first screen, built when Meta opens the form rather than at send.
 
-    Always CART — the only root in the routing model, and therefore the only
-    screen Meta will accept in an INIT reply. See `flow_json`.
+    Always MENU — the only root in the routing model since the menu moved
+    inside the form, and therefore the only screen Meta will accept in an INIT
+    reply. See `flow_json`. A cart that is already full opens here too, and
+    `menu_data` is where that is made to read as "add more, or review".
     """
+    from app.chat.navigation import _put_slot
+    from app.models.restaurant import Restaurant
+
+    restaurant = await db.get(Restaurant, restaurant_id)
+    _, totals = await _view(db, restaurant_id, diner)
+    # ⚠️ READ, NEVER CREATED. `navigation.unanswered_fulfilment` makes the same
+    # call for the same reason: opening a menu must not write a cart row, and a
+    # diner with no cart has plainly not answered anything.
+    cart = await CartService(db).get_cart(restaurant_id, diner)
+    _put_slot(session, SLOT, {**(stored or {}), "screen": MENU, "slots": {}})
+    await db.commit()
+    return {
+        "screen": MENU,
+        "data": menu_data(
+            restaurant,
+            await menu_sections(db, restaurant_id),
+            asks_mode=restaurant is not None
+            and restaurant.fulfilment_modes.asks(),
+            mode=_mode_id(cart),
+            in_cart=totals.item_count,
+        ),
+    }
+
+
+def _mode_id(cart) -> str:
+    """The cart's fulfilment answer as the radio's option id, or `""`.
+
+    ⚠️ **ONLY WHEN IT WAS ACTUALLY ANSWERED.** `Cart.fulfilment_mode` always
+    holds something — it is what prices the bill — and pre-selecting it on the
+    strength of a default would show a diner a choice they had never made as
+    one they had. `fulfilment_chosen` is the column that knows the difference,
+    and `navigation._answered` is where that distinction is argued.
+    """
+    if cart is None or not cart.fulfilment_chosen:
+        return ""
+    if cart.fulfilment_mode is FulfilmentMode.delivery:
+        return render.DELIVERY
+    if cart.fulfilment_mode is FulfilmentMode.takeaway:
+        return render.TAKEAWAY_MODE
+    # A seated cart. `table_flow` owns that form; this radio has no id for it.
+    return ""
+
+
+async def _to_cart(
+    db, restaurant_id: int, diner: str, session, stored, refused: list | tuple = ()
+) -> dict:
+    """The quantity screen, with anything the menu could not add named on it."""
     from app.chat.navigation import _put_slot
 
     lines, totals = await _view(db, restaurant_id, diner)
     data, slots = cart_data(
-        lines, totals, await sittings.labels_at(db, restaurant_id, diner)
+        lines,
+        totals,
+        await sittings.labels_at(db, restaurant_id, diner),
+        refused=refused,
     )
     _put_slot(session, SLOT, {**(stored or {}), "screen": CART, "slots": slots})
     await db.commit()

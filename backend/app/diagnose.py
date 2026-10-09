@@ -450,7 +450,24 @@ async def _rung(db, account, restaurant, diner, v3, v2) -> str:
     elif len(lines) > v3.MAX_LINES:
         v3_reason = f"cart has {len(lines)} lines, screen holds {v3.MAX_LINES}"
     else:
-        return f"v3 flow, opening on {v3.CART} (the routing model's only root)"
+        # The menu gates moved into `_send` when the menu became the entry
+        # screen, so they are read here too — a form that cannot build MENU
+        # cannot open at all, whichever entry asked for it.
+        sections = await v3.menu_sections(db, restaurant.id)
+        dishes = sum(len(items) for _, items in sections)
+        if not dishes:
+            v3_reason = "nothing available on the menu"
+        elif dishes > v3.MAX_DISHES:
+            v3_reason = f"menu has {dishes} dishes, screen holds {v3.MAX_DISHES}"
+        elif len(sections) > v3.MAX_CATEGORIES:
+            v3_reason = (
+                f"menu has {len(sections)} categories, screen holds "
+                f"{v3.MAX_CATEGORIES}"
+            )
+        else:
+            return (
+                f"v3 flow, opening on {v3.MENU} (the routing model's only root)"
+            )
 
     if v2.enabled(restaurant.id) and account.cart_flow_v2_id:
         return f"v2 flow (v3 declined: {v3_reason})"
@@ -521,12 +538,15 @@ async def _flow_exchange() -> int:
             before_token = session.flow_v2_token
             import secrets as _secrets
 
-            from app.chat.order_flow_v3 import CART, SLOT
+            from app.chat.order_flow_v3 import MENU, SLOT
 
             session.flow_v2_token = _secrets.token_urlsafe(24)
             session.pending_flow = {
                 **(session.pending_flow or {}),
-                SLOT: {"screen": CART, "slots": {}},
+                # MENU, because that is what `_send` records and what an INIT
+                # reply must name. A rehearsal that starts anywhere else walks a
+                # path no diner can reach.
+                SLOT: {"screen": MENU, "slots": {}},
             }
             await db.commit()
             try:
