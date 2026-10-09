@@ -94,6 +94,13 @@ class Settings(BaseSettings):
     ordering_idle_reset_minutes: int = 15
     # README §110. The consolidated checkout form: options, quantities, address
     # and confirmation in one flow. Off by default and never auto-published.
+    #
+    # ⚠️ **"OFF BY DEFAULT" IS A FACT ABOUT THIS LINE, NOT ABOUT PRODUCTION, AND
+    # READING IT THE OTHER WAY COST §204.** Production is `/opt/nokvo/.env.prod`,
+    # synced from Key Vault on every deploy: `ordering-flow-v3-enabled` has been
+    # `true` since 2026-09-10 and `ordering-flow-v3-published` since 2026-09-11,
+    # scoped to `[1]`. Ask `Diagnose / checkout`, which prints both from the
+    # running container; never infer a deployment from a default here.
     ordering_flow_v3_enabled: bool = False
     # ⚠️ SEPARATE FROM `enabled`, because a DRAFT flow renders only for people
     # holding a role on the Meta app. Turning the feature on sends the form to

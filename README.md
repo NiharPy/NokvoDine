@@ -24834,9 +24834,10 @@ Meta refuses sells none"*.
   has no `init-values`, so "your picks are already selected" is a claim the
   screen does not keep. Found while reading, not caused here, and not fixed here:
   it is a layout change to a screen this section had no other reason to touch.
-- **The flags.** `ORDERING_FLOW_V3_ENABLED` and `_PUBLISHED` are still false. A
-  DRAFT renders only to a number holding a role on the Meta app, which is the
-  rehearsal, and it is the only one available.
+- **The flags.** ⚠️ **THIS SAID "ARE STILL FALSE" AND WAS WRONG WHEN WRITTEN —
+  see §204.** Both have been true in production since 2026-09-10/11; the `False`
+  in `app/core/config.py` is a default, not the deployment. What was actually
+  keeping these screens away from diners was §116's blocked WABA.
 - **The photographs.** §195 ends the same way: no dish on restaurant 1 has an
   `image_url`. A picture-led menu with no pictures is a long checkbox list. That
   is content, not code, and it gates the value of this section rather than its
@@ -24978,7 +24979,8 @@ return nothing rather than a stranger's menu.
   has established, and the cart is always a legal answer.
 - **`_options_screen`'s unwired `g{n}_init`**, still. §201 found it and §202 is
   not the section that fixes it.
-- **The flags.** `ORDERING_FLOW_V3_ENABLED` and `_PUBLISHED` stay false.
+- **The flags.** ⚠️ **WRONG WHEN WRITTEN — see §204.** Both were already true
+  in production; this section shipped straight to the live checkout rung.
 
 ### Changed
 
@@ -25019,9 +25021,11 @@ flows-status` reads it back from Graph rather than from the column:
 
     cart_flow_v3_id   2782355308825171  [PUBLISHED]
 
-⚠️ **NO DINER IS AFFECTED YET.** `ordering_flow_v3_enabled` is still false, so
-`offer` and `browse` return `None` at their first gate and no v3 message is sent
-at all. Publishing changed the object's status on Meta, not the product.
+⚠️ **THIS PARAGRAPH SAID "NO DINER IS AFFECTED YET" AND IT WAS FALSE — see
+§204.** `ordering_flow_v3_enabled` has been true in production since 2026-09-10,
+so v3 was already the live checkout rung for restaurant 1 and publishing changed
+what a diner would be sent. What has in fact kept every version of this flow away
+from every diner is §116's blocked WABA, which is still blocked.
 
 ⚠️ **BUT THE DINER-PROOF REHEARSAL IS GONE, AND IT WAS THE POINT OF TWO FLAGS.**
 `app/core/config.py` sets out the pair: turning the feature on "sends the form to
@@ -25152,3 +25156,101 @@ screens below it.
 `NAME` bump, and §202's shape is correct until that ships. What has changed is
 that the one-section-per-opening cost is now a decision somebody can take
 rather than a limit somebody has to accept.
+
+## 204. The flags were never off, and the WABA is still blocked (2026-10-09)
+
+§201, §202 and §203 were each written and shipped on the belief that
+`ORDERING_FLOW_V3_ENABLED` and `ORDERING_FLOW_V3_PUBLISHED` were false, so that
+nothing could reach a diner and a handset rehearsal was still available. **Both
+have been true in production for a month.** Key Vault:
+
+| secret | value | set |
+|---|---|---|
+| `ordering-flow-v3-enabled` | `true` | 2026-09-10 |
+| `ordering-flow-v3-published` | `true` | 2026-09-11 |
+| `ordering-pilot-restaurant-ids` | `[1]` | — |
+| `ordering-batch-enabled` | `true` | 2026-09-09 |
+| `voice-ordering-enabled` | `true` | 2026-09-09 |
+| `ordering-table-flow-enabled` / `-published` | `true` | 2026-10-07 |
+
+⚠️ **THE MISTAKE WAS READING `app/core/config.py` AS PRODUCTION STATE.** Those
+fields default to `False` and their comments say "off by default", which is true
+of the default and says nothing about the deployment. Production is
+`/opt/nokvo/.env.prod`, synced from Key Vault by `scripts/sync-secrets.sh` on
+every deploy — so the authority on whether a feature is live is the vault, and
+the only local way to ask is `Diagnose / checkout`, which prints
+`enabled=`/`published=` from the running container.
+
+This is the same shape as §116's lesson in reverse: there, no local counter
+could see a verdict computed on Meta's side; here, no local default could see a
+value set in Azure. **A constant in this repository is not evidence about
+production.**
+
+### ⚠️ And the exposure that created: a live id pointing at a DRAFT
+
+`repair` repoints `cart_flow_v3_id` the moment it mints a new object, and a
+newly minted object is a DRAFT. With `published=true` the send carries no
+`mode: draft`, so between each of today's repairs and the publish that followed
+it, restaurant 1's live checkout id named a flow Meta will not render for a
+diner. Twice: v3.4 at 05:21 UTC, v3.5 at 07:25 UTC.
+
+The safe order is **mint → publish → repoint**, and nothing enforces it.
+`_provision_order_flow_v3` cannot: publishing is deliberately not its job
+(§103), and it has no way to leave the old id in place while the new object
+waits. Stated rather than fixed here.
+
+⚠️ **NO DINER HIT IT, AND THAT IS LUCK PLUS A SECOND FAULT.** `FLOW_SKIPS`
+recorded nothing since the last restart, `Diagnose / send-errors` found no send
+failures in three hours, and all three diners on the tenant hold empty carts —
+there was no checkout to break. The second fault is below.
+
+### ⚠️ §116 IS STILL OPEN. The WABA cannot send a flow at all
+
+`Diagnose / checkout`, today:
+
+    can Meta send it (health_status):
+      cart_flow_v3_id: BLOCKED   ⚠️
+          WABA is BLOCKED
+            [141006] There is an error with the payment method. This will
+            block business initiated conversations.
+
+§116 recorded this on **2026-09-11** and it has not been fixed. `can_send_message`
+is computed across four entities and every one must be AVAILABLE; this one fails
+on billing, which is a Meta Business settings problem and not a line of code
+here.
+
+**So no screen from §201, §202 or §203 has ever been in front of a diner** — not
+because of a flag, and not because of a draft, but because the account cannot
+send a flow message. The diner-visible symptom is §103's ladder degrading
+v3 → v2 → fast checkout → buttons, which is why ordering still works and why
+this does not announce itself.
+
+⚠️ **AND IT MEANS THE "REHEARSAL AUDIENCE" §202's ADDENDUM MOURNED WAS NEVER
+AVAILABLE EITHER.** A draft renders for role-holders — but only if the account
+can send it. Walking this on a handset needs the payment method fixed first,
+whatever the flags say.
+
+### ⚠️ `flow-published` cries wolf, for both flows
+
+The same run reported, of v3.5 **and** of v2.1:
+
+    ⚠️ THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS
+
+Every one of its specific checks then printed nothing: routing models equal, no
+screen in one and not the other, no data key added, removed or retyped. The
+headline comes from `published == ours` — a strict dict comparison — so it fires
+on any normalisation Meta applies when it stores a flow, and it fired identically
+for v2.1, whose JSON is digest-pinned (`c92febf157c7a3c8`) and has not changed in
+weeks.
+
+A warning that fires for every flow is one an operator learns to scroll past,
+which is §199's lesson about reporting by exception. The comparison wants
+narrowing to what actually breaks a render — the structure its sub-checks
+already walk — rather than byte equality. Not fixed here.
+
+### Corrected
+
+| | |
+|---|---|
+| Changed | §201's, §202's and §202's addendum claims that the flags "stay false" and that "no diner is affected yet" — all three were wrong when written |
+| Changed | `app/core/config.py` — the two v3 flags now say what production holds and when it was set, beside the defaults |
