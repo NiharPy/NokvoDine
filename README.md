@@ -24875,3 +24875,136 @@ as a DRAFT — which renders only to a number holding a role on the Meta app
 (§44). Rehearsing it is `flows status`, then `flows repair 1`, then walking it on
 a handset; `flows publish 1 checkout_v3 --yes` is the irreversible half and is
 not part of this section.
+
+## 202. The sections on one page, the dishes on the next (2026-10-09)
+
+§201 put the whole menu inside the form and §201's own "deliberately left
+alone" named what that cost: eight `CheckboxGroup`s stacked down a phone is
+every dish the kitchen sells in one scroll. A diner who wants a biryani reads
+the breads, the starters and the desserts on the way past.
+
+So that one screen is two. `SECTIONS` lists what the kitchen cooks, with a dish
+count per row; `ITEMS` lists the dishes in the one they picked.
+
+### ⚠️ The drill-down cannot return, and that is Meta's rule not a shortcut
+
+The routing model is `{SECTIONS: [ITEMS], ITEMS: [CART], …}`, and **there is no
+legal way back to `SECTIONS`**. It is the root; §119's rule is that a root may
+have no incoming edges, and the error is already on record from §201:
+
+    The first screen -[CART] that was provided with response already have
+    incoming nodes found in the routing model
+
+An endpoint reply naming `SECTIONS` from `ITEMS` needs that edge declared, which
+is the same wall. And any route back — from `ITEMS`, from `CART`, through a
+second copy of the screen — is a **cycle**, which §191 records Meta refusing.
+
+⚠️ **SO A DINER ADDS FROM ONE SECTION PER OPENING OF THE FORM.** §201 took one
+submission for a biryani, a naan and a Coke; this takes three openings. That was
+raised before the change and accepted deliberately, and the cost is mitigated in
+the only place it can be:
+
+- `_send` **reuses** a live token rather than rotating it, so the message in the
+  chat re-opens the form at `SECTIONS` with the cart intact;
+- `_subheading` says so in as many words — *"To add from another section, close
+  this and tap the button again"* — and it is the only place a diner is told.
+
+⚠️ **WHAT WOULD REMOVE THE COST IS ONE UNANSWERED QUESTION: does Meta accept a
+cycle among non-root screens?** Nobody here has established it, and this file
+does not build on Flow constructs it has not proven — §110 refused `If` three
+times and §191 refused `NavigationList` on exactly that ground. It is cheap to
+settle: `ensure_order_flow` returns `validation_errors` and Meta reports layout
+problems in a **200 body**, so a throwaway DRAFT carrying only the proposed
+routing model answers it. ⚠️ There is no `delete_flow` on the Meta client, so
+probe a dev WABA or accept a stray DRAFT.
+
+### What the split actually buys
+
+⚠️ **THE CAPS STOP BEING STRUCTURAL.** §201 needed one `CheckboxGroup` per
+category and Flow JSON has no repeater, so eight was the number of components
+built at upload time: a ninth category did not render, and the form refused
+rather than show a menu with a section missing.
+
+| | §201 | §202 |
+|---|---|---|
+| sections | `MAX_CATEGORIES = 8`, fixed components | `MAX_SECTIONS = 24`, one dynamic `data-source` |
+| dishes | `MAX_DISHES = 60` **per menu** | `MAX_DISHES_PER_SECTION = 30` |
+| photographs | 1MB shared by the whole menu | 1MB for one section |
+
+The middle row is the one that mattered: **60 dishes across a whole menu is an
+ordinary full menu**, so the commonest real tenant tripped `menu_too_large` and
+fell back to the category list — silently, because falling back is correct
+behaviour. A section with more than 30 dishes in it is rare.
+
+⚠️ **AND THE FAT SECTION IS REFUSED AT SEND, NOT ON THE SCREEN THAT WOULD
+OVERFLOW.** A diner must not pick a section and be handed a short version of it:
+`ITEMS` has no way back to choose a different one, so discovering a truncated
+section mid-form is a dead end rather than an inconvenience.
+
+### The sections page, and why it is a radio
+
+⚠️ **A `RadioButtonsGroup`, NOT A `NavigationList`.** A drill-down is exactly
+what Meta built `NavigationList` for, and §191's refusal stands unchanged — *"this
+codebase does not build on Flow constructs it has not proven"*. A radio plus a
+footer is two taps where a `NavigationList` row is one; it is also a construct
+that has rendered on this WABA.
+
+⚠️ **`required: True`, WHICH NO OTHER PICKER IN THIS FILE IS.**
+`_options_screen` argues that requiredness must not be baked into per-WABA JSON
+because it is per-dish. A section is not: every restaurant that can open the form
+has one, which `_send` checks. And the server could not answer an empty
+submission with anything useful — there is no screen to go back to.
+
+⚠️ **THE FULFILMENT RADIO MOVED HERE**, because §183's argument is about the
+FIRST screen and not about a screen called MENU: the answer has to land before
+anything renders a total.
+
+⚠️ **AND THE SECTIONS PAGE LOADS NO DISHES.** `menu_sections` is now one grouped
+`count`, so the first screen costs a single cheap query; `section_dishes` fetches
+one section's rows once somebody has picked, scoped by restaurant as well as by
+category — the id arrives in a form submission, and a stranger's section must
+return nothing rather than a stranger's menu.
+
+### Deliberately left alone
+
+- **A section whose every dish sold out is not listed.** It would lead to an
+  `ITEMS` screen with an empty `data-source` behind a visible component, which
+  is one of §44's refusals.
+- **An unreadable section answers the CART, not `SECTIONS` again.** Answering
+  with the screen a request came FROM is another routing property nobody here
+  has established, and the cart is always a legal answer.
+- **`_options_screen`'s unwired `g{n}_init`**, still. §201 found it and §202 is
+  not the section that fixes it.
+- **The flags.** `ORDERING_FLOW_V3_ENABLED` and `_PUBLISHED` stay false.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/chat/order_flow_v3.py` — `_sections_screen`, `_items_screen`, `sections_data`, `items_data`, `section_dishes`, `_to_items` |
+| Changed | `app/chat/order_flow_v3.py` — `NAME` → `v3.5`, the routing model, `MENU` → `SECTIONS`/`ITEMS`, `menu_sections` returns counts, `_add_picked` reads one `picked`, `MAX_SECTIONS`/`MAX_DISHES_PER_SECTION` replace `MAX_CATEGORIES`/`MAX_DISHES` |
+| Changed | `app/diagnose.py` — the gates read the fattest section, and `flow-exchange` ANSWERS the sections screen so the rehearsal reaches `ITEMS` at all |
+| Changed | `tests/cart/test_order_flow_v3.py` (36), `test_collect_screen.py`, `test_dine_in.py` — the name pin and the digest pin, which caught this for the second time |
+
+### Verified
+
+Suite **4636 passed / 21 skipped**. Both pins failed first and were moved
+deliberately — `NAME` to `v3.5`, the digest to `36ca84d4ffa00bb9` — which is the
+second time in two days they have refused a changed layout under an old name.
+
+Three of the tests are written against behaviour the drill-down could easily
+have lost:
+
+- picking a section shows THAT section's dishes, and the choice is remembered on
+  the slot rather than re-read from the form;
+- a section id belonging to another tenant shows nothing and answers the cart;
+- the quantity screen says how to add from another section — the only place the
+  one-section-per-opening cost is explained to anybody.
+
+⚠️ **AND THE REHEARSAL HAD TO LEARN TO ANSWER A SCREEN.** `diagnose
+flow-exchange` submitted `SECTIONS` empty, which `_to_items` correctly treats as
+"nothing to show" and answers with the cart — so the rehearsal would have walked
+straight past `ITEMS`, the one screen carrying every dish and every photograph,
+and reported `ok` for a flow nobody had checked. It now picks the first section.
+A diagnostic that cannot reach the screen it is diagnosing is worse than no
+diagnostic, which is §199's lesson in a different costume.

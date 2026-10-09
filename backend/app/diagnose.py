@@ -451,23 +451,32 @@ async def _rung(db, account, restaurant, diner, v3, v2) -> str:
         v3_reason = f"cart has {len(lines)} lines, screen holds {v3.MAX_LINES}"
     else:
         # The menu gates moved into `_send` when the menu became the entry
-        # screen, so they are read here too — a form that cannot build MENU
-        # cannot open at all, whichever entry asked for it.
+        # screen, so they are read here too — a form that cannot build its first
+        # screen cannot open at all, whichever entry asked for it.
         sections = await v3.menu_sections(db, restaurant.id)
-        dishes = sum(len(items) for _, items in sections)
-        if not dishes:
+        if not sections:
             v3_reason = "nothing available on the menu"
-        elif dishes > v3.MAX_DISHES:
-            v3_reason = f"menu has {dishes} dishes, screen holds {v3.MAX_DISHES}"
-        elif len(sections) > v3.MAX_CATEGORIES:
+        elif len(sections) > v3.MAX_SECTIONS:
             v3_reason = (
-                f"menu has {len(sections)} categories, screen holds "
-                f"{v3.MAX_CATEGORIES}"
+                f"menu has {len(sections)} sections, the list holds "
+                f"{v3.MAX_SECTIONS}"
             )
         else:
-            return (
-                f"v3 flow, opening on {v3.MENU} (the routing model's only root)"
-            )
+            # ⚠️ THE FATTEST SECTION, NOT THE WHOLE MENU (§202). The dishes are
+            # one section's worth per screen now, so this is the number that
+            # decides whether the form fires — and it is why an ordinary full
+            # menu passes where §201's whole-menu cap refused it.
+            fattest = max(sections, key=lambda row: row[2])
+            if fattest[2] > v3.MAX_DISHES_PER_SECTION:
+                v3_reason = (
+                    f"section {fattest[1]!r} has {fattest[2]} dishes, screen "
+                    f"holds {v3.MAX_DISHES_PER_SECTION}"
+                )
+            else:
+                return (
+                    f"v3 flow, opening on {v3.SECTIONS} (the routing model's "
+                    "only root)"
+                )
 
     if v2.enabled(restaurant.id) and account.cart_flow_v2_id:
         return f"v2 flow (v3 declined: {v3_reason})"
@@ -538,23 +547,35 @@ async def _flow_exchange() -> int:
             before_token = session.flow_v2_token
             import secrets as _secrets
 
-            from app.chat.order_flow_v3 import MENU, SLOT
+            from app.chat.order_flow_v3 import SECTIONS, SLOT
 
             session.flow_v2_token = _secrets.token_urlsafe(24)
             session.pending_flow = {
                 **(session.pending_flow or {}),
-                # MENU, because that is what `_send` records and what an INIT
-                # reply must name. A rehearsal that starts anywhere else walks a
-                # path no diner can reach.
-                SLOT: {"screen": MENU, "slots": {}},
+                # SECTIONS, because that is what `_send` records and what an
+                # INIT reply must name. A rehearsal that starts anywhere else
+                # walks a path no diner can reach.
+                SLOT: {"screen": SECTIONS, "slots": {}},
             }
             await db.commit()
             try:
                 screen = None
-                for step in range(1, 5):
+                for step in range(1, 6):
+                    # ⚠️ **THE SECTIONS SCREEN NEEDS AN ANSWER OR THE REHEARSAL
+                    # SKIPS THE ONE SCREEN WORTH REHEARSING (§202).** Submitting
+                    # it empty makes `_to_items` fall through to the cart, so
+                    # ITEMS — the screen that carries every dish and every
+                    # photograph — would never be built and its data contract
+                    # never checked. The first section is as good as any.
+                    answers: dict = {}
+                    if screen == v3.SECTIONS:
+                        sections = await v3.menu_sections(db, a.restaurant_id)
+                        if sections:
+                            answers = {"section": str(sections[0][0])}
                     request = Request(
                         action="INIT" if step == 1 else "data_exchange",
-                        screen=screen, data={}, flow_token=session.flow_v2_token,
+                        screen=screen, data=answers,
+                        flow_token=session.flow_v2_token,
                         version="3.0", aes_key=b"", iv=b"",
                     )
                     try:

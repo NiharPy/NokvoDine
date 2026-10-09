@@ -103,11 +103,12 @@ def test_the_name_was_bumped_for_this():
     id carries the previous name. Editing the JSON without bumping this ships a
     change that can never reach a diner.
 
-    ⚠️ **v3.4 IS THE MENU SCREEN**, and it is the larger of the two bumps this
-    pin has caught: the screen graph gained a ROOT, so every tenant needs the
-    new object and the old one can never be corrected into it.
+    ⚠️ **v3.4 WAS THE MENU SCREEN**, the larger of the bumps this pin has
+    caught: the screen graph gained a ROOT, so every tenant needed a new object
+    and the old one could never be corrected into it. ⚠️ **v3.5 SPLITS THAT ONE
+    SCREEN IN TWO** — SECTIONS, then ITEMS — which moves the root again.
     """
-    assert v3.NAME == "NOKVO Dine order v3.4"
+    assert v3.NAME == "NOKVO Dine order v3.5"
 
 
 # ----------------------------------------------------------------- the data

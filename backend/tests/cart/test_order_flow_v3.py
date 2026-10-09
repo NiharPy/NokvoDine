@@ -57,11 +57,12 @@ def test_every_screen_hands_off_to_the_endpoint_except_the_last():
     definition = v3.flow_json()
     found = screens(definition)
     assert list(definition["routing_model"]) == [
-        v3.MENU, v3.CART, v3.OPTIONS, v3.ADDRESS, v3.COLLECT, v3.CONFIRM
+        v3.SECTIONS, v3.ITEMS, v3.CART, v3.OPTIONS, v3.ADDRESS, v3.COLLECT,
+        v3.CONFIRM,
     ]
     # COLLECT hands off like the rest — it is the consent half of ADDRESS, and
     # CONFIRM is still the only terminal screen.
-    for name in (v3.MENU, v3.OPTIONS, v3.CART, v3.COLLECT):
+    for name in (v3.SECTIONS, v3.ITEMS, v3.OPTIONS, v3.CART, v3.COLLECT):
         footer = found[name]["layout"]["children"][0]["children"][-1]
         assert footer["on-click-action"]["name"] == "data_exchange"
     assert found[v3.CONFIRM].get("terminal") is True
@@ -89,10 +90,10 @@ async def test_a_cart_that_asks_nothing_opens_on_quantities(
     # ⚠️ NO ACTION PAYLOAD AT ALL. Meta rejects the key's presence alongside
     # data_exchange; the entry screen rides on the session instead.
     assert "flow_action_payload" not in params
-    # ⚠️ MENU, NOT CART, SINCE THE MENU MOVED INSIDE THE FORM. A cart built in
-    # the chat opens on the menu too — it is the only root Meta will accept —
-    # and `menu_data` is what makes that read as "add more, or review".
-    assert entry_screen(await _slot(db, restaurant)) == v3.MENU
+    # ⚠️ SECTIONS, NOT CART, SINCE THE MENU MOVED INSIDE THE FORM. A cart built
+    # in the chat opens on the section list too — it is the only root Meta will
+    # accept — and `sections_data` makes that read as "add more, or review".
+    assert entry_screen(await _slot(db, restaurant)) == v3.SECTIONS
 
 
 def test_exactly_one_screen_is_a_root():
@@ -115,7 +116,7 @@ def test_exactly_one_screen_is_a_root():
     }
     roots = [s["id"] for s in definition["screens"] if s["id"] not in reachable]
 
-    assert roots == [v3.MENU], (
+    assert roots == [v3.SECTIONS], (
         "exactly one root, and it must be the screen INIT answers with"
     )
 
@@ -141,10 +142,10 @@ async def test_a_dish_with_questions_reaches_them_from_the_cart(
 
     params = offered["interactive"]["action"]["parameters"]
     assert "flow_action_payload" not in params
-    # ⚠️ MENU, EVEN THOUGH THIS CART ASKS A QUESTION. The entry is not a
+    # ⚠️ SECTIONS, EVEN THOUGH THIS CART ASKS A QUESTION. The entry is not a
     # choice any more — it is the routing model's only root. OPTIONS is where
-    # `exchange` sends them, two screens later.
-    assert entry_screen(await _slot(db, restaurant)) == v3.MENU
+    # `exchange` sends them, three screens later.
+    assert entry_screen(await _slot(db, restaurant)) == v3.SECTIONS
 
     # The options screen itself is built on the way out of CART.
     pairs = await v3.cart_groups(db, restaurant.id, DINER)
@@ -172,7 +173,7 @@ async def test_questions_that_overflow_the_pool_skip_the_screen(
 
     await v3.offer(db, account, restaurant, DINER)
 
-    assert entry_screen(await _slot(db, restaurant)) == v3.MENU
+    assert entry_screen(await _slot(db, restaurant)) == v3.SECTIONS
 
 
 async def test_it_stays_a_draft_until_someone_says_it_is_published(
@@ -214,7 +215,7 @@ async def _slot(db, restaurant):
 
 
 def _dish(**kwargs):
-    """A `MenuItem`-shaped row, as `menu_data` reads one."""
+    """A `MenuItem`-shaped row, as `items_data` reads one."""
     base = dict(
         id=7, name="Chicken Biryani", price_paise=32000, image_thumb_b64=None,
     )
@@ -250,7 +251,7 @@ def _totals(**kwargs):
 
 
 @pytest.mark.parametrize(
-    "screen", ["MENU", "CART", "OPTIONS", "ADDRESS", "CONFIRM"]
+    "screen", ["SECTIONS", "ITEMS", "CART", "OPTIONS", "ADDRESS", "CONFIRM"]
 )
 def test_every_screens_data_matches_what_it_declares(screen):
     """⚠️ A MISMATCH HERE IS "Something went wrong" ON SOMEBODY'S PHONE.
@@ -270,13 +271,14 @@ def test_every_screens_data_matches_what_it_declares(screen):
 
     declared = {s["id"]: set(s["data"]) for s in v3.flow_json()["screens"]}
     produced = {
-        "MENU": lambda: v3.menu_data(
+        "SECTIONS": lambda: v3.sections_data(
             SimpleNamespace(name="Bawarchi"),
-            [("Biryani", [_dish()])],
+            [(1, "Biryani", 6)],
             asks_mode=True,
             mode="",
             in_cart=0,
         ),
+        "ITEMS": lambda: v3.items_data("Biryani", [_dish()], in_cart=0),
         "CART": lambda: v3.cart_data([_line()], _totals())[0],
         "OPTIONS": lambda: v3.options_data([])[0],
         "ADDRESS": lambda: v2mod.address_data(_totals(), [], "https://x/legal"),
@@ -363,11 +365,12 @@ async def test_a_send_records_which_flow_object_it_used(db, restaurant, menu):
     assert (await _slot(db, restaurant))["flow_id"] == "flow-abc"
 
 
-# --------------------------------------------------------- the MENU screen
+# ------------------------------------------------- the SECTIONS/ITEMS screens
 #
-# The order starts inside the form now. Everything below this line is about the
-# screen that made that true, and the two things it must never do: drop a dish
-# the diner ticked, or keep one nobody can ever place.
+# §202 split §201's one screen in two: the sections on their own page, then the
+# dishes in the one that was picked. Everything below is about that drill-down
+# and the two things it must never do — drop a dish the diner ticked, or keep
+# one nobody can ever place.
 
 
 def _request(screen, data=None, action="data_exchange"):
@@ -384,11 +387,40 @@ def _account(restaurant):
     return SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
 
 
-async def test_the_menu_keeps_the_kitchens_own_categories(db, restaurant, menu):
-    """⚠️ A FLAT LIST OF SIXTY CHECKBOXES IS A WORSE MENU THAN THE LIST IT
-    REPLACES — it throws away the only structure the kitchen gave it. One group
-    per category, in the kitchen's own order, is the whole reason this screen is
-    not `table_flow`'s.
+async def _section_id(db, restaurant, title="Mains"):
+    sections = await v3.menu_sections(db, restaurant.id)
+    return next(sid for sid, name, _ in sections if name == title)
+
+
+async def _pick(db, restaurant, session, dish_ids, *, title="Mains", mode=None):
+    """Drive both menu screens: choose a section, then tick dishes in it.
+
+    Two exchanges, because that is what a diner does now — the §201 shape took
+    one submission for the whole menu and this is the cost the drill-down pays.
+    """
+    answers = {"section": str(await _section_id(db, restaurant, title))}
+    if mode is not None:
+        answers["mode"] = mode
+    first = await v3.exchange(
+        db, _account(restaurant), session, _request(v3.SECTIONS, answers)
+    )
+    second = await v3.exchange(
+        db,
+        _account(restaurant),
+        session,
+        _request(v3.ITEMS, {"picked": [str(i) for i in dish_ids]}),
+    )
+    return first, second
+
+
+async def test_the_sections_page_lists_sections_and_no_dishes(
+    db, restaurant, menu
+):
+    """⚠️ §201 PUT EVERY CATEGORY ON ONE SCREEN AND IT WAS LONG.
+
+    A diner who wants a biryani read the breads, the starters and the desserts
+    on the way past. The first page is now the sections alone — with a count, so
+    a row says how much is behind it — and no dish is loaded to build it.
     """
     from app.models.menu import MenuCategory, MenuItem
 
@@ -407,21 +439,76 @@ async def test_the_menu_keeps_the_kitchens_own_categories(db, restaurant, menu):
     await db.commit()
 
     sections = await v3.menu_sections(db, restaurant.id)
-    data = v3.menu_data(
+    data = v3.sections_data(
         restaurant, sections, asks_mode=False, mode="", in_cart=0
     )
 
-    assert [title for title, _ in sections] == ["Mains", "Breads"]
-    assert data["c1_label"] == "Mains"
-    assert data["c2_label"] == "Breads"
-    assert data["c1_visible"] is True and data["c2_visible"] is True
-    # Slots past the real categories are hidden with an EMPTY data-source —
-    # `options_data`'s rule, and §44's refusal is only about VISIBLE ones.
-    assert data["c3_visible"] is False
-    assert data["c3_dishes"] == []
-    titles = [dish["title"] for dish in data["c2_dishes"]]
-    assert titles == ["Tandoori Roti"]
-    assert data["c2_dishes"][0]["description"] == "₹40"
+    # The kitchen's own order, with counts rather than dishes.
+    assert [(title, count) for _, title, count in sections] == [
+        ("Mains", len(menu)), ("Breads", 1)
+    ]
+    assert [row["title"] for row in data["sections"]] == ["Mains", "Breads"]
+    assert data["sections"][1]["description"] == "1 dish"
+    assert data["sections"][0]["description"] == f"{len(menu)} dishes"
+    # Nothing on this page names a dish.
+    assert menu["chicken_biryani"].name not in json.dumps(data)
+
+
+async def test_a_section_with_nothing_available_is_not_offered(
+    db, restaurant, menu
+):
+    """⚠️ IT WOULD LEAD TO AN `ITEMS` SCREEN WITH AN EMPTY `data-source` BEHIND A
+    VISIBLE COMPONENT, which is one of §44's refusals."""
+    from app.models.menu import MenuCategory
+
+    empty = MenuCategory(
+        restaurant_id=restaurant.id, slug="sides", title="Sides", sort_order=2
+    )
+    db.add(empty)
+    await db.commit()
+
+    titles = [title for _, title, _ in await v3.menu_sections(db, restaurant.id)]
+    assert titles == ["Mains"]
+
+
+async def test_picking_a_section_shows_that_sections_dishes(db, restaurant, menu):
+    """The whole point of §202: select a section, see what is in it."""
+    session = await _session_for(db, restaurant)
+
+    reply = await v3.exchange(
+        db, _account(restaurant), session,
+        _request(v3.SECTIONS, {"section": str(await _section_id(db, restaurant))}),
+    )
+
+    assert reply["screen"] == v3.ITEMS
+    assert reply["data"]["heading"] == "Mains"
+    titles = {row["title"] for row in reply["data"]["dishes"]}
+    assert titles == {item.name for item in menu.values()}
+    # And the chosen section is remembered on the slot.
+    assert (await _slot(db, restaurant))["section"] == await _section_id(
+        db, restaurant
+    )
+
+
+async def test_a_section_from_another_tenant_shows_nothing(
+    db, restaurant, other_restaurant, other_menu
+):
+    """⚠️ THE ID ARRIVES IN A FORM SUBMISSION. `section_dishes` is scoped by
+    restaurant as well as by category, so a stranger's section is not a way to
+    read a stranger's menu."""
+    stranger = next(iter(other_menu.values()))
+    session = await _session_for(db, restaurant)
+
+    reply = await v3.exchange(
+        db, _account(restaurant), session,
+        _request(v3.SECTIONS, {"section": str(stranger.category_id)}),
+    )
+
+    # No ITEMS screen for a section this kitchen does not have — the cart is
+    # always a legal answer, and answering SECTIONS again is a routing property
+    # nobody here has established.
+    assert reply["screen"] == v3.CART
+    assert stranger.name not in json.dumps(reply["data"])
 
 
 async def test_a_dish_whose_question_the_checkbox_cannot_ask_still_lands(
@@ -447,16 +534,12 @@ async def test_a_dish_whose_question_the_checkbox_cannot_ask_still_lands(
     assert spice.required
 
     session = await _session_for(db, restaurant)
-    reply = await v3.exchange(
-        db, _account(restaurant), session,
-        _request(v3.MENU, {"d1": [str(menu["chicken_biryani"].id)]}),
-    )
+    _, reply = await _pick(db, restaurant, session, [menu["chicken_biryani"].id])
 
     assert reply["screen"] == v3.CART
     lines, _ = await v3._view(db, restaurant.id, DINER)
     assert [line.name for line in lines] == ["Chicken Biryani"]
     assert [line.quantity for line in lines] == [1]
-    # And nothing claims the question was answered.
     from app.cart.options import unanswered_required
 
     outstanding = await unanswered_required(
@@ -475,10 +558,7 @@ async def test_the_question_it_could_not_ask_is_asked_on_the_next_screen(
         min_select=1, max_select=1, options=[("Mild", 0), ("Hot", 2000)],
     )
     session = await _session_for(db, restaurant)
-    await v3.exchange(
-        db, _account(restaurant), session,
-        _request(v3.MENU, {"d1": [str(menu["chicken_biryani"].id)]}),
-    )
+    await _pick(db, restaurant, session, [menu["chicken_biryani"].id])
 
     reply = await v3.exchange(
         db, _account(restaurant), session, _request(v3.CART)
@@ -495,10 +575,9 @@ async def test_an_outstanding_question_outranks_a_re_selection_in_the_pool(
     """⚠️ THE POOL HOLDS SIX, AND WHAT IT DROPS MUST BE THE ANSWERED ONES.
 
     A cart built in the chat brings answered groups — the OPTIONS screen calls
-    them re-selections and says so. A dish ticked on MENU brings an unanswered
+    them re-selections and says so. A dish ticked on ITEMS brings an unanswered
     required one, and that is the difference between an order that can be placed
-    and one that cannot. Filling the pool in cart order would let five
-    re-selections push the only question that matters off the screen.
+    and one that cannot.
     """
     service = CartService(db)
     for slug in ("mutton_biryani", "paneer_tikka"):
@@ -516,14 +595,10 @@ async def test_an_outstanding_question_outranks_a_re_selection_in_the_pool(
     )
 
     session = await _session_for(db, restaurant)
-    await v3.exchange(
-        db, _account(restaurant), session,
-        _request(v3.MENU, {"d1": [str(menu["chicken_biryani"].id)]}),
-    )
+    await _pick(db, restaurant, session, [menu["chicken_biryani"].id])
     questions = await v3.cart_questions(db, restaurant.id, DINER)
 
     assert [group.id for _, group in questions.outstanding] == [outstanding.id]
-    # Outstanding first, whatever order the cart is in.
     assert questions.pool()[0][1].id == outstanding.id
 
 
@@ -533,10 +608,10 @@ async def test_more_required_questions_than_slots_drops_the_dish_by_name(
     """⚠️ **KEEPING THE LINE WOULD COST THE DINER THE ORDER, NOT THE DISH.**
 
     `place_order` refuses an order with a required question outstanding. A cart
-    holding more of them than the pool can ask is a cart that fails on the LAST
-    screen — after the address, after the consent ticks, with nothing on screen
-    naming the dish that did it. So the overflow is removed here, newest first,
-    and the quantity screen says which dishes went.
+    holding more of them than the pool can ask fails on the LAST screen — after
+    the address, after the consent ticks, with nothing naming the dish that did
+    it. So the overflow is removed here, newest first, and the quantity screen
+    says which dishes went.
     """
     from app.models.menu import MenuItem
 
@@ -557,27 +632,24 @@ async def test_more_required_questions_than_slots_drops_the_dish_by_name(
         picked.append(dish)
 
     session = await _session_for(db, restaurant)
-    reply = await v3.exchange(
-        db, _account(restaurant), session,
-        _request(v3.MENU, {"d1": [str(dish.id) for dish in picked]}),
-    )
+    _, reply = await _pick(db, restaurant, session, [d.id for d in picked])
 
     lines, _ = await v3._view(db, restaurant.id, DINER)
     assert len(lines) == MAX_GROUPS
-    # The two the pool could not ask about are gone, and NAMED — "1 item could
-    # not be added" is the message that generates a phone call.
     assert "Combo 7" in reply["data"]["subheading"]
     assert "Combo 6" in reply["data"]["subheading"]
     questions = await v3.cart_questions(db, restaurant.id, DINER)
     assert len(questions.outstanding) <= MAX_GROUPS
 
 
-async def test_the_menu_answers_the_fulfilment_question(db, restaurant, menu):
+async def test_the_sections_page_answers_the_fulfilment_question(
+    db, restaurant, menu
+):
     """⚠️ §183 SPENDS A WHOLE ROUND TRIP ON THIS BEFORE THE MENU APPEARS.
 
-    Inside the form the answer arrives before CART renders a total, which is the
-    same guarantee — the bill is right the first time the diner sees it — one
-    message cheaper.
+    Its argument is about the FIRST screen, not about a screen called MENU — so
+    the radio moved here with the split, and the answer still lands before
+    anything renders a total.
     """
     from app.models.restaurant import FulfilmentModes
 
@@ -585,12 +657,8 @@ async def test_the_menu_answers_the_fulfilment_question(db, restaurant, menu):
     await db.commit()
 
     session = await _session_for(db, restaurant)
-    await v3.exchange(
-        db, _account(restaurant), session,
-        _request(
-            v3.MENU,
-            {"d1": [str(menu["butter_naan"].id)], "mode": "takeaway"},
-        ),
+    await _pick(
+        db, restaurant, session, [menu["butter_naan"].id], mode="takeaway"
     )
 
     cart = await CartService(db).get_cart(restaurant.id, DINER)
@@ -607,18 +675,13 @@ async def test_a_mode_the_kitchen_does_not_offer_is_ignored(db, restaurant, menu
     await db.commit()
 
     session = await _session_for(db, restaurant)
-    await v3.exchange(
-        db, _account(restaurant), session,
-        _request(
-            v3.MENU,
-            {"d1": [str(menu["butter_naan"].id)], "mode": "takeaway"},
-        ),
+    await _pick(
+        db, restaurant, session, [menu["butter_naan"].id], mode="takeaway"
     )
 
     cart = await CartService(db).get_cart(restaurant.id, DINER)
     assert cart.fulfilment_mode is not FulfilmentMode.takeaway
-    # And the radio was never rendered for this kitchen in the first place.
-    data = v3.menu_data(
+    data = v3.sections_data(
         restaurant, await v3.menu_sections(db, restaurant.id),
         asks_mode=restaurant.fulfilment_modes.asks(), mode="", in_cart=0,
     )
@@ -637,35 +700,43 @@ async def test_a_tick_means_add_one_and_nothing_arrives_pre_ticked(
     """
     session = await _session_for(db, restaurant)
     for _ in range(2):
-        await v3.exchange(
-            db, _account(restaurant), session,
-            _request(v3.MENU, {"d1": [str(menu["butter_naan"].id)]}),
-        )
+        await _pick(db, restaurant, session, [menu["butter_naan"].id])
 
     lines, _ = await v3._view(db, restaurant.id, DINER)
     assert [line.quantity for line in lines] == [2]
 
-    data = v3.menu_data(
-        restaurant, await v3.menu_sections(db, restaurant.id),
-        asks_mode=False, mode="", in_cart=2,
-    )
-    # Nothing on the screen marks a dish as chosen; the note and the footer say
-    # what is in the order instead, because nobody can navigate back here.
+    data = v3.items_data("Mains", list(menu.values()), in_cart=2)
     assert not any("selected" in str(value) for value in data.values())
     assert "2 already in your order" in data["note"]
     assert data["review_label"] == "Review order · 2 items"
 
 
-async def test_an_empty_order_says_how_to_get_back(db, restaurant, menu):
-    """⚠️ NOTHING CAN NAVIGATE TO MENU TWICE — Meta refuses a backwards edge.
+async def test_the_cart_says_how_to_add_from_another_section(
+    db, restaurant, menu
+):
+    """⚠️ **THE DRILL-DOWN'S STATED COST, AND THE ONLY PLACE A DINER IS TOLD.**
 
-    So a diner who reviews an empty order has to be told the one thing that does
-    work, and it works only because `_send` REUSES a live token rather than
-    rotating it: the message in the chat still resolves.
+    Nothing can navigate back to SECTIONS — it is the root, and Meta refuses an
+    incoming edge on one. So a second section means a second opening of the
+    form, which works only because `_send` REUSES a live token rather than
+    rotating it: the message in the chat still resolves to this session.
     """
     session = await _session_for(db, restaurant)
+    _, reply = await _pick(db, restaurant, session, [menu["butter_naan"].id])
+
+    assert "another section" in reply["data"]["subheading"]
+
+
+async def test_an_empty_order_says_how_to_get_back(db, restaurant, menu):
+    """A diner who reviews an empty order has to be told the one thing that
+    works, for the reason above."""
+    session = await _session_for(db, restaurant)
+    await v3.exchange(
+        db, _account(restaurant), session,
+        _request(v3.SECTIONS, {"section": str(await _section_id(db, restaurant))}),
+    )
     reply = await v3.exchange(
-        db, _account(restaurant), session, _request(v3.MENU, {})
+        db, _account(restaurant), session, _request(v3.ITEMS, {})
     )
 
     assert reply["screen"] == v3.CART
@@ -687,16 +758,31 @@ async def test_browse_needs_no_cart_and_offer_still_does(db, restaurant, menu):
     assert browsed is not None
     params = browsed["interactive"]["action"]["parameters"]
     assert params["flow_action"] == "data_exchange"
-    assert entry_screen(await _slot(db, restaurant)) == v3.MENU
-    assert browsed["interactive"]["action"]["parameters"]["flow_cta"] == "See the menu"
+    assert params["flow_cta"] == "See the menu"
+    assert entry_screen(await _slot(db, restaurant)) == v3.SECTIONS
 
 
-async def test_a_menu_too_large_for_one_screen_falls_back(
+async def test_a_fat_section_is_refused_at_send_not_on_the_screen(
     db, restaurant, menu, monkeypatch
 ):
-    """Refused, not truncated — `flow.py:fits`' rule. A form showing part of a
-    menu is worse than a list showing all of it."""
-    monkeypatch.setattr(v3, "MAX_DISHES", 2)
+    """⚠️ **THE DINER MUST NOT PICK A SECTION AND BE HANDED A SHORT VERSION.**
+
+    ITEMS has no way back to choose a different one, so discovering a truncated
+    section mid-form is a dead end. Refused, not truncated — `flow.py:fits`'
+    rule, now asked of the fattest section rather than of the whole menu, which
+    is why an ordinary full menu passes where §201's cap refused it.
+    """
+    monkeypatch.setattr(v3, "MAX_DISHES_PER_SECTION", 2)
+
+    assert await v3.browse(db, _account(restaurant), restaurant, DINER) is None
+
+
+async def test_a_menu_with_too_many_sections_falls_back(
+    db, restaurant, menu, monkeypatch
+):
+    """The sections list is one dynamic `data-source`, so this is a judgement
+    about a list on a phone rather than §201's structural eight."""
+    monkeypatch.setattr(v3, "MAX_SECTIONS", 0)
 
     assert await v3.browse(db, _account(restaurant), restaurant, DINER) is None
 
@@ -705,29 +791,28 @@ async def test_pictures_are_dropped_before_dishes(db, restaurant, menu):
     """⚠️ THE BUDGET IS A TRANSFER BUDGET, AND DISHES ARE NOT WHAT IT SPENDS.
 
     `storage.thumbnail_b64` already settled the direction: "a menu row without a
-    picture still sells food, and a Flow that Meta refuses sells none".
+    picture still sells food, and a Flow that Meta refuses sells none". It now
+    buys more pictures per row than §201's did, because one section spends it
+    rather than the whole menu.
     """
-    for item in menu.values():
+    dishes = list(menu.values())
+    for item in dishes:
         item.image_thumb_b64 = "x" * 1000
     await db.commit()
 
-    sections = await v3.menu_sections(db, restaurant.id)
     original = v3.THUMB_BUDGET_B64_BYTES
     try:
         v3.THUMB_BUDGET_B64_BYTES = 2500
-        data = v3.menu_data(
-            restaurant, sections, asks_mode=False, mode="", in_cart=0
-        )
+        data = v3.items_data("Mains", dishes, in_cart=0)
     finally:
         v3.THUMB_BUDGET_B64_BYTES = original
 
-    dishes = data["c1_dishes"]
-    assert len(dishes) == len(menu)
-    assert sum(1 for dish in dishes if "image" in dish) == 2
+    assert len(data["dishes"]) == len(dishes)
+    assert sum(1 for dish in data["dishes"] if "image" in dish) == 2
 
 
 async def test_a_forged_dish_id_is_refused_without_naming_it(
-    db, restaurant, other_restaurant, other_menu
+    db, restaurant, menu, other_restaurant, other_menu
 ):
     """⚠️ THE IDS ARRIVE IN A FORM SUBMISSION, SO A FORGED ONE IS REACHABLE.
 
@@ -738,10 +823,7 @@ async def test_a_forged_dish_id_is_refused_without_naming_it(
     stranger = next(iter(other_menu.values()))
 
     session = await _session_for(db, restaurant)
-    reply = await v3.exchange(
-        db, _account(restaurant), session,
-        _request(v3.MENU, {"d1": [str(stranger.id)]}),
-    )
+    _, reply = await _pick(db, restaurant, session, [stranger.id])
 
     lines, _ = await v3._view(db, restaurant.id, DINER)
     assert lines == []
