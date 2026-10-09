@@ -99,6 +99,18 @@ class Settings(BaseSettings):
     # holding a role on the Meta app. Turning the feature on sends the form to
     # the rehearsal audience; flipping this sends it to diners, and it can only
     # be flipped honestly once the flow has actually been published.
+    #
+    # ⚠️ **AND `NOKVO Dine order v3.5` WAS PUBLISHED BY HAND ON 2026-10-09, SO
+    # THE REHEARSAL AUDIENCE NO LONGER EXISTS FOR THIS FLOW.** The split above
+    # describes a DRAFT: that is what renders to role-holders only. A published
+    # flow renders for everyone, so `enabled` alone is now a release rather than
+    # a rehearsal — and `ordering_pilot_restaurant_ids` scopes by tenant, not by
+    # diner. See README §202.
+    #
+    # ⚠️ **UNTIL THIS IS SET, EVERY v3 SEND STAMPS `mode: draft` ON A FLOW THAT
+    # IS NOT ONE.** `order_flow_v3._send` passes `draft=not ...published`, which
+    # was true and is not any more. What Meta does with that combination is not
+    # established here; flip this before `enabled`, not after.
     ordering_flow_v3_published: bool = False
     # README §191. The dine-in order, taken entirely inside one Flow: the menu
     # with photographs, the table's shared cart, and the pay button. Off by

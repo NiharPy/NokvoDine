@@ -25012,6 +25012,64 @@ and reported `ok` for a flow nobody had checked. It now picks the first section.
 A diagnostic that cannot reach the screen it is diagnosing is worse than no
 diagnostic, which is §199's lesson in a different costume.
 
+### Then it was published, the same day — and that closed the rehearsal
+
+`flows publish 1 checkout_v3 --yes`, by hand, on 2026-10-09. `Diagnose /
+flows-status` reads it back from Graph rather than from the column:
+
+    cart_flow_v3_id   2782355308825171  [PUBLISHED]
+
+⚠️ **NO DINER IS AFFECTED YET.** `ordering_flow_v3_enabled` is still false, so
+`offer` and `browse` return `None` at their first gate and no v3 message is sent
+at all. Publishing changed the object's status on Meta, not the product.
+
+⚠️ **BUT THE DINER-PROOF REHEARSAL IS GONE, AND IT WAS THE POINT OF TWO FLAGS.**
+`app/core/config.py` sets out the pair: turning the feature on "sends the form to
+the rehearsal audience", and flipping `published` "sends it to diners". That only
+worked while the flow was a DRAFT — a draft renders **only** for a number holding
+a role on the Meta app (§44), which is what made `enabled=true, published=false`
+a form you could walk on a handset and nobody else could open. A PUBLISHED flow
+renders for everyone, and `ordering_pilot_restaurant_ids` scopes by TENANT, not
+by diner. So enabling it now is a release, not a rehearsal.
+
+What survives is `Repair / flow-exchange`, which drives the endpoint and prints
+every screen's data without sending a message. That checks the data contract. It
+cannot tell anybody how the sections page reads on a phone, which was the reason
+to rehearse.
+
+⚠️ **AND `ORDERING_FLOW_V3_PUBLISHED` SHOULD BE FLIPPED BEFORE `_ENABLED`, NOT
+AFTER.** `_send` passes `draft=not settings.ordering_flow_v3_published`, so until
+it is set every v3 message stamps `"mode": "draft"` on a flow that is no longer
+one. What Meta does with that combination is not known here, and a handset is the
+wrong place to find out. The flag's only job is that stamp, and its own comment
+says it can be flipped truthfully once the flow is actually published — which it
+now is.
+
+### ⚠️ What publishing cost §203's return path
+
+The cycle §203 measures is buildable, and it is now more expensive than it was
+an hour earlier. Two routes, both with a cost a DRAFT did not have:
+
+| route | cost |
+|---|---|
+| edit v3.5 in place | Meta returns it to DRAFT, which takes it **out of service** until re-published; only the last five versions are kept |
+| bump `NAME` to v3.6 | a new object, and the published v3.5 is orphaned **permanently** |
+
+⚠️ **A PUBLISHED FLOW CANNOT BE DELETED.** That asymmetry is worth holding onto
+now that publishing is happening by hand: the probe object §203 left behind is a
+DRAFT and can be removed in the Flow Builder; `2782355308825171` cannot, ever.
+The WABA accumulates every published version of every flow this product has
+shipped, and `flows status` shows only the ones a column still points at.
+
+`repair` is unaffected — it keys on the NAME, publishing does not change it, so
+it stays a no-op and there is nothing to re-provision.
+
+### ⚠️ Still not done, and it now gates a release rather than a rehearsal
+
+No dish on restaurant 1 has an `image_url` — §194 and §195 both end on this, and
+§202 made it sharper: `ITEMS` is a page whose entire premise is photographs. With
+the flow published, the next flag flipped sends that page to real diners.
+
 ## 203. The cycle this repository had been asserting is legal (2026-10-09)
 
 §202 shipped a drill-down a diner cannot walk back up — sections, then the
