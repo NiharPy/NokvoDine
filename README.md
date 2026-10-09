@@ -24918,6 +24918,9 @@ problems in a **200 body**, so a throwaway DRAFT carrying only the proposed
 routing model answers it. ⚠️ There is no `delete_flow` on the Meta client, so
 probe a dev WABA or accept a stray DRAFT.
 
+⚠️ **ANSWERED THE SAME DAY, AND THE ANSWER IS YES — see §203.** The cost above
+is therefore a choice from here on, not a constraint.
+
 ### What the split actually buys
 
 ⚠️ **THE CAPS STOP BEING STRUCTURAL.** §201 needed one `CheckboxGroup` per
@@ -25008,3 +25011,86 @@ straight past `ITEMS`, the one screen carrying every dish and every photograph,
 and reported `ok` for a flow nobody had checked. It now picks the first section.
 A diagnostic that cannot reach the screen it is diagnosing is worse than no
 diagnostic, which is §199's lesson in a different costume.
+
+## 203. The cycle this repository had been asserting is legal (2026-10-09)
+
+§202 shipped a drill-down a diner cannot walk back up — sections, then the
+dishes in one of them, and no route to a second section without closing the form
+and tapping the button again. The reason written beside it was that a route back
+"is a cycle, which §191 records Meta refusing".
+
+**It does not.** `flows probe` asked Meta directly and the answer came back
+`errors=0`.
+
+### What §191 actually established, and what was read into it
+
+§191's sentence is *"nothing navigates backwards and nothing navigates to
+itself, because Meta refuses both"*, and it cites two real errors:
+
+| cited refusal | what it actually forbids |
+|---|---|
+| `INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME` | an edge from a screen to **itself** |
+| §119's entry rule | an edge **into the entry screen** |
+
+Neither says anything about a cycle among screens that are not the entry. The
+words "no loops" generalised two specific edges into a property of the whole
+graph, and §202 then paid for the generalisation in the one place a diner would
+notice — a second section costing a second opening of the form.
+
+⚠️ **THE SENTENCE WAS NOT WRONG; THE CONCLUSION DRAWN FROM IT WAS.** Both errors
+are genuine and both still constrain every flow here. That is what makes this
+worth a section: a true observation, a plausible inference, and a product
+decision taken on the inference without anybody noticing the step.
+
+### The probe
+
+`python -m app.onboarding.flows probe`, dispatched as `Repair / flows-probe`.
+
+    SECTIONS -> ITEMS -> CART -> SECTIONS_AGAIN -> ITEMS
+                             -> DONE
+
+One root, so §119 cannot be what refuses it; a cycle among the other four, which
+is the question. ⚠️ **EVERY SCREEN IS DELIBERATELY TRIVIAL** — one data slot, one
+`TextBody`, one `Footer` — because a probe that fails for an unrelated reason
+answers the wrong question and is worse than none.
+
+⚠️ **IT STORES NOTHING.** No column references the object, no diner can be sent
+it, and `ensure_order_flow` is idempotent on the name, so a second probe updates
+the same flow rather than minting another. ⚠️ There is no `delete_flow` on the
+Meta client: flow `1850386759715268` is a stray DRAFT on restaurant 1's WABA
+until somebody removes it in the Flow Builder.
+
+⚠️ **AND IT EXITS 0 FOR BOTH ANSWERS.** `repair.yml` keeps exit codes because "a
+repair exits non-zero when something is STILL missing after it ran" — but a
+probe has done its job the moment Meta answers, and a clean refusal is a RESULT.
+Red is reserved for not being able to ask: no token, no WABA, no endpoint.
+
+### Measured against the live WABA (2026-10-09)
+
+| | |
+|---|---|
+| waba | `4399441257052944` (restaurant 1) |
+| flow | `1850386759715268`, DRAFT |
+| validation_errors | **0** |
+
+So a second copy of the section list, reached from the cart, is buildable:
+`{SECTIONS: [ITEMS], ITEMS: [CART], CART: [SECTIONS_AGAIN, …], SECTIONS_AGAIN:
+[ITEMS]}`. `SECTIONS` stays the only root and the cycle runs through the three
+screens below it.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/onboarding/flows.py` — `probe`, `PROBE_NAME`, `_probe_json` |
+| Added | `.github/workflows/repair.yml` — the `flows-probe` task, in repair rather than diagnose because it writes to Meta |
+| Changed | `app/chat/order_flow_v3.py` — the comment that said a route back is refused now says it is a choice |
+| Changed | `app/chat/table_flow.py` — "no loops" annotated with what the two cited refusals actually forbid |
+| Added | `tests/channels/test_flows_cli.py` (+3) — one root, a walkable cycle, and `PROBE_NAME` absent from `FLOWS` so nobody can `publish` a throwaway |
+
+### Not done here
+
+**The return path itself.** It is a new published object, a new screen and a
+`NAME` bump, and §202's shape is correct until that ships. What has changed is
+that the one-section-per-opening cost is now a decision somebody can take
+rather than a limit somebody has to accept.

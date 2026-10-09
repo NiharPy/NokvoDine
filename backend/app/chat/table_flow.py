@@ -13,7 +13,16 @@ carries only the scan that opens it and the payment link that follows.
 places it. Nothing navigates backwards and nothing navigates to itself, because
 Meta refuses both: `INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME` ("Same screen
 navigation is not allowed") and §119's rule that an entry screen may have no
-incoming edges in `routing_model`. Every transition is a `data_exchange`, so the
+incoming edges in `routing_model`.
+
+⚠️ **THOSE TWO REFUSALS ARE REAL AND THE WORDS "NO LOOPS" OVERSTATED THEM, WHICH
+COST §202 A PRODUCT DECISION.** Both cited errors are about a specific edge —
+one to the same screen, one INTO an entry screen. Neither says anything about a
+cycle among screens that are not the entry, and `order_flow_v3` built a
+drill-down nobody can walk back up on the strength of the broader reading. §203
+measured it: `flows probe`, `errors=0`, 2026-10-09 — **Meta accepts a cycle
+among non-root screens.** Nothing about THIS flow changes; a table orders in one
+pass by design. The lesson is about the sentence, not the shape. Every transition is a `data_exchange`, so the
 endpoint names the next screen — the same trick §119 made v3 use to avoid an
 `If`. ⚠️ **That does NOT make `routing_model` empty**, which this file believed
 and Meta refused: see `flow_json`, and §194.

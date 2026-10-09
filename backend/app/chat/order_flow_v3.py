@@ -678,16 +678,27 @@ def flow_json() -> dict:
         # navigates to itself").
         #
         # ⚠️ **SO A DINER ADDS FROM ONE SECTION PER OPENING OF THE FORM, AND
-        # THAT IS §202's STATED COST.** §201 put every category on one screen,
-        # so one submission could carry a biryani, a naan and a Coke; a
-        # drill-down cannot return to the section list, because the only screen
-        # that could be returned to is the root. What makes it survivable is
-        # that re-opening works: `_send` REUSES a live token, so the message in
-        # the chat opens the form again at SECTIONS with the cart intact, and
-        # `_subheading` says so in as many words. What would REMOVE the cost is
-        # knowing whether Meta accepts a cycle among non-root screens, which
-        # nobody here has established — and this file does not build on Flow
-        # constructs it has not proven (§110, §191).
+        # THAT IS §202's STATED COST — WHICH §203 HAS SINCE MEASURED AWAY.**
+        # §201 put every category on one screen, so one submission could carry a
+        # biryani, a naan and a Coke; this drill-down cannot return to the
+        # section list, because the only screen that could be returned to is the
+        # root. What makes it survivable is that re-opening works: `_send`
+        # REUSES a live token, so the message in the chat opens the form again
+        # at SECTIONS with the cart intact, and `_subheading` says so in as many
+        # words.
+        #
+        # ⚠️ **AND THE REASON THAT IS STILL THE SHAPE IS NOW A CHOICE, NOT A
+        # CONSTRAINT.** This comment used to say a route back "is a cycle, which
+        # §191 records Meta refusing". §203 asked Meta directly — `flows probe`,
+        # `errors=0` on 2026-10-09 — and **a cycle among non-root screens is
+        # ACCEPTED**. What §191 actually established is narrower: same-screen
+        # navigation is refused, and an ENTRY screen may have no incoming edges.
+        # Neither of those forbids `ITEMS -> CART -> SECTIONS_AGAIN -> ITEMS`.
+        #
+        # So a second copy of the section list, reached from the cart, is
+        # buildable and is what removes the cost. It is not built here because
+        # that is a new published object and a new screen, not because anything
+        # refuses it.
         #
         # A diner who built their cart in the chat or by voice also opens here
         # rather than on their order. `sections_data` answers that in the only
