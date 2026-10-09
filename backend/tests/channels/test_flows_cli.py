@@ -135,3 +135,69 @@ def test_the_names_are_unique_and_match_repairs_vocabulary():
     assert {"cart", "customize", "tracking", "checkout_v2", "checkout_v3", "table"} <= set(
         labels
     )
+
+
+# ------------------------------------------------------------------ the probe
+#
+# §202 shipped a drill-down a diner cannot walk back up, on the strength of
+# §191's assertion that Meta refuses a cycle among screens — an assertion whose
+# two cited refusals are about same-screen navigation and about entry screens,
+# neither of which is a cycle. `probe` is how that stops being an assertion.
+
+
+def test_the_probe_asks_exactly_the_unproven_question():
+    """⚠️ A PROBE THAT FAILS FOR AN UNRELATED REASON ANSWERS THE WRONG QUESTION.
+
+    Two properties make this flow a measurement rather than a guess: it has
+    exactly one root, so §119's entry-screen rule cannot be what refuses it, and
+    it contains a cycle among the screens that are NOT that root, which is the
+    thing nobody here has established.
+    """
+    definition = flows._probe_json()  # noqa: SLF001 — the shape IS the test
+    model = definition["routing_model"]
+
+    reachable = {target for targets in model.values() for target in targets}
+    roots = [name for name in model if name not in reachable]
+    assert roots == ["SECTIONS"], "one root, or §119 is what gets measured"
+
+    # The cycle, named rather than implied: ITEMS -> CART -> SECTIONS_AGAIN ->
+    # ITEMS. Walk it, so a future edit cannot quietly flatten the probe into a
+    # chain that proves nothing.
+    seen: list[str] = []
+    node = "ITEMS"
+    for _ in range(len(model) + 1):
+        seen.append(node)
+        node = model[node][0]
+        if node == "ITEMS":
+            break
+    assert node == "ITEMS", "the probe must contain a cycle"
+    assert seen == ["ITEMS", "CART", "SECTIONS_AGAIN"]
+
+
+def test_every_probe_screen_is_connected_and_declared():
+    """Meta refuses an orphan ("All screens should be connected") and refuses a
+    screen the layout reaches but the model omits. Either would refuse the probe
+    for a reason that is not the question."""
+    definition = flows._probe_json()  # noqa: SLF001
+    model = definition["routing_model"]
+    declared = {screen["id"] for screen in definition["screens"]}
+
+    assert declared == set(model)
+    for name, targets in model.items():
+        for target in targets:
+            assert target in declared, f"{name} -> {target} is not a screen"
+
+    terminal = [s["id"] for s in definition["screens"] if s.get("terminal")]
+    assert terminal == ["DONE"], "one way out, and the model's only dead end"
+    assert model["DONE"] == []
+
+
+def test_the_probe_stores_nothing_it_could_be_mistaken_for():
+    """⚠️ ITS NAME IS NOT ONE `publish` OR `repair` WILL EVER ACT ON.
+
+    `FLOWS` is the vocabulary both of those read, and a probe appearing in it
+    would make a throwaway object publishable — irreversibly, by somebody typing
+    a plausible word.
+    """
+    assert flows.PROBE_NAME not in [label for label, _ in flows.FLOWS]
+    assert "probe" not in [label for label, _ in flows.FLOWS]

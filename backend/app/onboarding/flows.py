@@ -28,6 +28,16 @@ the root it fails twice over: no such python, and no such module.
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows publish 1 all --yes
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows keys
     ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows keys 1
+    ../scripts/with-db.sh nokvo_prod .venv/bin/python -m app.onboarding.flows probe
+
+⚠️ `probe` ASKS META A QUESTION AND STORES NOTHING. It uploads one throwaway
+DRAFT carrying a routing model this repository has not proven — a cycle among
+non-root screens, which is what a way BACK to §202's section list would need —
+and prints `validation_errors` verbatim. No column references it, no diner can
+be sent it, and re-running updates the same object rather than minting another.
+It exists because §191 asserts Meta refuses a cycle while citing two refusals
+that are about something else, and an assertion of that weight should be a
+measurement.
 
 ⚠️ `publish` IS THE ONLY IRREVERSIBLE COMMAND HERE, and without `--yes` it only
 prints what it would do. `status` shows DRAFT vs PUBLISHED, which is the
@@ -462,6 +472,183 @@ async def _keys(restaurant_id: int | None) -> int:
         return 1 if bad else 0
 
 
+#: The flow object the probe uploads. ONE NAME, FOREVER, because
+#: `ensure_order_flow` is idempotent on it: a second probe UPDATES this object
+#: through `POST /<id>/assets` rather than minting another. There is no
+#: `delete_flow` on the Meta client, so an accumulating pile of probes is a pile
+#: somebody has to clear by hand in the Flow Builder.
+PROBE_NAME = "NOKVO Dine routing probe v1"
+
+
+def _probe_json() -> dict:
+    """The routing model §202 could not prove, as the smallest flow that asks.
+
+    ⚠️ **THE QUESTION: DOES META ACCEPT A CYCLE AMONG NON-ROOT SCREENS?**
+    `order_flow_v3` is a drill-down — sections, then the dishes in one of them —
+    and a diner cannot get back to the section list. §119's rule is that the
+    entry screen may have no incoming edges, so the list cannot be returned to
+    while it is the root; and reaching it from anywhere later makes a CYCLE.
+    §191 asserts Meta refuses one ("nothing navigates backwards"), but the two
+    refusals it cites are about same-screen navigation and about entry screens —
+    neither of them is this. The claim has never been tested.
+
+    ⚠️ **AND IT IS A QUESTION ONLY META CAN ANSWER**, which is why this exists as
+    a probe rather than as a judgement. `ensure_order_flow` reports layout
+    problems in `validation_errors` on a **200**, so asking costs one upload and
+    changes nothing: this object is referenced by no column and sent to no
+    diner.
+
+    ⚠️ **EVERY SCREEN IS DELIBERATELY TRIVIAL.** One data slot, one `TextBody`
+    bound to it, one `Footer` — the proven shape, so that the only thing in this
+    flow capable of failing validation is the routing model. A probe that fails
+    for an unrelated reason answers the wrong question and is worse than none.
+
+    The shape mirrors what §202 would ship if the answer is yes:
+
+        SECTIONS -> ITEMS -> CART -> SECTIONS_AGAIN -> ITEMS
+                                  -> DONE
+
+    `SECTIONS` is the only root. `SECTIONS_AGAIN` is a second copy of the list,
+    reached from the cart, which is what "add from another section" needs.
+    """
+    from app.chat import order_flow_v3 as v3
+
+    def screen(name: str, *, terminal: bool = False) -> dict:
+        footer = {
+            "type": "Footer",
+            "label": "Continue",
+            "on-click-action": (
+                {"name": "complete", "payload": {}}
+                if terminal
+                else {"name": "data_exchange", "payload": {}}
+            ),
+        }
+        body: dict = {
+            "id": name,
+            "title": name.replace("_", " ").title()[:30],
+            "data": {"line": {"type": "string", "__example__": name}},
+            "layout": {
+                "type": "SingleColumnLayout",
+                "children": [
+                    {
+                        "type": "Form",
+                        "name": f"{name.lower()}_form",
+                        "children": [
+                            {"type": "TextBody", "text": "${data.line}"},
+                            footer,
+                        ],
+                    }
+                ],
+            },
+        }
+        if terminal:
+            body["terminal"] = True
+            body["success"] = True
+        return body
+
+    return {
+        "version": v3.FLOW_VERSION,
+        "data_api_version": v3.DATA_API_VERSION,
+        "routing_model": {
+            "SECTIONS": ["ITEMS"],
+            "ITEMS": ["CART"],
+            "CART": ["SECTIONS_AGAIN", "DONE"],
+            "SECTIONS_AGAIN": ["ITEMS"],
+            "DONE": [],
+        },
+        "screens": [
+            screen("SECTIONS"),
+            screen("ITEMS"),
+            screen("CART"),
+            screen("SECTIONS_AGAIN"),
+            screen("DONE", terminal=True),
+        ],
+    }
+
+
+async def _probe(restaurant_id: int | None) -> int:
+    """Upload the probe and print Meta's verdict verbatim. Stores nothing.
+
+    ⚠️ **EXITS 0 FOR BOTH ANSWERS, AND THAT IS NOT CARELESSNESS.** `repair.yml`
+    keeps exit codes because "a repair exits non-zero when something is STILL
+    missing after it ran". A probe has done its job the moment Meta answers —
+    a clean refusal is a RESULT, and a red run would read as the probe itself
+    being broken. Non-zero is reserved for not being able to ask at all.
+    """
+    from app.onboarding.meta import MetaOnboardingProvider
+    from app.onboarding.service import _tracking_endpoint
+
+    async with SessionLocal() as db:
+        query = select(WhatsAppAccount).where(
+            WhatsAppAccount.waba_id.is_not(None)
+        )
+        if restaurant_id is not None:
+            query = query.where(WhatsAppAccount.restaurant_id == restaurant_id)
+        account = (await db.execute(query.limit(1))).scalar_one_or_none()
+        if account is None:
+            print("no WABA to probe against")
+            return 1
+
+        try:
+            token = decrypt_json(account.credentials_encrypted).get("access_token")
+        except Exception:  # noqa: BLE001 — an unset local key, usually
+            token = None
+        if not token:
+            # The same trap `_token_state` documents: run from a laptop,
+            # `whatsapp_credentials_key` is unset and every healthy row reads as
+            # unreadable. Say which it is.
+            print(
+                "refused: no readable access token on restaurant "
+                f"{account.restaurant_id}. Run this where "
+                "`whatsapp_credentials_key` is configured."
+            )
+            return 1
+
+        endpoint = _tracking_endpoint(account)
+        print(f"probing waba {account.waba_id} (restaurant {account.restaurant_id})")
+        print(f"  name     {PROBE_NAME}")
+        print("  model    SECTIONS -> ITEMS -> CART -> SECTIONS_AGAIN -> ITEMS")
+        print(f"  endpoint {endpoint or 'NONE'}")
+
+        provider = MetaOnboardingProvider()
+        try:
+            result = await provider.ensure_order_flow(
+                account.waba_id, token, PROBE_NAME, _probe_json(),
+                endpoint_uri=endpoint,
+            )
+        except Exception as exc:  # noqa: BLE001 — the message IS the answer
+            # ⚠️ PASSED THROUGH VERBATIM. `app/api/admin.py` makes the same call
+            # for onboarding refusals: staff are the audience, and Meta's own
+            # words name the construct it would not take.
+            print(f"\n  REFUSED AT THE REQUEST: {type(exc).__name__}: {exc}")
+            return 0
+
+        errors = result.get("validation_errors") or []
+        print(f"\n  flow id  {result.get('id')}")
+        print(f"  status   {result.get('status')}")
+        if errors:
+            print(f"  errors   {len(errors)}")
+            for error in errors:
+                print(f"    - {error}")
+            print(
+                "\n  VERDICT: the cycle is REFUSED. §202's drill-down keeps its "
+                "one-section-per-opening cost, and the comments that say so are "
+                "right."
+            )
+        else:
+            print("  errors   0")
+            print(
+                "\n  VERDICT: the cycle is ACCEPTED. A return path to the "
+                "section list is buildable — see §202 for the shape, and bump "
+                "`order_flow_v3.NAME` to ship it."
+            )
+        print(
+            "\n  Nothing was stored: no column references this flow and no "
+            "diner can be sent it. Delete it in the Flow Builder when done."
+        )
+        return 0
+
+
 async def _prepare_ordering(restaurant_id: int) -> int:
     """Create versioned drafts. Publication remains an explicit separate action."""
     from app.chat import flow, menu_picker
@@ -566,6 +753,15 @@ def main(argv: list[str]) -> int:
                 print(f"not a restaurant id: {argv[2]!r}")
                 return 2
         return asyncio.run(_repair(target))
+    if command == "probe":
+        target = None
+        if len(argv) > 2 and argv[2]:
+            try:
+                target = int(argv[2])
+            except ValueError:
+                print(f"not a restaurant id: {argv[2]!r}")
+                return 2
+        return asyncio.run(_probe(target))
     return _usage()
 
 

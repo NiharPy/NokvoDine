@@ -28,6 +28,7 @@ on:
         type: choice
         options:
           - flows          # provision any Flow, endpoint token or key a live tenant is missing
+          - flows-probe    # ask Meta whether a routing model it has never seen is legal
           - templates      # submit/re-read the marketing templates (§128) on a live WABA
           - flow-exchange  # drive a real checkout exchange and print every screen
           - restart-api    # bounce the api container when a background loop has wedged
@@ -89,6 +90,19 @@ jobs:
           set -euo pipefail
           case "${{ inputs.task }}" in
             flows) CMD="python -m app.onboarding.flows repair ${{ inputs.restaurant_id }}" ;;
+            # ⚠️ HERE AND NOT IN `diagnose.yml` BECAUSE IT WRITES TO META, which
+            # is the same boundary `rider-app-template` sits on: it uploads one
+            # throwaway DRAFT flow and prints the `validation_errors` Meta
+            # answers with. Nothing references that flow, no diner can be sent
+            # it, and re-running updates the same object rather than minting
+            # another — but an upload is an upload, and uploads live here.
+            #
+            # ⚠️ IT EXISTS BECAUSE §191 ASSERTS META REFUSES A CYCLE AMONG
+            # SCREENS while citing two refusals that are about something else,
+            # and §202 pays for that assertion every time a diner wants a dish
+            # from a second section. A claim that costs a product decision
+            # should be a measurement.
+            flows-probe) CMD="python -m app.onboarding.flows probe ${{ inputs.restaurant_id }}" ;;
             # ⚠️ HERE AND NOT IN `diagnose.yml` FOR THE OBVIOUS REASON: it
             # SUBMITS templates to Meta the first time it runs for a tenant.
             # Re-running is a read, which is what makes it safe to use as a
