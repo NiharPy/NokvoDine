@@ -74,6 +74,9 @@ class SittingSweeper:
         self._task: asyncio.Task | None = None
         self.closed_count = 0
         self.cancelled_count = 0
+        #: Idle sittings this loop declined to close because they still owe for
+        #: food (§205). The one thing it can no longer resolve by itself.
+        self.owing_count = 0
 
     # ------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -98,8 +101,9 @@ class SittingSweeper:
                 pass
             self._task = None
         log.info(
-            "sitting sweeper stopped (%d closed, %d unpaid rounds cancelled)",
-            self.closed_count, self.cancelled_count,
+            "sitting sweeper stopped (%d closed, %d unpaid rounds cancelled, "
+            "%d left open owing)",
+            self.closed_count, self.cancelled_count, self.owing_count,
         )
 
     async def _run(self) -> None:
@@ -153,11 +157,11 @@ class SittingSweeper:
         minutes = settings.dine_in_sitting_idle_minutes
         now = datetime.now(UTC)
         cutoff = now - timedelta(minutes=minutes)
-        closed = cancelled = 0
+        closed = cancelled = owing = 0
 
         async with self._sessions() as db:
             if not await self._owns(db):
-                return {"closed": 0, "cancelled": 0}
+                return {"closed": 0, "cancelled": 0, "owing": 0}
 
             open_sittings = list(
                 (
@@ -186,7 +190,29 @@ class SittingSweeper:
 
                 # ⚠️ THE CONSOLE'S OWN CLOSE, not a private copy. Idempotent and
                 # locked, so a staff tap landing in the same second is safe.
-                cancelled += await sittings.close(db, sitting, restaurant)
+                #
+                # ⚠️ **AND SINCE §205 IT CAN REFUSE, WHICH IS THE WHOLE REASON
+                # THIS SWEEPER DID NOT HAVE TO BE DELETED.** A running tab makes
+                # an unpaid round food that was cooked and eaten, so closing a
+                # table that still owes would cancel a served dinner and restore
+                # portions somebody finished an hour ago — on the three-hour
+                # timer, which a long meal reaches by design.
+                #
+                # Skipped rather than forced: `dine_in_sitting_idle_minutes`
+                # exists so a diner is not stuck seated forever, and that is a
+                # convenience. Writing off a real bill to deliver it is not a
+                # trade this loop may make on its own.
+                try:
+                    cancelled += await sittings.close(db, sitting, restaurant)
+                except sittings.Unsettled as owed:
+                    owing += 1
+                    log.info(
+                        "sitting %s on table %s is idle since %s and NOT closed "
+                        "— %s. Staff settle it or record a walk-out.",
+                        sitting.id, sitting.table_id,
+                        last.isoformat(timespec="minutes"), owed,
+                    )
+                    continue
                 closed += 1
                 log.info(
                     "sitting %s on table %s closed by sweeper — idle since %s",
@@ -195,7 +221,13 @@ class SittingSweeper:
 
         self.closed_count += closed
         self.cancelled_count += cancelled
-        return {"closed": closed, "cancelled": cancelled}
+        # ⚠️ REPORTED, NOT JUST SKIPPED. A table left open because it owes is
+        # the one thing this loop can no longer fix by itself, so it has to be
+        # countable — `Diagnose / dine-in` reads the open sittings and this is
+        # the number that says which of them are waiting on money rather than
+        # on a group that has not left yet.
+        self.owing_count += owing
+        return {"closed": closed, "cancelled": cancelled, "owing": owing}
 
     async def _last_activity(self, db, sitting: TableSitting) -> datetime:
         """The most recent thing that happened at this table.

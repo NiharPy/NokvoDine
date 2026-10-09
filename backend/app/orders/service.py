@@ -414,12 +414,31 @@ class OrderService:
         # would otherwise stop receiving orders entirely — every one of them
         # parked in `pending_payment`, invisible, and the first symptom a quiet
         # day. Where it is off, `new` is exactly what it always was.
+        from app.core.config import settings
         from app.orders import payments
 
         db_restaurant = await self._db.get(Restaurant, restaurant_id)
+        # ⚠️ **A DINE-IN ROUND IS NEVER BORN UNPAID, WHATEVER THE FLAG SAYS
+        # (§205).** The mode decides this one, not the deployment switch, and
+        # the reason is what a round IS: a table orders starters, then mains,
+        # then dessert, and the kitchen cooks each one as it arrives. Parking a
+        # round in `pending_payment` would mean a waiter asking for a card
+        # between courses — and `pending_payment` is invisible to the kitchen,
+        # so the food would never be cooked at all.
+        #
+        # The money is collected once, at the end, when staff settle the table:
+        # `app/dine_in/sittings.py:settle`. Delivery and collection are
+        # untouched — they pay before the kitchen starts, which is §124's rule
+        # and the whole reason `payments.enabled` exists.
+        on_the_tab = (
+            settings.dine_in_running_tab
+            and totals.mode is FulfilmentMode.dine_in
+        )
         born = (
             OrderStatus.pending_payment
-            if db_restaurant is not None and payments.enabled(db_restaurant)
+            if db_restaurant is not None
+            and payments.enabled(db_restaurant)
+            and not on_the_tab
             else OrderStatus.new
         )
 

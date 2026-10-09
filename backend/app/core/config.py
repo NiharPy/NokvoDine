@@ -149,6 +149,23 @@ class Settings(BaseSettings):
     # pilot-scoped: the tenants it protects are exactly the ones with dine-in
     # turned on, which is a per-restaurant column and not a rollout cohort.
     dine_in_sitting_idle_minutes: int = 180
+    # README §205. A table's rounds go to the kitchen unpaid and the whole visit
+    # is settled once, by staff, at the end — instead of each round being paid
+    # for before the kitchen sees it.
+    #
+    # ⚠️ **OFF UNTIL THERE IS A WAY TO COLLECT, AND THAT IS NOT CAUTION — IT IS
+    # THE DIFFERENCE BETWEEN THIS AND A FREE RESTAURANT.** With it on and no
+    # settle path, every round reaches the kitchen, nobody is ever charged, and
+    # `sittings.close` refuses every table forever because they all owe. Half of
+    # this change is worse than either end of it.
+    #
+    # ⚠️ **AND GATING THE BIRTH STATUS IS WHAT MAKES THE REST INERT.** Everything
+    # else §205 added — `sittings.tab`, the `Unsettled` refusal, the sweeper's
+    # skip — is keyed on a round that is unpaid AND in `COUNTED`. With this off a
+    # dine-in round is born `pending_payment`, which `OWED` excludes, so the tab
+    # is always zero and every one of those paths behaves exactly as it did
+    # before. One switch, one behaviour.
+    dine_in_running_tab: bool = False
     # ⚠️ EMPTY MEANS EVERY RESTAURANT, NOT NONE. Every `ordering_*` flag above
     # and voice below is scoped by this list, so leaving it empty while turning
     # one of them on ships that feature to every tenant at once.

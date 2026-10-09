@@ -727,23 +727,113 @@ async def test_moving_tables_leaves_the_first_one(db, restaurant, table):
     assert ALICE in await sittings.labels(db, moved.id)
 
 
-async def test_closing_a_sitting_kills_an_unpaid_round_and_the_open_cart(
+async def test_a_dine_in_round_goes_to_the_kitchen_unpaid(
+    orders, carts, db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ **§205: THE MODE DECIDES THIS, NOT THE DEPLOYMENT SWITCH.**
+
+    With diner payments ON, a delivery is born `pending_payment` and the kitchen
+    cannot see it until Cashfree says otherwise. A dine-in round must not be:
+    the table orders starters, then mains, then dessert, and a waiter asking for
+    a card between courses is not the product — worse, `pending_payment` is
+    invisible to the kitchen, so the food would never be cooked at all.
+    """
+    from app.orders import payments as pay
+
+    from app.core.config import settings as _settings
+
+    monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
+    monkeypatch.setattr(_settings, "dine_in_running_tab", True)
+
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    served = await orders.place_order(restaurant.id, ALICE)
+
+    assert served.status is OrderStatus.new, "the kitchen has to be able to see it"
+    assert served.paid_at is None, "and nobody has paid for it yet"
+
+
+async def test_closing_a_table_that_still_owes_is_refused(
+    orders, carts, db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ **THE CHANGE §205 COULD NOT SHIP WITHOUT.**
+
+    `close()` used to cancel every unpaid round, and that was right while money
+    arrived BEFORE the kitchen saw one — nothing had been cooked. A running tab
+    inverts it: an unpaid round is food that was cooked, carried out and eaten.
+    Cancelling it would restore portions somebody has already finished and tell
+    them they "haven't been charged" for the meal they just had.
+
+    The sweeper runs this on a three-hour timer, which a long meal reaches by
+    design — so without the refusal, §205 would write off real dinners.
+    """
+    from app.orders import payments as pay
+
+    from app.core.config import settings as _settings
+
+    monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
+    monkeypatch.setattr(_settings, "dine_in_running_tab", True)
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 2)
+    served = await orders.place_order(restaurant.id, ALICE)
+
+    with pytest.raises(sittings.Unsettled) as refused:
+        await sittings.close(db, seated, restaurant)
+
+    assert refused.value.rounds == 1
+    assert refused.value.owed_paise == served.total_paise
+    # ⚠️ AND IT LEFT EVERYTHING ALONE. A refusal that had already abandoned the
+    # cart or cancelled half the rounds would be worse than closing.
+    await db.refresh(served)
+    await db.refresh(seated)
+    assert served.status is OrderStatus.new
+    assert seated.closed_at is None
+
+
+async def test_the_tab_is_the_sum_of_the_rounds(
+    orders, carts, db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ DERIVED, NEVER STORED — §190's rule for the ₹5 fee, applied to the
+    whole bill. A running total on the sitting is a second writer, and the day
+    one path forgets it the table is billed for food it did not eat."""
+    from app.orders import payments as pay
+
+    from app.core.config import settings as _settings
+
+    monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
+    monkeypatch.setattr(_settings, "dine_in_running_tab", True)
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    first = await orders.place_order(restaurant.id, ALICE)
+    await carts.add_item(restaurant.id, BOB, menu["butter_naan"].id, 2)
+    second = await orders.place_order(restaurant.id, BOB)
+
+    owed, rounds = await sittings.tab(db, seated.id)
+
+    assert [r.id for r in rounds] == [first.id, second.id]
+    assert owed == first.total_paise + second.total_paise
+
+
+async def test_closing_a_sitting_kills_a_legacy_unpaid_round_and_the_open_cart(
     orders, carts, db, restaurant, menu, seated
 ):
     """⚠️ **PORTIONS COME BACK NOW, NOT IN AN HOUR.** `place_order` reserves
     them before any money arrives, and the SLA sweeper would otherwise hold
     them for the rest of the 60-minute window — stock withheld from the next
-    table for diners who have gone home."""
-    from app.orders import payments as pay
+    table for diners who have gone home.
 
-    monkeyed = pay.enabled
-    pay.enabled = lambda restaurant: True  # born pending_payment
-    try:
-        await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
-        unpaid = await orders.place_order(restaurant.id, ALICE)
-        assert unpaid.status is OrderStatus.pending_payment
-    finally:
-        pay.enabled = monkeyed
+    ⚠️ **AND THIS IS NOW THE LEGACY CASE, WHICH IS WHY IT IS STILL HERE.** A
+    `pending_payment` dine-in round cannot be created after §205 — but rows
+    written before it can still exist, and for those the old reasoning holds
+    exactly: nobody cooked them, so cancelling costs a diner nothing and
+    returns stock. `sittings.OWED` excludes `pending_payment` precisely so this
+    case and a served round are told apart.
+    """
+    from app.models.order import OrderStatus as _Status
+
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    unpaid = await orders.place_order(restaurant.id, ALICE)
+    # Written as a pre-§205 row would have been, which is the only way one can
+    # exist now.
+    unpaid.status = _Status.pending_payment
+    await db.commit()
 
     # And a round still being built.
     await carts.add_item(restaurant.id, BOB, menu["butter_naan"].id, 1)
@@ -849,3 +939,35 @@ def test_dine_in_changed_no_published_flow_json():
     # v3.5 — SECTIONS and ITEMS. See the note above; the name moved with it.
     assert digest(v3.flow_json()) == "36ca84d4ffa00bb9"
     assert digest(flowmod.flow_json()) == "d5d95675cecbf4e9"
+
+
+async def test_with_the_tab_off_nothing_about_dine_in_changes(
+    orders, carts, db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ **THE GATE HAS TO MAKE THE WHOLE OF §205 INERT, NOT SOME OF IT.**
+
+    Half of this change is worse than either end: rounds reaching the kitchen
+    with no way to collect, and `close()` then refusing every table forever
+    because they all owe. The switch is on the BIRTH STATUS alone, and this is
+    the assertion that the rest follows from it — `OWED` excludes
+    `pending_payment`, so a round born unpaid-and-invisible leaves the tab at
+    zero, the refusal unarmed and the sweeper exactly as §200 built it.
+    """
+    from app.core.config import settings as _settings
+    from app.orders import payments as pay
+
+    monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
+    monkeypatch.setattr(_settings, "dine_in_running_tab", False)
+
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    unpaid = await orders.place_order(restaurant.id, ALICE)
+
+    assert unpaid.status is OrderStatus.pending_payment, "the old model, intact"
+    owed, rounds = await sittings.tab(db, seated.id)
+    assert (owed, rounds) == (0, []), "so nothing is owed and nothing refuses"
+
+    cancelled = await sittings.close(db, seated, restaurant)
+
+    assert cancelled == 1
+    await db.refresh(seated)
+    assert seated.closed_at is not None

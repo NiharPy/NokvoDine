@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.menu import inventory
 from app.models.cart import Cart, CartStatus
-from app.models.order import CancelledBy, Order, OrderStatus
+from app.models.order import COUNTED, CancelledBy, Order, OrderStatus
 from app.models.restaurant import Restaurant
 from app.models.table import RestaurantTable, TableSitting, TableSittingMember
 from app.orders import notify
@@ -36,6 +36,79 @@ log = logging.getLogger("nokvo.dine_in")
 #: it was never paid for, so the kitchen never saw it. `app/orders/sla.py` makes
 #: the same distinction in the same words for the same case.
 CLOSED_UNPAID = "the table was closed before this was paid for"
+
+
+class Unsettled(Exception):
+    """Raised when a sitting with food on it is asked to close (§205).
+
+    Carries the amount so the refusal can name it — "₹1,240 is unsettled" is
+    an answer staff can act on and "cannot close" is not.
+    """
+
+    def __init__(self, owed_paise: int, rounds: int) -> None:
+        self.owed_paise = owed_paise
+        self.rounds = rounds
+        super().__init__(
+            f"{rounds} round(s) on this table are unsettled "
+            f"({owed_paise / 100:.2f})"
+        )
+
+
+#: Statuses a round can hold while it is still OWED — `COUNTED`, exactly.
+#:
+#: ⚠️ **NOT A TUPLE WRITTEN OUT HERE, AND `app/models/order.py` SAYS WHY AT
+#: LENGTH.** `COUNTED` is derived from the enum because the hand-written version
+#: of it (`(new, completed)`) silently excluded `preparing` and
+#: `out_for_delivery` from revenue for weeks after they were added — "a literal
+#: tuple cannot notice a new state; a derivation cannot miss one. Any question
+#: of the form 'did this order count?' asks here." Whether a table owes for a
+#: round is that question with money on it.
+#:
+#: ⚠️ **AND IT EXCLUDES `pending_payment`, WHICH IS THE LEGACY SPLIT.** Before
+#: §205 a dine-in round was born unpaid and invisible to the kitchen, and
+#: `_cancel_unpaid_rounds` killed it when the table closed because nobody had
+#: cooked it. Those rows can still exist. A round born AFTER §205 reaches the
+#: kitchen immediately, so an unpaid one is food that was SERVED — never to be
+#: cancelled and never to be swept. The two look identical in `paid_at` and mean
+#: opposite things; `NOT_PLACED` is what tells them apart, and `COUNTED` already
+#: honours it.
+OWED = COUNTED
+
+
+async def tab(db: AsyncSession, sitting_id: int) -> tuple[int, list[Order]]:
+    """What this table owes, and the rounds behind it.
+
+    ⚠️ **DERIVED, NEVER STORED — §190's RULE FOR THE ₹5 FEE, APPLIED TO THE
+    WHOLE BILL.** That section refused to stamp the fee and derived it instead,
+    because "a second writer is how two definitions drift apart". A running
+    total on the sitting would be exactly that second writer: it would have to
+    be incremented by every placement, decremented by every cancellation, and
+    the day one path forgot, the table would be billed for food it did not eat
+    or served food nobody charged for.
+
+    ⚠️ **AND THE ₹5 IS ALREADY INSIDE THESE TOTALS.** `calculate_totals` stamps
+    the sitting's fee onto the first round that clears `DINE_IN_FEE_FROM_PAISE`,
+    and it is the RESTAURANT's cost — a diner eating in "is never charged a
+    platform fee and never shown one". So this adds nothing to the sum; a bill
+    that appended ₹5 would be charging the diner for something §190 says is not
+    theirs.
+    """
+    rounds = list(
+        (
+            await db.execute(
+                select(Order)
+                .where(
+                    Order.table_sitting_id == sitting_id,
+                    Order.status.in_(OWED),
+                    Order.paid_at.is_(None),
+                )
+                .order_by(Order.created_at, Order.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return sum(int(r.total_paise) for r in rounds), rounds
 
 
 def label_for(diner_wa_id: str, display_name: str | None) -> str:
@@ -259,6 +332,15 @@ async def close(
     `refundable_paise` treats it as a full refund, which is correct and, for an
     unpaid round, moot: `notify._money_sentence` says "you haven't been charged"
     when `paid_at` is NULL.
+
+    ⚠️ **AND SINCE §205 IT REFUSES A TABLE THAT STILL OWES FOR ITS FOOD.** The
+    paragraph above was written when money arrived BEFORE the kitchen saw a
+    round, which made "an unpaid round dies now" obviously right: nothing had
+    been cooked. A running tab inverts it — an unpaid round is food that was
+    cooked, carried out and eaten — so cancelling it would restore portions
+    somebody has already finished and tell a diner they "haven't been charged"
+    for a meal they just ate. `Unsettled` names the amount instead, and staff
+    settle it or record a walk-out.
     """
     locked = await db.scalar(
         select(TableSitting)
@@ -267,6 +349,13 @@ async def close(
     )
     if locked is None or locked.closed_at is not None:
         return 0
+
+    # ⚠️ BEFORE ANYTHING IS CANCELLED OR ABANDONED, so a refusal leaves the
+    # sitting exactly as it was. Checked inside the lock for the reason the
+    # lock exists: two staff tapping Close must not both read "nothing owed".
+    owed, rounds = await tab(db, locked.id)
+    if rounds:
+        raise Unsettled(owed, len(rounds))
 
     cancelled = await _cancel_unpaid_rounds(db, locked, restaurant)
 
