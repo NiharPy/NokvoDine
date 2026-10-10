@@ -38,6 +38,7 @@ from app.api import (
     rider_app,
     self_delivery,
     hours,
+    photos,
     pricing,
     settlement,
     subscription,
@@ -449,6 +450,8 @@ app.include_router(flows.router)
 app.include_router(delivery.router)
 app.include_router(courier.router)
 app.include_router(pricing.router)
+# `/api/photos` — the pictures `/dine` shows. Owner-facing and tenant-scoped.
+app.include_router(photos.router)
 # README §206. When the kitchen takes orders — its own router for
 # `pricing.py`'s reason: opening hours are not a delivery setting.
 app.include_router(hours.router)

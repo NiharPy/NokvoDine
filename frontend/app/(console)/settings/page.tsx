@@ -8,6 +8,7 @@ import PlanCard from "@/components/PlanCard";
 import SettlementCard from "@/components/admin/SettlementCard";
 import FeeCard from "@/components/console/FeeCard";
 import HoursCard from "@/components/console/HoursCard";
+import PhotosCard from "@/components/console/PhotosCard";
 import {
   ApiError,
   getDeliverySettings,
@@ -130,7 +131,7 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="Settings"
-        subtitle="Your hours and prep time, delivery area, platform fee, settlement bank account and plan."
+        subtitle="Your hours and prep time, delivery area, photos, platform fee, settlement bank account and plan."
       />
 
       {error && (
@@ -232,6 +233,15 @@ export default function SettingsPage() {
         ) : (
           <p className="text-sm text-neutral-500">Loading your hours…</p>
         )}
+      </div>
+      {/* ⚠️ **AFTER THE HOURS AND BEFORE THE MONEY (§219).** It is the card an
+          owner is most likely to come here for twice — a new sign, a repainted
+          room, a festival menu photographed — where the fee and the settlement
+          account are set once. It carries no state of its own: every
+          `/api/photos` route answers with the whole set, so the card loads
+          itself rather than adding a fourth fetch to this page. */}
+      <div className="mt-8 max-w-xl">
+        <PhotosCard />
       </div>
       <div className="mt-8 max-w-xl">
         {pricing ? (

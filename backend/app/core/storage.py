@@ -256,6 +256,44 @@ def public_url(blob_name: str) -> str:
     return _public_url(blob_name)
 
 
+def blob_in(url: str | None) -> str | None:
+    """The blob name inside one of OUR image URLs, or None.
+
+    ⚠️ **SO A REPLACED PHOTO CAN BE DELETED WITHOUT A SECOND COLUMN.**
+    `menu_items` keeps `image_blob` beside `image_url` and deletes from that;
+    `restaurants.cover_image_url` has no such column and `gallery_image_urls` is
+    a JSON list of strings that `/dine` reads directly — adding a parallel list
+    of blob names would mean two arrays that must stay in step, which is the
+    failure this codebase warns about elsewhere. `_public_url` is deterministic,
+    so the name can simply be read back out.
+
+    ⚠️ **AND IT RETURNS None FOR ANYTHING IT DOES NOT RECOGNISE, WHICH IS THE
+    POINT.** This module's own docstring records that older `menu_items.image_url`
+    values still resolve against Azure while new uploads land in Spaces, so a URL
+    here may well not be ours to delete. Matching only the prefixes this
+    deployment currently writes means the caller deletes what it is certain
+    about and leaves everything else alone — a leaked blob is bounded and
+    listable; deleting a stranger's object is not recoverable.
+    """
+    if not url:
+        return None
+    prefixes = []
+    if settings.spaces_cdn_host:
+        prefixes.append(f"https://{settings.spaces_cdn_host}/")
+    if settings.spaces_bucket and settings.spaces_region:
+        prefixes.append(
+            f"https://{settings.spaces_bucket}."
+            f"{settings.spaces_region}.digitaloceanspaces.com/"
+        )
+    for prefix in prefixes:
+        if url.startswith(prefix):
+            name = url[len(prefix) :].split("?", 1)[0]
+            # A prefix with nothing after it is not a blob, and `delete_blob("")`
+            # is a request nobody meant to make.
+            return name or None
+    return None
+
+
 class StoredImage(NamedTuple):
     """What storing one image produced.
 

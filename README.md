@@ -26771,3 +26771,120 @@ from the real dict and asserts each field came from it.
 | Changed | `frontend/components/ultra/SettlerTable.tsx` — the row rebuilt, `bearer`, `age`, the formula in the summary |
 | Changed | `frontend/lib/api.ts` — `SettlementRow` |
 | Added | `tests/orders/test_settlements.py` (+6) |
+
+## 219. An owner can put their own photographs on their /dine page (2026-10-10)
+
+> in settings add a section, wherevthe rstaurant can add their restaurant
+> pictures that will appear in /dine page, with header image and other images
+> as well.
+
+### The display half has existed for months with nothing able to fill it
+
+Both columns are old and `/dine` already renders them:
+
+| | |
+|---|---|
+| `cover_image_url` | `Cover.tsx`'s three tiers; the card in a rail of twelve, and the header of `/dine/<slug>` |
+| `gallery_image_urls` | `RestaurantPage.tsx`'s "A closer look / Inside *name*" grid |
+
+The only writer was `PATCH /api/admin/restaurants/{id}` — **staff-only, and
+taking a URL rather than a file**, so even a rep had to have uploaded the image
+somewhere else first. An owner with a photograph on their phone had no path at
+all, which is why real restaurants were falling through to `Cover.tsx`'s
+no-photograph tier.
+
+`/api/photos` is four owner-facing routes: get, set cover, clear cover, add
+gallery photo, remove gallery photo. Tenant-scoped through `core/tenancy.py` and
+never from a body — the rule `api/whatsapp.py` states and
+`test_route_authz.py` enforces on the assembled app.
+
+### The cover and the gallery stay apart
+
+⚠️ **NOT ONE LIST WITH A STAR ON IT.** `models/restaurant.py` already argues
+this and these routes keep it: the cover is the one picture a kitchen is
+IDENTIFIED by, and folding it into a reorderable gallery makes a restaurant's
+identity change because somebody dragged a photo. Two endpoints, no "promote to
+cover", and `test_the_cover_and_the_gallery_do_not_borrow_from_each_other` pins
+both directions.
+
+⚠️ **AND THE GALLERY IS STILL NOT A FALLBACK FOR THE COVER.** A kitchen with
+five gallery photos and no cover falls through to `Cover.tsx`'s later tiers,
+because "a picture chosen to sit third in a gallery was not chosen to be the
+thing the kitchen is known by". Clearing the cover is therefore allowed — the
+absence is a designed state, not a broken image — and a restaurant that changed
+its sign is not stuck with last year's photograph because the only way out was
+to upload another.
+
+### Deleting a replaced photo, without a second column
+
+`menu_items` keeps `image_blob` beside `image_url` and deletes from that.
+`restaurants.cover_image_url` has no such column, and `gallery_image_urls` is a
+JSON list of strings that `/dine` maps over directly — a parallel list of blob
+names would be two arrays that must stay in step.
+
+So `storage.blob_in(url)` reads the name back out of one of our own URLs, since
+`_public_url` is deterministic.
+
+⚠️ **IT RETURNS `None` FOR ANYTHING IT DOES NOT RECOGNISE, AND THAT IS THE
+POINT.** `storage.py` records that older `menu_items.image_url` values still
+resolve against Azure while new uploads land in Spaces, so a URL may well not be
+ours to delete. Matching only the prefixes this deployment currently writes
+means the caller deletes what it is certain about: a leaked blob is bounded and
+listable, and deleting a stranger's object is not.
+
+⚠️ **AND THE DELETE RUNS AFTER THE COMMIT, NEVER BEFORE** — the row is what
+`/dine` reads, and an object removed before the database agreed leaves a page
+pointing at a 404. `menu.upload_item_image` orders it the same way. A failure is
+swallowed: the owner's change already succeeded, and a storage hiccup must not
+report their new photograph as failed.
+
+### Two traps worth naming
+
+⚠️ **`gallery_image_urls` IS REPLACED, NEVER `.append`ed.** It is a
+`JSONColumn`: mutating the list in place leaves SQLAlchemy's change detection
+unaware anything happened and no UPDATE is emitted. The upload succeeds, the
+response looks right, and the photo is gone on reload.
+`test_gallery_photos_accumulate_in_the_order_they_were_added` re-reads the row
+rather than trusting the response that claimed it.
+
+⚠️ **A GALLERY PHOTO IS REMOVED BY URL, NOT BY INDEX.** An index is a position
+in a list the caller read earlier, and a second tab — or the owner's own next
+upload — moves it; deleting "number 3" then removes whatever is third NOW, a
+photograph nobody chose. It is a POST rather than a DELETE with a body, because
+a DELETE carrying one is permitted and widely mishandled, and the one thing this
+request must not do is arrive without the field saying which photo.
+
+Removing one that is already gone succeeds. Two tabs, or a double tap, should
+both end with the photo gone rather than with a 404 telling the owner something
+is wrong when they got the outcome they wanted.
+
+### Deliberately left alone
+
+- **The cap is `MAX_GALLERY`, the number the staff schema already validates**,
+  and it is refused BEFORE the upload so a rejected photo costs no storage and
+  no waiting on a phone connection. `gallery_slots_left` is on the payload so
+  the card does not keep its own copy to drift from.
+- **No reordering.** The list is ordered as sent and index 0 shows first; drag
+  handles are a different piece of work and the cover — the one position that
+  matters — is not in this list anyway.
+- **No `next/image`.** These are CDN URLs from our own bucket; it would need the
+  host in `images.remotePatterns` and would rewrite a photograph this card
+  exists to show exactly as stored.
+- **No cache to invalidate.** `RestaurantPage` fetches client-side, so an upload
+  appears on the next page load. Worth knowing before somebody adds
+  `revalidate`.
+- **The dish-photo fallback stays.** `api/discovery.py` fills an empty
+  `cover_image_url` from a menu photo; setting a real cover now overrides it,
+  which is the intent rather than a conflict.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/api/photos.py` — the four routes, `PhotosOut`, `RemoveIn` |
+| Changed | `app/core/storage.py` — `blob_in` |
+| Changed | `app/main.py` — the router |
+| Added | `frontend/components/console/PhotosCard.tsx` |
+| Changed | `frontend/app/(console)/settings/page.tsx`, `lib/api.ts` |
+| Added | `tests/api/test_photos.py` (9) |
+| Changed | `tests/api/conftest.py` — the router the authorisation sweep walks |

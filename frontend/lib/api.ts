@@ -664,6 +664,70 @@ export type RestaurantDocument = {
 
 /** Upload a KYC document before the restaurant exists. Returns a signed handle
  *  the create call redeems — see `backend/app/kyc/staging.py`. */
+
+// ------------------------------------------------- the pictures /dine shows
+//
+// ⚠️ **THE DISPLAY HALF PREDATES THESE ROUTES.** `Cover.tsx` has read
+// `cover_image_url` since §64 and `RestaurantPage.tsx` has drawn
+// `gallery_image_urls` as "Inside <name>"; until §219 the only writer was a
+// staff-only PATCH that took a URL rather than a file, so an owner with a
+// photograph on their phone had no path at all.
+
+export type RestaurantPhotos = {
+  /** The one picture this kitchen is IDENTIFIED by — what a card renders and
+   *  what a diner recognises in a rail of twelve.
+   *
+   *  ⚠️ NOT THE FIRST GALLERY PHOTO, and the server keeps them apart. Folding
+   *  them together would make a restaurant's identity change because somebody
+   *  reordered a gallery. Null is a designed state: `Cover.tsx` has tiers for
+   *  a kitchen with no photograph. */
+  cover_image_url: string | null;
+  /** The room, the counter, the front, the people. Ordered as sent; index 0
+   *  shows first. ⚠️ NOT A FALLBACK FOR THE COVER — a picture chosen to sit
+   *  third in a gallery was not chosen to be the thing the kitchen is known
+   *  by. */
+  gallery_image_urls: string[];
+  /** How many more the gallery will take. ⚠️ FROM THE SERVER rather than a
+   *  `MAX_GALLERY` copy here, which would drift from the cap the API actually
+   *  enforces. */
+  gallery_slots_left: number;
+};
+
+export const getPhotos = () => request<RestaurantPhotos>("/api/photos");
+
+function photoBody(file: File): FormData {
+  const body = new FormData();
+  body.append("file", file);
+  return body;
+}
+
+export const uploadCoverPhoto = (file: File) =>
+  request<RestaurantPhotos>("/api/photos/cover", {
+    method: "POST",
+    body: photoBody(file),
+  });
+
+export const removeCoverPhoto = () =>
+  request<RestaurantPhotos>("/api/photos/cover", { method: "DELETE" });
+
+export const addGalleryPhoto = (file: File) =>
+  request<RestaurantPhotos>("/api/photos/gallery", {
+    method: "POST",
+    body: photoBody(file),
+  });
+
+/** ⚠️ **BY URL AND BY POST, BOTH DELIBERATE.** An index is a position in a list
+ *  this tab read earlier, and a second tab — or the owner's own next upload —
+ *  moves it; a DELETE carrying a body is permitted and widely mishandled, and
+ *  the one thing this request must not do is arrive without the field naming
+ *  which photo. Removing one that is already gone succeeds. */
+export const removeGalleryPhoto = (url: string) =>
+  request<RestaurantPhotos>("/api/photos/gallery/remove", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+  });
+
+
 export async function stageDocument(
   kind: DocumentKind,
   file: File,

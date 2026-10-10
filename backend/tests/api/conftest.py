@@ -307,6 +307,10 @@ async def app(db: AsyncSession):
     # nothing about the pair.
     from app.api.billing import hooks as billing_hooks
     from app.api.billing import router as billing_router
+    # The pictures `/dine` shows (§219). Mounted for `pricing`'s reason below:
+    # so the authorisation sweep walks it, and so `test_photos.py` goes through
+    # the real tenancy chain rather than the router behind it.
+    from app.api.photos import router as photos_router
     # Who pays NOKVO's per-order fee. Mounted so the authorisation sweep walks
     # it and so `test_pricing.py` goes through the real tenancy chain rather
     # than the service behind it.
@@ -339,6 +343,7 @@ async def app(db: AsyncSession):
     application.include_router(pricing_router)
     application.include_router(tables_router)
     application.include_router(hours_router)
+    application.include_router(photos_router)
     application.dependency_overrides[get_session] = lambda: db
     return application
 
