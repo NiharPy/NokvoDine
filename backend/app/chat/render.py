@@ -145,6 +145,49 @@ def fulfilment_question(body: str) -> dict:
     )
 
 
+def round_placed(
+    order_code: str,
+    round_paise: int,
+    *,
+    table_label: str,
+    tab_paise: int | None,
+) -> dict:
+    """A table's round is with the kitchen. The bill is not due yet.
+
+    ⚠️ **THE DELIVERY WORDING IS WRONG HERE IN TWO WAYS, WHICH IS WHY THIS
+    EXISTS.** `place` otherwise says "Order X is with the kitchen — ₹462. I'll
+    let you know as soon as they start cooking." On a running tab that names a
+    ROUND total as though it were the bill, and promises a cooking update to
+    somebody who can see the kitchen from their chair.
+
+    ⚠️ **THE RUNNING TOTAL IS THE NUMBER THAT MATTERS, AND IT IS OPTIONAL.**
+    `tab_paise` is None when the tab is off — rounds are then born
+    `pending_payment`, which `sittings.OWED` excludes, so the derived tab is
+    zero and a confirmation claiming "₹0 so far" would be worse than silence.
+    The caller branches on the same flag `place_order` does.
+
+    ⚠️ **AND IT CARRIES THE BUTTON THAT RE-OPENS THE MENU**, because §191 said
+    that already happened and nothing did it. A table that has just eaten a
+    round is the most likely diner in the product to want another one.
+    """
+    lines = [
+        f"✅ Round *{order_code}* is with the kitchen — "
+        f"{rupees(round_paise)} for this round."
+    ]
+    if tab_paise is not None:
+        lines.append("")
+        lines.append(
+            f"*{table_label}* so far: {rupees(tab_paise)}. "
+            "Nothing to pay yet — ask the staff for the bill when you're done "
+            "and it'll come here."
+        )
+    return payloads.buttons(
+        "",
+        "\n".join(lines),
+        [{"id": TABLE_MENU, "title": "Order more"}],
+    )
+
+
 def mode_confirmed(restaurant: Restaurant, takeaway: bool) -> dict:
     """Say the choice back, because a tap with no answer reads as a dropped tap.
 
@@ -358,6 +401,21 @@ MODE = "mode"
 #: §169 says why: an offer, an answer and an act are three things.
 DELIVERY = "delivery"
 TAKEAWAY_MODE = "takeaway"
+
+#: "Show me the menu again" from a table, after a round has been placed.
+#:
+#: ⚠️ **§191 SAID THIS ALREADY HAPPENED AND NOTHING DID IT.** Its words were that
+#: "a diner wanting a SECOND ROUND gets the Flow offered again after this one is
+#: placed, which is what a round is" — and `table_flow.offer` was called from
+#: exactly one place, the scan branch in `webhooks.py`. So a table could order
+#: once and then had to find the sticker again. This id is the tap that closes
+#: that, and `navigation.MenuNavigation` is where it lands.
+#:
+#: ⚠️ **NOT `MORE`, WHICH IS MENU PAGING.** That id carries a page number and
+#: answers "show me the next eight dishes"; this one re-opens a Flow. One id
+#: doing both would mean its handler deciding which was meant from the absence
+#: of an argument.
+TABLE_MENU = "tablemenu"
 
 _CART_ACTIONS = (
     CART, EDIT, LINE, INC, DEC, DEL, CHECKOUT, TAKEAWAY, MODE, CLEAR, UNDO

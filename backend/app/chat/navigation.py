@@ -45,6 +45,7 @@ from app.core.observability import ADDRESS_VERIFICATION_RETRIES
 from app.models.menu import MenuCategory, MenuItem
 from app.models.order import FulfilmentMode
 from app.models.restaurant import FulfilmentModes, Restaurant
+from app.models.table import TableSitting
 from app.models.whatsapp import WhatsAppAccount
 
 log = logging.getLogger("nokvo.chat.navigation")
@@ -102,6 +103,54 @@ async def unanswered_fulfilment(
     # with no cart has plainly not answered, which is the same answer.
     cart = await CartService(db).get_cart(restaurant.id, diner_wa_id)
     return cart is None or not cart.fulfilment_chosen
+
+
+async def _table_menu_again(
+    db: AsyncSession, restaurant: Restaurant, diner_wa_id: str
+) -> list[dict] | None:
+    """The dine-in form, re-offered to one seated diner. None if not seated.
+
+    ⚠️ **IT RESOLVES THE SEAT FRESH, RATHER THAN TRUSTING THE BUTTON.** A reply
+    id lives in a chat forever: a diner tapping "Order more" an hour after staff
+    closed the table is asking for a form that would write into a sitting nobody
+    is at. `sittings.seated_at` is the same predicate `CartService.get_cart`
+    reads on every message, and §190's rule is that the seat is resolved per
+    message precisely so a closed table stops sharing a cart.
+
+    ⚠️ **AND IT SENDS TO THE TAPPER ONLY**, which is the difference from
+    `app/dine_in/resend.py`. That is staff saying "the table lost the menu" and
+    goes to every phone; this is one diner asking for it, and three other people
+    at the table did not.
+    """
+    from app.chat import table_flow
+    from app.dine_in import sittings
+
+    sitting_id = await sittings.seated_at(db, restaurant.id, diner_wa_id)
+    if sitting_id is None:
+        return None
+
+    sitting = await db.get(TableSitting, sitting_id)
+    label = (
+        sitting.table.label
+        if sitting is not None and sitting.table is not None
+        else "your table"
+    )
+    account = (
+        await db.execute(
+            select(WhatsAppAccount).where(
+                WhatsAppAccount.restaurant_id == restaurant.id
+            )
+        )
+    ).scalar_one_or_none()
+    if account is None:
+        return None
+
+    try:
+        form = await table_flow.offer(db, account, restaurant, diner_wa_id, label)
+    except Exception:  # noqa: BLE001 — the chat path is a working menu
+        log.exception("could not re-offer the table flow; falling back")
+        return None
+    return None if form is None else [form]
 
 
 async def _menu_flow(
@@ -236,6 +285,21 @@ class MenuNavigation:
                     return await self._category(restaurant, slug)
             page = int(args[0]) if args and args[0].isdigit() else 0
             return await menu(self._db, restaurant, page)
+
+        if action == render.TABLE_MENU:
+            # ⚠️ **§191 SAID THIS ALREADY HAPPENED (README §209).** Its words:
+            # "a diner wanting a SECOND ROUND gets the Flow offered again after
+            # this one is placed, which is what a round is". `table_flow.offer`
+            # was called from one place — the scan branch in `webhooks.py` — so
+            # a table could order once and then had to go and find the sticker
+            # again. This is the tap that closes it.
+            offered = await _table_menu_again(self._db, restaurant, diner_wa_id)
+            if offered is not None:
+                return offered
+            # Not seated any more, or the form declined. The ordinary menu is
+            # the honest fallback — `order_from` is the same ladder a greeting
+            # uses — and `table_flow.offer` has already recorded why.
+            return await order_from(self._db, restaurant, diner_wa_id)
 
         if action == render.CATEGORY and args:
             session = await _session(self._db, restaurant.id, diner_wa_id)
@@ -871,6 +935,18 @@ class CartNavigation:
                 await self._ask_for_payment(restaurant, order, address),
             )
 
+        # ⚠️ **A TABLE'S ROUND IS CONFIRMED DIFFERENTLY, AND THE BRANCH IS HERE
+        # BECAUSE THIS IS THE ONE CHOKE POINT (README §209).** The sentence
+        # below names a total as though it were the bill and promises a cooking
+        # update to somebody who can see the kitchen from their chair — both
+        # wrong for a visit that is billed once, at the end.
+        if order.fulfilment_mode is FulfilmentMode.dine_in:
+            return await self._done(
+                restaurant.id,
+                diner_wa_id,
+                [await self._round_placed(restaurant, order)],
+            )
+
         return await self._done(
             restaurant.id,
             diner_wa_id,
@@ -886,6 +962,37 @@ class CartNavigation:
                     "as they start cooking.",
                 )
             ],
+        )
+
+    async def _round_placed(self, restaurant: Restaurant, order) -> dict:
+        """The confirmation a table gets, with the button that reopens the menu.
+
+        ⚠️ **THE RUNNING TOTAL IS ONLY CLAIMED WHEN THERE IS ONE.**
+        `sittings.tab` excludes `pending_payment`, so with `dine_in_running_tab`
+        off — which is production today — every round is born unpaid-and-invisible
+        and the derived tab is zero. A confirmation reading "₹0 so far" after
+        somebody ordered ₹462 of food is worse than one that says nothing, so the
+        number is passed as None and `render.round_placed` drops the line.
+        Branched on the same flag `place_order` reads, for the same reason.
+        """
+        from app.core.config import settings
+        from app.dine_in import sittings
+
+        label = "Your table"
+        tab_paise: int | None = None
+        if order.table_sitting_id is not None:
+            sitting = await self._db.get(TableSitting, order.table_sitting_id)
+            if sitting is not None and sitting.table is not None:
+                label = sitting.table.label
+            if settings.dine_in_running_tab:
+                tab_paise, _ = await sittings.tab(
+                    self._db, order.table_sitting_id
+                )
+        return render.round_placed(
+            order.code,
+            int(order.total_paise),
+            table_label=label,
+            tab_paise=tab_paise,
         )
 
     async def _ask_for_payment(self, restaurant, order, address) -> list[dict]:

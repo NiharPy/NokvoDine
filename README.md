@@ -25748,3 +25748,70 @@ in the application log with its counts.
 | Changed | `app/messaging/gate.py` — `WINDOW` and `within_window` moved in; `notifier.py` delegates |
 | Changed | `frontend/.../TableCard.tsx`, `lib/api.ts` — Redo first, because it is the button that changes nothing |
 | Added | `tests/cart/test_table_redo.py` (7) |
+
+### ⚠️ §209 (continued): what the table is told, and the round that had no way back
+
+Two things §205 left wrong on the DINER's side, found by watching a real table.
+
+**The confirmation was the delivery one.** `place` said *"Order ND123 is with the
+kitchen — ₹462. I'll let you know as soon as they start cooking."* Wrong twice
+for a visit billed once at the end: it names a ROUND total as though it were the
+bill, and promises a cooking update to somebody who can see the kitchen from
+their chair. `render.round_placed` says what is true instead — the round, the
+table's running total, and that nothing is due until they ask.
+
+⚠️ **AND THE RUNNING TOTAL IS ONLY CLAIMED WHEN THERE IS ONE.** `sittings.tab`
+excludes `pending_payment`, so with `dine_in_running_tab` off — production today
+— every round is born unpaid-and-invisible and the derived tab is **zero**. A
+confirmation reading "₹0 so far" after somebody ordered ₹320 of food is worse
+than one that says nothing, so the caller passes None and the line is dropped.
+Branched on the same flag `place_order` reads.
+
+### ⚠️ §191 said the form came back after a round. Nothing did it
+
+Its words were that "a diner wanting a SECOND ROUND gets the Flow offered again
+after this one is placed, which is what a round is". `table_flow.offer` was
+called from **exactly one place** — the scan branch in `webhooks.py` — so a
+table could order once and then had to go and find the sticker again.
+
+This is the third claim of this shape found in two days: §201 found the runbook
+advertising a `tags` field that does not exist, §208 found `terms.py` promising
+a resend nothing could perform. ⚠️ **A section asserting a behaviour is not
+evidence the behaviour exists**, and the three of them did not announce
+themselves — each was discovered by somebody asking for the thing it promised.
+
+`render.TABLE_MENU` is the tap that closes it, on the confirmation, dispatched
+in `MenuNavigation.handle` beside `MORE` and `CATEGORY`.
+
+⚠️ **THE SEAT IS RESOLVED FRESH RATHER THAN TRUSTED FROM THE BUTTON.** A reply
+id lives in a chat forever, so a diner tapping "Order more" an hour after staff
+closed the table is asking for a form that would write into a sitting nobody is
+at. `sittings.seated_at` is the same predicate `CartService.get_cart` reads on
+every message — §190's rule, which exists so a closed table stops sharing a
+cart — and a closed one falls back to the ordinary menu.
+
+⚠️ **AND IT SENDS TO THE TAPPER ONLY**, which is the difference from
+`app/dine_in/resend.py`. That is staff saying "the table lost the menu" and goes
+to every phone; this is one diner asking, and three other people at the table
+did not.
+
+⚠️ **NOT `MORE`, WHICH IS MENU PAGING.** That id carries a page number and
+answers "show me the next eight dishes"; this one re-opens a Flow. One id doing
+both would mean its handler inferring which was meant from a missing argument.
+
+### Still not flipped
+
+`dine_in_running_tab` is false, and ⚠️ **the secret does not exist in Key Vault
+at all** — so production reads the code default and dine-in is still
+pay-per-round. That is the switch that stops the payment ask after a round, and
+it is deliberately a separate decision: it moves the restaurant to
+served-then-billed, and `close()` refuses an unsettled table rather than writing
+one off, because a walk-out should be a recorded act by a person and there is no
+path for one yet.
+
+| | |
+|---|---|
+| Added | `app/chat/render.py` — `round_placed`, `TABLE_MENU` |
+| Added | `app/chat/navigation.py` — `_round_placed`, `_table_menu_again`, the `TABLE_MENU` branch |
+| Changed | `app/chat/navigation.py` — `place` branches for `FulfilmentMode.dine_in` |
+| Added | `tests/cart/test_round_confirmation.py` (5) |
