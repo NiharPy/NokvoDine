@@ -126,7 +126,22 @@ def _setting_note() -> str:
         f"restaurants {sorted(pilots)}" if pilots else "EVERY restaurant (the list is empty)"
     )
     published = "published" if settings.ordering_table_flow_published else "DRAFT mode"
-    return f"ordering_table_flow_enabled is true for {where}, sending in {published}."
+    # ⚠️ **THE FOURTH GATE, ADDED LATE AND REPORTED HERE FOR §197's REASON.**
+    # §205 made how a table PAYS a deployment setting and this report did not
+    # grow with it — which is exactly the drift §197 wrote a test about. It
+    # decides what a diner is told after every round: with it off they are asked
+    # for money per round, and the round confirmation and "Order more" button
+    # §209 added are never reached.
+    tab = (
+        "a running tab settled by staff"
+        if settings.dine_in_running_tab
+        else "PAID PER ROUND — dine_in_running_tab is false, so §205's tab and "
+        "§209's round confirmation are both inert"
+    )
+    return (
+        f"ordering_table_flow_enabled is true for {where}, sending in "
+        f"{published}.\n  Money: {tab}."
+    )
 
 
 async def status(db) -> int:
