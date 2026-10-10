@@ -26888,3 +26888,197 @@ is wrong when they got the outcome they wanted.
 | Changed | `frontend/app/(console)/settings/page.tsx`, `lib/api.ts` |
 | Added | `tests/api/test_photos.py` (9) |
 | Changed | `tests/api/conftest.py` — the router the authorisation sweep walks |
+
+## 220. The fee card tells the truth about dine-in, and saves on a button (2026-10-11)
+
+> is this working properly : Platform fee / NOKVO charges ₹7.50 on an order you
+> deliver and ₹5 on one the diner collects. Choose who pays it. […] check and
+> also create a save button for that
+
+It worked mechanically — the switch moved, the audit row landed, the figures
+came from the server. Two things were wrong anyway.
+
+### 1. It said "choose who pays it" about a choice dine-in does not have
+
+`app/cart/service.py` forces the kitchen to bear the fee on a dine-in round:
+
+> ⚠️ **AND THE DINER IS NEVER CHARGED IT, WHATEVER THE KITCHEN'S SWITCH SAYS.**
+> §185 gave a restaurant the choice of bearing the fee on delivery and
+> collection; on dine-in there is no choice, which is a commercial term and not
+> a bug.
+
+The card named delivery and collection and **never mentioned dine-in at all**.
+So an owner who picked "Add it to the diner's bill" was still paying the dine-in
+fee out of their payout, with nothing on screen to explain it — the gap found by
+reading the card against the code it describes, not by anything failing.
+
+Three facts now travel on `/api/pricing` so the card can say it:
+
+| | |
+|---|---|
+| `dine_in_platform_fee_paise` | ₹5 — and **once per sitting**, not per round (§190), so the copy must not say "per order" about this one |
+| `dine_in_fee_from_paise` | the subtotal a sitting clears before it is due at all |
+| `dine_in_enabled` | whether to say any of it |
+
+⚠️ **THE THRESHOLD TRAVELS FOR THE REASON THE FEES ALREADY DO.** A number
+hard-coded in the console is one that disagrees with the backend the day it
+moves — the argument `PricingOut` already makes about ₹7.50.
+
+⚠️ **AND THE NOTE IS HIDDEN ON A KITCHEN WITH NO TABLES.** A paragraph about
+losing a choice you never had, for a service you do not offer, is worse than no
+paragraph: it crowds out the two that do apply.
+
+### 2. One tap moved real money
+
+Clicking an option **PATCHed immediately** — in the direction that costs the
+kitchen the fee on every future order, with no confirmation and nothing to
+cancel. A radio group that is also a commitment is the pattern this console
+avoids everywhere money is involved; `PayStep` makes the same argument about
+never submitting a payment form on mount.
+
+The choice is now local until **Save**, with Cancel beside it and one status
+line: *Not saved yet* beats *Saved*, because an owner who changed their mind
+after saving needs to know the newer thing is the one not stored.
+
+⚠️ **SEEDED FROM THE PROP, NOT MIRRORED INTO IT.** A `useEffect` syncing local
+state to `pricing` would fight the user — the parent's `onChange` lands a moment
+after the save, and re-seeding on every render would undo a selection somebody
+was still looking at.
+
+⚠️ Save is disabled until something actually changed, so it cannot re-send the
+stored value. `update_pricing` already writes no audit row for a no-op, so this
+is tidiness rather than correctness — but it also means the button never lies
+about having something to do.
+
+### Deliberately left alone
+
+- **The switch stays one field for both delivery and collection.** A restaurant
+  does not get to bear the fee on collections and pass it on deliveries; that is
+  `app/models/restaurant.py`'s rule and this is not the place to revisit it.
+- **The fee amounts stay read-only.** Both are terms in a signed agreement; a
+  route that accepted one would let a restaurant choose what NOKVO earns.
+- **Dine-in is not offered as a third option.** It is not a setting — it is a
+  commercial term, and rendering it as a disabled control would imply it could
+  be enabled.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/schemas/pricing.py`, `app/api/pricing.py` — the three dine-in fields |
+| Changed | `frontend/components/console/FeeCard.tsx` — local choice, Save/Cancel, the dine-in note |
+| Changed | `frontend/lib/api.ts` — `PricingSettings` |
+| Added | `tests/api/test_pricing.py` (+3) |
+
+## 221. The table's menu is sections, then dishes (2026-10-11)
+
+> can you edit the whatsapp flow of table to act have sections and then items
+> like the delivery order flow
+
+### §191 deferred exactly this, and §202 unblocked it
+
+§191's own "deliberately left alone" list said so:
+
+> **Categories.** The MENU screen is one flat list in menu order — ⚠️ **capped
+> at 40 dishes, and a kitchen with more falls back to the chat path rather than
+> being shown part of its menu**. Grouping needs either `NavigationList` or an
+> endpoint-driven second screen, and both wait for the component to be proven.
+
+§202 built the endpoint-driven second screen in `order_flow_v3` and §203
+measured it against Meta. The component is proven; this is the deferred item
+collected.
+
+### The flat screen's real cost was the cap, not the scrolling
+
+`MAX_DISHES = 40` counted **every available dish on the menu**. An ordinary full
+dine-in menu has more than that, so `offer` returned `menu_too_large` and the
+table got the conversational path — *silently*, because falling back is correct
+behaviour and nothing looked broken. The commonest real tenant was the one that
+never saw the form.
+
+So the cap moves to one section (`MAX_DISHES_PER_SECTION = 30`), where exceeding
+it costs the tail of one unusually long category instead of the whole form. A
+section with 30+ dishes in it is rare; a menu with 40+ is not.
+
+```
+before   MENU ──────────────────► CART        one CheckboxGroup, 40-dish cap on the menu
+after    SECTIONS ──► ITEMS ────► CART        a radio, then one section's dishes
+```
+
+### What the flat screen bought is paid for by rounds, not lost
+
+Its docstring defended itself: *"a diner picking from two categories needs no
+second visit"*. The graph is linear — Meta allows one root and §119 refuses an
+edge into it — so one pass through the form browses one section.
+
+⚠️ **FOR A TABLE THAT IS THE SHAPE OF THE MEAL, NOT A LIMITATION.** Starters are
+a round, mains are the next, and the Flow is offered again each time one is
+placed. §190 charges the dine-in fee **once per sitting**, so a second round
+costs the kitchen nothing. A delivery order cannot do that, which is why
+`order_flow_v3` carries the same restriction as a real one.
+
+⚠️ **AND A ROUND CAN STILL CROSS SECTIONS ANYWAY.** `ITEMS` only *shows* one
+section; the endpoint adds whatever dish ids it is handed, so a submission
+naming a dish from elsewhere on the menu still lands.
+`test_picking_dishes_fills_the_tables_cart_and_answers_with_it` pins that
+deliberately.
+
+⚠️ §203 measured that Meta accepts a cycle among non-root screens, so an
+"another section" edge is **possible**. It is simply not what a round is.
+
+### Reused, not retyped
+
+`sections_for` and `dishes_in` delegate to `order_flow_v3.menu_sections` and
+`section_dishes`. Those already answer exactly these questions and carry the two
+rules that matter: a section whose every dish sold out is not listed (an `ITEMS`
+screen behind an empty `data-source` is one of §44's refusals), and photographs
+reorder nothing.
+
+⚠️ **THE IMPORTS ARE DEFERRED BECAUSE THE DEPENDENCY RUNS THE OTHER WAY.**
+`order_flow_v3` imports `table_flow` at module level — it shares `EXAMPLE_IMAGE`,
+§195's shared lesson — so a module-level import here is a cycle.
+
+### Differences from v3, each for a reason
+
+| | |
+|---|---|
+| The heading names the table | the one thing v3's sections screen does not say. A diner who scanned a sticker has to see the form knows which table before adding to a bill somebody else is also adding to |
+| "already on this table's round" | v3 says "in your order". One cart serves the sitting, so the count may be dishes somebody across the table tapped |
+| No fulfilment radio | a seated diner is not choosing delivery |
+| `section` is `required`, `picked` is not | every kitchen that can open the form has a section, and SECTIONS is the root so an empty submission has nowhere to go back to. A diner who opened a section and changed their mind still has to reach a cart that may hold somebody else's picks |
+
+### The readiness report lost a limit it should never have mirrored
+
+`dine_in/enable.py:_menu` read `table_flow.MAX_DISHES` to count only the dishes
+the form would show. With the cap gone from the flow there is no whole-menu
+horizon left to mirror — and keeping a prefix would now **understate** the
+problem the report exists to find: a kitchen whose unphotographed dishes all
+sort late would report a clean thumbnail count and still render as bare titles
+past the fortieth dish.
+
+### ⚠️ This needs provisioning AND publishing before a diner sees it
+
+`NAME` is the version — a published flow cannot be edited in place — so this is
+`NOKVO Dine table v2`. `_provision_table_flow` compares the stored flow's name
+against it, logs *"is not 'NOKVO Dine table v2'; re-provisioning"*, and creates a
+new object **as a draft**. The order is therefore:
+
+1. deploy
+2. `flows repair` (or wait for the hourly reconciler) — creates the v2 draft
+3. `publish-flows.yml`, the manual workflow gated on typing PUBLISH
+4. only then is `ordering_table_flow_published` a true statement again
+
+⚠️ **CHECK THAT FLAG IN KEY VAULT RATHER THAN ASSUMING IT, BECAUSE §204 IS
+EXACTLY THIS MISTAKE.** §201–§203 were each written believing the v3 flags were
+false; both had been true in production for a month. `offer` sends
+`draft=not ordering_table_flow_published`, so a true flag plus a freshly
+provisioned draft is a form sent to diners as published while Meta still holds
+it as a draft.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/chat/table_flow.py` — `SECTIONS`/`ITEMS`, `sections_data`, `items_data`, `sections_for`, `dishes_in`, the exchange handler, `NAME` |
+| Changed | `app/dine_in/enable.py` — the readiness count loses the whole-menu cap |
+| Changed | `tests/cart/test_table_flow.py` — the two-step walk, the tenancy boundary, and the big-menu case that used to fall back |

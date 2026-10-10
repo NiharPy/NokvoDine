@@ -35,6 +35,32 @@ class PricingOut(BaseModel):
     #: says which order it describes.
     takeaway_platform_fee_paise: int
 
+    # ------------------------------------------------------- dine-in (§220)
+    #
+    # ⚠️ **THE SWITCH ABOVE DOES NOT APPLY TO DINE-IN, AND THE CARD HAD NO WAY
+    # TO SAY SO.** `app/cart/service.py` forces `borne = True` on a dine-in
+    # round — "on dine-in there is no choice, which is a commercial term and
+    # not a bug" — so an owner who picked "add it to the diner's bill" was
+    # still paying the dine-in fee out of their payout, and nothing on the
+    # screen mentioned dine-in at all. These three fields are what let it.
+
+    #: NOKVO's fee on a dine-in SITTING. ⚠️ ONCE PER SITTING, NOT PER ROUND
+    #: (§190) — three courses at one table are three orders and one fee, which
+    #: is why the copy must not say "per order" about this one.
+    dine_in_platform_fee_paise: int
+
+    #: The subtotal a sitting has to clear before the fee is due at all —
+    #: `DINE_IN_FEE_FROM_PAISE`. Sent for the same reason the figures above
+    #: are: a threshold hard-coded in the console is one that disagrees with
+    #: the backend the day it moves.
+    dine_in_fee_from_paise: int
+
+    #: Whether this kitchen serves tables. ⚠️ ON THE PAYLOAD SO THE CARD CAN
+    #: STAY SILENT. A paragraph about dine-in fees on a delivery-only kitchen
+    #: is noise that makes the paragraphs that DO apply harder to find — and
+    #: the one about losing a choice you never had is actively confusing.
+    dine_in_enabled: bool
+
 
 class PricingIn(BaseModel):
     """The switch. One field, because only one thing here is the owner's to set."""

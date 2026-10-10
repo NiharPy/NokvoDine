@@ -1315,6 +1315,15 @@ export type PricingSettings = {
    *  ₹2.50 wrong and look entirely correct. */
   delivery_platform_fee_paise: number;
   takeaway_platform_fee_paise: number;
+  /** NOKVO's fee on a dine-in SITTING. ⚠️ ONCE PER SITTING, NOT PER ROUND
+   *  (§190) — three courses at one table are three orders and one fee, so copy
+   *  must not say "per order" about this one. */
+  dine_in_platform_fee_paise: number;
+  /** The subtotal a sitting clears before the fee is due at all. */
+  dine_in_fee_from_paise: number;
+  /** Whether this kitchen serves tables, so the card can stay silent about
+   *  dine-in on a delivery-only one. */
+  dine_in_enabled: boolean;
 };
 
 /** The kitchen's clock: when it takes orders, and how long it takes

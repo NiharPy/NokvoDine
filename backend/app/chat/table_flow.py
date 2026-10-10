@@ -8,9 +8,9 @@ shape: they are not conducting a conversation, they are reading a menu. So the
 whole order happens in the Flow — browse, add, review, place — and the chat
 carries only the scan that opens it and the payment link that follows.
 
-⚠️ **TWO SCREENS, LINEAR, NO LOOPS, AND EVERY COMPONENT ALREADY PROVEN.**
-`MENU` lists the dishes with photographs, `CART` reviews the table's order and
-places it. Nothing navigates backwards and nothing navigates to itself, because
+⚠️ **THREE SCREENS, LINEAR, NO LOOPS, AND EVERY COMPONENT ALREADY PROVEN.**
+`SECTIONS` lists what the kitchen cooks, `ITEMS` lists the dishes in the one the
+table picked, `CART` reviews the round and places it. Nothing navigates backwards and nothing navigates to itself, because
 Meta refuses both: `INVALID_NAVIGATE_ACTION_NEXT_SCREEN_NAME` ("Same screen
 navigation is not allowed") and §119's rule that an entry screen may have no
 incoming edges in `routing_model`.
@@ -27,11 +27,21 @@ endpoint names the next screen — the same trick §119 made v3 use to avoid an
 `If`. ⚠️ **That does NOT make `routing_model` empty**, which this file believed
 and Meta refused: see `flow_json`, and §194.
 
-⚠️ **THE WHOLE MENU IS ON ONE SCREEN, WHICH IS WHY THERE IS NO "ADD MORE".** A
-`CheckboxGroup` takes a dynamic `data-source`, so one component lists every
-dish — unlike `menu_picker`'s eight fixed dropdowns. A diner picking from two
-categories needs no second visit, and a diner wanting a SECOND ROUND gets the
-Flow offered again after this one is placed, which is what a round is.
+⚠️ **THE MENU IS TWO SCREENS SINCE §221: SECTIONS, THEN ITEMS.** It used to be
+one `CheckboxGroup` over every available dish, and that is what the sentence
+here used to defend — "a diner picking from two categories needs no second
+visit". The cost it did not mention was `MAX_DISHES = 40` on the WHOLE menu: an
+ordinary full dine-in menu tripped `menu_too_large`, and the table silently got
+the conversational path instead of the form. Splitting it moves the cap to one
+section, which real menus clear.
+
+⚠️ **AND THE THING THE FLAT SCREEN BOUGHT IS PAID FOR BY ROUNDS, NOT LOST.** The
+graph is linear — Meta allows one root and refuses an edge into it — so one pass
+orders from one section. For a table that is not a limitation but the shape of
+the meal: starters are a round, mains are the next, and the Flow is offered
+again each time one is placed. §190 charges the dine-in fee ONCE PER SITTING, so
+a second round costs the kitchen nothing. A delivery order cannot do that, which
+is why `order_flow_v3` carries the same restriction as a real one.
 
 ⚠️ **PHOTOGRAPHS TRAVEL AS BASE64, NOT AS URLS.** Flow JSON 5.0 added images to
 list components; Meta does not fetch them, it renders bytes carried inline, and
@@ -55,7 +65,8 @@ log = logging.getLogger("nokvo.chat.table_flow")
 #: ⚠️ THE NAME IS THE VERSION, as it is for every other flow here. A published
 #: flow can be edited back to DRAFT but not edited in place while live, so
 #: replacing one means a new name — see `app/onboarding/meta.py`.
-NAME = "NOKVO Dine table v1"
+#: Bumped for: the menu becoming two screens — SECTIONS, then ITEMS (§221).
+NAME = "NOKVO Dine table v2"
 FLOW_VERSION = "7.0"
 
 #: Where this flow's state lives on `DinerSession.pending_flow`. Its own slot
@@ -63,30 +74,47 @@ FLOW_VERSION = "7.0"
 #: populated (`app/api/flows.py`) and a seated diner is in THIS form.
 SLOT = "table"
 
-MENU = "MENU"
+#: ⚠️ **TWO SCREENS WHERE THERE WAS ONE, MIRRORING `order_flow_v3` (§221).**
+#: `SECTIONS` lists what the kitchen cooks; `ITEMS` lists the dishes in the one
+#: the table picked. The flat screen it replaces is described below.
+SECTIONS = "SECTIONS"
+ITEMS = "ITEMS"
 CART = "CART"
 
 #: Fixed quantity slots on the review screen, for `flow.py:MAX_LINES`' reason:
 #: Flow JSON has no repeater, so a form field needs a name at build time. The
-#: MENU screen needs no such cap — a `CheckboxGroup`'s `data-source` is dynamic.
+#: picker screens need no such cap — a list component's `data-source` is
+#: dynamic.
 MAX_LINES = 10
 MAX_QTY = 10
 
-#: How many dishes one menu screen will carry.
+#: Sections the `SECTIONS` screen will list. `order_flow_v3.MAX_SECTIONS`'
+#: figure and its reasoning: a radio bound to a dynamic `data-source` has no
+#: structural limit, so what is left is a judgement about a list somebody has
+#: to read on a phone.
+MAX_SECTIONS = 24
+
+#: Dishes one `ITEMS` screen will carry, which is ONE SECTION's worth.
 #:
-#: ⚠️ **A CAP, AND A REFUSAL RATHER THAN A TRUNCATION.** `flow.py:fits` and
-#: `order_flow_v3.offer` both make this call the same way: a form that silently
-#: omits part of a diner's menu is worse than no form, so a restaurant with more
-#: dishes than this falls back to the conversational path and the gap is logged.
-#: Meta's own guidance — "don't use too many components per screen" — is the
-#: other half of the reason.
-MAX_DISHES = 40
+#: ⚠️ **THIS REPLACES A CAP ON THE WHOLE MENU, AND THAT IS THE POINT OF §221.**
+#: `MAX_DISHES = 40` counted every available dish, so an ordinary full dine-in
+#: menu tripped `menu_too_large` and the table got the conversational path
+#: instead of the form — silently, because falling back is correct behaviour.
+#: A section with more than 30 dishes in it is rare, and the refusal is now
+#: about one screen rather than the whole kitchen.
+MAX_DISHES_PER_SECTION = 30
+
+#: Base64 of dish photographs one ITEMS reply will carry, for one section.
+#: `order_flow_v3.THUMB_BUDGET_B64_BYTES`' figure and its reasoning — a
+#: self-imposed ceiling, because the Flows endpoint has ten seconds to answer
+#: and sixty 100KB thumbnails is a reply measured in megabytes.
+THUMB_BUDGET_B64_BYTES = 1024 * 1024
 
 #: Flow JSON 6.0 rejects an empty string in a component property. The repo's
 #: sentinel, reused.
 EMPTY = "-"
 
-#: A real 48×48 JPEG, 473 bytes, base64'd — the `image` in the MENU screen's
+#: A real 48×48 JPEG, 473 bytes, base64'd — the `image` in the ITEMS screen's
 #: `__example__`.
 #:
 #: ⚠️ **A DECODABLE IMAGE, NOT A PLACEHOLDER, AND NOT NOTHING.** This example
@@ -123,9 +151,9 @@ def enabled(restaurant_id: int) -> bool:
 
 
 def flow_json() -> dict:
-    """The two screens, as Meta validates them.
+    """The three screens, as Meta validates them.
 
-    ⚠️ **`routing_model` DECLARES `MENU -> CART` EVEN THOUGH NOTHING NAVIGATES.**
+    ⚠️ **`routing_model` DECLARES EVERY EDGE EVEN THOUGH NOTHING NAVIGATES.**
     This file used to say the opposite — that the model describes only STATIC
     navigation, so a flow whose every transition is `data_exchange` could leave
     it empty — and Meta refused the upload for it:
@@ -140,9 +168,9 @@ def flow_json() -> dict:
     two screens joined by `data_exchange` — a published flow in this repository
     disproving the comment that used to be here.
 
-    ⚠️ **AND `MENU` IS STILL A LEGAL ENTRY SCREEN**, which is what the old
+    ⚠️ **AND `SECTIONS` IS STILL A LEGAL ENTRY SCREEN**, which is what the old
     comment was really protecting. §119's refusal is about an entry screen with
-    INCOMING edges; `MENU` has none, because the one edge declared here points
+    INCOMING edges; `SECTIONS` has none, because every edge declared here points
     away from it. Same shape as v2's `ADDRESS`.
     """
     dish_item = {
@@ -180,10 +208,15 @@ def flow_json() -> dict:
     return {
         "version": FLOW_VERSION,
         "data_api_version": "3.0",
-        "routing_model": {MENU: [CART], CART: []},
+        # ⚠️ **SECTIONS IS THE ROOT AND NOTHING POINTS BACK AT IT.** §119's
+        # refusal is about an entry screen with INCOMING edges; every edge here
+        # points away. §203 measured that Meta accepts a cycle among non-root
+        # screens, so an "another section" edge is POSSIBLE — it is simply not
+        # what a round is. See the module docstring.
+        "routing_model": {SECTIONS: [ITEMS], ITEMS: [CART], CART: []},
         "screens": [
             {
-                "id": MENU,
+                "id": SECTIONS,
                 "title": "Menu",
                 "terminal": False,
                 "data": {
@@ -194,6 +227,78 @@ def flow_json() -> dict:
                     "note": {
                         "type": "string",
                         "__example__": "Everyone at your table adds to one order.",
+                    },
+                    "sections": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "title": {"type": "string"},
+                                "description": {"type": "string"},
+                            },
+                        },
+                        "__example__": [
+                            {"id": "1", "title": "Biryani", "description": "6 dishes"}
+                        ],
+                    },
+                },
+                "layout": {
+                    "type": "SingleColumnLayout",
+                    "children": [
+                        {"type": "TextHeading", "text": "${data.heading}"},
+                        {"type": "TextBody", "text": "${data.note}"},
+                        {
+                            "type": "Form",
+                            "name": "sections",
+                            "children": [
+                                {
+                                    # ⚠️ A RADIO, NOT A `NavigationList`, AND
+                                    # `order_flow_v3` gives the ground: "this
+                                    # codebase does not build on Flow constructs
+                                    # it has not proven". A radio plus a footer
+                                    # is one tap more and has rendered in
+                                    # production on this WABA.
+                                    "type": "RadioButtonsGroup",
+                                    "name": "section",
+                                    "label": "What would you like?",
+                                    # ⚠️ **`required` HERE AND NOT ON THE DISH
+                                    # PICKER.** Every kitchen that can open this
+                                    # form has at least one section — `offer`
+                                    # checks — so the question is constant
+                                    # across tenants and Meta can hold the diner
+                                    # to it. There is also no screen to answer
+                                    # an empty submission with: SECTIONS is the
+                                    # root, and nothing may navigate back to it.
+                                    "required": True,
+                                    "data-source": "${data.sections}",
+                                },
+                                {
+                                    "type": "Footer",
+                                    "label": "See the dishes",
+                                    "on-click-action": {
+                                        "name": "data_exchange",
+                                        "payload": {"section": "${form.section}"},
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+            {
+                "id": ITEMS,
+                "title": "Dishes",
+                "terminal": False,
+                "data": {
+                    "heading": {"type": "string", "__example__": "Biryani"},
+                    "note": {
+                        "type": "string",
+                        "__example__": "Tap what you'd like — you can set quantities next.",
+                    },
+                    "review_label": {
+                        "type": "string",
+                        "__example__": "Review order",
                     },
                     "dishes": {
                         "type": "array",
@@ -215,18 +320,25 @@ def flow_json() -> dict:
                         {"type": "TextBody", "text": "${data.note}"},
                         {
                             "type": "Form",
-                            "name": "menu",
+                            "name": "items",
                             "children": [
                                 {
                                     "type": "CheckboxGroup",
                                     "name": "picked",
                                     "label": "Tap what you'd like",
                                     "data-source": "${data.dishes}",
+                                    # ⚠️ NEVER `required`. A diner who opened a
+                                    # section and changed their mind still has
+                                    # to be able to reach the cart — the round
+                                    # may already hold what somebody else at the
+                                    # table added.
                                     "required": False,
                                 },
                                 {
                                     "type": "Footer",
-                                    "label": "Review order",
+                                    # Data, so the label can say how much is
+                                    # already in the round — see `items_data`.
+                                    "label": "${data.review_label}",
                                     "on-click-action": {
                                         "name": "data_exchange",
                                         "payload": {"picked": "${form.picked}"},
@@ -311,12 +423,50 @@ def flow_json() -> dict:
     }
 
 
-def menu_data(restaurant, table_label: str, dishes: list) -> dict:
-    """What the MENU screen shows: the table, and every dish with its photo.
+def sections_data(restaurant, table_label: str, sections: list) -> dict:
+    """What the SECTIONS screen shows: the kitchen's own sections, its order.
+
+    `sections` is `(id, title, dish_count)` — `order_flow_v3.menu_sections`'
+    shape, and this loads no dish for the same reason: the counts come from one
+    grouped query and the dishes arrive a screen later.
+
+    ⚠️ **THE HEADING STILL NAMES THE TABLE**, which is the one thing this screen
+    says that v3's does not. A diner who scanned a sticker needs to see that the
+    form knows which table they are at before they start adding to a bill
+    somebody else is also adding to.
+    """
+    return {
+        # ⚠️ NEVER AN EMPTY STRING — Flow JSON 6.0 refuses one in a component
+        # property, and a heading bound to "" finds that out on a handset.
+        "heading": f"{getattr(restaurant, 'name', None) or 'Menu'} · {table_label}",
+        "note": "Everyone at your table adds to one order.",
+        "sections": [
+            {
+                "id": str(section_id),
+                "title": title[:60],
+                "description": f"{count} dish" if count == 1 else f"{count} dishes",
+            }
+            for section_id, title, count in sections
+        ],
+    }
+
+
+def items_data(section_title: str, dishes: list, *, in_cart: int = 0) -> dict:
+    """What the ITEMS screen shows: one section's dishes, with photographs.
 
     `dishes` are `MenuItem` rows. A dish with no thumbnail simply carries no
     `image` key — the row still sells food, and Meta refuses an empty string.
+
+    ⚠️ **PICTURES ARE DROPPED, NEVER DISHES.** `THUMB_BUDGET_B64_BYTES` is a
+    transfer budget, and the house direction when one runs out is already
+    written in `storage.thumbnail_b64`: "a menu row without a picture still
+    sells food, and a Flow that Meta refuses sells none".
+
+    ⚠️ **AND NOTHING IS PRE-TICKED.** A tick means "add one", so pre-ticking
+    what the round already holds would add every one of those dishes a second
+    time — and on a shared table that round may be somebody else's picks.
     """
+    budget = THUMB_BUDGET_B64_BYTES
     options = []
     for dish in dishes:
         option = {
@@ -324,14 +474,29 @@ def menu_data(restaurant, table_label: str, dishes: list) -> dict:
             "title": dish.name[:60],
             "description": rupees(dish.price_paise),
         }
-        if dish.image_thumb_b64:
-            option["image"] = dish.image_thumb_b64
+        thumb = dish.image_thumb_b64
+        if thumb and len(thumb) <= budget:
+            option["image"] = thumb
+            budget -= len(thumb)
         options.append(option)
 
     return {
-        "heading": f"{restaurant.name} · {table_label}",
-        "note": "Everyone at your table adds to one order.",
+        "heading": (section_title or "Dishes")[:60],
+        # ⚠️ THE COUNT IS THE TABLE'S, NOT THIS DINER'S. One cart serves the
+        # sitting (§190), so "3 already in your order" may be three dishes
+        # somebody across the table tapped — and a diner who is not told that
+        # reads the review screen as though the form had invented them.
+        "note": (
+            f"Tap what you'd like. {in_cart} already on this table's round."
+            if in_cart
+            else "Tap what you'd like — you can set quantities next."
+        ),
         "dishes": options,
+        "review_label": (
+            f"Review order · {in_cart} item{'' if in_cart == 1 else 's'}"
+            if in_cart
+            else "Review order"
+        ),
     }
 
 
@@ -381,36 +546,39 @@ def cart_data(table_label: str, lines: list, totals, orderers=None) -> tuple[dic
     return data, slots
 
 
-async def dishes_for(db, restaurant_id: int) -> list:
-    """Every available dish, in menu order, capped at `MAX_DISHES`.
+async def sections_for(db, restaurant_id: int) -> list[tuple[int, str, int]]:
+    """`(category_id, title, dish_count)` for every section that has a dish.
 
-    ⚠️ **PHOTOGRAPHS FIRST IS NOT THE ORDER — THE MENU'S OWN IS.** Sorting by
-    "has a picture" would quietly rearrange a kitchen's menu around which dishes
-    somebody got round to photographing, which is a different menu from the one
-    they wrote.
+    ⚠️ **`order_flow_v3`'s QUERY, REUSED RATHER THAN RETYPED (§221).** It already
+    answers exactly this question, with the two rules that matter written beside
+    it: a section whose every dish sold out is not listed — an `ITEMS` screen
+    behind an empty `data-source` is one of §44's refusals — and photographs
+    reorder nothing, because a menu rearranged around which dishes somebody got
+    round to photographing is a different menu from the one the kitchen wrote.
+
+    ⚠️ **THE IMPORT IS LAZY BECAUSE THE DEPENDENCY RUNS THE OTHER WAY.**
+    `order_flow_v3` imports THIS module at module level — it shares
+    `EXAMPLE_IMAGE` — so a module-level import here is a cycle. Same shape as
+    every other deferred import in this file.
     """
-    from sqlalchemy import select
+    from app.chat.order_flow_v3 import menu_sections
 
-    from app.models.menu import MenuCategory, MenuItem
+    return (await menu_sections(db, restaurant_id))[:MAX_SECTIONS]
 
-    return list(
-        (
-            await db.execute(
-                select(MenuItem)
-                .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
-                .where(
-                    MenuItem.restaurant_id == restaurant_id,
-                    MenuItem.available.is_(True),
-                )
-                .order_by(
-                    MenuCategory.sort_order, MenuItem.sort_order, MenuItem.id
-                )
-                .limit(MAX_DISHES + 1)
-            )
-        )
-        .scalars()
-        .all()
-    )
+
+async def dishes_in(db, restaurant_id: int, category_id: int) -> list:
+    """One section's available dishes, in the kitchen's order.
+
+    Scoped by restaurant as well as by category: the id arrives in a form
+    submission, and a category belonging to another tenant must return nothing
+    rather than that tenant's menu. `order_flow_v3.section_dishes` already holds
+    that rule — see `sections_for` for why the import is deferred.
+    """
+    from app.chat.order_flow_v3 import section_dishes
+
+    return (await section_dishes(db, restaurant_id, category_id))[
+        :MAX_DISHES_PER_SECTION
+    ]
 
 
 async def offer(db, account, restaurant, diner: str, table_label: str):
@@ -431,18 +599,23 @@ async def offer(db, account, restaurant, diner: str, table_label: str):
         _flow_skipped("table_flow", "not_provisioned", restaurant.id)
         return None
 
-    dishes = await dishes_for(db, restaurant.id)
-    if not dishes:
+    sections = await sections_for(db, restaurant.id)
+    if not sections:
         # ⚠️ A `data-source` BOUND TO AN EMPTY ARRAY behind a visible component
         # is one of the refusals §44 records. A kitchen with nothing available
-        # has nothing to put on this screen anyway.
+        # has nothing to put on this screen anyway — and `menu_sections` joins
+        # on available dishes, so this is also true of a kitchen whose every
+        # dish sold out.
         _flow_skipped("table_flow", "no_dishes", restaurant.id)
         return None
-    if len(dishes) > MAX_DISHES:
-        # Refused, not truncated — `flow.py:fits`' rule. A form showing part of
-        # a menu is worse than a list showing all of it.
-        _flow_skipped("table_flow", "menu_too_large", restaurant.id)
-        return None
+
+    # ⚠️ **`menu_too_large` IS GONE, AND ITS ABSENCE IS THE POINT OF §221.** The
+    # old check refused the whole form when the menu held more than 40 available
+    # dishes, which an ordinary full dine-in menu does — so the commonest real
+    # tenant silently got the conversational path. The cap now applies to one
+    # section at a time, inside `dishes_in`, where exceeding it costs the tail
+    # of one category rather than the form. A section with 30+ dishes in it is
+    # rare; a MENU with 40+ is not.
 
     session = await _session(db, restaurant.id, diner)
     token = secrets.token_urlsafe(24)
@@ -454,7 +627,7 @@ async def offer(db, account, restaurant, diner: str, table_label: str):
         SLOT,
         {
             "flow_token": token,
-            "screen": MENU,
+            "screen": SECTIONS,
             "slots": {},
             "table": table_label,
             # The flow object this message was sent against. A flow message
@@ -471,7 +644,7 @@ async def offer(db, account, restaurant, diner: str, table_label: str):
         flow_token=token,
         cta="See the menu",
         body=f"{restaurant.name} — order from {table_label}",
-        screen=MENU,
+        screen=SECTIONS,
         data={},
         # ⚠️ NO BAKED DATA, for v3's reason: a `data_exchange` open carries none
         # and the endpoint answers with it. Sending both renders the stale copy
@@ -485,10 +658,16 @@ async def exchange(db, account, session, request) -> dict:
     """Answer one screen exchange: open the menu, review the cart, or place it.
 
     ⚠️ **THE ENDPOINT IS THE ROUTING, which is what lets this flow have no
-    static edges at all.** `INIT` opens MENU; MENU's submission adds the ticked
+    static edges at all.** `INIT` opens SECTIONS; SECTIONS' submission answers
+    with the dishes in the chosen section; ITEMS' submission adds the ticked
     dishes and answers with CART; CART's submission sets quantities, places the
     round and completes. No screen navigates to another, so none of them can
     stop being a legal entry screen.
+
+    ⚠️ **THE SECTION ID IS NOT TRUSTED (§221).** It arrives in a form submission
+    and is scoped by restaurant in `dishes_in`, so a category belonging to
+    another tenant answers with no dishes rather than with that tenant's menu.
+    An unreadable one falls back to the sections screen, which is always true.
     """
     from app.cart.service import CartService
     from app.chat.navigation import CartNavigation, _put_slot, _slot
@@ -503,14 +682,56 @@ async def exchange(db, account, session, request) -> dict:
 
     restaurant = await db.get(Restaurant, restaurant_id)
 
-    if request.action == "INIT" or request.screen is None:
-        dishes = await dishes_for(db, restaurant_id)
+    async def _open_sections() -> dict:
+        """The root screen, which is the honest answer to anything unexpected."""
         return {
-            "screen": MENU,
-            "data": menu_data(restaurant, table_label, dishes[:MAX_DISHES]),
+            "screen": SECTIONS,
+            "data": sections_data(
+                restaurant, table_label, await sections_for(db, restaurant_id)
+            ),
         }
 
-    if request.screen == MENU:
+    if request.action == "INIT" or request.screen is None:
+        return await _open_sections()
+
+    if request.screen == SECTIONS:
+        raw_section = request.data.get("section")
+        try:
+            category_id = int(str(raw_section))
+        except (TypeError, ValueError):
+            # ⚠️ NOT AN ERROR SCREEN. `required: True` means Meta should never
+            # send this, so an unreadable id is a flow definition that has moved
+            # on or a replayed request — and re-opening the sections is both
+            # recoverable and true.
+            log.warning("table flow: unreadable section %r", raw_section)
+            return await _open_sections()
+
+        dishes = await dishes_in(db, restaurant_id, category_id)
+        if not dishes:
+            # A section that sold out between the send and the tap, or one
+            # belonging to another tenant. Either way there is nothing to show
+            # and `data-source` may not be an empty array behind a visible
+            # component — §44.
+            log.info(
+                "table flow: section %s has nothing available for restaurant %s",
+                category_id, restaurant_id,
+            )
+            return await _open_sections()
+
+        title = next(
+            (t for sid, t, _ in await sections_for(db, restaurant_id)
+             if sid == category_id),
+            "Dishes",
+        )
+        lines, _ = await CartNavigation(db)._view(restaurant_id, diner)  # noqa: SLF001
+        _put_slot(session, SLOT, {**stored, "screen": ITEMS, "section": category_id})
+        await db.commit()
+        return {
+            "screen": ITEMS,
+            "data": items_data(title, dishes, in_cart=len(lines)),
+        }
+
+    if request.screen == ITEMS:
         picked = request.data.get("picked") or []
         carts = CartService(db)
         for raw in picked if isinstance(picked, list) else [picked]:
@@ -541,12 +762,8 @@ async def exchange(db, account, session, request) -> dict:
     # arrive as an `nfm_reply` and `submitted` below places the round.
     #
     # A screen this build does not know is a flow definition that has moved on.
-    # Answering with the menu is the honest recovery: it is always true.
-    dishes = await dishes_for(db, restaurant_id)
-    return {
-        "screen": MENU,
-        "data": menu_data(restaurant, table_label, dishes[:MAX_DISHES]),
-    }
+    # Answering with the sections is the honest recovery: it is always true.
+    return await _open_sections()
 
 
 async def submitted(db, restaurant, diner: str, response: dict, session) -> list[dict]:

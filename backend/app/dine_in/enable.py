@@ -75,11 +75,16 @@ async def _counts(db, restaurant_id: int) -> tuple[int, int]:
 async def _menu(db, restaurant_id: int) -> tuple[int, int, int]:
     """(dishes the Flow would list, how many have a photo, how many a thumbnail).
 
-    ⚠️ **THE SAME PREDICATE `table_flow.dishes()` USES, OR THE NUMBER MEANS
-    NOTHING.** That query takes available dishes joined to their category, in
-    menu order, capped at `MAX_DISHES`. Counting *all* menu rows instead would
-    report photographs on dishes the menu screen never shows, which is a
-    reassuring number and the wrong one.
+    ⚠️ **THE SAME PREDICATE THE FLOW USES, OR THE NUMBER MEANS NOTHING.**
+    Available dishes joined to their category, in menu order — what
+    `table_flow.dishes_in` will show, section by section. Counting *all* menu
+    rows including unavailable ones would report photographs on dishes no
+    diner can reach, which is a reassuring number and the wrong one.
+
+    ⚠️ **THE `MAX_DISHES` CAP IS GONE FROM HERE (§221), BECAUSE IT IS GONE FROM
+    THE FLOW.** The form was one screen and refused a menu bigger than it could
+    render; it is two screens now and the cap bounds one section, so there is no
+    whole-menu horizon to mirror. See the query below.
 
     ⚠️ **AND THIS EXISTS BECAUSE "0 built, 0 still without a thumbnail" IS
     AMBIGUOUS.** `app/menu/thumbnails.py` selects dishes that have an
@@ -90,8 +95,16 @@ async def _menu(db, restaurant_id: int) -> tuple[int, int, int]:
     """
     from app.models.menu import MenuCategory, MenuItem
 
-    from app.chat.table_flow import MAX_DISHES
-
+    # ⚠️ **NO LIMIT SINCE §221, AND THE LIMIT IT DROPPED WAS THE POINT.** This
+    # read `table_flow.MAX_DISHES` — a cap on the WHOLE menu, because the form
+    # was one screen and refused a menu larger than it could show. The form is
+    # two screens now and the cap bounds ONE SECTION, so there is no
+    # whole-menu horizon left to mirror: every available dish can reach a
+    # diner, and the readiness report should count every one of them.
+    #
+    # Counting a prefix would now UNDERSTATE the problem it exists to find — a
+    # kitchen whose unphotographed dishes all sort late would report a clean
+    # thumbnail count and still render as bare titles past the fortieth dish.
     listed = (
         select(MenuItem.id, MenuItem.image_url, MenuItem.image_thumb_b64)
         .join(MenuCategory, MenuCategory.id == MenuItem.category_id)
@@ -100,7 +113,6 @@ async def _menu(db, restaurant_id: int) -> tuple[int, int, int]:
             MenuItem.available.is_(True),
         )
         .order_by(MenuCategory.sort_order, MenuItem.sort_order, MenuItem.id)
-        .limit(MAX_DISHES)
     )
     rows = (await db.execute(listed)).all()
     photos = sum(1 for _, url, _ in rows if url)

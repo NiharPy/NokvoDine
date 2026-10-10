@@ -152,3 +152,55 @@ async def test_another_tenant_cannot_read_or_move_this_kitchens_fee(
     # And the victim's choice stands.
     await db.refresh(owner)
     assert owner.fee_borne_by_restaurant is True
+
+
+# ------------------------------------------------- dine-in is not a choice (§220)
+
+
+async def test_the_dine_in_fee_is_quoted_so_the_card_can_name_it(client, owner):
+    """⚠️ **THE SWITCH DOES NOT APPLY TO DINE-IN, AND `FeeCard` COULD NOT SAY SO.**
+
+    `app/cart/service.py` forces `borne = True` on a dine-in round — "on dine-in
+    there is no choice, which is a commercial term and not a bug". The card
+    named only delivery and collection, so an owner who chose "add it to the
+    diner's bill" was still paying the dine-in fee out of their payout with
+    nothing on screen mentioning dine-in at all.
+
+    ⚠️ AND THE THRESHOLD TRAVELS TOO, for the reason this module already gives
+    about the fee figures: a number hard-coded in the console is one that
+    disagrees with the backend the day it moves.
+    """
+    from app.cart.service import DINE_IN_FEE_FROM_PAISE, DINE_IN_PLATFORM_FEE_PAISE
+
+    body = (await client.get("/api/pricing")).json()
+
+    assert body["dine_in_platform_fee_paise"] == DINE_IN_PLATFORM_FEE_PAISE
+    assert body["dine_in_fee_from_paise"] == DINE_IN_FEE_FROM_PAISE
+
+
+async def test_a_kitchen_with_no_tables_is_told_so_and_says_nothing(
+    client, db, owner
+):
+    """⚠️ **SO THE CARD CAN STAY SILENT.** A paragraph about losing a choice you
+    never had, for a service you do not offer, is worse than no paragraph — and
+    it crowds out the two that do apply.
+    """
+    assert (await client.get("/api/pricing")).json()["dine_in_enabled"] is False
+
+    owner.dine_in_enabled = True
+    await db.commit()
+
+    assert (await client.get("/api/pricing")).json()["dine_in_enabled"] is True
+
+
+async def test_moving_the_switch_does_not_move_the_dine_in_fee(client, owner):
+    """The one thing this route CAN change must not appear to change the one it
+    cannot. Whichever way the switch goes, the dine-in figure is the same — it
+    is a commercial term, not a setting."""
+    from app.cart.service import DINE_IN_PLATFORM_FEE_PAISE
+
+    on = await client.patch("/api/pricing", json={"fee_borne_by_restaurant": True})
+    off = await client.patch("/api/pricing", json={"fee_borne_by_restaurant": False})
+
+    assert on.json()["dine_in_platform_fee_paise"] == DINE_IN_PLATFORM_FEE_PAISE
+    assert off.json()["dine_in_platform_fee_paise"] == DINE_IN_PLATFORM_FEE_PAISE

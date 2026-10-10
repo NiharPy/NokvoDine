@@ -53,10 +53,13 @@ def _find(children: list, kind: str) -> dict | None:
 # ----------------------------------------------------------------- the JSON
 
 
-async def test_the_flow_declares_two_screens_and_an_endpoint():
+async def test_the_flow_declares_three_screens_and_an_endpoint():
+    """⚠️ **TWO SCREENS BECAME THREE IN §221.** `SECTIONS` then `ITEMS`,
+    mirroring `order_flow_v3` — because the flat screen it replaces carried a
+    cap on the WHOLE menu, and an ordinary full dine-in menu tripped it."""
     flow = table_flow.flow_json()
 
-    assert [s["id"] for s in flow["screens"]] == ["MENU", "CART"]
+    assert [s["id"] for s in flow["screens"]] == ["SECTIONS", "ITEMS", "CART"]
     assert flow["version"] == table_flow.FLOW_VERSION
     # Endpoint-backed, because the cart is shared: what this diner sees has to
     # include what their friends just added.
@@ -92,34 +95,58 @@ async def test_the_routing_model_connects_every_screen():
     """
     declared = table_flow.flow_json()["routing_model"]
 
-    assert set(declared) == {table_flow.MENU, table_flow.CART}
-    assert declared[table_flow.MENU] == [table_flow.CART]
+    assert set(declared) == {table_flow.SECTIONS, table_flow.ITEMS, table_flow.CART}
+    assert declared[table_flow.SECTIONS] == [table_flow.ITEMS]
+    assert declared[table_flow.ITEMS] == [table_flow.CART]
     assert declared[table_flow.CART] == [], "nothing follows the terminal screen"
 
     # Every screen reachable, and the entry screen a root — §119. Meta checks
     # both, and names neither until upload.
     reachable = {t for targets in declared.values() for t in targets}
-    assert set(declared) - reachable == {table_flow.MENU}, (
-        "MENU must be the only screen with no incoming edge"
+    assert set(declared) - reachable == {table_flow.SECTIONS}, (
+        "SECTIONS must be the only screen with no incoming edge"
     )
     ids = {s["id"] for s in table_flow.flow_json()["screens"]}
     assert ids == set(declared), "a screen Meta renders but the graph omits"
 
 
-async def test_the_menu_screen_is_one_checkbox_group_over_dynamic_data():
-    """One component for the whole menu, not `menu_picker`'s eight fixed
-    dropdowns — which is what lets a diner order from two categories without
-    the flow needing a loop it is not allowed to have."""
-    menu = _screen("MENU")
-    group = _find(menu["layout"]["children"], "CheckboxGroup")
+async def test_the_sections_screen_is_a_required_radio_over_dynamic_data():
+    """⚠️ **A RADIO, AND `required` UNLIKE THE DISH PICKER (§221).** Every
+    kitchen that can open this form has at least one section — `offer` checks —
+    so the question is constant across tenants and Meta can hold the diner to
+    it. There is also no screen to answer an empty submission with: SECTIONS is
+    the root, and §119 forbids an edge back into it.
+    """
+    sections = _screen("SECTIONS")
+    group = _find(sections["layout"]["children"], "RadioButtonsGroup")
+
+    assert group is not None
+    assert group["data-source"] == "${data.sections}"
+    assert group["required"] is True
+    assert sections["data"]["sections"]["type"] == "array"
+    assert sections["terminal"] is False
+    # ⚠️ NO `NavigationList`. `order_flow_v3` states the ground: this codebase
+    # does not build on Flow constructs it has not proven.
+    assert "NavigationList" not in str(sections)
+
+
+async def test_the_items_screen_is_one_checkbox_group_over_dynamic_data():
+    """One component for one section's dishes, not `menu_picker`'s eight fixed
+    dropdowns — so the number of categories stops being a property of the
+    published JSON."""
+    items = _screen("ITEMS")
+    group = _find(items["layout"]["children"], "CheckboxGroup")
 
     assert group is not None
     assert group["data-source"] == "${data.dishes}"
-    assert menu["data"]["dishes"]["type"] == "array"
+    assert items["data"]["dishes"]["type"] == "array"
     # The picker's own image property — Flow JSON 5.0. Declared in the schema
     # so a dish can carry one.
-    assert "image" in menu["data"]["dishes"]["items"]["properties"]
-    assert menu["terminal"] is False
+    assert "image" in items["data"]["dishes"]["items"]["properties"]
+    assert items["terminal"] is False
+    # ⚠️ NEVER `required`: a diner who opened a section and changed their mind
+    # still has to reach the cart — the round may hold somebody else's picks.
+    assert group["required"] is False
 
 
 async def test_no_component_property_is_an_empty_string():
@@ -141,7 +168,7 @@ async def test_no_component_property_is_an_empty_string():
     walk(table_flow.flow_json())
 
 
-async def test_the_menu_example_image_is_a_real_decodable_jpeg():
+async def test_the_items_example_image_is_a_real_decodable_jpeg():
     """⚠️ **THE EXAMPLE CARRIES A GENUINE IMAGE, AND THAT IS THE POINT.** This
     test used to assert the opposite — that `__example__` omits `image`, because
     "a one-character placeholder is not a decodable image and Flow JSON 6.0
@@ -159,7 +186,7 @@ async def test_the_menu_example_image_is_a_real_decodable_jpeg():
 
     from PIL import Image
 
-    dishes = _screen("MENU")["data"]["dishes"]
+    dishes = _screen("ITEMS")["data"]["dishes"]
     examples = dishes["__example__"]
 
     assert examples, "the menu example must show at least one dish"
@@ -195,43 +222,76 @@ async def test_the_cart_footer_completes_rather_than_exchanging():
     assert footer["label"] == "${data.pay_label}"
 
 
-async def test_the_menu_footer_exchanges_rather_than_completing():
-    """The other half: MENU must hand its picks to the endpoint, which adds
-    them to the shared cart and answers with CART."""
-    footer = _find(_screen("MENU")["layout"]["children"], "Footer")
+async def test_the_picker_footers_exchange_rather_than_completing():
+    """The other half, now twice: SECTIONS hands its choice to the endpoint,
+    which answers with that section's dishes; ITEMS hands its picks, which go
+    into the shared cart and answer with CART."""
+    sections_footer = _find(_screen("SECTIONS")["layout"]["children"], "Footer")
+    items_footer = _find(_screen("ITEMS")["layout"]["children"], "Footer")
 
-    assert footer["on-click-action"]["name"] == "data_exchange"
-    assert footer["on-click-action"]["payload"] == {"picked": "${form.picked}"}
+    assert sections_footer["on-click-action"]["name"] == "data_exchange"
+    assert sections_footer["on-click-action"]["payload"] == {
+        "section": "${form.section}"
+    }
+    assert items_footer["on-click-action"]["name"] == "data_exchange"
+    assert items_footer["on-click-action"]["payload"] == {"picked": "${form.picked}"}
 
 
 # ------------------------------------------------------------- the screen data
 
 
-async def test_the_menu_data_carries_a_photo_per_dish(db, restaurant, menu):
+async def test_the_items_data_carries_a_photo_per_dish(db, restaurant, menu):
     menu["chicken_biryani"].image_thumb_b64 = "QUJD"
     await db.commit()
-    dishes = await table_flow.dishes_for(db, restaurant.id)
+    section_id = menu["chicken_biryani"].category_id
+    dishes = await table_flow.dishes_in(db, restaurant.id, section_id)
 
-    data = table_flow.menu_data(restaurant, "Table 7", dishes)
+    data = table_flow.items_data("Biryani", dishes)
 
-    assert data["heading"].endswith("Table 7")
+    assert data["heading"] == "Biryani"
     by_title = {o["title"]: o for o in data["dishes"]}
     assert by_title["Chicken Biryani"]["image"] == "QUJD"
     assert by_title["Chicken Biryani"]["description"] == "₹320"
     # ⚠️ A DISH WITHOUT A PHOTO CARRIES NO `image` KEY AT ALL, rather than an
     # empty string — which 6.0 refuses and which would take the whole menu down
-    # with it.
-    assert "image" not in by_title["Butter Naan"]
+    # with it. (Butter Naan is in another section; see the next test.)
 
 
 async def test_a_dish_with_no_photo_still_appears(db, restaurant, menu):
     """A menu row without a picture still sells food. Dropping it would hide
     half a kitchen's menu for want of a photographer."""
-    dishes = await table_flow.dishes_for(db, restaurant.id)
+    section_id = menu["butter_naan"].category_id
+    dishes = await table_flow.dishes_in(db, restaurant.id, section_id)
 
-    titles = [o["title"] for o in table_flow.menu_data(restaurant, "T", dishes)["dishes"]]
+    rows = table_flow.items_data("Breads", dishes)["dishes"]
 
+    titles = [o["title"] for o in rows]
     assert "Butter Naan" in titles
+    assert all("image" not in o for o in rows if o["title"] == "Butter Naan")
+
+
+async def test_the_sections_data_names_the_table_and_counts_the_dishes(
+    db, restaurant, menu
+):
+    """⚠️ **THE HEADING NAMES THE TABLE, WHICH IS THE ONE THING v3's SECTIONS
+    SCREEN DOES NOT SAY.** A diner who scanned a sticker needs to see the form
+    knows which table they are at before adding to a bill somebody else is also
+    adding to.
+    """
+    sections = await table_flow.sections_for(db, restaurant.id)
+
+    data = table_flow.sections_data(restaurant, "Table 7", sections)
+
+    assert data["heading"].endswith("Table 7")
+    assert data["sections"], "a menu with no sections is not a menu"
+    # The count is what makes a section worth tapping into rather than a guess.
+    assert all(
+        row["description"].endswith("dish") or row["description"].endswith("dishes")
+        for row in data["sections"]
+    )
+    assert "1 dish" in [row["description"] for row in data["sections"]] or all(
+        row["description"] != "1 dishes" for row in data["sections"]
+    ), "one dish is singular"
 
 
 async def test_the_cart_data_names_who_ordered_what(db, restaurant, menu):
@@ -292,13 +352,41 @@ async def test_the_offer_falls_back_when_nothing_is_provisioned(
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None
 
 
-async def test_the_offer_refuses_a_menu_it_cannot_fit(
+async def test_a_big_menu_now_gets_the_form_instead_of_the_chat_path(
     db, restaurant, menu, seated, monkeypatch
 ):
-    """Refused, not truncated — `flow.py:fits`' rule. A form showing part of a
-    menu is worse than a list showing all of it."""
-    monkeypatch.setattr(table_flow, "MAX_DISHES", 2)
-    account = SimpleNamespace(table_flow_id="flow-1")
+    """⚠️ **THE REFUSAL THIS REPLACES WAS THE WHOLE REASON FOR §221.**
+
+    `offer` used to count every available dish and return None past
+    `MAX_DISHES = 40` — "refused, not truncated", which was the right rule
+    applied to the wrong unit. An ordinary full dine-in menu has more than 40
+    dishes, so the commonest real tenant silently got the conversational path
+    and nothing looked broken.
+
+    The cap now bounds ONE SECTION, inside `dishes_in`, so a large menu opens
+    the form and only the tail of an unusually long category is lost. This
+    squeezes the per-section cap to 1 to prove the form still sends.
+    """
+    monkeypatch.setattr(table_flow, "MAX_DISHES_PER_SECTION", 1)
+    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+
+    sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
+
+    assert sent is not None, "a big menu must still get the form"
+
+
+async def test_the_offer_falls_back_when_nothing_is_available(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ **STILL A LOGGED FALLBACK, JUST ON A DIFFERENT QUESTION.** A
+    `data-source` bound to an empty array behind a visible component is one of
+    §44's refusals, so a kitchen with no section that has an available dish has
+    nothing to put on the SECTIONS screen."""
+    async def nothing(db_, restaurant_id):
+        return []
+
+    monkeypatch.setattr(table_flow, "sections_for", nothing)
+    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
 
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None
 
@@ -363,16 +451,133 @@ async def opened(db, restaurant, menu, seated):
     return account, await _session(db, restaurant.id, ALICE)
 
 
-async def test_init_opens_on_the_menu(db, restaurant, menu, opened):
+async def _pick(db, account, session, dish, picks: list[str]) -> dict:
+    """Walk SECTIONS then ITEMS, which is what a diner does since §221.
+
+    ⚠️ **THE SECTION COMES FROM THE DISH, NOT FROM A LITERAL.** A test that
+    hard-coded a category id would pass against the wrong section's dishes the
+    day the fixture's order changed, and the thing under test is that `dishes_in`
+    scopes by both restaurant AND category.
+    """
+    await table_flow.exchange(
+        db,
+        account,
+        session,
+        _request("data_exchange", "SECTIONS", {"section": str(dish.category_id)}),
+    )
+    return await table_flow.exchange(
+        db, account, session, _request("data_exchange", "ITEMS", {"picked": picks})
+    )
+
+
+async def test_init_opens_on_the_sections(db, restaurant, menu, opened):
+    """⚠️ **THE ROOT IS SECTIONS SINCE §221**, and the heading still names the
+    table — a diner who scanned a sticker has to see the form knows which one
+    before they add to a shared bill."""
     account, session = opened
 
     answer = await table_flow.exchange(
         db, account, session, _request("INIT", None, {})
     )
 
-    assert answer["screen"] == "MENU"
-    assert answer["data"]["dishes"], "a menu with no dishes is not a menu"
+    assert answer["screen"] == "SECTIONS"
+    assert answer["data"]["sections"], "a menu with no sections is not a menu"
     assert "Table 7" in answer["data"]["heading"] or "7" in answer["data"]["heading"]
+
+
+async def test_picking_a_section_answers_with_only_that_sections_dishes(
+    db, restaurant, menu, opened
+):
+    """The drill-down, and the reason the whole-menu cap could go.
+
+    ⚠️ **A SECOND CATEGORY IS MADE HERE**, because the shared `menu` fixture
+    puts every dish in one ("Mains") — against that fixture alone a screen
+    carrying the whole menu and a screen carrying one section are
+    indistinguishable, which is the thing under test.
+    """
+    from app.models.menu import MenuCategory
+
+    breads = MenuCategory(
+        restaurant_id=restaurant.id, slug="breads", title="Breads", sort_order=2
+    )
+    db.add(breads)
+    await db.commit()
+    await db.refresh(breads)
+    menu["butter_naan"].category_id = breads.id
+    await db.commit()
+
+    account, session = opened
+
+    answer = await table_flow.exchange(
+        db,
+        account,
+        session,
+        _request(
+            "data_exchange",
+            "SECTIONS",
+            {"section": str(menu["chicken_biryani"].category_id)},
+        ),
+    )
+
+    assert answer["screen"] == "ITEMS"
+    titles = [row["title"] for row in answer["data"]["dishes"]]
+    assert "Chicken Biryani" in titles
+    # Moved to Breads, so this screen must not carry it.
+    assert "Butter Naan" not in titles
+
+    # And the other way round, so the filter is not just an ordering accident.
+    other = await table_flow.exchange(
+        db, account, session, _request("data_exchange", "SECTIONS", {"section": str(breads.id)})
+    )
+    assert [row["title"] for row in other["data"]["dishes"]] == ["Butter Naan"]
+
+
+async def test_an_unreadable_section_reopens_the_sections(
+    db, restaurant, menu, opened
+):
+    """⚠️ NOT AN ERROR SCREEN. `required: True` means Meta should never send
+    this, so an unreadable id is a replayed request or a definition that moved
+    on — and re-opening the root is both recoverable and always true."""
+    account, session = opened
+
+    answer = await table_flow.exchange(
+        db, account, session, _request("data_exchange", "SECTIONS", {"section": "x"})
+    )
+
+    assert answer["screen"] == "SECTIONS"
+
+
+async def test_another_tenants_section_shows_nothing_of_theirs(
+    db, restaurant, menu, opened
+):
+    """⚠️ **THE ID ARRIVES IN A FORM SUBMISSION.** A category belonging to
+    somebody else must answer with no dishes rather than with their menu —
+    `section_dishes` scopes by restaurant as well as by category, and this is
+    that rule at the flow's own boundary."""
+    from app.models.menu import MenuCategory
+    from app.models.restaurant import Restaurant
+
+    other = Restaurant(name="Elsewhere", slug="elsewhere")
+    db.add(other)
+    await db.commit()
+    await db.refresh(other)
+    theirs = MenuCategory(
+        restaurant_id=other.id, slug="theirs", title="Theirs", sort_order=1
+    )
+    db.add(theirs)
+    await db.commit()
+    await db.refresh(theirs)
+
+    account, session = opened
+    answer = await table_flow.exchange(
+        db,
+        account,
+        session,
+        _request("data_exchange", "SECTIONS", {"section": str(theirs.id)}),
+    )
+
+    # Nothing available in it for THIS restaurant, so back to the root.
+    assert answer["screen"] == "SECTIONS"
 
 
 async def test_picking_dishes_fills_the_tables_cart_and_answers_with_it(
@@ -384,9 +589,11 @@ async def test_picking_dishes_fills_the_tables_cart_and_answers_with_it(
     account, session = opened
     picks = [str(menu["chicken_biryani"].id), str(menu["butter_naan"].id)]
 
-    answer = await table_flow.exchange(
-        db, account, session, _request("data_exchange", "MENU", {"picked": picks})
-    )
+    # ⚠️ BOTH DISHES, THOUGH ONE IS IN ANOTHER SECTION. `ITEMS` only SHOWS one
+    # section's dishes; the endpoint adds whatever ids it is handed, so a
+    # submission naming a dish from elsewhere on the same menu still lands.
+    # That is what makes a round buildable across sections at all.
+    answer = await _pick(db, account, session, menu["chicken_biryani"], picks)
 
     assert answer["screen"] == "CART"
     cart = await CartService(db).get_cart(restaurant.id, ALICE)
@@ -409,9 +616,7 @@ async def test_a_dish_that_cannot_be_added_does_not_lose_the_round(
     await db.commit()
     picks = [str(menu["chicken_biryani"].id), str(menu["butter_naan"].id)]
 
-    answer = await table_flow.exchange(
-        db, account, session, _request("data_exchange", "MENU", {"picked": picks})
-    )
+    answer = await _pick(db, account, session, menu["chicken_biryani"], picks)
 
     assert answer["screen"] == "CART"
     cart = await CartService(db).get_cart(restaurant.id, ALICE)
@@ -424,11 +629,8 @@ async def test_rubbish_in_the_picks_is_ignored(db, restaurant, menu, opened):
     """A submitted id is diner-supplied by the time it returns through Meta."""
     account, session = opened
 
-    answer = await table_flow.exchange(
-        db,
-        account,
-        session,
-        _request("data_exchange", "MENU", {"picked": ["not-a-number", "999999"]}),
+    answer = await _pick(
+        db, account, session, menu["chicken_biryani"], ["not-a-number", "999999"]
     )
 
     assert answer["screen"] == "CART"
@@ -446,10 +648,7 @@ async def test_two_diners_pick_into_one_cart(db, restaurant, menu, seated):
     for diner, dish in ((ALICE, "chicken_biryani"), (BOB, "butter_naan")):
         await table_flow.offer(db, account, restaurant, diner, "7")
         session = await _session(db, restaurant.id, diner)
-        await table_flow.exchange(
-            db, account, session,
-            _request("data_exchange", "MENU", {"picked": [str(menu[dish].id)]}),
-        )
+        await _pick(db, account, session, menu[dish], [str(menu[dish].id)])
 
     cart = await CartService(db).get_cart(restaurant.id, ALICE)
     assert {line.added_by_wa_id for line in cart.items} == {ALICE, BOB}
@@ -465,7 +664,7 @@ async def test_the_submission_sets_quantities_and_places_the_round(
     account, session = opened
     await table_flow.exchange(
         db, account, session,
-        _request("data_exchange", "MENU", {"picked": [str(menu["chicken_biryani"].id)]}),
+        _request("data_exchange", "ITEMS", {"picked": [str(menu["chicken_biryani"].id)]}),
     )
 
     replies = await table_flow.submitted(
@@ -487,7 +686,7 @@ async def test_zero_removes_a_line(db, restaurant, menu, opened):
     account, session = opened
     picks = [str(menu["chicken_biryani"].id), str(menu["butter_naan"].id)]
     await table_flow.exchange(
-        db, account, session, _request("data_exchange", "MENU", {"picked": picks})
+        db, account, session, _request("data_exchange", "ITEMS", {"picked": picks})
     )
 
     await table_flow.submitted(db, restaurant, ALICE, {"q1": "0", "q2": "2"}, session)
@@ -501,7 +700,7 @@ async def test_everything_zeroed_places_nothing(db, restaurant, menu, opened):
     account, session = opened
     await table_flow.exchange(
         db, account, session,
-        _request("data_exchange", "MENU", {"picked": [str(menu["coke"].id)]}),
+        _request("data_exchange", "ITEMS", {"picked": [str(menu["coke"].id)]}),
     )
 
     replies = await table_flow.submitted(db, restaurant, ALICE, {"q1": "0"}, session)
@@ -524,7 +723,7 @@ async def test_a_replayed_submission_places_nothing_twice(
     account, session = opened
     await table_flow.exchange(
         db, account, session,
-        _request("data_exchange", "MENU", {"picked": [str(menu["chicken_biryani"].id)]}),
+        _request("data_exchange", "ITEMS", {"picked": [str(menu["chicken_biryani"].id)]}),
     )
 
     await table_flow.submitted(db, restaurant, ALICE, {"q1": "1"}, session)

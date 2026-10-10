@@ -25,6 +25,18 @@ import { formatPaise } from "@/lib/money";
  * causes a support call. What is NOT split is who pays: one answer for the
  * kitchen, across both modes — see `app/models/restaurant.py`.
  *
+ * ⚠️ **AND DINE-IN IS NOT PART OF THE CHOICE (§220).** `app/cart/service.py`
+ * forces the kitchen to bear a dine-in fee whatever this switch says, so a card
+ * that named only delivery and collection let an owner pick "add it to the
+ * diner's bill" and still pay the dine-in fee with no explanation. The note is
+ * shown only to kitchens that serve tables.
+ *
+ * ⚠️ **SELECTING IS NOT SAVING, SINCE §220.** This used to PATCH on the click
+ * itself: one tap moved the platform fee on every future order, in the
+ * direction that costs the kitchen money, with nothing to cancel. The choice is
+ * now local until Save — the same rule `PayStep` states about never submitting
+ * a payment form on mount.
+ *
  * Same conventions as the rest of this console: plain `useState`, no optimistic
  * updates — the server's answer is what renders.
  */
@@ -38,17 +50,41 @@ export default function FeeCard({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const saved_ = pricing.fee_borne_by_restaurant;
+  /**
+   * The choice on screen, which is not yet the choice on the server.
+   *
+   * ⚠️ **THIS CARD USED TO PATCH ON THE CLICK ITSELF (§220).** One tap moved
+   * the platform fee on every future order — in the only direction that costs
+   * the kitchen money, with no confirmation and nothing to cancel. A radio
+   * group that is also a commitment is the pattern this console avoids
+   * everywhere money is involved, and `SubscriptionCard` makes the same
+   * argument about not auto-submitting a payment form.
+   *
+   * ⚠️ AND IT IS SEEDED FROM THE PROP RATHER THAN MIRRORED INTO IT. A
+   * `useEffect` syncing the two would fight the user: the parent's `onChange`
+   * lands a moment after the save, and re-seeding on every render would undo a
+   * selection somebody was still looking at.
+   */
+  const [choice, setChoice] = useState(saved_);
 
   const delivered = formatPaise(pricing.delivery_platform_fee_paise);
   const collected = formatPaise(pricing.takeaway_platform_fee_paise);
-  const borne = pricing.fee_borne_by_restaurant;
+  const seated = formatPaise(pricing.dine_in_platform_fee_paise);
+  const seatedFrom = formatPaise(pricing.dine_in_fee_from_paise);
+  const borne = choice;
+  const dirty = choice !== saved_;
 
-  async function choose(next: boolean) {
-    if (next === borne || busy) return;
+  async function save() {
+    if (!dirty || busy) return;
     setBusy(true);
     setError(null);
+    setSaved(false);
     try {
-      onChange(await setFeeBearer(next));
+      onChange(await setFeeBearer(choice));
+      setSaved(true);
     } catch (err) {
       setError(
         err instanceof ApiError ? err.message : "Could not change the fee.",
@@ -56,6 +92,13 @@ export default function FeeCard({
     } finally {
       setBusy(false);
     }
+  }
+
+  function pick(next: boolean) {
+    // ⚠️ NOTHING IS SENT HERE. Selecting is free; `save` is the commitment.
+    setChoice(next);
+    setSaved(false);
+    setError(null);
   }
 
   const options = [
@@ -85,7 +128,7 @@ export default function FeeCard({
           return (
             <button
               key={String(option.value)}
-              onClick={() => void choose(option.value)}
+              onClick={() => pick(option.value)}
               disabled={busy}
               aria-pressed={active}
               className={`rounded-lg border p-3.5 text-left transition disabled:opacity-60 ${
@@ -116,6 +159,26 @@ export default function FeeCard({
         })}
       </div>
 
+      {/* ⚠️ **THE CHOICE ABOVE DOES NOT COVER DINE-IN, AND THIS CARD USED TO BE
+          SILENT ABOUT IT (§220).** `app/cart/service.py` forces the kitchen to
+          bear a dine-in fee whatever the switch says — "on dine-in there is no
+          choice, which is a commercial term and not a bug" — so an owner who
+          picked "add it to the diner's bill" was still paying it, and nothing
+          here named dine-in at all.
+
+          ⚠️ AND IT IS HIDDEN ON A KITCHEN WITH NO TABLES. A paragraph about a
+          choice you never had, for a service you do not offer, is worse than
+          no paragraph. */}
+      {pricing.dine_in_enabled && (
+        <p className="mt-3 rounded-lg border border-black/10 bg-black/[0.02] px-3 py-2 text-xs text-neutral-600 dark:border-white/10 dark:bg-white/[0.03] dark:text-neutral-400">
+          <strong className="font-medium">Dine-in is different.</strong> You
+          always cover the {seated} dine-in fee — a diner at a table is never
+          shown it, whichever option you choose above. It is charged{" "}
+          <strong className="font-medium">once per sitting</strong>, not per
+          round, and only on sittings over {seatedFrom}.
+        </p>
+      )}
+
       {/* ⚠️ SAID OUT LOUD, BECAUSE THE ALTERNATIVE READING IS THE WORRYING ONE.
           An owner switching this mid-service would reasonably wonder whether
           the bills already paid have moved. They have not: every order froze
@@ -124,6 +187,44 @@ export default function FeeCard({
         Applies to new orders. Orders already placed keep the fee they were
         billed with.
       </p>
+
+      {/* ⚠️ **AN EXPLICIT SAVE, BECAUSE ONE TAP USED TO MOVE REAL MONEY
+          (§220).** Clicking an option PATCHed immediately, in the direction
+          that costs the kitchen the fee on every future order, with nothing to
+          cancel. The button is disabled until something actually changed, so it
+          cannot be used to re-send the value already stored — and `update_pricing`
+          writes no audit row for a no-op anyway. */}
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => void save()}
+          disabled={!dirty || busy}
+          className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+        >
+          {busy ? "Saving…" : "Save"}
+        </button>
+        {dirty && !busy && (
+          <button
+            type="button"
+            onClick={() => pick(saved_)}
+            className="text-sm text-neutral-500 underline underline-offset-4"
+          >
+            Cancel
+          </button>
+        )}
+        {/* One line, three states, and never two at once: unsaved beats saved,
+            because an owner who changed their mind after saving needs to know
+            the newer thing is the one not stored. */}
+        {dirty ? (
+          <span className="text-xs text-amber-700 dark:text-amber-300">
+            Not saved yet.
+          </span>
+        ) : saved ? (
+          <span role="status" className="text-xs text-emerald-700 dark:text-emerald-400">
+            Saved.
+          </span>
+        ) : null}
+      </div>
 
       {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
     </section>

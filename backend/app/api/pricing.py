@@ -37,6 +37,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import CurrentUser
 from app.cart.service import (
     DELIVERY_PLATFORM_FEE_PAISE,
+    DINE_IN_FEE_FROM_PAISE,
+    DINE_IN_PLATFORM_FEE_PAISE,
     TAKEAWAY_PLATFORM_FEE_PAISE,
 )
 from app.core.audit import record
@@ -62,6 +64,9 @@ def _out(restaurant: Restaurant) -> PricingOut:
         fee_borne_by_restaurant=bool(restaurant.fee_borne_by_restaurant),
         delivery_platform_fee_paise=DELIVERY_PLATFORM_FEE_PAISE,
         takeaway_platform_fee_paise=TAKEAWAY_PLATFORM_FEE_PAISE,
+        dine_in_platform_fee_paise=DINE_IN_PLATFORM_FEE_PAISE,
+        dine_in_fee_from_paise=DINE_IN_FEE_FROM_PAISE,
+        dine_in_enabled=bool(restaurant.dine_in_enabled),
     )
 
 
