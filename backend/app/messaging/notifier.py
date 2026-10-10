@@ -43,6 +43,7 @@ from app.core.observability import (
 )
 from app.channels import payloads, registry
 from app.channels.base import Channel, SendError
+from app.messaging import gate
 from app.messaging.gate import paused as bot_paused, record_sent as record_bot_sent
 from app.models.messaging import ProcessedMessage
 from app.models.notification import (
@@ -145,24 +146,15 @@ class Notifier:
 
     # ------------------------------------------------------------------ work
     async def _within_window(self, db, diner_wa_id: str) -> bool:
-        """Has this diner messaged us recently enough to be messaged back?
+        """`gate.within_window`, kept as a method for the callers that mock it.
 
-        Reuses `processed_messages`, which already records every inbound
-        delivery for idempotency. The newest row for a diner is, by definition,
-        the last time they wrote to us.
+        ⚠️ **THE BODY MOVED TO `app/messaging/gate.py` IN §209 AND MUST NOT COME
+        BACK.** A Flow message cannot travel through this queue — `body` is text
+        — so the dine-in resend sends directly, and the single thing that makes
+        a second sender defensible is that it asks the same question of the same
+        data. Two copies of a 23h45m window is how one of them becomes 24.
         """
-        last = (
-            await db.execute(
-                select(func.max(ProcessedMessage.received_at)).where(
-                    ProcessedMessage.diner_wa_id == diner_wa_id
-                )
-            )
-        ).scalar_one_or_none()
-        if last is None:
-            return False
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=UTC)
-        return datetime.now(UTC) - last <= WINDOW
+        return await gate.within_window(db, diner_wa_id)
 
     async def drain_once(self) -> int:
         """Send one batch. Returns how many rows reached a terminal state.

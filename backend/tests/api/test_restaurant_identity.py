@@ -317,3 +317,57 @@ async def test_the_self_delivery_refusal_happens_before_meta_is_called(staff, gr
         "Meta was called before the payload was checked; the owner's "
         "single-use code would have been spent on a refusal."
     )
+
+
+# ------------------------------------------------- the number that is the door
+
+
+async def test_a_restaurant_cannot_onboard_without_the_owners_number(staff, db):
+    """⚠️ **IT IS THE ONLY WAY AN OWNER EVER SIGNS IN (README §208).**
+
+    `app/identity/whatsapp.py` is the whole of it — a code sent to
+    `restaurants.owner_phone` — and there is no second method: §42 established
+    that this Meta app's Facebook Login for Business "may only request business
+    permissions, so there is no identity-only Facebook sign-in to build".
+    `AuthForm` offers owners nothing else.
+
+    So a restaurant created without one has an owner who can never reach their
+    own console, and **nothing downstream reports it**: `ConnectOut.owner`
+    describes the Facebook identity the Embedded Signup proved, and
+    `can_sign_in: true` on that reads as reassurance while being about a
+    different fact entirely. The field was optional in both the wizard and this
+    schema until §208 — a rep tabbing past one box was all it took.
+
+    ⚠️ ON CREATE ONLY, like the PAN above. `RestaurantUpdate` is untouched so
+    the back catalogue stays editable — a rep must be able to ADD a number to a
+    restaurant that has none, which is the repair this rule makes necessary.
+    """
+    client, _ = staff
+    refused = await _onboard(client, db, owner_phone=None)
+
+    assert refused.status_code == 422
+    # The refusal has to say WHY, not just which field: "required" invites a
+    # rep to type any number that passes, and the point is that it is the
+    # owner's.
+    assert "sign in" in refused.text
+
+
+async def test_the_number_can_still_be_added_to_an_older_restaurant(staff, db):
+    """The other half of "on create only": the repair path has to work, or the
+    rule locks out exactly the restaurants it exists to fix."""
+    client, _ = staff
+    created = (await _onboard(client, db)).json()["restaurant"]
+
+    # A row from before the rule, imitated the only way one can be now.
+    restaurant = await _only(db)
+    restaurant.owner_phone = None
+    await db.commit()
+
+    answer = await client.patch(
+        f"/api/admin/restaurants/{created['id']}",
+        json={"owner_phone": "919000000002"},
+    )
+
+    assert answer.status_code == 200
+    await db.refresh(restaurant)
+    assert restaurant.owner_phone == "919000000002"

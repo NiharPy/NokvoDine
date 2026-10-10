@@ -678,6 +678,12 @@ def onboard_body(**over) -> dict:
             # `RestaurantCreate._tax_identity_is_complete`. Set here, once, so
             # a test that wants to prove the rule overrides it rather than
             # every other test carrying two fields it does not care about.
+            #
+            # ⚠️ **AND `owner_phone` ABOVE IS REQUIRED BY THE SAME VALIDATOR
+            # SINCE §208** — it is the only way an owner ever signs in. It was
+            # already set here, which is the only reason that rule landed
+            # without touching a dozen call sites; it is load-bearing now rather
+            # than incidental, so do not drop it to tidy this up.
             "business_pan": "AAACA0000A",
             "turnover_above_threshold": False,
     }

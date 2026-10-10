@@ -9,6 +9,7 @@ import DeliveryPartners from "@/components/admin/DeliveryPartners";
 import RestaurantForm from "@/components/admin/RestaurantForm";
 import SelfDeliveryCard from "@/components/admin/SelfDeliveryCard";
 import SubscriptionCard from "@/components/admin/SubscriptionCard";
+import TermsCard from "@/components/admin/TermsCard";
 import SettlementCard from "@/components/admin/SettlementCard";
 import WalletCard from "@/components/admin/WalletCard";
 import MenuJSONPaste from "@/components/menu/MenuJSONPaste";
@@ -171,7 +172,13 @@ export default function RestaurantDetailPage() {
           does not trade at all (§124), so its delivery settings and menu are
           arrangements for a kitchen nobody can order from. It is also the only
           card that can be acted on from here — the payment can be taken. */}
+      {/* ⚠️ BESIDE THE SUBSCRIPTION CARD, BECAUSE THE TWO ARE THE GO-LIVE GATE
+          AND NEITHER OPENS A KITCHEN ALONE. `golive.ready_to_open` takes
+          acceptance AND payment — whichever lands second opens it — so a rep
+          looking at "why can this restaurant not trade" needs both answers in
+          one place. §208. */}
       <div className="mt-6 space-y-4">
+        <TermsCard restaurantId={id} />
         <SubscriptionCard restaurantId={id} />
         <SettlementCard restaurant={restaurant} onSave={async (input) => {
           const updated = await updateRestaurant(id, input);

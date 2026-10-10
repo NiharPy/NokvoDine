@@ -6,9 +6,11 @@ import {
   ApiError,
   closeTable,
   deleteTable,
+  redoTable,
   settleTable,
   updateTable,
   type Bill,
+  type Resent,
   type Table,
 } from "@/lib/api";
 import { formatPaise } from "@/lib/money";
@@ -42,6 +44,9 @@ export default function TableCard({
   //: What the last Settle answered with. Kept on the card rather than toasted:
   //: staff read the amount back to the table, so it has to stay on screen.
   const [billed, setBilled] = useState<Bill | null>(null);
+  //: What the last Redo reported. On the card rather than toasted, because
+  //: "sent: 0" is the answer staff most need to still be able to read.
+  const [resent, setResent] = useState<Resent | null>(null);
 
   async function run(work: () => Promise<void>) {
     setBusy(true);
@@ -166,8 +171,13 @@ export default function TableCard({
               about cancelling unpaid rounds no longer describes what happens —
               and a warning that is no longer true is worse than no warning. */}
           <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500">
-            Settling sends an itemised bill and a payment link to everyone at
-            the table. Whoever pays first settles the whole thing.
+            <strong>Redo</strong> sends the menu again to everyone at the
+            table — useful if they closed it or want another round. It does not
+            change what they have already ordered.
+          </p>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500">
+            <strong>Settle</strong> sends an itemised bill and a payment link to
+            everyone at the table. Whoever pays first settles the whole thing.
           </p>
           {billed !== null && (
             <p
@@ -181,7 +191,39 @@ export default function TableCard({
               their own phone; it is not payable from here.
             </p>
           )}
+          {resent !== null && (
+            <p
+              role="status"
+              className="mt-2 rounded-md bg-violet-500/10 px-2 py-1.5 text-[11px] text-violet-900 dark:text-violet-200"
+            >
+              {resent.sent > 0
+                ? `Menu sent again to ${resent.sent} ${resent.sent === 1 ? "phone" : "phones"}.`
+                : "Nothing was sent."}
+              {resent.outside_window > 0 &&
+                ` ${resent.outside_window} ${
+                  resent.outside_window === 1 ? "phone has" : "phones have"
+                } not messaged you in 24 hours, so WhatsApp will not let us write to them — ask them to send any message first.`}
+              {resent.paused > 0 &&
+                ` ${resent.paused} skipped because you are replying by hand.`}
+              {resent.failed > 0 && ` ${resent.failed} did not go through.`}
+            </p>
+          )}
           <div className="mt-2.5 flex flex-wrap gap-2">
+            {/* ⚠️ FIRST, BECAUSE IT IS THE ONE THAT CHANGES NOTHING. Settle
+                bills the table and Close ends the visit; this re-sends a
+                message and leaves the cart exactly as it is. The harmless
+                button should not be the one somebody has to reach past. */}
+            <button
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  setResent(await redoTable(table.id));
+                })
+              }
+              className="rounded-lg border border-black/15 px-3 py-1.5 text-xs font-medium disabled:opacity-60 dark:border-white/15"
+            >
+              Redo
+            </button>
             <button
               disabled={busy}
               onClick={() =>

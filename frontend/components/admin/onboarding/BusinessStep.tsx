@@ -131,13 +131,17 @@ export default function BusinessStep({
         }
       />
 
+      {/* ⚠️ REQUIRED SINCE §208. It is the only way the owner can ever sign in,
+          and the hint says so rather than describing the format alone — a rep
+          who reads "optional" here leaves an owner locked out of their own
+          console, and nothing downstream reports it. */}
       <Text
         numeric
-        label="Owner's personal WhatsApp number"
+        label="Owner's personal WhatsApp number (required)"
         value={draft.owner_phone}
         onChange={(value) => set("owner_phone", value)}
         placeholder="919000000001"
-        hint="Digits only, with the country code and no “+”. This is where their sign-in code goes."
+        hint="Required. Digits only, with the country code and no “+”. This is the ONLY way they sign in to the console — their code is sent here, and there is no password and no email."
       />
 
       <Text

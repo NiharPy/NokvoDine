@@ -20,6 +20,17 @@ from app.models.terms import CURRENT_VERSION
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.fixture
+async def staff(client, make_user, sign_in):
+    """A signed-in NOKVO rep. `test_restaurant_identity.py`'s fixture, because
+    the resend route is `SuperAdmin`-guarded like every other admin route."""
+    from app.models import UserRole
+
+    user = await make_user("rep", role=UserRole.superadmin)
+    sign_in(client, user)
+    return client, user
+
+
 async def _link(db, restaurant, user_id=None) -> str:
     token, _ = await terms_api.mint(db, restaurant, sent_by_user_id=user_id)
     await db.commit()
@@ -250,3 +261,95 @@ async def test_the_document_ships_inside_the_package(client):
     # ⚠️ AND NO BLANKS REACHED THE READER. A contract rendered with `{{monthly}}`
     # still on it is one somebody could sign.
     assert "{{" not in body["markdown"]
+
+
+# ---------------------------------------------- the route that sends a new one
+#
+# §124 shipped a link that existed for exactly one response, and `_by_token`
+# has been telling owners "Ask your NOKVO rep to send a new one" ever since —
+# in three places, with nothing on the platform able to do it. §208 is that
+# route. These tests are mostly about the refusals, because the mechanism it
+# reuses (`mint`) was already proven by the tests above.
+
+
+async def test_a_rep_can_send_a_fresh_link(staff, db, restaurant):
+    """⚠️ **THE 24-HOUR LINK WAS UNRECOVERABLE AND THE KITCHEN STAYS SHUT.**
+
+    `golive.ready_to_open` takes acceptance AND payment, so a restaurant whose
+    link died is paid for, connected and permanently closed — and the only
+    remedy was SQL. The plaintext cannot be looked up (`token_hash` is a
+    fingerprint by design), so re-minting is the only shape this could take.
+    """
+    client, _ = staff
+
+    answer = await client.post(f"/api/admin/restaurants/{restaurant.id}/terms")
+
+    assert answer.status_code == 200
+    body = answer.json()
+    assert "/a/" in body["terms_url"]
+    assert body["expires_at"]
+
+    # And it is a working link, not just a string.
+    token = body["terms_url"].rsplit("/", 1)[-1]
+    opened = await client.get(f"/api/terms/{token}")
+    assert opened.status_code == 200
+
+
+async def test_sending_a_new_one_kills_the_old_one(staff, db, restaurant):
+    """⚠️ `mint` REPLACES RATHER THAN ADDS, and this is the consequence worth
+    pinning: "two live links would mean revoking one revoked nothing". A second
+    rep pressing the button while the owner is mid-signature breaks that
+    signature, which is why the route is audited."""
+    client, _ = staff
+    first = await _link(db, restaurant)
+
+    await client.post(f"/api/admin/restaurants/{restaurant.id}/terms")
+
+    assert (await client.get(f"/api/terms/{first}")).status_code == 404
+
+
+async def test_an_accepted_agreement_is_refused_not_re_minted(
+    staff, db, restaurant
+):
+    """⚠️ "Re-sending would invite somebody to overwrite a signature that
+    already exists." A 409 saying the kitchen is already open is a more useful
+    answer than a link that would do nothing."""
+    client, _ = staff
+    token = await _link(db, restaurant)
+    accepted = await client.post(
+        f"/api/terms/{token}/accept", json={"name": "Nihar"}
+    )
+    assert accepted.status_code == 200
+
+    refused = await client.post(f"/api/admin/restaurants/{restaurant.id}/terms")
+
+    assert refused.status_code == 409
+    assert "already accepted" in refused.text
+
+
+async def test_it_is_audited_without_the_token(staff, db, restaurant):
+    """⚠️ NEVER THE TOKEN. It is the authorisation — 32 random bytes, hashed at
+    rest — and an audit log is read during incidents by more people than can be
+    trusted with somebody's agreement."""
+    from app.models.audit import AdminAuditEvent
+
+    client, _ = staff
+    answer = await client.post(f"/api/admin/restaurants/{restaurant.id}/terms")
+    token = answer.json()["terms_url"].rsplit("/", 1)[-1]
+
+    row = (
+        await db.execute(
+            select(AdminAuditEvent).where(
+                AdminAuditEvent.action == "restaurant.terms_resent"
+            )
+        )
+    ).scalars().one()
+
+    assert row.target_id == restaurant.id
+    assert row.detail["version"] == CURRENT_VERSION
+    assert token not in str(row.detail)
+
+
+async def test_an_unknown_restaurant_is_404(staff, db):
+    client, _ = staff
+    assert (await client.post("/api/admin/restaurants/9999/terms")).status_code == 404

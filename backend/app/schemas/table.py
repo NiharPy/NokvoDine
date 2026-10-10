@@ -92,6 +92,30 @@ class TableOut(BaseModel):
     opened_at: datetime | None = None
 
 
+class ResentOut(BaseModel):
+    """What staff are told after a Redo (§209).
+
+    ⚠️ **COUNTS, NEVER NUMBERS.** A staff member needs to know whether the form
+    went out and which rule stopped it; they do not need their diners' phone
+    numbers echoed onto a console screen — `RestaurantRow` states that rule for
+    the staff list and it holds here.
+
+    ⚠️ **AND `sent: 0` IS AN ANSWER, NOT A FAILURE.** A table whose diners last
+    wrote two days ago cannot be messaged at all; that is Meta's 24-hour rule and
+    not a fault, and a button reporting "done" would send staff hunting for a
+    message nobody attempted.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    sent: int
+    #: Phones outside the 24-hour customer service window. Never attempted.
+    outside_window: int
+    #: Conversations the owner is running by hand right now.
+    paused: int
+    failed: int
+
+
 class BillOut(BaseModel):
     """What staff are told when they settle a table (§205).
 

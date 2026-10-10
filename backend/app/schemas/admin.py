@@ -540,6 +540,31 @@ class RestaurantCreate(_RestaurantFields):
                 "Turnover above the GST threshold requires a GSTIN. A "
                 "restaurant registered for GST must invoice under it."
             )
+
+        # ⚠️ **THE OWNER'S NUMBER, BECAUSE IT IS THE ONLY DOOR THEY HAVE
+        # (README §208).** Restaurant owners sign in with a code sent to
+        # `restaurants.owner_phone` over WhatsApp — `app/identity/whatsapp.py`
+        # is the whole of it, and there is no second method: "NOKVO Dine's Meta
+        # app carries Facebook Login for Business, whose configurations may only
+        # request business permissions, so there is no identity-only Facebook
+        # sign-in to build."
+        #
+        # So a restaurant created without one is a restaurant whose owner can
+        # never reach their own console, and nothing downstream reports it —
+        # `ConnectOut.owner.can_sign_in` describes the Facebook identity the
+        # Embedded Signup proved, which is a different fact and reads as
+        # reassurance. This field was optional in the wizard and in this schema
+        # until §208, so a rep tabbing past it was one keystroke from that.
+        #
+        # Held to the same boundary as the PAN above and for the same reason:
+        # `RestaurantUpdate` is untouched, so the back catalogue of restaurants
+        # onboarded before this rule stays editable.
+        if not (self.owner_phone or "").strip():
+            raise ValueError(
+                "The owner's WhatsApp number is required. It is the only way "
+                "they can sign in — their code is sent to it — so a restaurant "
+                "without one has an owner who can never reach the console."
+            )
         return self
 
 
@@ -734,6 +759,23 @@ class RestaurantCreateIn(BaseModel):
 
     #: Handles from `POST /api/admin/documents/stage`, one per document.
     documents: list[str] = Field(default_factory=list, max_length=8)
+
+
+class TermsLinkOut(BaseModel):
+    """A fresh acceptance link for a restaurant that already exists (§208).
+
+    ⚠️ **THE PLAINTEXT EXISTS FOR ONE RESPONSE AND IS NOT STORED.**
+    `TermsAcceptance.token_hash` holds a fingerprint, which is what makes a
+    stolen database useless for opening somebody's agreement — so this is the
+    only moment the link can be read, exactly as it was at creation. A rep who
+    closes the tab needs this route again, not a lookup.
+    """
+
+    terms_url: str
+    #: When it stops working. 24 hours, `terms.LINK_TTL` — long enough for "my
+    #: phone is in the car", short enough to happen in the sitting somebody can
+    #: explain the document in.
+    expires_at: datetime
 
 
 class RestaurantCreatedOut(BaseModel):

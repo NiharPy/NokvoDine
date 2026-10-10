@@ -1345,6 +1345,18 @@ export const getTables = () => request<Table[]>("/api/tables");
  *  ⚠️ CANCELS WHATEVER NOBODY PAID FOR, and the console says so before asking.
  *  A round left unpaid holds its portions until the hour-long payment window
  *  expires, which is stock withheld from the next table. */
+/** A fresh terms acceptance link for a restaurant that already exists (§208).
+ *
+ *  ⚠️ **THE PLAINTEXT EXISTS FOR THIS ONE RESPONSE.** The token is stored as a
+ *  hash, so it cannot be looked up later — which is why this MINTS a new link
+ *  rather than reading the old one, and why the previous link stops working. */
+export type TermsLink = { terms_url: string; expires_at: string };
+
+export const resendTerms = (restaurantId: number) =>
+  request<TermsLink>(`/api/admin/restaurants/${restaurantId}/terms`, {
+    method: "POST",
+  });
+
 export const closeTable = (id: number) =>
   request<Table>(`/api/tables/${id}/close`, { method: "POST" });
 
@@ -1360,6 +1372,30 @@ export type Bill = {
   /** How many phones were sent the bill. All of them; first to pay settles. */
   told: number;
 };
+
+/** What a Redo answered with (README §209).
+ *
+ *  ⚠️ **COUNTS, NEVER NUMBERS** — staff need to know whether the form went out
+ *  and which rule stopped it, not their diners' phone numbers echoed onto a
+ *  console screen. And `sent: 0` is an ANSWER: a table whose diners last wrote
+ *  two days ago cannot be messaged at all, which is Meta's 24-hour rule rather
+ *  than a fault. */
+export type Resent = {
+  sent: number;
+  /** Phones outside the 24-hour window. Never attempted. */
+  outside_window: number;
+  /** Conversations the owner is running by hand right now. */
+  paused: number;
+  failed: number;
+};
+
+/** Send this table its menu Flow again.
+ *
+ *  ⚠️ **IT DOES NOT TOUCH THE CART.** A "redo" that emptied the table's order
+ *  would throw away a round somebody is part-way through ordering, which is not
+ *  what the word means to whoever pressed it. */
+export const redoTable = (id: number) =>
+  request<Resent>(`/api/tables/${id}/redo`, { method: "POST" });
 
 /** Bill this table for its whole visit (README §205).
  *

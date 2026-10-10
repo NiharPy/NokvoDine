@@ -28,13 +28,13 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.channels.base import Channel
 from app.core.db import SessionLocal as _DEFAULT_SESSION_FACTORY
-from app.models.messaging import BotSentMessage, DinerSession
+from app.models.messaging import BotSentMessage, DinerSession, ProcessedMessage
 from app.models.whatsapp import WhatsAppAccount
 
 log = logging.getLogger("nokvo.messaging.gate")
@@ -62,6 +62,46 @@ log = logging.getLogger("nokvo.messaging.gate")
 #: that diner now gets a bot rather than silence. Silence was the worse of the
 #: two.
 PAUSE = timedelta(minutes=2)
+
+
+#: How long after a diner's last inbound message a free-form reply is permitted.
+#:
+#: ⚠️ **23h45m, NOT 24h, AND THE QUARTER HOUR IS DELIBERATE.** Meta measures the
+#: window from the message it received; a send started at 23h59 can be refused
+#: on arrival, and "repeated policy violations put the WhatsApp integration — the
+#: thing the whole product runs on — at risk". Moved here from
+#: `app/messaging/notifier.py` by §209 so a second sender cannot pick a
+#: different number.
+WINDOW = timedelta(hours=23, minutes=45)
+
+
+async def within_window(db: AsyncSession, diner_wa_id: str) -> bool:
+    """Has this diner messaged us recently enough to be messaged back?
+
+    Reuses `processed_messages`, which already records every inbound delivery
+    for idempotency. The newest row for a diner is, by definition, the last time
+    they wrote to us — "no new tracking, no new table".
+
+    ⚠️ **ONE PREDICATE, BECAUSE THERE IS NOW MORE THAN ONE SENDER (§209).** This
+    was a private method on `Notifier`, which was correct while the queue was
+    the only way out. A Flow message cannot go through that queue —
+    `Notification.body` is text — so the dine-in resend sends directly, and the
+    one thing it must not do is bring its own idea of the window. The gates in
+    this module are what make a direct send defensible rather than a second
+    sender with no policy at all.
+    """
+    last = (
+        await db.execute(
+            select(func.max(ProcessedMessage.received_at)).where(
+                ProcessedMessage.diner_wa_id == diner_wa_id
+            )
+        )
+    ).scalar_one_or_none()
+    if last is None:
+        return False
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=UTC)
+    return datetime.now(UTC) - last <= WINDOW
 
 
 async def bot_enabled(db: AsyncSession, restaurant_id: int) -> bool:

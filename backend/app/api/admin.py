@@ -65,7 +65,7 @@ from app.schemas.courier import DeliverySettingsOut, PartnerConnectIn
 from app.schemas.wallet import AdjustIn, WalletOut
 from app.wallet import service as wallet_service
 from app.wallet.service import wallet_for
-from app.core.db import get_session
+from app.core.db import as_utc, get_session
 from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
 from app.core.storage import delete_blob
@@ -91,6 +91,7 @@ from app.schemas.admin import (
     OwnerAccountOut,
     RestaurantCreateIn,
     RestaurantCreatedOut,
+    TermsLinkOut,
     RestaurantCreate,
     RestaurantDeleted,
     RestaurantDetail,
@@ -569,6 +570,78 @@ async def create_restaurant(
         # one place that discrepancy would be noticed too late to be a typo.
         monthly_paise=body.monthly_paise or MONTHLY_PAISE,
         term_months=plan.months,
+    )
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/terms", response_model=TermsLinkOut
+)
+async def resend_terms(
+    restaurant_id: int, db: SessionDep, actor: SuperAdmin
+) -> TermsLinkOut:
+    """Mint a fresh acceptance link for a restaurant that already exists.
+
+    ⚠️ **THIS ROUTE IS THE ANSWER TO A MESSAGE THE PRODUCT HAS BEEN GIVING SINCE
+    §124 (README §208).** `app/api/terms.py` tells an owner holding a dead link
+    *"Ask your NOKVO rep to send a new one"* — in three places — and until now
+    nothing could. `terms_api.mint` was called from `create_restaurant` and
+    nowhere else, so the plaintext existed for exactly one response: a rep who
+    closed the tab, or an owner whose 24 hours ran out, left a restaurant that
+    was paid for, connected, and permanently shut. The only remedy was SQL.
+
+    ⚠️ **`mint` ALREADY REPLACES RATHER THAN ADDS, WHICH IS WHY THIS IS SAFE TO
+    CALL TWICE.** "Two live links would mean revoking one revoked nothing, and
+    it would also make 'was this accepted?' a question with two possible rows
+    behind it." The previous token stops working the moment this returns.
+
+    ⚠️ **AND AN ALREADY-ACCEPTED AGREEMENT IS REFUSED, NOT RE-MINTED.** `mint`
+    returns an empty string for one — "re-sending would invite somebody to
+    overwrite a signature that already exists" — and a 409 saying so is a more
+    useful answer than a link that would do nothing. The kitchen is already
+    open; there is nothing to accept.
+
+    ⚠️ **AUDITED, BECAUSE IT INVALIDATES A LINK SOMEBODY MAY BE HOLDING.** A
+    second rep pressing this while the owner is mid-signature breaks that
+    signature, and "who re-sent it, and when" is then the only way to explain
+    what the owner saw. Same treatment as a settlement account change.
+    """
+    restaurant = await db.get(Restaurant, restaurant_id)
+    if restaurant is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "restaurant not found")
+
+    token, acceptance = await terms_api.mint(
+        db, restaurant, sent_by_user_id=actor.id
+    )
+    if not token:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"{restaurant.name} has already accepted the current terms — "
+            "there is nothing to send.",
+        )
+
+    record(
+        db,
+        actor=actor,
+        action="restaurant.terms_resent",
+        target_type="restaurant",
+        target_id=restaurant.id,
+        detail={
+            # ⚠️ NEVER THE TOKEN. It is the authorisation — "32 random bytes,
+            # hashed at rest" — and an audit log is read during incidents by
+            # more people than can be trusted with somebody's agreement.
+            "version": acceptance.version,
+            "expires_at": as_utc(acceptance.expires_at).isoformat()
+            if acceptance.expires_at
+            else None,
+        },
+    )
+    await db.commit()
+    log.info(
+        "user %s re-sent the terms link for restaurant %s", actor.id, restaurant.id
+    )
+    return TermsLinkOut(
+        terms_url=terms_api.link_for(token),
+        expires_at=as_utc(acceptance.expires_at),
     )
 
 

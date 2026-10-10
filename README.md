@@ -25605,3 +25605,146 @@ settings form refuse the same thing.
 | Changed | `app/api/hours.py` — `_prep`, the widened audit row, and the docstring on the name |
 | Changed | `frontend/components/console/HoursCard.tsx`, `lib/api.ts`, the Settings page copy |
 | Added | `tests/api/test_hours.py` (+3) — the bounds, the required field, and the audit row |
+
+## 208. The owner's number is required, and a dead terms link can be replaced (2026-10-10)
+
+Two gaps §201's onboarding review named, both of which could lock an owner out
+of a restaurant they had just paid for.
+
+### ⚠️ `owner_phone` was optional, and it is the only door
+
+Restaurant owners sign in with a code sent to `restaurants.owner_phone` over
+WhatsApp. That is the whole of it — §42 established that this Meta app's
+Facebook Login for Business "may only request business permissions, so there is
+no identity-only Facebook sign-in to build", and `AuthForm` offers owners
+nothing else.
+
+The field was optional in `draft.ts` (`if (owner) {` — validated only when
+typed) and `RestaurantCreate`. **A rep tabbing past one box created a restaurant
+whose owner could never reach their own console.**
+
+⚠️ **AND NOTHING DOWNSTREAM REPORTED IT.** The finish screen reads
+`owner.can_sign_in`, which describes the Facebook identity the Embedded Signup
+proved — a different fact entirely, and one that renders as *"They sign in at
+the console with Continue with Facebook"*. So the one surface that could have
+caught it was actively reassuring.
+
+Now refused by `_tax_identity_is_complete`, beside the PAN, **on create only**
+— `RestaurantUpdate` stays untouched so a rep can ADD a number to a restaurant
+that has none, which is the repair this rule makes necessary. There is a test
+for that half, because a rule that locks out exactly the rows it exists to fix
+is worse than no rule.
+
+### ⚠️ The product has been promising a resend since §124
+
+`app/api/terms.py` tells an owner holding a dead link *"Ask your NOKVO rep to
+send a new one"* — in three places. Nothing could. `terms_api.mint` was called
+from `create_restaurant` and nowhere else, so the plaintext existed for exactly
+one response.
+
+What that cost: `golive.ready_to_open` takes acceptance **and** payment, so a
+restaurant whose 24-hour link expired — or whose rep closed the tab — was paid
+for, connected, and **permanently shut**, with SQL as the only remedy.
+
+`POST /api/admin/restaurants/{id}/terms`, and a card beside the subscription
+card because the two ARE the go-live gate and neither opens a kitchen alone.
+
+⚠️ **IT MINTS RATHER THAN SHOWS, AND THAT IS FORCED.**
+`TermsAcceptance.token_hash` is a fingerprint by design — a stolen database must
+not open somebody's agreement — so "show me that link again" is not a question
+the server can answer.
+
+⚠️ **THE OLD LINK DIES, AND THE CARD SAYS SO BEFORE THE TAP.** `mint` replaces
+rather than adds, for a reason it already recorded: "two live links would mean
+revoking one revoked nothing". So a second rep pressing the button while the
+owner is mid-signature breaks that signature — which is why the route is
+audited, and why the consequence is named above the button rather than
+discovered.
+
+⚠️ **AN ACCEPTED AGREEMENT IS REFUSED, NOT RE-MINTED.** `mint` returns an empty
+string for one — "re-sending would invite somebody to overwrite a signature that
+already exists" — and a 409 saying the kitchen is already open is more useful
+than a link that would do nothing.
+
+⚠️ **AND THE REP STILL DOES NOT OPEN IT.** The link renders as `code` with a
+Copy button, never an anchor. The whole design of `app/api/terms.py` is that the
+counterparty agrees rather than NOKVO's employee asserting they did, and an
+anchor is one accidental click from destroying exactly that.
+
+### Deliberately left alone
+
+- **The audit row carries no token.** It is the authorisation — 32 random bytes
+  — and an audit log is read during incidents by more people than can be trusted
+  with somebody's agreement. Version and expiry only.
+- **It does not send to WhatsApp.** Now that `owner_phone` is required there is
+  somewhere to send it, and `Notifier` already owns the window and the STOP
+  list — but the rep is standing next to the owner at onboarding, and the copy
+  button is the path that works in the room. Worth doing for the expired-link
+  case, which is the one where nobody is in the room.
+- **The runbook's "Continue with Facebook" script.** §204 found it wrong and it
+  is still wrong: owners get a WhatsApp code. It is a document edit, not a code
+  change, and it belongs with the `tags` correction §201 found.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/schemas/admin.py` — `owner_phone` in `_tax_identity_is_complete`; `TermsLinkOut` |
+| Added | `app/api/admin.py` — `POST /restaurants/{id}/terms`, audited |
+| Changed | `frontend/.../onboarding/draft.ts`, `BusinessStep.tsx` — required, and the hint says why |
+| Added | `frontend/components/admin/TermsCard.tsx`, wired beside `SubscriptionCard`; `resendTerms` in `lib/api.ts` |
+| Added | `tests/api/test_restaurant_identity.py` (+2), `tests/api/test_terms.py` (+5) |
+
+### ⚠️ §209 (same day): a Redo button, and the window moved to where the gates live
+
+The dine-in form goes out on a scan, and §191 offers it again after a round is
+placed — "which is what a round is". What had no answer was the table that lost
+it another way: a diner who closed the form and scrolled past it, a phone that
+scanned before anybody sat down, a group wanting dessert an hour later without
+digging for an old message. Staff can see the table; `POST /tables/{id}/redo`
+is the button.
+
+⚠️ **IT SENDS DIRECTLY, WHICH §205 ARGUED AGAINST, AND THE REASON IS A COLUMN
+TYPE.** `Notifier` owns every outbound message here and §205's settle path was
+deliberately queued through it — "a console route that sent directly would be a
+second sender with neither the window nor the STOP list". A Flow message cannot
+travel that queue: `Notification.body` is `Text`, and what has to go out is an
+interactive payload with a flow id, a token and a CTA.
+
+So this IS the second sender, and what makes it defensible is that it asks the
+same questions of the same data. `Notifier._within_window` is now a delegation
+and the predicate lives in `app/messaging/gate.py` beside `paused` and
+`bot_enabled` — the module of gates. ⚠️ **Two copies of a 23h45m window is how
+one of them becomes 24**, and a free-form send outside it "earns a rejection,
+and repeated policy violations put the WhatsApp integration — the thing the
+whole product runs on — at risk".
+
+⚠️ **IT DOES NOT TOUCH THE CART**, and there is a test for it. A "redo" that
+emptied the table's order would throw away a round somebody is part-way through
+ordering, which is not what the word means to whoever pressed it.
+
+⚠️ **THE OLD FORM IN THE CHAT STOPS WORKING, AND HERE THAT IS THE POINT.**
+`table_flow.offer` mints a token per send and overwrites
+`DinerSession.flow_v2_token` — the opposite of `order_flow_v3._send`, which
+reuses a live one so an older message still opens. For a resend the rotation is
+what somebody is asking for: the message staff just sent is the live one, and a
+stale form above it should not also open a cart.
+
+⚠️ **`sent: 0` IS AN ANSWER, NOT A FAILURE.** A table whose diners last wrote two
+days ago cannot be messaged at all. The card says which rule stopped it and what
+to do — "ask them to send any message first" — because a button that reported
+"done" would send staff hunting for a message nobody attempted. Counts only,
+never phone numbers: `RestaurantRow` states that rule for the staff list.
+
+⚠️ **AND IT IS NOT AUDITED**, unlike Settle and the hours. Those change money or
+whether a diner can order at all; this re-sends a message. An audit row per
+button press would be noise in a log that is read during incidents — the send is
+in the application log with its counts.
+
+| | |
+|---|---|
+| Added | `app/dine_in/resend.py` — `to_table`, the gates, the counts |
+| Added | `app/api/tables.py` — `POST /{id}/redo`; `app/schemas/table.py` — `ResentOut` |
+| Changed | `app/messaging/gate.py` — `WINDOW` and `within_window` moved in; `notifier.py` delegates |
+| Changed | `frontend/.../TableCard.tsx`, `lib/api.ts` — Redo first, because it is the button that changes nothing |
+| Added | `tests/cart/test_table_redo.py` (7) |

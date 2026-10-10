@@ -230,14 +230,24 @@ export function validateStep(step: StepId, draft: Draft): string | null {
     if (pan && gstin.length === 15 && gstin.slice(2, 12) !== pan) {
       return "The PAN and the GSTIN disagree — a GSTIN's middle ten characters are the PAN. One of them is mistyped.";
     }
+    // ⚠️ **REQUIRED SINCE §208, AND IT IS THE ONLY DOOR THE OWNER HAS.** They
+    // sign in with a code sent to this number over WhatsApp — `AuthForm` offers
+    // nothing else, because §42 established there is no identity-only Facebook
+    // login to build. A rep who tabbed past this box created a restaurant whose
+    // owner could never reach their own console, and the finish screen said
+    // "they can sign in" regardless: `owner.can_sign_in` describes the Facebook
+    // identity the signup proved, which is a different fact.
+    //
+    // `RestaurantCreate` refuses it too — this is where somebody meets it.
     const owner = draft.owner_phone.trim();
-    if (owner) {
-      if (!/^\d+$/.test(owner)) {
-        return "The owner's number must be digits only, with no “+” or spaces.";
-      }
-      if (owner.length < 8 || owner.length > 15) {
-        return "The owner's number must be between 8 and 15 digits.";
-      }
+    if (!owner) {
+      return "The owner's WhatsApp number is required — it is the only way they can sign in.";
+    }
+    if (!/^\d+$/.test(owner)) {
+      return "The owner's number must be digits only, with no “+” or spaces.";
+    }
+    if (owner.length < 8 || owner.length > 15) {
+      return "The owner's number must be between 8 and 15 digits.";
     }
     const email = draft.support_email.trim();
     if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {

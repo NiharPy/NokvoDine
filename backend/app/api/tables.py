@@ -43,7 +43,7 @@ from app.dine_in import sittings
 from app.dine_in.codes import unique_code
 from app.models.restaurant import Restaurant
 from app.models.table import RestaurantTable, TableSitting, TableSittingMember
-from app.schemas.table import BillOut, TableCreate, TableOut, TableUpdate
+from app.schemas.table import BillOut, ResentOut, TableCreate, TableOut, TableUpdate
 
 log = logging.getLogger("nokvo.api.tables")
 router = APIRouter(prefix="/api/tables", tags=["tables"])
@@ -349,6 +349,49 @@ async def close_table(
         )
 
     return _out(table, restaurant)
+
+
+@router.post("/{table_id}/redo", response_model=ResentOut)
+async def redo_table(
+    table_id: int, db: SessionDep, rid: RestaurantId, actor: CurrentUser
+) -> ResentOut:
+    """Send this table its menu Flow again (README §209).
+
+    The form goes out when somebody scans the sticker, and §191 offers it again
+    after a round is placed — "which is what a round is". What had no answer was
+    the table that lost it another way: a diner who closed it and scrolled past,
+    a phone that scanned before anybody sat down, a group wanting dessert an hour
+    later without digging for an old message.
+
+    ⚠️ **IT RE-OFFERS THE MENU AND DOES NOT TOUCH THE CART.** A "redo" that
+    emptied the table's order would throw away a round somebody is part-way
+    through, which is not what the word means to whoever pressed it.
+
+    ⚠️ **NOT AUDITED, UNLIKE SETTLE AND THE HOURS.** Those change money or
+    whether a diner can order; this re-sends a message. The audit log is read
+    during incidents and a row per button press would be noise in it — the send
+    itself is in the log, with its counts.
+    """
+    from app.dine_in import resend
+
+    restaurant = await _restaurant(db, rid)
+    table = await _owned(db, table_id, rid)
+
+    try:
+        outcome = await resend.to_table(db, restaurant, table)
+    except resend.NobodySeated as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+
+    log.info(
+        "user %s re-sent the dine-in menu for table %s (%s sent)",
+        actor.id, table.label, outcome.sent,
+    )
+    return ResentOut(
+        sent=outcome.sent,
+        outside_window=outcome.outside_window,
+        paused=outcome.paused,
+        failed=outcome.failed,
+    )
 
 
 @router.post("/{table_id}/settle", response_model=BillOut)
