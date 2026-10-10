@@ -504,6 +504,13 @@ async def create_restaurant(
         # `plan_code` above records what the rep sold; the trial overwrites it
         # with what a trial grants, and the owner picks again at checkout.
         #
+        # ⚠️ **"EXISTS" MEANS FLUSHED, AND THIS SESSION DOES NOT AUTOFLUSH.**
+        # The `db.add` above leaves the row pending, where no `SELECT` can find
+        # it — so being below that line is not on its own enough. `start_trial`
+        # flushes before it looks, which is why this reads as though ordering
+        # were sufficient; do not "tidy" that flush away on the strength of
+        # this comment.
+        #
         # ⚠️ AND IT OPENS NOTHING BY ITSELF. `ready_to_open` still takes BOTH
         # facts, and the terms link below has not even been sent yet — whichever
         # of the two lands second opens the kitchen, which is the property

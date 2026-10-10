@@ -199,10 +199,19 @@ async def test_no_subscription_at_all_cannot_read_analytics(db, restaurant):
     assert answer.status_code == 402
 
 
-async def test_a_trialling_restaurant_can_read_analytics(db, restaurant):
-    """A trial carries `reminders_6`, so the feature follows for the week
-    without analytics needing to know a trial exists."""
-    async with await _client(db, restaurant, "reminders_6") as client:
+async def test_a_trialling_restaurant_cannot_read_analytics(db, restaurant):
+    """⚠️ **REVERSED BY §214, AND IT IS THE POINT OF §214.** A trial used to
+    carry `reminders_6`, so analytics followed for the week; it now carries
+    `basic_1`, which does not include them.
+
+    Driven through the plan code rather than through `status`, because that is
+    how the gate works: `features_for` reads `plan_code` and never asks whether
+    a trial exists. A trial is "the kitchen is serving", not "the kitchen has
+    bought the analytics pages" — two facts the gate keeps separate.
+    """
+    from app.billing.trial import TRIAL_PLAN_CODE
+
+    async with await _client(db, restaurant, TRIAL_PLAN_CODE) as client:
         answer = await client.get("/api/analytics/summary")
 
-    assert answer.status_code == 200
+    assert answer.status_code == 402

@@ -22,6 +22,11 @@ A trial ending is not that case, and the difference is the whole justification:
 ⚠️ SO THE EXCEPTION IS NARROW AND MUST STAY NARROW. If this is ever widened to
 `past_due`, or to "cancelled", it becomes exactly the branch §71.6 forbids.
 
+⚠️ **AND WHAT A TRIAL GRANTS IS NARROW TOO, SINCE §214: THE 1-MONTH PLAN.** A
+trial opens the kitchen and nothing else — no marketing, no analytics, no
+promoted placement. "Serving" and "entitled to the features of the plan the rep
+sold" are two different facts, and `TRIAL_PLAN_CODE` is the second one.
+
 WHAT EXPIRY ACTUALLY DOES
 
     status   trialing -> pending_mandate    (already outside `SERVING`)
@@ -54,15 +59,25 @@ log = logging.getLogger("nokvo.billing.trial")
 #: gain or lose days because somebody edited a number.
 TRIAL_DAYS = 7
 
-#: What a trial unlocks. The 6-month plan, which in machine terms means
-#: `marketing=True` and `priority=False`.
+#: What a trial unlocks. **The 1-month plan** — `Nokvo Dine access`, which in
+#: machine terms is every feature flag FALSE: no marketing, no analytics, no
+#: priority.
 #:
-#: ⚠️ **`priority` STAYING FALSE IS LOAD-BEARING.** §64 constrains paid
-#: placement in discovery, and a free trial that bought promoted ranking would
-#: put an unpaid restaurant above paying ones on fairness rules written for
-#: money. The 9- and 12-month plans are the only ones that carry it, and a trial
-#: deliberately is not one of them.
-TRIAL_PLAN_CODE = "reminders_6"
+#: ⚠️ **IT WAS `reminders_6` AND NARROWING IT IS THE POINT, NOT A TYPO.** A
+#: trial is a way in, not a sample of the expensive plans: seven free days that
+#: carried twice-weekly marketing and the analytics pages gave away the exact
+#: things the 3-, 6-, 9- and 12-month plans are sold ON, to somebody who may
+#: never pay. What a trial is for is proving the kitchen can take orders over
+#: WhatsApp, and that is `basic_1` in full.
+#:
+#: ⚠️ **`priority` STAYING FALSE REMAINS LOAD-BEARING, AND IS NOW FALSE BY
+#: CONSTRUCTION.** §64 constrains paid placement in discovery, and a free trial
+#: that bought promoted ranking would put an unpaid restaurant above paying ones
+#: on fairness rules written for money. Under `reminders_6` that held because
+#: the 6-month plan happens not to carry it; under `basic_1` nothing carries.
+#: Do not "simplify" this to a richer plan on the grounds that priority is the
+#: only dangerous flag — marketing and analytics are the two being sold.
+TRIAL_PLAN_CODE = "basic_1"
 
 
 class TrialRefused(Exception):
@@ -104,6 +119,19 @@ async def start_trial(db: AsyncSession, restaurant: Restaurant) -> Subscription:
     in either order, minutes or days apart — whichever is second opens the
     kitchen. Demanding an order here would break a property that already works.
     """
+    # ⚠️ **FLUSHED FIRST, BECAUSE THE SESSION DOES NOT AUTOFLUSH.**
+    # `app/core/db.py` builds `SessionLocal` with `autoflush=False`, so a
+    # `Subscription` the caller added in this same transaction is pending and a
+    # `SELECT` cannot see it. Onboarding adds exactly that row a few lines
+    # before calling here (`app/api/admin.py:create_restaurant`), which made
+    # EVERY trial onboarding fail on the refusal below — a message whose whole
+    # purpose is to describe a state a fresh restaurant cannot be in.
+    #
+    # It belongs here rather than at the call site: this function's refusals are
+    # only truthful if its SELECT can see the caller's work, and a second caller
+    # would otherwise walk into the same trap. Flushing cannot commit anything —
+    # the transaction is still the caller's to commit or roll back.
+    await db.flush()
     subscription = await db.scalar(
         select(Subscription).where(Subscription.restaurant_id == restaurant.id)
     )
@@ -138,8 +166,18 @@ async def start_trial(db: AsyncSession, restaurant: Restaurant) -> Subscription:
     #
     # ⚠️ AND `term_months` HERE IS NOT A COMMITMENT. This module's sibling says
     # those columns are "what was committed to"; a trial commits to nothing.
-    # Both are rewritten when the owner picks a real plan at checkout, which is
-    # the moment a commitment actually happens.
+    #
+    # ⚠️ **THIS OVERWRITE IS NOT UNDONE ANYWHERE, AND THE COMMENT THAT SAID IT
+    # WAS HAS BEEN REMOVED BECAUSE IT WAS FALSE.** It read "both are rewritten
+    # when the owner picks a real plan at checkout" — `plan_code` is written in
+    # exactly two places in the application, `api/admin.py:create_restaurant`
+    # and this line, and checkout only ever READS it to build the mandate
+    # (`billing/service.py`). So a rep who sells `growth_12` and ticks the trial
+    # leaves a row that says `basic_1` forever, and `RestaurantCreateIn.
+    # free_trial` is promising "the only record of what was agreed in the room"
+    # that this line destroys. Narrowing the trial made the loss bigger, not
+    # new. See README §214 — it is a separate decision, deliberately not
+    # smuggled in here.
     subscription.plan_code = plan.code
     subscription.term_months = plan.months
     subscription.status = SubscriptionStatus.trialing

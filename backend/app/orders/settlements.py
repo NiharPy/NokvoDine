@@ -137,6 +137,42 @@ async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
             .order_by(func.min(Order.paid_at))
         )
     ).all()
+    # ⚠️ **ONE MORE GROUPED QUERY FOR EVERY RESTAURANT, NOT ONE PER ROW
+    # (§212).** The same discipline `api/tables._occupancy` states: a ledger
+    # with thirty restaurants on it must not cost thirty round trips to show a
+    # breakdown. Grouped by mode as well as by tenant and folded in below.
+    by_mode: dict[int, list[dict]] = {}
+    mode_rows = (
+        await db.execute(
+            _owed(
+                select(
+                    Order.restaurant_id,
+                    Order.fulfilment_mode,
+                    func.count(Order.id),
+                    func.sum(Order.total_paise),
+                    func.sum(_FEE),
+                    func.sum(_SHARE),
+                )
+            )
+            .group_by(Order.restaurant_id, Order.fulfilment_mode)
+            .order_by(Order.restaurant_id, Order.fulfilment_mode)
+        )
+    ).all()
+    for restaurant_id, mode, count, gross, fee, share in mode_rows:
+        by_mode.setdefault(int(restaurant_id), []).append(
+            {
+                # ⚠️ THE ENUM'S OWN VALUE, and `delivery` for a row written
+                # before the column existed — `place_order` has stamped it since
+                # §169, but the back catalogue predates that and a None here
+                # would render as an empty column rather than as a mode.
+                "mode": mode.value if mode is not None else "delivery",
+                "orders": int(count or 0),
+                "gross_paise": int(gross or 0),
+                "fee_paise": int(fee or 0),
+                "owed_paise": int(share or 0),
+            }
+        )
+
     return [
         {
             "restaurant_id": restaurant_id,
@@ -146,6 +182,7 @@ async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
             "fee_paise": int(fee or 0),
             "owed_paise": int(total or 0),
             "oldest_paid_at": oldest,
+            "by_mode": by_mode.get(int(restaurant_id), []),
         }
         for restaurant_id, name, count, gross, fee, total, oldest in rows
     ]

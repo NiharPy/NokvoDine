@@ -25921,3 +25921,327 @@ six-table floor costs, so adding tables cannot start adding queries.
 | Changed | `app/api/tables.py` — `_money`, and `_occupancy` returns the owed total |
 | Changed | `frontend/.../TableCard.tsx`, `lib/api.ts` — the money line, above the buttons |
 | Added | `tests/api/test_tables.py` (+4) |
+
+## 211. The table is told its bill is settled (2026-10-10)
+
+§205 took the payment and said nothing afterwards. The capture stamped every
+round and the sitting and stopped there, so a table that had just paid heard
+nothing at all — and the members who did NOT pay were left holding a payment
+link that would now refuse them, learning that by tapping it.
+
+⚠️ **AND I DESCRIBED THIS BEHAVIOUR WHEN §205's DECISION WAS TAKEN, THEN DID NOT
+BUILD IT.** The option recommended and chosen read *"first tap wins, one
+payment; others: 'Nihar settled the bill'"*. Nothing in the README claimed it,
+so this is not the fourth of §209's unimplemented-claim pattern — but it is the
+same failure one step earlier: a behaviour agreed in conversation and then
+absent from the code, which nothing would have caught.
+
+### ⚠️ It cannot name who paid, and that follows from a deliberate choice
+
+`_open_checkout` sets the gateway order's `customer_id` to the **sitting** —
+"a customer id naming the first phone would attribute a table of four to
+whoever happened to scan first". So nothing in the capture says which member
+paid: the webhook carries a payment id, not a phone.
+
+The message therefore says *"Your table's bill is settled"*, which is true,
+rather than a name it would have to guess. Changing that means changing what is
+sent to Cashfree, not what is written in the renderer — and it would trade an
+accurate receipt for an attribution nobody asked for.
+
+### ⚠️ Written in the same transaction as the stamp
+
+A table that has paid and been told nothing is one whose other members still
+hold a live-looking link. Enqueueing after a separate commit would put that gap
+one crash away instead of making it impossible, so the rows go in beside
+`settled_at`.
+
+⚠️ **AND IT GOES THROUGH `Notifier`, UNLIKE THE REDO.** §209 sends the dine-in
+form directly because `Notification.body` is `Text` and a Flow message is an
+interactive payload. A settled bill is text, so the queue carries it and the
+24-hour window and the STOP list are honoured for free — the thing §205 argued
+for and §209 could not have.
+
+### ⚠️ The figure is what was BILLED, not what the rounds now sum to
+
+`settled_paise` is frozen at Settle. The two are the same number in the ordinary
+case, and a round voided between the bill and the capture must not change the
+figure in somebody's receipt — which is the distinction §205 drew between a
+derived tab and a frozen bill, showing up where it matters.
+
+### Deliberately left alone
+
+- **A capture that finds nothing owed is logged, not thanked.** Every round
+  already paid or cancelled means the rounds no longer describe the meal, so
+  there is nothing honest to put in a receipt.
+- **No itemisation.** The bill message already carried it, round by round with
+  per-diner attribution. A receipt repeating it is a second document to
+  disagree with the first.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/models/notification.py` — `table_bill_settled` |
+| Added | `app/dine_in/settle.py` — `settled_notifications`, enqueued by `apply_payment` |
+| Added | `tests/cart/test_table_settle.py` (+4) — everyone told, nobody on a failure, once on a redelivery, and the frozen figure |
+
+## 212. The settler tab says where the fee came from (2026-10-10)
+
+Asked for: "on every order depending on takeaway, delivery or dine-in, calculate
+the platform fee on the no of orders and subtract it from the total collected".
+
+⚠️ **ALMOST ALL OF THAT ALREADY EXISTED, AND THE ONE PART THAT DID NOT IS THE
+PART THAT WOULD HAVE BEEN WRONG.** `SettlerTable` has shown orders, gross, fee
+and owed per restaurant since the manual-settlement stopgap shipped, with a
+drill-down to the orders behind a balance and a select-and-settle that stamps
+`split_at` and audits `restaurant.settled_manually`. What was missing was
+visibility of the SPLIT, not the arithmetic.
+
+### ⚠️ The fee is summed, never orders × a rate, and dine-in is why
+
+`settlements._FEE` is `coalesce(Order.service_paise, 0)` — each order's own
+frozen charge. Three reasons, and the first costs a restaurant money:
+
+1. **§190 charges the dine-in ₹5 ONCE PER SITTING.** Starters, mains and
+   dessert are three orders and ₹5; `test_a_second_round_is_charged_no_fee`
+   asserts the second round carries **zero** at placement. A fee computed as
+   orders × the rate would deduct ₹15 from a table that owes ₹5 — three times
+   over, every table, every night.
+2. **There is no single rate** since §187: ₹7.50 delivered, ₹5 collected.
+3. **A historical order must show the deduction it actually took**, not today's.
+   The existing comment puts it best: "a ledger whose subtraction column is a
+   constant is a ledger whose rows do not add up."
+
+So the mode-dependence was already there — carried on the order at placement
+rather than recomputed in the report, which is what makes the rows reconcile.
+⚠️ `test_dine_in_rounds_outnumber_their_fee_and_the_breakdown_shows_it` exists
+to stop somebody "fixing" that into a multiplication.
+
+### What §212 actually adds
+
+**A per-mode summary above the ledger**, and **the mode on every order row.**
+
+⚠️ **ONE TOTAL CANNOT BE CHECKED.** "NOKVO fee: ₹412.50" is a number somebody
+has to trust; split by mode it reconciles against the order counts beside it —
+the same argument `owed_by_restaurant` already makes for returning gross and fee
+rather than only the answer.
+
+⚠️ **AND THE ORDER COUNT SITS NEXT TO THE FEE DELIBERATELY**, so the dine-in
+line reads `3 orders · −₹5 fee` and the once-per-sitting rule is visible in the
+data rather than only in §190. Somebody reconciling a transfer sees the
+disproportion and does not file it as a bug.
+
+⚠️ **THE MODE COLUMN EXISTS BECAUSE A ₹0 FEE LOOKS LIKE ONE.** Zero is correct
+on a second dine-in round and wrong on a delivery, and nothing else on the row
+told them apart.
+
+### Deliberately left alone
+
+- **A mode with nothing owed is absent, not zero.** Three empty lines on every
+  restaurant is noise on a ledger whose whole job is to be read.
+- **The breakdown costs one more grouped query for the entire ledger**, not one
+  per restaurant — `api/tables._occupancy`'s discipline, and
+  `test_the_breakdown_costs_no_query_per_restaurant` counts the statements so a
+  thirty-tenant ledger cannot start costing thirty round trips.
+- **No sitting count on the dine-in line.** It would answer "₹5 × how many
+  tables" directly and needs another join; the order count and the fee together
+  already show the shape.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/orders/settlements.py` — `owed_by_restaurant` returns `by_mode`, from one extra grouped query |
+| Changed | `app/api/ultra.py` — `SettlementModeRow`, `by_mode`, and `mode` on each order row |
+| Changed | `frontend/components/ultra/SettlerTable.tsx`, `lib/api.ts` — the summary and the column |
+| Added | `tests/orders/test_settlements.py` (+4) |
+
+## 213. A trial was refused by the subscription it was given (2026-10-10)
+
+Reported from the wizard, on the payment step, every time a rep ticked the
+trial:
+
+> A trial doesnt require subscription : This restaurant has no subscription to
+> attach a trial to.
+>
+> Nothing has been charged. Go back and try again, or check with engineering if
+> this keeps happening.
+
+The reporter's reading of it is the natural one and it is wrong, which is what
+made the message expensive. A trial *does* attach to a subscription here —
+`start_trial` overwrites `plan_code`, `term_months` and `status` on the row
+`create_restaurant` just added, and §124's whole shape is that the row exists
+before anybody pays. The refusal was not describing a missing subscription. It
+could not see the one it had been handed.
+
+### The cause: a SELECT that cannot see its own caller
+
+`app/core/db.py` builds `SessionLocal` with **`autoflush=False`**. So this
+ordering, which reads as sufficient and was commented as sufficient —
+
+```
+db.add(Subscription(...))          # pending; no INSERT emitted
+...
+await trial_service.start_trial(db, restaurant)
+    └─ select(Subscription).where(restaurant_id == ...)   → None
+```
+
+— is not. `start_trial` opened with that SELECT, got `None`, and raised the
+first of its three refusals. `create_restaurant` turns `TrialRefused` into a
+422 with the comment *"a fresh restaurant cannot normally refuse, so this is a
+genuine 422 rather than a state to paper over"* — correct reasoning applied to
+a premise that had quietly stopped being true.
+
+⚠️ **THE RESTAURANT ITSELF WAS FLUSHED, WHICH IS WHY THIS SURVIVED REVIEW.**
+`await db.flush()` sits above the `db.add(Subscription(...))` — it has to, to get
+`restaurant.id` for the foreign key. A reader checking "is anything flushed
+here?" finds a flush, in the right place, doing something else.
+
+### The fix goes in `start_trial`, not at the call site
+
+One `await db.flush()` before the lookup. It belongs in the callee:
+
+- **This function's refusals are only truthful if its SELECT can see the
+  caller's work.** "There is nothing to attach this to" is a claim about the
+  database; a function that cannot distinguish *pending* from *absent* will
+  keep making that claim falsely.
+- **A second caller walks into the same trap.** An admin "give them a trial"
+  button would be the obvious next one, and it would fail identically.
+- **Flushing commits nothing.** The transaction is still the caller's to commit
+  or roll back — `create_restaurant`'s `IntegrityError` rollback is untouched.
+
+The call site's comment said *"AFTER THE SUBSCRIPTION EXISTS, BECAUSE A TRIAL
+ATTACHES TO ONE"* and was describing the bug as though it were the fix. It now
+says what "exists" means under `autoflush=False`, and says not to tidy the
+flush away on the strength of the ordering.
+
+### Deliberately left alone
+
+- **`autoflush=False` stays.** It is a global with every query in the codebase
+  behind it; turning it on to fix one SELECT trades a known bug for an unknown
+  set.
+- **The three refusals stay three.** Each has a different remedy, which is the
+  argument the module already makes. What was wrong was one of them firing, not
+  the fact that there are three.
+- **The 422 stays a 422.** Once the SELECT is honest, a refusal here really is
+  a state worth failing on.
+
+### Why no test caught it
+
+There wasn't one. `free_trial: true` appears nowhere in the backend suite — the
+only `free_trial` hit in `tests/` was a *test name* in `test_cancellation.py`,
+about never handing out a second one. Every trial test built its `Subscription`
+directly and called `start_trial` against a row that was already in the
+database, so the one path a rep actually takes was the one path unexercised.
+`tests/api/conftest.py:onboard_body` has taken a `free_trial` override the whole
+time; nothing passed it.
+
+⚠️ The new test asserts on **the create call's status**, not on `start_trial`.
+A unit test here would have gone green against the broken code for the same
+reason the old ones did.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `app/billing/trial.py` — `start_trial` flushes before it looks for the subscription |
+| Changed | `app/api/admin.py` — the ordering comment says what "exists" requires |
+| Added | `tests/api/test_admin_onboard.py` — `test_a_trial_attaches_to_the_subscription_the_same_call_created` |
+
+## 214. A free trial grants the 1-month plan, not the 6-month one (2026-10-10)
+
+> also in free trial, it should give 1 month plan features
+
+`TRIAL_PLAN_CODE` was `reminders_6`. Seven free days therefore carried
+`marketing=True` and `analytics=True` — twice-weekly marketing, order reminders,
+and the analytics pages — to a restaurant that had paid nothing and might never.
+
+That is the 6-month plan's sales pitch, given away. A trial exists to prove the
+kitchen can take orders over WhatsApp; that is `basic_1` in full, and
+`basic_1`'s one perk is the whole of what a trial needs to demonstrate:
+
+```
+basic_1       marketing=False  analytics=False  priority=False   "Nokvo Dine access"
+reminders_6   marketing=True   analytics=True   priority=False
+```
+
+So `TRIAL_PLAN_CODE = "basic_1"`, and every flag is now false by construction.
+
+⚠️ **§64's CONSTRAINT SURVIVES AND IS NOW STRUCTURAL RATHER THAN INCIDENTAL.**
+`priority` had to stay false so an unpaid restaurant could not buy promoted
+placement on fairness rules written for money. Under `reminders_6` that held
+only because the 6-month plan happens not to carry it. Under `basic_1` nothing
+carries.
+
+### What a trialling restaurant loses
+
+Both are the deliberate consequence, named here rather than left for an owner to
+discover:
+
+| Surface | Before | Now |
+|---|---|---|
+| `GET /api/analytics/*` | 200 | **402** — `require_analytics` reads `Plan.analytics` |
+| Marketing campaigns | allowed | **refused** — `campaigns.require_plan` reads `Plan.marketing` |
+| Taking orders | open | **open, unchanged** |
+
+The kitchen still opens. `golive.entitled()` is `paid() OR trialling()` and
+reads `status`, never `plan_code` — so "is this restaurant serving" and "has
+this restaurant bought the analytics pages" stay two different questions, which
+is what let this change be one constant.
+
+### The copy was a promise, and it was read out loud
+
+`PlanPicker.tsx`'s trial checkbox said:
+
+> The restaurant opens today with the 6-month plan's features — marketing and
+> reminders — and nothing is charged.
+
+A rep reads that to an owner. Left alone it would have sold a week of marketing
+the server now refuses, and the owner would find out by clicking a campaign
+button that says no. It now names the 1-month plan's features and names
+marketing, reminders and analytics as what paying unlocks — which is what a
+trial is supposed to be selling.
+
+### ⚠️ A pre-existing bug this makes worse, and did not fix
+
+**`start_trial` overwrites `plan_code`, and nothing ever puts it back.**
+
+`plan_code` is written in exactly two places in the application —
+`api/admin.py:create_restaurant` and `trial.py:156`. Checkout only ever READS it
+(`billing/service.py`, to build the mandate). `trial.py` carried a comment
+claiming *"both are rewritten when the owner picks a real plan at checkout"*;
+that is false and has been removed.
+
+So a rep who sells `growth_12` and ticks the trial leaves a row that says
+`basic_1` forever. `RestaurantCreateIn.free_trial` justifies requiring
+`plan_code` on the grounds that it is *"the only record of what was agreed in
+the room"* — and `start_trial` destroys exactly that record.
+
+⚠️ **NARROWING THE TRIAL MADE THE LOSS BIGGER, NOT NEW.** Before, a converting
+owner landed on `reminders_6` and lost priority and the reels. Now they land on
+`basic_1` and have nothing they bought.
+
+It is left alone because the fix is a product decision, not a correction: either
+the sold plan is preserved on its own column and restored at conversion, or
+conversion asks again. Both are a migration and a conversation. Filed here so
+whoever reaches it finds the analysis rather than the symptom.
+
+### Why no test caught the copy
+
+Nothing asserts on wizard prose, and nothing should. What did catch the server
+half was `tests/cart/test_analytics.py` —
+`test_a_trialling_restaurant_can_read_analytics` went red, which is the test
+doing its job: it had encoded the old grant as a promise, and the promise
+changed. It is now `..._cannot_read_analytics`, and it drives through
+`TRIAL_PLAN_CODE` rather than a hardcoded `"reminders_6"`, so the next change to
+what a trial grants moves the test with it.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/billing/trial.py` — `TRIAL_PLAN_CODE = "basic_1"`; the false `plan_code` claim removed |
+| Changed | `frontend/components/admin/PlanPicker.tsx` — the trial copy names the 1-month plan |
+| Changed | `tests/billing/test_trial.py` — asserts all three flags false, and `basic_1`/1 month on the row |
+| Changed | `tests/cart/test_analytics.py` — a trialling restaurant is refused analytics |
+| Changed | `tests/billing/test_lifecycle.py` — `term_months` matches the trial plan |

@@ -566,3 +566,43 @@ async def test_an_unknown_platform_is_treated_as_cloud_api(staff, graph, db):
     account = (await _accounts(db))[0]
     assert account.on_business_app is False
     assert _registers(graph)
+
+
+async def test_a_trial_attaches_to_the_subscription_the_same_call_created(
+    staff, db, graph
+):
+    """`free_trial` must not be refused by the row the same request just added.
+
+    ⚠️ **THE SESSION DOES NOT AUTOFLUSH** (`app/core/db.py`), so the
+    `Subscription` added a few lines above `start_trial` is pending and
+    invisible to a `SELECT` until something flushes it. `start_trial` opens with
+    exactly that SELECT, so without a flush between them every trial onboarding
+    was refused with "This restaurant has no subscription to attach a trial to."
+    — a message whose whole point is to describe a state a fresh restaurant
+    cannot be in.
+
+    The create call is the assertion: a 422 here is the bug.
+    """
+    client, _ = staff
+    graph.happy()
+
+    created = await client.post(
+        "/api/admin/restaurants", json=_body(free_trial=True)
+    )
+
+    assert created.status_code == 201, created.text
+
+    from app.models import Subscription
+    from app.models.subscription import SubscriptionStatus
+    from app.billing.trial import TRIAL_PLAN_CODE
+
+    row = await db.scalar(
+        select(Subscription).where(
+            Subscription.restaurant_id == created.json()["restaurant"]["id"]
+        )
+    )
+    assert row is not None
+    assert row.status is SubscriptionStatus.trialing
+    assert row.trial_started_at is not None
+    # The trial grants its own plan, not whatever the rep sold.
+    assert row.plan_code == TRIAL_PLAN_CODE

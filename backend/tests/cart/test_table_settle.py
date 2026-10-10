@@ -256,3 +256,110 @@ def test_the_prefix_is_told_apart_from_the_four_already_sharing_the_webhook():
     from app.orders.payments import txnid_for as order_txnid
 
     assert not settle.is_settlement_txnid(order_txnid(3))
+
+
+async def test_the_table_is_told_the_bill_is_settled(db, restaurant, menu):
+    """⚠️ **EVERY PHONE, INCLUDING THE ONES THAT DID NOT PAY (§211).**
+
+    §205 settled that any member may pay and the first one does — which leaves
+    the others holding a payment link that will now refuse them. Without this
+    they find that out by tapping it, which reads as a broken link rather than
+    as a bill somebody else has already dealt with.
+    """
+    from sqlalchemy import select
+
+    from app.models.notification import Notification, NotificationKind
+
+    _, sitting = await _seated(db, restaurant, ALICE, BOB)
+    await _round(db, restaurant, ALICE, menu["chicken_biryani"])
+    bill = await settle.settle(db, sitting, restaurant, by_user_id=1)
+
+    await settle.apply_payment(db, bill.txnid, {"status": "success"})
+
+    told = list(
+        (
+            await db.execute(
+                select(Notification).where(
+                    Notification.kind == NotificationKind.table_bill_settled
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert {n.diner_wa_id for n in told} == {ALICE, BOB}
+    assert "settled" in told[0].body
+    assert restaurant.name in told[0].body
+    # ⚠️ IT CANNOT NAME WHO PAID, because `_open_checkout` keys the gateway
+    # order on the SITTING rather than on one phone — deliberately, so a table
+    # of four is not attributed to whoever scanned first.
+    assert ALICE not in told[0].body and BOB not in told[0].body
+
+
+async def test_a_failed_payment_thanks_nobody(db, restaurant, menu):
+    """The receipt is written in the same transaction as the stamp, so there is
+    no window where a table is thanked for money that did not arrive."""
+    from sqlalchemy import select
+
+    from app.models.notification import Notification, NotificationKind
+
+    _, sitting = await _seated(db, restaurant, ALICE)
+    await _round(db, restaurant, ALICE, menu["chicken_biryani"])
+    bill = await settle.settle(db, sitting, restaurant, by_user_id=1)
+
+    await settle.apply_payment(db, bill.txnid, {"status": "failure"})
+
+    assert (
+        await db.execute(
+            select(Notification).where(
+                Notification.kind == NotificationKind.table_bill_settled
+            )
+        )
+    ).scalars().all() == []
+
+
+async def test_a_redelivered_capture_thanks_them_once(db, restaurant, menu):
+    """⚠️ "The insert failing IS the duplicate-suppression" — and a redelivered
+    capture must not thank a table twice."""
+    from sqlalchemy import func, select
+
+    from app.models.notification import Notification, NotificationKind
+
+    _, sitting = await _seated(db, restaurant, ALICE)
+    await _round(db, restaurant, ALICE, menu["chicken_biryani"])
+    bill = await settle.settle(db, sitting, restaurant, by_user_id=1)
+
+    await settle.apply_payment(db, bill.txnid, {"status": "success"})
+    await settle.apply_payment(db, bill.txnid, {"status": "success"})
+
+    count = await db.scalar(
+        select(func.count())
+        .select_from(Notification)
+        .where(Notification.kind == NotificationKind.table_bill_settled)
+    )
+    assert count == 1
+
+
+async def test_the_receipt_names_what_was_billed(db, restaurant, menu):
+    """⚠️ WHAT WAS ASKED FOR, NOT WHAT THE ROUNDS NOW SUM TO. A round voided
+    between the bill and the capture must not change the figure in somebody's
+    receipt — `settled_paise` is frozen for exactly that."""
+    from sqlalchemy import select
+
+    from app.core.money import rupees
+    from app.models.notification import Notification, NotificationKind
+
+    _, sitting = await _seated(db, restaurant, ALICE)
+    placed = await _round(db, restaurant, ALICE, menu["chicken_biryani"])
+    bill = await settle.settle(db, sitting, restaurant, by_user_id=1)
+
+    await settle.apply_payment(db, bill.txnid, {"status": "success"})
+
+    note = (
+        await db.execute(
+            select(Notification).where(
+                Notification.kind == NotificationKind.table_bill_settled
+            )
+        )
+    ).scalars().one()
+    assert rupees(placed.total_paise) in note.body

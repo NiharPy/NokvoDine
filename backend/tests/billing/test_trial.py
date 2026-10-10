@@ -66,15 +66,25 @@ def test_a_trial_serves():
     assert SubscriptionStatus.trialing in SERVING
 
 
-def test_a_trial_unlocks_marketing_but_never_priority():
-    """⚠️ §64 CONSTRAINS PAID PLACEMENT, and a free trial that bought promoted
-    ranking would put an unpaid restaurant above paying ones on fairness rules
-    written for money."""
+def test_a_trial_grants_the_one_month_plan_and_nothing_more():
+    """⚠️ **EVERY FLAG FALSE, AND EACH IS ASSERTED SEPARATELY (§214).**
+
+    `marketing` and `analytics` are what the 3-month plan and up are SOLD on,
+    and a trial that carried them gave the sale away for free to somebody who
+    may never pay. `priority` is the §64 one: paid placement decided on
+    fairness rules written for money must not be bought by a restaurant that
+    has paid none.
+
+    Asserted as three facts rather than one `== basic_1`, because the failure
+    this guards is somebody widening the trial to a plan that happens to carry
+    one of them.
+    """
     plan = BY_CODE[trial.TRIAL_PLAN_CODE]
 
-    assert plan.marketing is True
+    assert plan.marketing is False
+    assert plan.analytics is False
     assert plan.priority is False
-    assert plan.months == 6
+    assert plan.months == 1
 
 
 async def test_starting_a_trial_opens_nothing_on_its_own(db, restaurant):
@@ -88,14 +98,17 @@ async def test_starting_a_trial_opens_nothing_on_its_own(db, restaurant):
     assert golive.ready_to_open(terms_accepted=True, subscription=subscription) is True
 
 
-async def test_a_trial_carries_the_six_month_plan_code(db, restaurant):
+async def test_a_trial_carries_the_one_month_plan_code(db, restaurant):
     """⚠️ THE CODE IS WHAT GRANTS THE FEATURES. `require_plan` reads
-    `BY_CODE[plan_code].marketing` and nothing else."""
+    `BY_CODE[plan_code].marketing` and nothing else, and `features_for` reads
+    the same column — so the code on the row IS the entitlement, and a trial
+    writing `basic_1` is the whole of §214."""
     await _subscription(db, restaurant)
 
     subscription = await trial.start_trial(db, restaurant)
 
-    assert subscription.plan_code == "reminders_6"
+    assert subscription.plan_code == "basic_1"
+    assert subscription.term_months == 1
     assert subscription.status is SubscriptionStatus.trialing
     assert subscription.charges_collected == 0
 

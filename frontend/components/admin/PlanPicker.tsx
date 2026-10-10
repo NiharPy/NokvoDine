@@ -125,10 +125,19 @@ export default function PlanPicker({
         />
         <span className="text-sm">
           <span className="font-medium">Start with a 7-day free trial</span>
+          {/* ⚠️ THIS SENTENCE IS READ OUT TO AN OWNER, AND §214 MADE THE OLD
+              ONE FALSE. It promised "the 6-month plan's features — marketing
+              and reminders", which is what a trial granted until the trial
+              plan was narrowed to `basic_1`. A rep quoting the old copy would
+              be selling a week of marketing that the server now refuses, and
+              the owner finds out by clicking a campaign button that says no.
+              The upgrade is named instead, because "what you get when you pay"
+              is the thing the trial is meant to sell. */}
           <span className="mt-1 block text-neutral-600 dark:text-neutral-400">
-            The restaurant opens today with the 6-month plan&rsquo;s features —
-            marketing and reminders — and nothing is charged. After seven days
-            new orders stop until the plan above is paid for.{" "}
+            The restaurant opens today on the 1-month plan&rsquo;s features —
+            Nokvo Dine access, taking orders over WhatsApp — and nothing is
+            charged. Marketing, reminders and analytics come with the plan above
+            once it is paid for. After seven days new orders stop.{" "}
             <strong>One trial per restaurant, ever.</strong>
           </span>
         </span>

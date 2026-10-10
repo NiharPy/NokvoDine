@@ -1032,17 +1032,40 @@ async def _queue_health(db, since: datetime) -> QueueHealth:
 # is the point: the day it is switched on, nothing here needs removing.
 
 
+class SettlementModeRow(BaseModel):
+    """One fulfilment mode's share of a restaurant's balance (§212).
+
+    ⚠️ **ORDERS AND FEE ARE NOT PROPORTIONAL, AND DINE-IN IS WHY.** §190 charges
+    the ₹5 ONCE PER SITTING, so a table that had starters, mains and dessert is
+    three rows here and ₹5 of fee — `test_a_second_round_is_charged_no_fee`
+    asserts the second round carries zero. Reading this as "orders × the rate"
+    would over-deduct a busy dining room several times a night, which is exactly
+    why `settlements._FEE` sums the order's own frozen charge instead.
+    """
+
+    #: `FulfilmentMode`'s own value — "delivery", "takeaway", "dine_in".
+    mode: str
+    orders: int
+    gross_paise: int
+    fee_paise: int
+    owed_paise: int
+
+
 class SettlementRow(BaseModel):
     restaurant_id: int
     restaurant_name: str
     orders: int
     #: What the diners paid, before NOKVO's cut. Not what to transfer.
     gross_paise: int
-    #: NOKVO's charge across those orders — ₹7.50 each, summed from the rows.
+    #: NOKVO's charge across those orders, summed from the rows — never a rate
+    #: times a count. See `SettlementModeRow`.
     fee_paise: int
     #: `gross_paise - fee_paise`. THE ONE FIGURE THAT GOES INTO A BANK.
     owed_paise: int
     oldest_paid_at: datetime | None
+    #: The same totals split by how the food was handed over. Sums to the
+    #: figures above, which is what makes it checkable rather than decorative.
+    by_mode: list[SettlementModeRow] = []
 
 
 class SettlementOrderRow(BaseModel):
@@ -1057,6 +1080,12 @@ class SettlementOrderRow(BaseModel):
 
     code: str
     paid_at: datetime | None
+    #: How the food was handed over — `FulfilmentMode`'s own value.
+    #:
+    #: ⚠️ **ADDED BY §212 BECAUSE A ₹0 FEE LOOKS LIKE A BUG WITHOUT IT.** Zero is
+    #: correct on a second dine-in round (§190 charges once a sitting) and wrong
+    #: on a delivery, and nothing on this screen could tell those apart.
+    mode: str = "delivery"
     #: What the diner paid for this order.
     total_paise: int
     #: NOKVO's charge on it — normally ₹7.50, read off the order and never
@@ -1246,7 +1275,13 @@ async def settlements(db: SessionDep) -> list[SettlementRow]:
     """Every restaurant owed money, oldest debt first."""
     from app.orders.settlements import owed_by_restaurant
 
-    return [SettlementRow(**row) for row in await owed_by_restaurant(db)]
+    return [
+        SettlementRow(
+            **{k: v for k, v in row.items() if k != "by_mode"},
+            by_mode=[SettlementModeRow(**m) for m in row["by_mode"]],
+        )
+        for row in await owed_by_restaurant(db)
+    ]
 
 
 @router.get(
@@ -1262,6 +1297,10 @@ async def settlement_orders(
         SettlementOrderRow(
             code=o.code,
             paid_at=o.paid_at,
+            # ⚠️ ON EVERY LINE SINCE §212. A ₹0 fee is correct on a second
+            # dine-in round and looks like a bug on a delivery, and without the
+            # mode there is no way to tell those apart from this screen.
+            mode=o.fulfilment_mode.value if o.fulfilment_mode else "delivery",
             total_paise=int(o.total_paise),
             fee_paise=int(o.service_paise or 0),
             share_paise=int(o.total_paise) - int(o.service_paise or 0),

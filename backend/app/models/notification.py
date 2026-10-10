@@ -60,6 +60,14 @@ class NotificationKind(str, enum.Enum):
     #: kinds also mean the log says which of the two failed to send.
     table_bill = "table_bill"
     table_payment_link = "table_payment_link"
+    #: The table's bill has actually been paid (§211).
+    #:
+    #: ⚠️ **IT GOES TO EVERY PHONE AT THE TABLE, INCLUDING THE ONES THAT DID NOT
+    #: PAY.** §205 settled that any member may pay and the first one does; the
+    #: others are then holding a payment link that will refuse them, and without
+    #: this they learn that by tapping it. `order_paid` above is the delivery
+    #: equivalent and goes to one diner, because a delivery has one.
+    table_bill_settled = "table_bill_settled"
     #: The diner's money arrived and the order is now with the kitchen.
     #:
     #: ⚠️ **THE CONFIRMATION THAT PLACEMENT USED TO CARRY.** Before diner

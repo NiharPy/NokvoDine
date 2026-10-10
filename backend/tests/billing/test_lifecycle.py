@@ -323,7 +323,7 @@ async def test_a_trial_still_expires_without_cashfree_credentials(
         Subscription(
             restaurant_id=restaurant.id,
             plan_code=trial.TRIAL_PLAN_CODE,
-            term_months=6,
+            term_months=1,
             status=SubscriptionStatus.trialing,
             trial_started_at=datetime.now(UTC) - timedelta(days=8),
             trial_ends_at=datetime.now(UTC) - timedelta(days=1),

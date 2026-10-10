@@ -3200,6 +3200,22 @@ export const ultraTenants = () => request<Tenant[]>("/api/ultra/restaurants");
  *  quiet part: "an order that is paid, cooked and never transferred is
  *  invisible unless somebody looks", and calls that the weakest part of the
  *  arrangement. The tab exists so looking is not optional. */
+/** One fulfilment mode's share of a restaurant's balance (README §212).
+ *
+ *  ⚠️ **ORDERS AND FEE ARE NOT PROPORTIONAL, AND DINE-IN IS WHY.** §190 charges
+ *  the ₹5 ONCE PER SITTING, so a table that had starters, mains and dessert is
+ *  three orders here and ₹5 of fee. Reading this as "orders × the rate" would
+ *  over-deduct a busy dining room several times a night — the figures are
+ *  summed from each order's own frozen charge, never multiplied. */
+export type SettlementModeRow = {
+  /** "delivery" | "takeaway" | "dine_in". */
+  mode: string;
+  orders: number;
+  gross_paise: number;
+  fee_paise: number;
+  owed_paise: number;
+};
+
 export type SettlementRow = {
   restaurant_id: number;
   restaurant_name: string;
@@ -3213,11 +3229,20 @@ export type SettlementRow = {
   owed_paise: number;
   /** The oldest unsettled order. How late this payable is, in one field. */
   oldest_paid_at: string | null;
+  /** The same totals split by how the food was handed over. Sums to the
+   *  figures above — which is what makes it checkable rather than decorative. */
+  by_mode: SettlementModeRow[];
 };
 
 export type SettlementOrderRow = {
   code: string;
   paid_at: string | null;
+  /** How the food was handed over.
+   *
+   *  ⚠️ **A ₹0 FEE LOOKS LIKE A BUG WITHOUT THIS.** Zero is correct on a second
+   *  dine-in round — §190 charges once a sitting — and wrong on a delivery, and
+   *  nothing else on the row tells those apart. */
+  mode: string;
   /** What the diner paid for this order. */
   total_paise: number;
   /** NOKVO's charge on it — ₹7.50 delivered, ₹5 collected, read off the order

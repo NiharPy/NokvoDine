@@ -39,6 +39,16 @@ import { formatPaise } from "@/lib/money";
  * audit row records who said it. The wording says that rather than implying the
  * button moves money.
  */
+/** How a mode reads on screen. ⚠️ ONE MAPPING, so the per-mode summary and the
+ *  order rows below it cannot call the same thing two names. */
+const MODE_LABEL: Record<string, string> = {
+  delivery: "Delivered",
+  takeaway: "Collected",
+  dine_in: "Dine-in",
+};
+
+const modeLabel = (mode: string) => MODE_LABEL[mode] ?? mode;
+
 export default function SettlerTable() {
   const [rows, setRows] = useState<SettlementRow[] | null>(null);
   const [open, setOpen] = useState<number | null>(null);
@@ -175,6 +185,29 @@ export default function SettlerTable() {
   const grossTotal = rows.reduce((sum, r) => sum + r.gross_paise, 0);
   const feeTotal = rows.reduce((sum, r) => sum + r.fee_paise, 0);
   const orderTotal = rows.reduce((sum, r) => sum + r.orders, 0);
+
+  //: The fee across the whole ledger, split by how the food was handed over.
+  //:
+  //: ⚠️ **SUMMED FROM THE ROWS, NEVER A RATE TIMES A COUNT.** §190 charges the
+  //: dine-in ₹5 ONCE PER SITTING, so three rounds at one table are three orders
+  //: and ₹5 — a column computed as orders × the rate would over-deduct a busy
+  //: dining room several times a night. The server sends each order's own
+  //: frozen charge; this only adds up what it sent.
+  const byMode = rows
+    .flatMap((r) => r.by_mode)
+    .reduce<Record<string, { orders: number; fee_paise: number; owed_paise: number }>>(
+      (acc, m) => {
+        const at = acc[m.mode] ?? { orders: 0, fee_paise: 0, owed_paise: 0 };
+        acc[m.mode] = {
+          orders: at.orders + m.orders,
+          fee_paise: at.fee_paise + m.fee_paise,
+          owed_paise: at.owed_paise + m.owed_paise,
+        };
+        return acc;
+      },
+      {},
+    );
+  const modes = Object.entries(byMode).sort((a, b) => b[1].fee_paise - a[1].fee_paise);
 
   const queued = (page?.payouts ?? []).filter((p) => p.status === "queued");
   const recent = (page?.payouts ?? []).filter((p) => p.status !== "queued").slice(0, 10);
@@ -338,6 +371,38 @@ export default function SettlerTable() {
         )}
       </div>
 
+      {/* ⚠️ **WHERE THE FEE CAME FROM, BECAUSE ONE TOTAL CANNOT BE CHECKED.**
+          "NOKVO fee: ₹412.50" is a number somebody has to trust; split by mode
+          it can be reconciled against the order counts beside it — which is the
+          same argument `owed_by_restaurant` makes for returning gross and fee
+          rather than only the answer.
+
+          ⚠️ AND THE ORDER COUNT PER MODE IS DELIBERATELY SHOWN NEXT TO THE FEE,
+          so the dine-in line reads "3 orders · ₹5" and the once-per-sitting
+          rule is visible in the data rather than only in §190. */}
+      {modes.length > 0 && (
+        <div className="mb-4 flex flex-wrap gap-2">
+          {modes.map(([mode, m]) => (
+            <div
+              key={mode}
+              className="rounded-lg border border-black/10 px-3 py-2 text-xs dark:border-white/10"
+            >
+              <p className="font-medium">{modeLabel(mode)}</p>
+              <p className="mt-0.5 text-neutral-500">
+                {m.orders} {m.orders === 1 ? "order" : "orders"} ·{" "}
+                <span className="tabular-nums">
+                  −{formatPaise(m.fee_paise)}
+                </span>{" "}
+                fee
+              </p>
+              <p className="text-neutral-500 tabular-nums">
+                {formatPaise(m.owed_paise)} to settle
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+
       {rows.length === 0 ? (
         <p className="text-sm text-neutral-500">
           Every paid order has been settled.
@@ -424,6 +489,11 @@ export default function SettlerTable() {
                       </th>
                       <th className="py-1.5 font-medium">Order</th>
                       <th className="py-1.5 font-medium">Paid</th>
+                      {/* ⚠️ A ₹0 FEE LOOKS LIKE A BUG WITHOUT THIS COLUMN.
+                          Zero is correct on a second dine-in round — §190
+                          charges once a sitting — and wrong on a delivery, and
+                          nothing else on the row tells those apart. */}
+                      <th className="py-1.5 font-medium">How</th>
                       <th className="py-1.5 text-right font-medium">Order total</th>
                       <th className="py-1.5 text-right font-medium">NOKVO fee</th>
                       <th className="py-1.5 text-right font-medium">To settle</th>
@@ -452,6 +522,9 @@ export default function SettlerTable() {
                           {o.paid_at
                             ? new Date(o.paid_at).toLocaleDateString()
                             : "—"}
+                        </td>
+                        <td className="py-1.5 pr-3 text-neutral-500">
+                          {modeLabel(o.mode)}
                         </td>
                         <td className="py-1.5 pr-3 text-right tabular-nums text-neutral-500">
                           {formatPaise(o.total_paise)}

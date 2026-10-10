@@ -228,3 +228,118 @@ def test_splitting_on_means_the_ledger_stays_empty(monkeypatch, restaurant):
     # Splitting OFF: no vendor needed — the ledger carries the debt instead.
     monkeypatch.setattr(settings, "diner_payments_split_enabled", False)
     assert payments.enabled(restaurant) is True
+
+
+# ------------------------------------------------- the breakdown by mode (§212)
+
+
+async def test_the_balance_splits_by_how_the_food_was_handed_over(
+    db, restaurant
+):
+    """One row per mode, and the parts sum to the whole — which is what makes a
+    breakdown checkable rather than decorative."""
+    from app.models.order import FulfilmentMode
+
+    delivered = await order(db, restaurant)
+    delivered.fulfilment_mode = FulfilmentMode.delivery
+    collected = await order(db, restaurant)
+    collected.fulfilment_mode = FulfilmentMode.takeaway
+    collected.service_paise = 500
+    await db.commit()
+
+    (row,) = await owed_by_restaurant(db)
+    by_mode = {m["mode"]: m for m in row["by_mode"]}
+
+    assert set(by_mode) == {"delivery", "takeaway"}
+    assert by_mode["delivery"]["fee_paise"] == 750
+    assert by_mode["takeaway"]["fee_paise"] == 500
+    assert sum(m["orders"] for m in row["by_mode"]) == row["orders"]
+    assert sum(m["fee_paise"] for m in row["by_mode"]) == row["fee_paise"]
+    assert sum(m["owed_paise"] for m in row["by_mode"]) == row["owed_paise"]
+    assert sum(m["gross_paise"] for m in row["by_mode"]) == row["gross_paise"]
+
+
+async def test_dine_in_rounds_outnumber_their_fee_and_the_breakdown_shows_it(
+    db, restaurant
+):
+    """⚠️ **ORDERS AND FEE ARE NOT PROPORTIONAL, AND THIS IS THE ROW THAT PROVES
+    IT.** §190 charges ₹5 ONCE PER SITTING, so starters, mains and dessert are
+    three rows and ₹5 — `test_a_second_round_is_charged_no_fee` asserts the
+    second round carries zero at placement.
+
+    Anybody reading this breakdown as "orders × the rate" would over-deduct a
+    busy dining room several times a night, which is why `_FEE` sums the order's
+    own frozen charge. The arithmetic is already right; this test is what stops
+    somebody "fixing" it into a multiplication.
+    """
+    from app.models.order import FulfilmentMode
+
+    first = await order(db, restaurant)
+    first.fulfilment_mode = FulfilmentMode.dine_in
+    first.service_paise = 500
+    for _ in range(2):
+        later = await order(db, restaurant)
+        later.fulfilment_mode = FulfilmentMode.dine_in
+        later.service_paise = 0  # the sitting already paid NOKVO
+    await db.commit()
+
+    (row,) = await owed_by_restaurant(db)
+    (dine_in,) = row["by_mode"]
+
+    assert dine_in["mode"] == "dine_in"
+    assert dine_in["orders"] == 3
+    assert dine_in["fee_paise"] == 500, "three rounds, one fee"
+    # And the restaurant keeps the whole of rounds two and three.
+    assert dine_in["owed_paise"] == dine_in["gross_paise"] - 500
+
+
+async def test_a_mode_with_nothing_owed_is_absent_rather_than_zero(
+    db, restaurant
+):
+    """An empty row per mode on every restaurant is three lines of noise on a
+    ledger whose job is to be read."""
+    from app.models.order import FulfilmentMode
+
+    only = await order(db, restaurant)
+    only.fulfilment_mode = FulfilmentMode.delivery
+    await db.commit()
+
+    (row,) = await owed_by_restaurant(db)
+
+    assert [m["mode"] for m in row["by_mode"]] == ["delivery"]
+
+
+async def test_the_breakdown_costs_no_query_per_restaurant(db, restaurant):
+    """⚠️ `api/tables._occupancy`'S DISCIPLINE, ON A LEDGER: "a restaurant with
+    forty tables would otherwise make the console page eighty round trips". A
+    ledger with thirty restaurants must not cost thirty breakdowns."""
+    from sqlalchemy import event
+
+    from app.models.order import FulfilmentMode
+    from app.models.restaurant import Restaurant as _Restaurant
+
+    mine = await order(db, restaurant)
+    mine.fulfilment_mode = FulfilmentMode.delivery
+    for n in range(4):
+        other = _Restaurant(slug=f"rest_mode_{n}", name=f"Kitchen {n}")
+        db.add(other)
+        await db.commit()
+        await db.refresh(other)
+        row = await order(db, other)
+        row.fulfilment_mode = FulfilmentMode.delivery
+    await db.commit()
+
+    seen: list[str] = []
+
+    def _count(conn, cursor, statement, params, context, executemany):
+        seen.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        rows = await owed_by_restaurant(db)
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+
+    assert len(rows) == 5
+    assert len(seen) == 2, seen  # the totals, and the breakdown

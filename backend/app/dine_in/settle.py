@@ -191,6 +191,52 @@ def notifications(
     return queued
 
 
+def settled_notifications(
+    restaurant: Restaurant,
+    txnid: str,
+    members: list[str],
+    paid_paise: int,
+    order_code: str,
+) -> list[Notification]:
+    """"Your table's bill is settled", to every phone at the table (§211).
+
+    ⚠️ **TO EVERYONE, INCLUDING THE PHONES THAT DID NOT PAY.** §205 settled that
+    any member may pay and the first one does — which leaves the others holding
+    a payment link that will now refuse them. Without this they find that out by
+    tapping it, which reads as a broken link rather than as a bill somebody else
+    has already dealt with.
+
+    ⚠️ **AND IT CANNOT NAME WHO PAID, WHICH IS A CONSEQUENCE OF AN EARLIER
+    DELIBERATE CHOICE.** `_open_checkout` sets `customer_id` to the SITTING —
+    "a customer id naming the first phone would attribute a table of four to
+    whoever happened to scan first" — so nothing in the capture tells us which
+    member it was, and the webhook carries a payment id rather than a phone. The
+    message therefore says "your table's", which is true, instead of a name it
+    would have to guess at. Changing that means changing what is sent to
+    Cashfree, not what is written here.
+
+    ⚠️ **`event_key` CARRIES THE TXNID.** "The insert failing IS the
+    duplicate-suppression" — and a redelivered capture must not thank a table
+    twice. `apply_payment` also returns early on `settled_at`, so this is the
+    belt rather than the only guard.
+    """
+    return [
+        Notification(
+            event_key=f"{txnid}:settled:{member}"[:80],
+            diner_wa_id=member,
+            restaurant_id=restaurant.id,
+            order_code=order_code,
+            kind=NotificationKind.table_bill_settled,
+            body=(
+                f"✅ Your table's bill is settled — {rupees(paid_paise)}.\n\n"
+                f"Thanks for eating at *{restaurant.name}*. "
+                "Message me any time to order again."
+            ),
+        )
+        for member in members
+    ]
+
+
 async def settle(
     db: AsyncSession,
     sitting: TableSitting,
@@ -374,14 +420,48 @@ async def apply_payment(db: AsyncSession, txnid: str, fields) -> None:
         return
 
     paid_at = datetime.now(UTC)
-    _, rounds = await _owed_for_update(db, sitting.id)
+    paid_paise, rounds = await _owed_for_update(db, sitting.id)
     for order in rounds:
         order.paid_at = paid_at
     sitting.settled_at = paid_at
+
+    # ⚠️ **THE THANK-YOU IS WRITTEN IN THE SAME TRANSACTION AS THE STAMP
+    # (§211).** A table that has paid and been told nothing is one whose other
+    # members still hold a live-looking payment link; enqueueing after a
+    # separate commit would make that gap a crash away rather than impossible.
+    # `Notifier` sends it, so the 24-hour window and the STOP list are honoured
+    # — a settled bill is text, so unlike the Redo it can go through the queue.
+    from app.dine_in import sittings as sittings_mod
+    from app.models.restaurant import Restaurant as _Restaurant
+
+    restaurant = await db.get(_Restaurant, sitting.restaurant_id)
+    members = sorted(await sittings_mod.labels(db, sitting.id))
+    if restaurant is not None and members and rounds:
+        for note in settled_notifications(
+            restaurant,
+            txnid,
+            members,
+            # ⚠️ WHAT WAS BILLED, NOT WHAT THE ROUNDS NOW SUM TO. They are the
+            # same number in the ordinary case and `settled_paise` is the one
+            # that was ASKED for — a round voided between the bill and the
+            # capture must not change the figure in somebody's receipt.
+            int(sitting.settled_paise or paid_paise),
+            rounds[-1].code,
+        ):
+            db.add(note)
+    elif not rounds:
+        # Settled with nothing owed: a capture arriving after every round was
+        # already paid or cancelled. Recorded rather than thanked for a meal
+        # the rounds no longer describe.
+        log.warning(
+            "sitting %s settled but no owed rounds remained; no receipt sent",
+            sitting.id,
+        )
+
     await db.commit()
     log.info(
-        "sitting %s settled: %s rounds, %s",
-        sitting.id, len(rounds), sitting.settled_paise,
+        "sitting %s settled: %s rounds, %s, %s told",
+        sitting.id, len(rounds), sitting.settled_paise, len(members),
     )
 
 
