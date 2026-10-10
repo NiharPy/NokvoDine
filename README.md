@@ -25815,3 +25815,39 @@ path for one yet.
 | Added | `app/chat/navigation.py` — `_round_placed`, `_table_menu_again`, the `TABLE_MENU` branch |
 | Changed | `app/chat/navigation.py` — `place` branches for `FulfilmentMode.dine_in` |
 | Added | `tests/cart/test_round_confirmation.py` (5) |
+
+### Then the tab was turned on (2026-10-10)
+
+`dine-in-running-tab = true`, tagged `nokvo-environment=production`, set in Key
+Vault at 06:17 UTC. The secret did not exist before this — production had been
+reading the `False` default in `app/core/config.py`, which is why the table was
+still being asked to pay after every round and why §209's round confirmation
+and "Order more" button were unreachable.
+
+⚠️ **THE VAULT IS THE AUTHORITY AND THE DEFAULT IS NOT**, which is §204's
+lesson in the direction that bites: a constant in this repository is not
+evidence about production. `Diagnose / dine-in` now reports which of the two
+worlds the deployment is in, because that is what makes this checkable instead
+of inferred.
+
+**What changes for a table, from this deploy:**
+
+| | before | now |
+|---|---|---|
+| after a round | a payment link, per round | a confirmation and the running total |
+| ordering again | find the sticker and re-scan | the "Order more" button |
+| the bill | three times for three courses | once, when staff hit Settle |
+| closing an owed table | cancelled the unpaid rounds | refused, naming the amount |
+
+⚠️ **AND THE RESTAURANT NOW SERVES BEFORE IT IS PAID.** That is how restaurants
+work and it is still a change in who carries the risk: §124's terms were written
+for a model where the diner always paid first, and NOKVO is the party
+collecting. There is deliberately **no walk-out path** — `close()` refuses an
+unsettled table rather than writing one off, because that should be a recorded
+act by a person. The first table that leaves without paying will need one, and
+it is better to build it knowing that than to have guessed.
+
+⚠️ **NOTHING HERE REACHES A DINER WHILE §116 STANDS.** The WABA is blocked on
+`[141006]` — a payment method, open since 2026-09-11 — so the account cannot
+send a flow message at all, and the round that starts a tab is placed from a
+form nobody can be sent. This flag is correct and inert until that clears.
