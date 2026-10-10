@@ -1,9 +1,33 @@
 import type { NextConfig } from "next";
 
-// Menu photos are served from Azure Blob, so next/image needs the host
-// allow-listed. Kept in an env var because the storage account differs per
-// environment — hardcoding it would break the moment this leaves the test tier.
-const imageHost = process.env.NEXT_PUBLIC_IMAGE_HOST;
+/**
+ * Hosts `next/image` may load from. COMMA-SEPARATED, and the plural matters.
+ *
+ * ⚠️ **THIS WAS ONE HOST AND THAT IS WHY RESTAURANT COVERS DID NOT RENDER
+ * (§222).** The comment here said "menu photos are served from Azure Blob", and
+ * it was true of the photos that existed when it was written. `core/storage.py`
+ * has since moved new uploads to Spaces — its own docstring says older
+ * `menu_items.image_url` values "keep resolving while new uploads land in
+ * Spaces" — so the product serves images from TWO hosts and the allow-list
+ * named one.
+ *
+ * ⚠️ **AND THE FAILURE IS SILENT BY DESIGN, WHICH IS WHAT COST THE TIME.**
+ * `next/image` refuses a host it was not given, and `dine/market/Cover.tsx`
+ * catches `onError` and falls through to its typographic tier — correct
+ * behaviour for a photo that will not load, and indistinguishable from a
+ * restaurant that never uploaded one. An owner uploads a header image, the page
+ * shows a letterpress "B", and nothing anywhere says why.
+ *
+ * ⚠️ **BAKED IN AT BUILD TIME.** Setting it in the environment alone does
+ * nothing — `frontend/Dockerfile` takes it as an ARG. Changing it needs a
+ * rebuild, which is also why `app/storage_check.py` now prints the host the
+ * backend will actually emit: comparing the two is the only way to catch this
+ * without a handset.
+ */
+const imageHosts = (process.env.NEXT_PUBLIC_IMAGE_HOST ?? "")
+  .split(",")
+  .map((host) => host.trim())
+  .filter(Boolean);
 
 // Where the FastAPI backend listens, for the dev-only proxy below.
 const apiOrigin = process.env.DEV_API_ORIGIN;
@@ -24,9 +48,16 @@ const nextConfig: NextConfig = {
   output: "standalone",
 
   images: {
-    remotePatterns: imageHost
-      ? [{ protocol: "https", hostname: imageHost, pathname: "/**" }]
-      : [],
+    // ⚠️ `pathname` STAYS NARROW RATHER THAN BECOMING A WILDCARD HOST. Next
+    // supports `**.digitaloceanspaces.com`, which would have fixed this
+    // without an infra change and would also let anyone's bucket be optimised
+    // through this deployment — the abuse the docs warn about under wildcard
+    // patterns. Listing the hosts actually in use costs one env value.
+    remotePatterns: imageHosts.map((hostname) => ({
+      protocol: "https" as const,
+      hostname,
+      pathname: "/**",
+    })),
   },
 
   /**

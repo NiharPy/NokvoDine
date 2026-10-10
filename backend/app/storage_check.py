@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import io
 import sys
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import UploadFile
@@ -99,6 +100,27 @@ async def _image() -> bool:
         file=buf, filename="check.png", headers={"content-type": "image/png"}
     )
     url, blob, _thumb = await storage.upload_image(upload, PREFIX)
+    # ⚠️ **THE HOST IS PRINTED BECAUSE A MISMATCH HERE IS INVISIBLE (§222).**
+    # `next/image` refuses a host absent from `NEXT_PUBLIC_IMAGE_HOST`, and
+    # `dine/market/Cover.tsx` catches the error and falls through to its
+    # typographic tier — so a restaurant cover on an unlisted host looks exactly
+    # like a restaurant that never uploaded one. Nothing else in the product can
+    # tell an operator which host the backend is emitting, and that variable is
+    # baked into the frontend bundle at build time, so the two can only be
+    # compared by reading them.
+    host = urlsplit(url).netloc
+    print(f"  images served from: {host}")
+    print(
+        "         NEXT_PUBLIC_IMAGE_HOST must CONTAIN this host (it is a\n"
+        "         comma-separated list, and it is baked in at build time —\n"
+        "         changing it needs a frontend rebuild)."
+    )
+    if not settings.spaces_cdn_host:
+        print(
+            "  [WARN] SPACES_CDN_HOST is unset, so URLs point at the origin\n"
+            "         bucket rather than the CDN. That is a different hostname\n"
+            "         from the one a deployment with a CDN would allow-list."
+        )
     try:
         async with httpx.AsyncClient(timeout=20, follow_redirects=True) as http:
             anon = await http.get(url)

@@ -27082,3 +27082,94 @@ it as a draft.
 | Changed | `app/chat/table_flow.py` — `SECTIONS`/`ITEMS`, `sections_data`, `items_data`, `sections_for`, `dishes_in`, the exchange handler, `NAME` |
 | Changed | `app/dine_in/enable.py` — the readiness count loses the whole-menu cap |
 | Changed | `tests/cart/test_table_flow.py` — the two-step walk, the tenancy boundary, and the big-menu case that used to fall back |
+
+## 222. The cover never rendered because one host was allow-listed (2026-10-11)
+
+> the header image is still not being shown on /dine page
+
+§219 gave an owner a way to upload a header image, and the upload works: the
+blob is stored, `restaurants.cover_image_url` is set, `api/discovery.py` serves
+it, and `RestaurantPage.tsx` passes it to `Cover`. Everything after that is
+`next/image`.
+
+### The chain, and where it breaks
+
+```
+upload → cover_image_url → /api/discovery → <Cover> → next/image
+                                                          └─ host not allow-listed
+                                                             → onError
+                                                             → typographic tier
+```
+
+`next.config.ts` built `remotePatterns` from **one** host:
+
+```ts
+const imageHost = process.env.NEXT_PUBLIC_IMAGE_HOST;
+remotePatterns: imageHost ? [{ …, hostname: imageHost, … }] : []
+```
+
+Its comment said *"Menu photos are served from Azure Blob"* — true of the photos
+that existed when it was written. `core/storage.py` has since moved new uploads
+to Spaces, and says so itself: older `menu_items.image_url` values "keep
+resolving while new uploads land in Spaces". **The product serves images from
+two hosts and the allow-list named one.** A cover uploaded today lands on the
+Spaces host and is refused.
+
+⚠️ **AND THE FAILURE IS SILENT BY DESIGN, WHICH IS WHAT MADE IT EXPENSIVE.**
+`dine/market/Cover.tsx` catches `onError` and falls through to its letterpress
+tier — correct behaviour for a photo that will not load, and **indistinguishable
+from a restaurant that never uploaded one**. An owner uploads a header image,
+the page shows a typographic "B", and nothing anywhere says why. §219's own
+checks could not have caught it: they verified the column, the API and the
+store, which were all fine.
+
+### The fix is a list, not a wildcard
+
+`NEXT_PUBLIC_IMAGE_HOST` is now comma-separated, so a deployment lists the
+Spaces host and the Azure host it has not finished migrating off. One value, one
+rebuild, no new variable.
+
+⚠️ **`**.digitaloceanspaces.com` WOULD ALSO HAVE FIXED IT, AND IS NOT WHAT
+SHIPPED.** Next supports a wildcard hostname, and it would have needed no infra
+change at all — it would also let **any** DigitalOcean bucket be optimised
+through this deployment, which is the abuse the Next docs warn about under
+wildcard patterns. Listing the hosts actually in use costs one env value.
+
+### Why it needed a diagnostic as much as a fix
+
+⚠️ **`NEXT_PUBLIC_IMAGE_HOST` IS BAKED INTO THE BUNDLE AT BUILD TIME**, so it
+cannot be read back from a running deployment, and nothing printed the host the
+BACKEND emits. The two could only be compared by reading two files in two
+repositories' worth of config.
+
+`python -m app.storage_check` now prints `images served from: <host>` and names
+the variable that must contain it. It also warns when `SPACES_CDN_HOST` is
+unset, because the backend then emits
+`<bucket>.<region>.digitaloceanspaces.com` — a *different* hostname from the one
+a deployment with a CDN would have listed, and the same silent outcome.
+
+### ⚠️ To actually fix a running deployment
+
+1. `python -m app.storage_check` on the droplet — read `images served from:`
+2. set `NEXT_PUBLIC_IMAGE_HOST` to a comma-separated list containing it
+3. **rebuild the frontend** — setting the variable alone does nothing
+
+### Deliberately left alone
+
+- **`Cover.tsx` still falls back silently.** It is right: a diner should see a
+  designed card, not a broken image. The fix for "why is this blank" belongs in
+  an operator's diagnostic, which is where it now is.
+- **`PhotosCard` keeps its plain `<img>`.** §219 chose it so the owner sees the
+  photograph exactly as stored; it is also why the upload card worked while the
+  diner-facing page did not, which is the clue this started from.
+- **No migration off Azure.** `AZURE_STORAGE_CONNECTION_STRING` is still needed
+  until every `menu_items.image_url` row has moved, and listing both hosts is
+  what makes that migration unhurried rather than urgent.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `frontend/next.config.ts` — `NEXT_PUBLIC_IMAGE_HOST` is a list |
+| Changed | `app/storage_check.py` — prints the emitted host, warns on an unset CDN |
+| Changed | `.env.prod.example` — what the variable has to cover, and why |
