@@ -160,6 +160,42 @@ export default function TableCard({
             it, then close the table when they leave — the next group starts a
             fresh bill.
           </p>
+
+          {/* ⚠️ **THE MONEY FIRST, BECAUSE IT IS WHY SOMEBODY OPENED THIS
+              CARD.** The buttons below are what staff DO; this is what they
+              need to know before choosing one. Three states, said in words
+              rather than left to be read off a number — a card showing
+              "₹1,280" alone cannot tell anybody whether to chase it. */}
+          {table.money !== null && (
+            <p
+              className={`mt-2 rounded-md px-2 py-1.5 text-xs font-medium ${
+                table.money.paid
+                  ? "bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+                  : table.money.billed_paise !== null
+                    ? "bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                    : "bg-black/[0.04] text-neutral-700 dark:bg-white/5 dark:text-neutral-200"
+              }`}
+            >
+              {table.money.paid ? (
+                <>
+                  ✅ Bill payment done —{" "}
+                  {formatPaise(table.money.billed_paise ?? 0)}
+                </>
+              ) : table.money.billed_paise !== null ? (
+                <>
+                  Bill sent · {formatPaise(table.money.billed_paise)} —
+                  waiting for payment
+                </>
+              ) : table.money.owed_paise > 0 ? (
+                <>
+                  {formatPaise(table.money.owed_paise)} on this table — not
+                  billed yet
+                </>
+              ) : (
+                <>Nothing ordered yet</>
+              )}
+            </p>
+          )}
           {/* ⚠️ THE CONSEQUENCE IS NAMED BEFORE THE TAP, NOT AFTER. A member of
               staff who learns what a button did from a diner complaint has been
               ambushed by their own console. §185 made the same argument about

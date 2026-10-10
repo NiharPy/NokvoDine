@@ -1310,6 +1310,24 @@ export const setFeeBearer = (fee_borne_by_restaurant: boolean) =>
 // The code is minted by the server and is never sent from here: a code the
 // backend's scanner cannot recognise is a sticker nobody can use.
 
+/** A table's money (README §210).
+ *
+ *  ⚠️ **THREE FIELDS BECAUSE A TABLE HAS THREE MONEY STATES**, and staff act
+ *  differently in each: food ordered and unbilled (settle it), a bill sent and
+ *  unpaid (wait), a bill paid (clear the table). One amount with no state reads
+ *  as "₹1,280" to somebody who cannot tell whether to chase it. */
+export type TableMoney = {
+  /** Rounds nobody has paid for, derived from the orders. Zero once settled,
+   *  and zero while the running tab is off — a pay-per-round deployment
+   *  reports nothing here rather than a number that means something else. */
+  owed_paise: number;
+  /** What the bill asked for, once staff hit Settle. Null before that. */
+  billed_paise: number | null;
+  /** True once the money actually arrived — keyed on the capture, not on the
+   *  bill having been sent. */
+  paid: boolean;
+};
+
 export type Table = {
   id: number;
   /** What the restaurant calls it — "7", "Patio 2". Unique per restaurant,
@@ -1320,6 +1338,13 @@ export type Table = {
   code: string;
   active: boolean;
   created_at: string;
+  /** The table's money, or null on a free table.
+   *
+   *  ⚠️ **NULL RATHER THAN ZEROES.** `paid: false` and `owed: 0` are both true
+   *  of a table nobody is sitting at, and they read as a statement about a
+   *  visit — which is how a console comes to show "unpaid" beside an empty
+   *  table. */
+  money: TableMoney | null;
   /** The `wa.me` link this table's QR encodes.
    *
    *  ⚠️ NULL WHEN THE RESTAURANT HAS NOT CONNECTED A WHATSAPP NUMBER, and the

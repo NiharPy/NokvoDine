@@ -65,6 +65,14 @@ class TableOut(BaseModel):
     active: bool
     created_at: datetime
 
+    #: The table's money, when somebody is sitting at it. None on a free table.
+    #:
+    #: ⚠️ **NOT FLATTENED ONTO THIS MODEL.** Three fields that only mean anything
+    #: together, on a model whose other fields describe a piece of furniture —
+    #: nesting them is what stops `paid: false` being read as a fact about a
+    #: table nobody is sitting at.
+    money: "TableMoney | None" = None
+
     #: The `wa.me` link this table's QR encodes.
     #:
     #: ⚠️ **NULL WHEN THE RESTAURANT HAS NO WHATSAPP NUMBER, AND THE CONSOLE MUST
@@ -90,6 +98,37 @@ class TableOut(BaseModel):
     seated: int = 0
     #: When the group sat down, so staff can see a table nobody closed.
     opened_at: datetime | None = None
+
+
+class TableMoney(BaseModel):
+    """What this table owes, what it was billed, and whether it has paid (§210).
+
+    ⚠️ **THREE FIELDS BECAUSE A TABLE HAS THREE MONEY STATES AND A SINGLE
+    NUMBER CANNOT TELL THEM APART.** Food ordered and not yet billed; a bill
+    sent and not yet paid; a bill paid. Staff act differently in each — settle,
+    wait, clear the table — and a card showing one amount with no state is a
+    card that reads "₹1,280" to somebody who cannot tell whether to chase it.
+
+    ⚠️ **AND `owed` IS DERIVED WHILE `billed` IS FROZEN**, which is §205's
+    distinction rather than a redundancy. `sittings.tab` answers "what does this
+    table owe right now" and self-heals when a round is cancelled;
+    `settled_paise` records what was actually asked for, and has to keep saying
+    so even if a round is voided afterwards.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    #: Rounds on this table that nobody has paid for, derived from the orders.
+    #: Zero on a table whose bill is settled, and zero while the running tab is
+    #: off — `sittings.OWED` excludes `pending_payment`, so a pay-per-round
+    #: deployment reports nothing here rather than a number that means something
+    #: else. See `app/dine_in/sittings.py`.
+    owed_paise: int
+    #: What the bill asked for, once staff have hit Settle. None before that.
+    billed_paise: int | None = None
+    #: True once the money has actually arrived — keyed on `settled_at`, which
+    #: only a verified capture writes.
+    paid: bool = False
 
 
 class ResentOut(BaseModel):

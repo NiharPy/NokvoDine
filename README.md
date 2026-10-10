@@ -25851,3 +25851,73 @@ it is better to build it knowing that than to have guessed.
 `[141006]` — a payment method, open since 2026-09-11 — so the account cannot
 send a flow message at all, and the round that starts a tab is placed from a
 form nobody can be sent. This flag is correct and inert until that clears.
+
+## 210. The tables tab shows what each table owes, and whether it has paid (2026-10-10)
+
+§205 gave staff a Settle button and no way to see what it would bill, or whether
+a table had paid afterwards. The money was derivable — `sittings.tab` and three
+columns on the sitting — and nowhere on the screen.
+
+### ⚠️ Three states, because a single number cannot tell them apart
+
+| state | what the card says | what staff do |
+|---|---|---|
+| ordered, unbilled | `₹1,280 on this table — not billed yet` | settle it |
+| billed, unpaid | `Bill sent · ₹1,280 — waiting for payment` | wait |
+| paid | `✅ Bill payment done — ₹1,280` | clear the table |
+| seated, nothing ordered | `Nothing ordered yet` | — |
+
+A card printing "₹1,280" alone reads the same in the first three and leaves
+somebody unable to tell whether to chase it. The state is said in words.
+
+### ⚠️ `paid` is keyed on `settled_at`, never on `settlement_txnid`
+
+The txnid is written when the BILL goes out — `settle()` stores it before asking
+Cashfree, because "a session minted against an id we have not stored is a
+capture we cannot match". Only `apply_payment` writes the timestamp, and only
+from a verified capture. Reading the id as "paid" would mark every table paid
+**the moment staff pressed Settle**, which is the one error in this feature that
+would lose money rather than merely confuse somebody.
+
+### ⚠️ `owed` is derived and `billed` is frozen, which is §205's distinction
+
+Not a redundancy. `sittings.tab` answers "what does this table owe right now"
+and self-heals when a round is cancelled — §190's argument for deriving the ₹5
+fee rather than stamping it. `settled_paise` records what was actually asked
+for, and has to keep saying so even if a round is voided afterwards, because it
+is a receipt.
+
+⚠️ **AND `owed` IS ZERO WHILE THE RUNNING TAB IS OFF.** `sittings.OWED` excludes
+`pending_payment`, so a pay-per-round deployment reports nothing here rather
+than a number that means something else. The card then shows "Nothing ordered
+yet" on a table that has in fact ordered — correct for that configuration, where
+each round was paid for on its own, and worth knowing before somebody reads it
+as a bug.
+
+### ⚠️ None on a free table, not zeroes
+
+`paid: false` and `owed: 0` are both true of a table nobody is sitting at, and
+together they read as a statement about a visit — which is how a console comes
+to show "unpaid" beside an empty table. `money` is absent instead, and the card
+renders nothing.
+
+### ⚠️ One more query for the floor, not one per table
+
+`_occupancy`'s rule, extended rather than broken: *"a restaurant with forty
+tables would otherwise make the console page eighty round trips to render a
+badge"*. The owed total is one `GROUP BY` across every open sitting.
+
+It **mirrors** `sittings.tab`'s predicate rather than calling it — `tab` answers
+for one sitting and returns the rounds, which this does not need. What must not
+drift is the WHERE, and both read the same `sittings.OWED` constant.
+`test_the_floor_costs_a_fixed_number_of_queries` counts the statements a
+six-table floor costs, so adding tables cannot start adding queries.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/schemas/table.py` — `TableMoney`, nested on `TableOut` |
+| Changed | `app/api/tables.py` — `_money`, and `_occupancy` returns the owed total |
+| Changed | `frontend/.../TableCard.tsx`, `lib/api.ts` — the money line, above the buttons |
+| Added | `tests/api/test_tables.py` (+4) |

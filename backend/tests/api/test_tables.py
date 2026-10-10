@@ -319,3 +319,161 @@ async def test_two_restaurants_may_hold_the_same_label(client, db, owner, make_u
     sign_in(client, await make_user("second", role=UserRole.owner, restaurant=other))
 
     assert (await client.post("/api/tables", json={"label": "7"})).status_code == 201
+
+
+# ------------------------------------------------- what a table owes (§210)
+#
+# A table has three money states and staff act differently in each: food
+# ordered and not billed (settle it), a bill sent and unpaid (wait), a bill
+# paid (clear the table). A card showing one amount with no state is one that
+# reads "₹1,280" to somebody who cannot tell whether to chase it.
+
+
+async def _occupied(db, restaurant, diner="919000000001"):
+    from app.models.table import RestaurantTable, TableSitting, TableSittingMember
+
+    table = RestaurantTable(
+        restaurant_id=restaurant.id, label="7", code="TBLK7M2P"
+    )
+    db.add(table)
+    await db.commit()
+    await db.refresh(table)
+    sitting = TableSitting(restaurant_id=restaurant.id, table_id=table.id)
+    db.add(sitting)
+    await db.commit()
+    await db.refresh(sitting)
+    db.add(
+        TableSittingMember(
+            sitting_id=sitting.id, restaurant_id=restaurant.id, diner_wa_id=diner
+        )
+    )
+    await db.commit()
+    return table, sitting
+
+
+async def test_a_free_table_reports_no_money_at_all(client, owner, db):
+    """⚠️ **NONE RATHER THAN ZEROES.** `paid: false` and `owed: 0` are both true
+    of a table nobody is sitting at, and they read as a statement about a visit
+    — which is how a console comes to show "unpaid" beside an empty table."""
+    from app.models.table import RestaurantTable
+
+    db.add(RestaurantTable(restaurant_id=owner.id, label="9", code="TBLZ9P4Q"))
+    await db.commit()
+
+    rows = (await client.get("/api/tables")).json()
+
+    assert [row["money"] for row in rows] == [None]
+
+
+async def _dish(db, restaurant, price_paise=32000):
+    """One orderable dish. `tests/api` has no `menu` fixture — the cart suite's
+    lives in `tests/cart/conftest.py`, and importing it here would drag a whole
+    menu in to place one round."""
+    from app.models.menu import MenuCategory, MenuItem
+
+    category = MenuCategory(
+        restaurant_id=restaurant.id, slug="mains", title="Mains"
+    )
+    db.add(category)
+    await db.commit()
+    await db.refresh(category)
+    item = MenuItem(
+        category_id=category.id,
+        restaurant_id=restaurant.id,
+        slug="biryani",
+        name="Chicken Biryani",
+        price_paise=price_paise,
+        available=True,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+async def test_an_occupied_table_shows_what_it_owes(
+    client, owner, db, monkeypatch
+):
+    from app.cart.service import CartService
+    from app.core.config import settings
+    from app.orders import payments as pay
+    from app.orders.service import OrderService
+
+    monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
+    monkeypatch.setattr(settings, "dine_in_running_tab", True)
+    table, _ = await _occupied(db, owner)
+    dish = await _dish(db, owner)
+    await CartService(db).add_item(owner.id, "919000000001", dish.id, 2)
+    placed = await OrderService(db).place_order(owner.id, "919000000001")
+
+    row = next(
+        r for r in (await client.get("/api/tables")).json() if r["id"] == table.id
+    )
+
+    assert row["money"]["owed_paise"] == placed.total_paise
+    assert row["money"]["billed_paise"] is None, "nobody has asked for it yet"
+    assert row["money"]["paid"] is False
+
+
+async def test_a_billed_table_is_not_a_paid_one(client, owner, db):
+    """⚠️ **KEYED ON `settled_at`, NOT ON `settlement_txnid`.** The txnid is set
+    when the BILL goes out; only a verified capture writes the timestamp.
+    Reading the id as "paid" would mark every table paid the moment staff
+    pressed Settle."""
+    from datetime import UTC, datetime
+
+    table, sitting = await _occupied(db, owner)
+    sitting.settlement_txnid = "tk1-2610-abcd"
+    sitting.settled_paise = 128000
+    await db.commit()
+
+    row = next(
+        r for r in (await client.get("/api/tables")).json() if r["id"] == table.id
+    )
+    assert (row["money"]["billed_paise"], row["money"]["paid"]) == (128000, False)
+
+    sitting.settled_at = datetime.now(UTC)
+    await db.commit()
+
+    row = next(
+        r for r in (await client.get("/api/tables")).json() if r["id"] == table.id
+    )
+    assert (row["money"]["billed_paise"], row["money"]["paid"]) == (128000, True)
+
+
+async def test_the_floor_costs_a_fixed_number_of_queries(client, owner, db):
+    """⚠️ **THE RULE `_occupancy` ALREADY STATES, EXTENDED RATHER THAN BROKEN.**
+    "A restaurant with forty tables would otherwise make the console page eighty
+    round trips to render a badge." The owed total is one grouped query across
+    every open sitting, so adding tables must not add queries.
+    """
+    from sqlalchemy import event
+
+    from app.models.table import RestaurantTable, TableSitting
+
+    for n in range(6):
+        table = RestaurantTable(
+            restaurant_id=owner.id, label=f"T{n}", code=f"TBLAA00{n}"
+        )
+        db.add(table)
+        await db.commit()
+        await db.refresh(table)
+        db.add(TableSitting(restaurant_id=owner.id, table_id=table.id))
+    await db.commit()
+
+    seen: list[str] = []
+
+    def _count(conn, cursor, statement, params, context, executemany):
+        seen.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        rows = (await client.get("/api/tables")).json()
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+
+    assert len(rows) == 6
+    # Tables, open sittings, member counts, owed totals, and the restaurant —
+    # a handful, and crucially not one per table.
+    assert len(seen) <= 8, seen

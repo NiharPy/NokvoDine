@@ -40,10 +40,18 @@ from app.api.auth import CurrentUser
 from app.core.db import get_session
 from app.core.tenancy import RestaurantId
 from app.dine_in import sittings
+from app.models.order import Order
 from app.dine_in.codes import unique_code
 from app.models.restaurant import Restaurant
 from app.models.table import RestaurantTable, TableSitting, TableSittingMember
-from app.schemas.table import BillOut, ResentOut, TableCreate, TableOut, TableUpdate
+from app.schemas.table import (
+    BillOut,
+    ResentOut,
+    TableCreate,
+    TableMoney,
+    TableOut,
+    TableUpdate,
+)
 
 log = logging.getLogger("nokvo.api.tables")
 router = APIRouter(prefix="/api/tables", tags=["tables"])
@@ -101,11 +109,33 @@ async def _owned(db: AsyncSession, table_id: int, rid: int) -> RestaurantTable:
     return table
 
 
+def _money(sitting: TableSitting | None, owed_paise: int) -> TableMoney | None:
+    """This table's money, or None when nobody is sitting at it.
+
+    ⚠️ **NONE RATHER THAN ZEROES ON A FREE TABLE.** `paid: false` and
+    `owed: 0` are both true of a table with nobody at it and they read as a
+    statement about a visit — which is how a console comes to show "unpaid"
+    beside an empty table. The absence is the honest answer.
+    """
+    if sitting is None:
+        return None
+    return TableMoney(
+        owed_paise=owed_paise,
+        billed_paise=sitting.settled_paise,
+        # ⚠️ KEYED ON `settled_at`, NOT ON `settlement_txnid`. The txnid is set
+        # when the BILL goes out; only a verified capture writes the timestamp.
+        # Reading the id as "paid" would mark every table paid the moment staff
+        # pressed Settle — see `app/dine_in/settle.py:apply_payment`.
+        paid=sitting.settled_at is not None,
+    )
+
+
 def _out(
     table: RestaurantTable,
     restaurant: Restaurant,
     sitting: TableSitting | None = None,
     seated: int = 0,
+    owed_paise: int = 0,
 ) -> TableOut:
     return TableOut(
         id=table.id,
@@ -117,13 +147,14 @@ def _out(
         open_sitting_id=sitting.id if sitting is not None else None,
         seated=seated,
         opened_at=sitting.opened_at if sitting is not None else None,
+        money=_money(sitting, owed_paise),
     )
 
 
 async def _occupancy(
     db: AsyncSession, rid: int
-) -> dict[int, tuple[TableSitting, int]]:
-    """`{table_id: (open sitting, how many are seated)}` for one restaurant.
+) -> dict[int, tuple[TableSitting, int, int]]:
+    """`{table_id: (open sitting, how many are seated, what it owes)}`.
 
     ⚠️ **TWO QUERIES FOR THE WHOLE FLOOR, NOT TWO PER TABLE.** A restaurant with
     forty tables would otherwise make the console page eighty round trips to
@@ -160,7 +191,34 @@ async def _occupancy(
             )
         ).all()
     )
-    return {s.table_id: (s, counts.get(s.id, 0)) for s in open_sittings}
+    # ⚠️ **THE MONEY IN ONE MORE QUERY, NOT ONE PER TABLE (§210).** The rule this
+    # function already states, extended rather than broken: a forty-table floor
+    # must not cost forty `sittings.tab` calls to render a badge. So the owed
+    # total is summed across every open sitting at once and handed back beside
+    # the occupancy.
+    #
+    # ⚠️ **AND IT MIRRORS `sittings.tab`'S PREDICATE RATHER THAN CALLING IT.**
+    # `tab` answers for ONE sitting and returns the rounds as well, which this
+    # does not need; what must not drift is the WHERE — `OWED` and
+    # `paid_at IS NULL`, the pair that tells a served round from a pre-§205
+    # uncooked one. Both read the same constant.
+    owed = dict(
+        (
+            await db.execute(
+                select(Order.table_sitting_id, func.sum(Order.total_paise))
+                .where(
+                    Order.table_sitting_id.in_([s.id for s in open_sittings]),
+                    Order.status.in_(sittings.OWED),
+                    Order.paid_at.is_(None),
+                )
+                .group_by(Order.table_sitting_id)
+            )
+        ).all()
+    )
+    return {
+        s.table_id: (s, counts.get(s.id, 0), int(owed.get(s.id) or 0))
+        for s in open_sittings
+    }
 
 
 @router.get("", response_model=list[TableOut])
@@ -185,7 +243,7 @@ async def list_tables(db: SessionDep, rid: RestaurantId) -> list[TableOut]:
     )
     busy = await _occupancy(db, rid)
     return [
-        _out(table, restaurant, *busy.get(table.id, (None, 0)))
+        _out(table, restaurant, *busy.get(table.id, (None, 0, 0)))
         for table in tables
     ]
 
