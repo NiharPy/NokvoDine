@@ -26647,3 +26647,127 @@ migrations.
 | Changed | `frontend/.../restaurants/page.tsx`, `lib/api.ts`, `models/__init__.py` |
 | Added | `tests/api/test_onboarding_drafts.py` (11) |
 | Changed | `tests/api/conftest.py` — the table the authorisation sweep needs |
+
+## 218. The settler tab shows the account the money goes to, and who paid the fee (2026-10-10)
+
+> in the settler table, it should show only restaurant, their bank account
+> details and the money to be settled, if the platform fee is being paid by
+> restaurant, it should show there, if it is being paid by the customer, it
+> should show there. the classic formula of caluclation for any restaurant is
+> amount of the order - platform applicable(delivery, takeaway, dine-in) = the
+> amount to be settled.
+
+### The formula was already right, and it is subtler than it reads
+
+`order amount − platform fee = amount to be settled` is exactly what
+`settlements._SHARE` computes, for all three modes, and it holds **identically**
+whether the diner or the kitchen bore the fee. That is not an accident and it is
+worth knowing why before touching any of it:
+
+```
+diner pays the fee     service_paise = 750   total = subtotal+tax+delivery+750
+                       share = total − 750 = subtotal+tax+delivery
+
+kitchen bears it       service_paise = 750   total = subtotal+tax+delivery
+                       share = total − 750 = subtotal+tax+delivery−750
+```
+
+⚠️ **THE COLUMN THAT MAKES BOTH WORK IS `orders.service_paise`, AND IT HOLDS
+NOKVO'S REVENUE RATHER THAN THE DINER'S CHARGE.** `app/orders/service.py` writes
+`platform_fee_paise` into it deliberately, and says what the alternative costs:
+writing the diner's charge there "would hand NOKVO ₹0 and the restaurant the
+whole total: a silent revenue loss with no symptom anywhere, on exactly the
+orders this feature creates." `Order.diner_fee_paise` is the diner-facing half.
+Two tests here now pin the arithmetic from the ledger's side as well.
+
+So nothing about the calculation changed. What changed is that the screen now
+shows **which** of those two it was, and **where the money goes**.
+
+### Who bore the fee, split from the orders
+
+Two new figures per restaurant, summed from the orders and adding up to
+`fee_paise` — which is what makes them checkable rather than a second opinion:
+
+| | |
+|---|---|
+| `fee_borne_paise` | the kitchen absorbed it. Never entered `gross_paise`; comes out of their own takings, and is the figure an owner rings up about |
+| `fee_from_diner_paise` | the diner paid it. It IS inside `gross_paise` — NOKVO collected it on its own behalf and the kitchen's revenue is untouched |
+
+⚠️ **READ FROM `orders.fee_borne_by_restaurant`, NEVER FROM THE RESTAURANT'S
+CURRENT SWITCH.** The order column is frozen at placement precisely so a
+reprinted receipt does not restate a settled bill. An owner who flips the switch
+mid-week leaves **one payable holding both arrangements**, and a ledger keyed on
+the live flag would relabel whichever half no longer matched. The screen
+therefore has three answers, not two — "Split" is the one that catches people —
+and ₹0 stays a real answer, because §190 charges dine-in once a sitting.
+
+Same argument `_FEE` already makes about constants, one column along.
+
+### The account travels with the amount
+
+`bank_account_holder`, `bank_account_number` and `bank_ifsc` are now on the row.
+
+⚠️ **THE FULL NUMBER, WHICH `RestaurantDetail` DELIBERATELY REFUSES**, and the
+two surfaces are not in conflict. That schema says a full account number "has no
+reason to leave the database — the console shows who it belongs to and which
+branch, which is enough to recognise the right account." Recognising is all that
+surface does. This one exists to **make a payment**, and a masked number cannot
+be typed into a bank: it sends the reader to the database instead, which is a
+worse outcome than showing it.
+
+⚠️ The exposure is narrower than it looks. Every route on `/api/ultra` is
+`require_ultraadmin` — the role that can create and disable superadmins. **It
+must not be widened to the superadmin surfaces.**
+
+⚠️ **AND A RESTAURANT WITH NO ACCOUNT STILL APPEARS.** Filtering it out would
+hide a real debt, which `settlements.py` calls "the same as no report", and the
+missing account is the thing to chase rather than a reason to stop counting. The
+row says so in amber instead.
+
+### The row, rebuilt around the formula
+
+Five columns became four, three of which are the arithmetic:
+
+```
+Restaurant and account        Order amount   Platform fee      To be settled
+Paradise Biryani                  ₹466.50         −₹7.50             ₹459.00
+Spice Route Foods LLP            2 orders   Paid by diners
+000123456789 · YESB0000262                  Delivered ₹7.50        [ Orders ]
+Oldest 2 days old
+```
+
+The order count and the payable's age were columns of their own, which made a
+payable read like a report. They now sit under the figures they qualify. The
+per-mode fee stays on the row — naming the mode is what makes the deduction
+checkable, since the rate differs per mode (§187) and dine-in is charged once a
+sitting (§190).
+
+The account number is monospace because it is read a character at a time into a
+bank form.
+
+### One test is about a silence rather than a behaviour
+
+`SettlementRow`'s §218 fields carry defaults (`0`, `None`) so a deployment
+mid-upgrade does not 500. The cost is that a key this report spells differently
+from the schema **does not raise** — it serialises the default, and the tab
+shows ₹0 borne and no account with nothing anywhere saying why.
+`test_every_field_the_api_sends_is_one_the_report_produces` builds the model
+from the real dict and asserts each field came from it.
+
+### Deliberately left alone
+
+- **The per-mode summary tiles above the table** (§212) stay. They answer "where
+  did the fee come from" across the ledger, which the user's formula depends on
+  and which no per-row figure replaces.
+- **No "copy account number" button.** Useful, and not asked for.
+- **The payouts section is untouched.** It is about batches, not about this row.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/orders/settlements.py` — `_FEE_BORNE`, `_FEE_FROM_DINER`, bank columns on the row |
+| Changed | `app/api/ultra.py` — the five new fields on `SettlementRow`, and why the account number is here |
+| Changed | `frontend/components/ultra/SettlerTable.tsx` — the row rebuilt, `bearer`, `age`, the formula in the summary |
+| Changed | `frontend/lib/api.ts` — `SettlementRow` |
+| Added | `tests/orders/test_settlements.py` (+6) |

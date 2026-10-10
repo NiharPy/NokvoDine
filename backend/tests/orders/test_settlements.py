@@ -343,3 +343,148 @@ async def test_the_breakdown_costs_no_query_per_restaurant(db, restaurant):
 
     assert len(rows) == 5
     assert len(seen) == 2, seen  # the totals, and the breakdown
+
+
+# ------------------------------------- who bore the fee, and where it goes (§218)
+#
+# ⚠️ **THE SUBTRACTION IS THE SAME EITHER WAY AND THE MEANING IS NOT.**
+# `app/orders/service.py` writes `platform_fee_paise` into `service_paise`
+# precisely so a kitchen-borne fee is not silently zero — without that, the
+# ledger would deduct nothing and hand the restaurant the whole total. What
+# differs is WHOSE money the deduction is, and these pin the report saying so.
+
+
+async def _borne(db, restaurant, **over):
+    """An order where the KITCHEN absorbed NOKVO's fee.
+
+    The diner was charged nothing for it, so the fee is NOT inside
+    `total_paise` — but `service_paise` still carries NOKVO's revenue.
+    """
+    row = await order(db, restaurant, **over)
+    row.fee_borne_by_restaurant = True
+    # The diner paid no fee, so the total is lower by exactly the fee.
+    row.total_paise = 45900
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+async def test_a_diner_paid_fee_is_inside_the_gross(db, restaurant):
+    """The ordinary arrangement: NOKVO keeps what it collected on its own
+    behalf, and the kitchen's own revenue is untouched."""
+    await order(db, restaurant)
+    (row,) = await owed_by_restaurant(db)
+
+    assert row["fee_from_diner_paise"] == 750
+    assert row["fee_borne_paise"] == 0
+    # Inside the gross: the diner handed over the fee along with the food.
+    assert row["gross_paise"] == 46650
+    assert row["owed_paise"] == 45900
+
+
+async def test_a_kitchen_borne_fee_comes_out_of_the_kitchens_own_takings(
+    db, restaurant
+):
+    """⚠️ **AND THE DEDUCTION STILL HAPPENS, WHICH IS THE BUG THIS GUARDS.**
+    `service_paise` carries NOKVO's revenue even though the diner paid none, so
+    the share is the total MINUS a fee that was never added to it. Had
+    `service_paise` been written from the diner's charge, this would read
+    `owed == gross` and NOKVO would have given its fee away with no symptom.
+    """
+    await _borne(db, restaurant)
+    (row,) = await owed_by_restaurant(db)
+
+    assert row["fee_borne_paise"] == 750
+    assert row["fee_from_diner_paise"] == 0
+    # NOT inside the gross — the diner was never charged it.
+    assert row["gross_paise"] == 45900
+    assert row["owed_paise"] == 45150
+
+
+async def test_the_split_sums_to_the_fee_whichever_way_it_was_borne(
+    db, restaurant
+):
+    """⚠️ **ONE BATCH CAN HOLD BOTH, AND READING THE RESTAURANT'S SWITCH WOULD
+    GET IT WRONG.** `orders.fee_borne_by_restaurant` is frozen at placement, so
+    an owner who flips it mid-week leaves exactly this: two orders, two
+    arrangements, one payable. A ledger keyed on the restaurant's CURRENT flag
+    would relabel whichever half no longer matches — restating a bill somebody
+    may already have been paid for.
+    """
+    await order(db, restaurant)
+    await _borne(db, restaurant)
+    (row,) = await owed_by_restaurant(db)
+
+    assert row["orders"] == 2
+    # The halves add up to the whole, which is what makes them checkable.
+    assert row["fee_borne_paise"] + row["fee_from_diner_paise"] == row["fee_paise"]
+    assert row["fee_paise"] == 1500
+    # And the classic formula still holds across the mixture.
+    assert row["owed_paise"] == row["gross_paise"] - row["fee_paise"]
+
+
+async def test_the_ledger_carries_the_account_the_money_goes_to(db, restaurant):
+    """⚠️ AN AMOUNT WITH NO ACCOUNT MEANS MATCHING TWO SCREENS BY NAME, which is
+    how money reaches the wrong kitchen."""
+    restaurant.bank_account_holder = "Spice Route Foods LLP"
+    restaurant.bank_account_number = "000123456789"
+    restaurant.bank_ifsc = "YESB0000262"
+    await db.commit()
+    await order(db, restaurant)
+
+    (row,) = await owed_by_restaurant(db)
+
+    assert row["bank_account_holder"] == "Spice Route Foods LLP"
+    assert row["bank_account_number"] == "000123456789"
+    assert row["bank_ifsc"] == "YESB0000262"
+
+
+async def test_a_restaurant_with_no_account_still_appears_on_the_ledger(
+    db, restaurant
+):
+    """⚠️ **OWED IS OWED, BANK DETAILS OR NOT.** Hiding the row would make the
+    debt invisible — `settlements.py` calls an unseen payable "the same as no
+    report" — and the missing account is the very thing somebody has to chase.
+    The screen flags it; the query does not filter on it.
+    """
+    await order(db, restaurant)
+
+    (row,) = await owed_by_restaurant(db)
+
+    assert row["bank_account_number"] is None
+    assert row["owed_paise"] == 45900
+
+
+async def test_every_field_the_api_sends_is_one_the_report_produces(
+    db, restaurant
+):
+    """⚠️ **THE SCHEMA'S DEFAULTS MAKE A TYPO SILENT, WHICH IS WHY THIS EXISTS.**
+
+    `api/ultra.SettlementRow` gives the §218 fields defaults — `0` for the fee
+    split, `None` for the bank columns — so that a deployment mid-upgrade does
+    not 500. The cost is that a key this report spells differently from the
+    schema does not raise: it serialises the default, and the Settler tab shows
+    ₹0 borne, no account, and nothing anywhere says why.
+
+    So the model is built from the real dict and every §218 field is asserted to
+    have come FROM it rather than from its own default.
+    """
+    from app.api.ultra import SettlementRow
+
+    restaurant.bank_account_holder = "Spice Route Foods LLP"
+    restaurant.bank_account_number = "000123456789"
+    restaurant.bank_ifsc = "YESB0000262"
+    await db.commit()
+    await order(db, restaurant)
+    await _borne(db, restaurant)
+
+    (payload,) = await owed_by_restaurant(db)
+    row = SettlementRow(**payload)
+
+    assert row.bank_account_holder == "Spice Route Foods LLP"
+    assert row.bank_account_number == "000123456789"
+    assert row.bank_ifsc == "YESB0000262"
+    assert row.fee_borne_paise == 750
+    assert row.fee_from_diner_paise == 750
+    # And the formula the screen prints is the one the model carries.
+    assert row.owed_paise == row.gross_paise - row.fee_paise

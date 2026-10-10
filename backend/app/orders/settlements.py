@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import case, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.order import NOT_PLACED, Order, OrderStatus
@@ -111,6 +111,32 @@ _SHARE = Order.total_paise - func.coalesce(Order.service_paise, 0)
 #: rows do not add up.
 _FEE = func.coalesce(Order.service_paise, 0)
 
+#: NOKVO's fee on orders where the KITCHEN absorbed it, and on orders where the
+#: DINER paid it. They sum to `_FEE`, which is what makes the split checkable.
+#:
+#: ⚠️ **READ OFF THE ORDER, NEVER OFF `restaurants.fee_borne_by_restaurant`.**
+#: The restaurant's switch is today's answer; `orders.fee_borne_by_restaurant`
+#: is what was true when the money changed hands, and the column exists frozen
+#: for exactly that reason. An owner who flips it mid-week leaves ONE settlement
+#: batch containing both kinds, and a ledger that asked the restaurant would
+#: relabel every earlier order in it — restating a bill somebody has already
+#: been paid for. Same argument `_FEE` makes about constants, one column along.
+#:
+#: ⚠️ AND THE DISTINCTION IS NOT COSMETIC, BECAUSE IT CHANGES WHOSE MONEY THE
+#: DEDUCTION IS. The subtraction is identical either way — `service_paise` holds
+#: NOKVO's revenue on both (see `app/orders/service.py`, which writes
+#: `platform_fee_paise` into it precisely so a borne fee is not silently zero) —
+#: but what it MEANS differs:
+#:
+#:     diner paid it      `gross` includes the fee; NOKVO keeps what it
+#:                        collected on NOKVO's behalf. The kitchen's own
+#:                        revenue is untouched.
+#:     kitchen bore it    `gross` never included it; the deduction comes out of
+#:                        the kitchen's own takings, which is a cost they agreed
+#:                        to and the one they ring up about.
+_FEE_BORNE = case((Order.fee_borne_by_restaurant.is_(True), _FEE), else_=0)
+_FEE_FROM_DINER = case((Order.fee_borne_by_restaurant.is_(True), 0), else_=_FEE)
+
 
 async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
     """Every restaurant NOKVO owes money to, and how much. Newest debt last.
@@ -131,9 +157,28 @@ async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
                     func.sum(_FEE),
                     func.sum(_SHARE),
                     func.min(Order.paid_at),
+                    func.sum(_FEE_BORNE),
+                    func.sum(_FEE_FROM_DINER),
+                    # ⚠️ **THE ACCOUNT TRAVELS WITH THE AMOUNT, AND THAT IS THE
+                    # WHOLE POINT OF THIS REPORT (§218).** Whoever reads this is
+                    # about to type a number into a bank; an amount without the
+                    # account it belongs to means opening a second screen per
+                    # restaurant and matching them by name — which is how money
+                    # reaches the wrong kitchen. Same reasoning
+                    # `SettlementOrderRow` gives for carrying all three figures:
+                    # a payable is checked, not trusted.
+                    Restaurant.bank_account_holder,
+                    Restaurant.bank_account_number,
+                    Restaurant.bank_ifsc,
                 ).join(Restaurant, Restaurant.id == Order.restaurant_id)
             )
-            .group_by(Order.restaurant_id, Restaurant.name)
+            .group_by(
+                Order.restaurant_id,
+                Restaurant.name,
+                Restaurant.bank_account_holder,
+                Restaurant.bank_account_number,
+                Restaurant.bank_ifsc,
+            )
             .order_by(func.min(Order.paid_at))
         )
     ).all()
@@ -182,9 +227,27 @@ async def owed_by_restaurant(db: AsyncSession) -> list[dict]:
             "fee_paise": int(fee or 0),
             "owed_paise": int(total or 0),
             "oldest_paid_at": oldest,
+            "fee_borne_paise": int(borne or 0),
+            "fee_from_diner_paise": int(from_diner or 0),
+            "bank_account_holder": holder,
+            "bank_account_number": account,
+            "bank_ifsc": ifsc,
             "by_mode": by_mode.get(int(restaurant_id), []),
         }
-        for restaurant_id, name, count, gross, fee, total, oldest in rows
+        for (
+            restaurant_id,
+            name,
+            count,
+            gross,
+            fee,
+            total,
+            oldest,
+            borne,
+            from_diner,
+            holder,
+            account,
+            ifsc,
+        ) in rows
     ]
 
 

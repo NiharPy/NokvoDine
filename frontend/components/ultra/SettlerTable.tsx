@@ -49,6 +49,57 @@ const MODE_LABEL: Record<string, string> = {
 
 const modeLabel = (mode: string) => MODE_LABEL[mode] ?? mode;
 
+/**
+ * Who actually bore NOKVO's fee across one restaurant's unsettled orders.
+ *
+ * ⚠️ **THREE ANSWERS, NOT TWO, AND THE THIRD IS THE ONE THAT CATCHES PEOPLE.**
+ * `orders.fee_borne_by_restaurant` is frozen at placement, so an owner who
+ * flipped the switch mid-week leaves ONE payable holding both arrangements.
+ * Rendering a single label from the restaurant's current setting would describe
+ * half the batch wrongly — which is the same mistake as reading a fee from a
+ * constant instead of from the order.
+ *
+ * ⚠️ AND THE TWO CASES ARE NOT COSMETIC. The subtraction is identical either
+ * way, but whose money it is differs: a diner-paid fee was collected by NOKVO
+ * on its own behalf and never belonged to the kitchen, while a borne fee comes
+ * out of the kitchen's own takings. That second one is what an owner rings up
+ * about, so the screen must be able to say which it was.
+ */
+function bearer(row: SettlementRow): { label: string; detail: string | null } {
+  const borne = row.fee_borne_paise;
+  const diner = row.fee_from_diner_paise;
+  if (borne > 0 && diner > 0) {
+    return {
+      label: "Split",
+      detail: `${formatPaise(borne)} borne by the kitchen, ${formatPaise(diner)} paid by diners`,
+    };
+  }
+  if (borne > 0) {
+    return {
+      label: "Borne by the kitchen",
+      detail: "Diners were charged no fee, so this comes out of their own takings.",
+    };
+  }
+  if (diner > 0) {
+    return {
+      label: "Paid by diners",
+      detail: "Collected from the diner on NOKVO's behalf; the kitchen's revenue is untouched.",
+    };
+  }
+  // ⚠️ ₹0 IS A REAL AND CORRECT ANSWER, NOT A MISSING ONE. §190 charges dine-in
+  // once a sitting, so a second round genuinely owes nothing — and a blank
+  // here reads as a bug in exactly the case that is working.
+  return { label: "No fee", detail: "Nothing was charged on these orders." };
+}
+
+/** How late this payable is, in words. */
+function age(iso: string | null): string | null {
+  if (!iso) return null;
+  const days = Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000);
+  if (days <= 0) return "today";
+  return days === 1 ? "1 day old" : `${days} days old`;
+}
+
 export default function SettlerTable() {
   const [rows, setRows] = useState<SettlementRow[] | null>(null);
   const [open, setOpen] = useState<number | null>(null);
@@ -185,6 +236,11 @@ export default function SettlerTable() {
   const grossTotal = rows.reduce((sum, r) => sum + r.gross_paise, 0);
   const feeTotal = rows.reduce((sum, r) => sum + r.fee_paise, 0);
   const orderTotal = rows.reduce((sum, r) => sum + r.orders, 0);
+  // The two halves of `feeTotal`, summed from the rows for the same reason the
+  // per-mode figures are: a footer that is a second calculation rather than the
+  // sum of its lines is what makes somebody stop trusting the screen.
+  const borneTotal = rows.reduce((sum, r) => sum + r.fee_borne_paise, 0);
+  const dinerFeeTotal = rows.reduce((sum, r) => sum + r.fee_from_diner_paise, 0);
 
   //: The fee across the whole ledger, split by how the food was handed over.
   //:
@@ -364,10 +420,27 @@ export default function SettlerTable() {
           </span>
         </div>
         {rows.length > 0 && (
-          <p className="mt-1 text-sm text-neutral-500 tabular-nums">
-            {formatPaise(grossTotal)} collected − {formatPaise(feeTotal)} NOKVO
-            fee on {orderTotal} order{orderTotal === 1 ? "" : "s"}
-          </p>
+          <>
+            {/* ⚠️ **THE FORMULA, SPELLED OUT, BECAUSE IT IS THE WHOLE
+                ARRANGEMENT (§218).** Order amount less the platform fee that
+                applied equals the transfer — one rule for delivery, collection
+                and dine-in alike, differing only in what the fee is. A screen
+                that prints the answer alone is one nobody can reconcile
+                against a bank statement or against a restaurant asking why
+                they got less than their orders say. */}
+            <p className="mt-1 text-sm text-neutral-500 tabular-nums">
+              {formatPaise(grossTotal)} in orders − {formatPaise(feeTotal)}{" "}
+              platform fee = {formatPaise(total)} across {orderTotal} order
+              {orderTotal === 1 ? "" : "s"}
+            </p>
+            {/* Who bore the fee, across the whole ledger. Summed from the rows
+                so it reconciles against the fee above rather than being a
+                second opinion about it. */}
+            <p className="mt-0.5 text-xs text-neutral-500 tabular-nums">
+              {formatPaise(borneTotal)} borne by kitchens ·{" "}
+              {formatPaise(dinerFeeTotal)} paid by diners
+            </p>
+          </>
         )}
       </div>
 
@@ -409,52 +482,115 @@ export default function SettlerTable() {
         </p>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[52rem] text-sm">
+          {/* ⚠️ **FOUR COLUMNS, AND THREE OF THEM ARE THE FORMULA (§218).** The
+              row used to carry an order count and a date as columns of their
+              own, which made a payable read like a report. What somebody doing
+              this actually needs is: which restaurant, which account, and what
+              the arithmetic was — order amount, less the platform fee that
+              applied, equals the transfer. The count and the age are still
+              here; they sit under the figures they qualify rather than
+              competing with them. */}
+          <table className="w-full min-w-[48rem] text-sm">
             <thead className="text-left text-neutral-500">
               <tr className="border-b border-black/10 dark:border-white/10">
-                <th className="py-2 font-medium">Restaurant</th>
-                <th className="py-2 text-right font-medium">Orders</th>
-                <th className="py-2 text-right font-medium">Collected</th>
-                <th className="py-2 text-right font-medium">NOKVO fee</th>
+                <th className="py-2 font-medium">Restaurant and account</th>
+                <th className="py-2 text-right font-medium">Order amount</th>
+                <th className="py-2 text-right font-medium">Platform fee</th>
                 <th className="py-2 text-right font-medium">To be settled</th>
-                <th className="py-2 font-medium">Oldest</th>
                 <th className="py-2" />
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
-                <tr
-                  key={row.restaurant_id}
-                  className="border-b border-black/5 align-top dark:border-white/5"
-                >
-                  <td className="py-2 pr-3">{row.restaurant_name}</td>
-                  <td className="py-2 pr-3 text-right tabular-nums">{row.orders}</td>
-                  <td className="py-2 pr-3 text-right tabular-nums text-neutral-500">
-                    {formatPaise(row.gross_paise)}
-                  </td>
-                  {/* Negative and in the fee colour, so the eye reads the row
-                      as arithmetic rather than as three unrelated amounts. */}
-                  <td className="py-2 pr-3 text-right tabular-nums text-neutral-500">
-                    −{formatPaise(row.fee_paise)}
-                  </td>
-                  <td className="py-2 pr-3 text-right font-medium tabular-nums">
-                    {formatPaise(row.owed_paise)}
-                  </td>
-                  <td className="py-2 pr-3 text-neutral-500">
-                    {row.oldest_paid_at
-                      ? new Date(row.oldest_paid_at).toLocaleDateString()
-                      : "—"}
-                  </td>
-                  <td className="py-2 text-right">
-                    <button
-                      onClick={() => expand(row)}
-                      className="rounded-lg border border-black/15 px-3 py-1 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
-                    >
-                      {open === row.restaurant_id ? "Close" : "Orders"}
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {rows.map((row) => {
+                const who = bearer(row);
+                const late = age(row.oldest_paid_at);
+                return (
+                  <tr
+                    key={row.restaurant_id}
+                    className="border-b border-black/5 align-top dark:border-white/5"
+                  >
+                    <td className="py-3 pr-3">
+                      <p className="font-medium">{row.restaurant_name}</p>
+                      {/* ⚠️ **THE ACCOUNT, BECAUSE THIS IS THE SCREEN THE
+                          TRANSFER IS MADE FROM.** An amount with no account
+                          means opening a second page per restaurant and
+                          matching them by name, which is how money reaches the
+                          wrong kitchen. Monospace: these are read a character
+                          at a time into a bank form. */}
+                      {row.bank_account_number ? (
+                        <>
+                          <p className="mt-0.5 text-xs text-neutral-600 dark:text-neutral-400">
+                            {row.bank_account_holder || "⚠ no account holder name"}
+                          </p>
+                          <p className="font-mono text-xs text-neutral-500">
+                            {row.bank_account_number} · {row.bank_ifsc ?? "⚠ no IFSC"}
+                          </p>
+                        </>
+                      ) : (
+                        /* ⚠️ THE DEBT IS STILL SHOWN. Hiding a row with no
+                           account would make the payable invisible, which
+                           `settlements.py` calls the same as no report — and
+                           the missing account is the thing to chase, not a
+                           reason to stop counting. */
+                        <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-300">
+                          No settlement account on file — nothing can be
+                          transferred until Settings has one.
+                        </p>
+                      )}
+                      {late && (
+                        <p className="mt-0.5 text-xs text-neutral-500">
+                          Oldest {late}
+                        </p>
+                      )}
+                    </td>
+
+                    <td className="py-3 pr-3 text-right">
+                      <p className="tabular-nums">{formatPaise(row.gross_paise)}</p>
+                      <p className="mt-0.5 text-xs text-neutral-500 tabular-nums">
+                        {row.orders} order{row.orders === 1 ? "" : "s"}
+                      </p>
+                    </td>
+
+                    {/* Negative, so the eye reads the row as arithmetic rather
+                        than as three unrelated amounts. */}
+                    <td className="py-3 pr-3 text-right">
+                      <p className="tabular-nums text-neutral-600 dark:text-neutral-400">
+                        −{formatPaise(row.fee_paise)}
+                      </p>
+                      <p
+                        className="mt-0.5 text-xs text-neutral-500"
+                        title={who.detail ?? undefined}
+                      >
+                        {who.label}
+                      </p>
+                      {/* Which fee applied — delivery, collection or dine-in.
+                          The ₹ figures differ per mode since §187, and dine-in
+                          is charged once a sitting (§190), so naming the modes
+                          is what makes the deduction checkable. */}
+                      {row.by_mode.length > 0 && (
+                        <p className="mt-0.5 text-xs text-neutral-500">
+                          {row.by_mode
+                            .map((m) => `${modeLabel(m.mode)} ${formatPaise(m.fee_paise)}`)
+                            .join(" · ")}
+                        </p>
+                      )}
+                    </td>
+
+                    <td className="py-3 pr-3 text-right font-semibold tabular-nums">
+                      {formatPaise(row.owed_paise)}
+                    </td>
+
+                    <td className="py-3 text-right">
+                      <button
+                        onClick={() => expand(row)}
+                        className="rounded-lg border border-black/15 px-3 py-1 text-sm transition hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/5"
+                      >
+                        {open === row.restaurant_id ? "Close" : "Orders"}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

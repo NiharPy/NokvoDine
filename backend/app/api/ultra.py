@@ -1063,6 +1063,48 @@ class SettlementRow(BaseModel):
     #: `gross_paise - fee_paise`. THE ONE FIGURE THAT GOES INTO A BANK.
     owed_paise: int
     oldest_paid_at: datetime | None
+
+    # -------------------------------------------- who actually bore the fee
+    #
+    # ⚠️ **SPLIT FROM THE ORDERS, NOT FROM THE RESTAURANT'S SWITCH (§218).**
+    # `orders.fee_borne_by_restaurant` is frozen at placement, so one batch can
+    # legitimately hold both kinds — an owner who flipped the switch mid-week.
+    # Reading the restaurant's current flag would relabel orders that were
+    # already settled under the other arrangement.
+    #
+    # ⚠️ AND THEY SUM TO `fee_paise`, which is what makes them checkable rather
+    # than a second opinion about the same number.
+
+    #: The part of `fee_paise` the KITCHEN absorbed. The diner was charged
+    #: nothing for it, so it never entered `gross_paise` — this comes out of the
+    #: kitchen's own takings, and it is the figure an owner rings up about.
+    fee_borne_paise: int = 0
+    #: The part the DINER paid. It IS inside `gross_paise`: NOKVO collected it
+    #: on its own behalf and is keeping it, and the kitchen's revenue is
+    #: untouched.
+    fee_from_diner_paise: int = 0
+
+    # ------------------------------------------------- where the money goes
+    #
+    # ⚠️ **THE ACCOUNT TRAVELS WITH THE AMOUNT (§218).** Whoever reads this is
+    # about to make a transfer; an amount with no account means a second screen
+    # per restaurant, matched by name, which is how money reaches the wrong
+    # kitchen.
+    #
+    # ⚠️ **AND THE FULL NUMBER IS HERE, WHICH `RestaurantDetail` DELIBERATELY
+    # REFUSES.** That schema says "a full account number has no reason to leave
+    # the database — the console shows who it belongs to and which branch, which
+    # is enough to RECOGNISE the right account". Recognising is all that surface
+    # needs. This one exists to make a payment, and a masked number cannot be
+    # typed into a bank — it would send the reader to the database anyway, which
+    # is worse than this.
+    #
+    # The exposure is narrower than it looks: every route on this router is
+    # `require_ultraadmin`, the role that can create and disable superadmins. It
+    # must not be widened to the superadmin surfaces.
+    bank_account_holder: str | None = None
+    bank_account_number: str | None = None
+    bank_ifsc: str | None = None
     #: The same totals split by how the food was handed over. Sums to the
     #: figures above, which is what makes it checkable rather than decorative.
     by_mode: list[SettlementModeRow] = []

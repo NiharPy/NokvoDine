@@ -3334,6 +3334,25 @@ export type SettlementRow = {
   owed_paise: number;
   /** The oldest unsettled order. How late this payable is, in one field. */
   oldest_paid_at: string | null;
+  /** The part of `fee_paise` the KITCHEN absorbed — the diner paid nothing for
+   *  it, so it is NOT inside `gross_paise` and comes out of the kitchen's own
+   *  takings. ⚠️ SPLIT FROM THE ORDERS, not from the restaurant's current
+   *  switch: `orders.fee_borne_by_restaurant` is frozen at placement, so one
+   *  batch can hold both arrangements (§218). */
+  fee_borne_paise: number;
+  /** The part the DINER paid. It IS inside `gross_paise` — NOKVO collected it
+   *  on its own behalf. `fee_borne_paise + fee_from_diner_paise === fee_paise`,
+   *  which is what makes the split checkable. */
+  fee_from_diner_paise: number;
+  /** Where the money goes. ⚠️ THE FULL ACCOUNT NUMBER, which
+   *  `AdminRestaurantDetail` deliberately withholds — that surface only needs
+   *  to RECOGNISE an account, this one exists to pay into it, and a masked
+   *  number cannot be typed into a bank. Ultraadmin-only, and it must not be
+   *  widened to the superadmin surfaces. Null when nobody has filled it in,
+   *  which is a thing to chase rather than a reason to hide the debt. */
+  bank_account_holder: string | null;
+  bank_account_number: string | null;
+  bank_ifsc: string | null;
   /** The same totals split by how the food was handed over. Sums to the
    *  figures above — which is what makes it checkable rather than decorative. */
   by_mode: SettlementModeRow[];
