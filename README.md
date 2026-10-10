@@ -26500,3 +26500,150 @@ is the state the popup is for, not a failure.)
 | Changed | `frontend/lib/api.ts` — `connectWhatsApp`'s stale "until it has paid" note |
 | Added | `tests/api/test_admin_onboard.py` (+2), `test_cashfree_checkout.py` (+1) |
 | Changed | `tests/api/test_cashfree_checkout.py`, `test_payu_checkout.py` — assert on the remedy, not the prefix |
+
+## 217. A rep can park an onboarding and come back to it (2026-10-10)
+
+> also a rep can save onboarding of a restaurant as draft to continue from that
+> point again
+
+### What was already there, and why it was not enough
+
+`components/admin/onboarding/persist.ts` has mirrored the draft into
+**sessionStorage** on every keystroke since the form was split. It is good and
+it stays. Its limits are all deliberate, and all three were the thing being
+asked about:
+
+| | |
+|---|---|
+| **Automatic, never explicit** | it survives a reload; it is not a rep *deciding* to come back |
+| **Dies with the tab** | which that file argues FOR: a draft outliving the tab "silently seed[s] somebody else's details" on the next onboarding, and leaves a business's PAN "sitting in another's browser profile" |
+| **One slot, one machine** | a rep with two half-finished restaurants has one draft, and a dead laptop has none |
+
+⚠️ **THOSE TWO OBJECTIONS TO localStorage ARE BOTH ABOUT AN *IMPLICIT* DRAFT ON
+A *SHARED* MACHINE.** An explicit, named, server-side draft answers both — and
+adds the thing neither local option can: the rep standing in a second restaurant
+with a different laptop still has their work.
+
+### A draft is not a restaurant
+
+`onboarding_drafts` holds no slug, takes no name, has no subscription, is
+invisible to diners and to the restaurant list, and cannot trade. §124's line —
+the first server-side write is the wizard's create step — is **unmoved**. What
+this removes is only the browser's monopoly on the twenty minutes before it.
+
+⚠️ **THIS IS NOT THE DRAFTS TABLE `app/kyc/staging.py` REJECTED.** That note
+turned down a drafts table for DOCUMENTS, because a nullable `restaurant_id` on
+"the one table whose whole job is 'this document belongs to that business'" is
+the wrong shape. This table has no such column to be nullable: there is no
+restaurant yet, which is the entire point. Documents still travel as signed
+handles.
+
+So the list renders as its own section ABOVE the restaurant list, never as rows
+mixed into it — a half-finished visit beside live kitchens is exactly the "row
+that looks real and does nothing" §124 was avoiding. It renders nothing at all
+when there are no drafts.
+
+### What is deliberately not stored
+
+**Bank details, scrubbed at both ends.** `persist.scrubbed` is now the single
+place the strip happens — it was inline in `save`, which would have let a parked
+draft carry the account number the automatic mirror has never carried — and
+`models/onboarding_draft.scrub` strips them again on the way in, so a
+hand-rolled request cannot get one through either. An account number is not
+something to hold for a deal nobody has agreed to, and that rule must not
+loosen because the storage moved.
+
+⚠️ `scrub` reaches into `payload["draft"]` rather than the top level, because
+`Draft` spreads `BankDetails` flat. A top-level-only scrub would have passed
+every real payload through untouched and looked like it worked.
+
+**`payload` is opaque JSON, and that is the right shape.** It is the wizard's
+form state, not a domain object: the browser owns what a half-filled form means,
+and every field added to `Draft` would otherwise need a column and a migration
+to be parkable. The server's job is custody and scrubbing — `fromPayload` is the
+check that matters, and it can only live where the form does.
+
+### `load` split into `fromPayload`
+
+There are two sources now and both need every repair. A payload from
+`onboarding_drafts` is in exactly the same position as one from sessionStorage —
+written by whatever build was deployed when the rep pressed save — and for
+**stronger** reasons, because a parked draft can be far older than a tab:
+
+```
+a key that no longer exists   completed from EMPTY_DRAFT
+a delivery_mode that went     reset to the default (MODES)
+an expired document handle    dropped, and the step wound back
+a step that writes            refused (WRITES)
+```
+
+⚠️ **`WRITES` STILL REFUSES `pay` AND `connect`, AND IT MATTERS MORE HERE.**
+Restoring onto `pay` runs the create again and leaves a second restaurant with a
+second slug and a second subscription. A parked draft is resumed deliberately,
+days later, which is precisely when nobody remembers how far they got.
+
+⚠️ **AND THE PARKED ROW IS DELETED AT CREATION, NOT AT CONNECTION.** The browser
+mirror is cleared only once WhatsApp is connected, because until then the draft
+is all the rep has if something fails. A parked draft is the opposite: from the
+moment a restaurant exists, resuming it would cause that duplicate. A failed
+delete is swallowed — the route is idempotent and the drafts list can finish
+the job; a tidy-up failure is not worth an error at the moment money moves.
+
+### The trial flag is now carried, reversing §215's omission
+
+§215 said a trial "is a decision made with the owner in the room; a rep resuming
+a week-old draft should re-make it." That was right when the trial only changed
+what was charged. §215 itself then made the **step graph** depend on it — so
+dropping the flag on restore does not make a rep re-decide, it silently reopens
+a Plan step for a sale that is not a sale, and the API refuses the plan it then
+collects. Resuming a parked draft is also an explicit act on a named restaurant,
+which is not the forgotten-session case that argument was about.
+
+### Drafts are not filtered to the caller
+
+Every route is superadmin-only and a superadmin can already read every
+restaurant, so a draft a colleague started is one they may finish — the point
+when the rep who began it is on leave and the owner is waiting.
+`created_by_user_id` answers "whose visit was this" rather than hiding it.
+
+### Deliberately left alone
+
+- **Parking stays explicit.** Auto-parking would turn every abandoned visit into
+  a row somebody has to tidy. The tab mirror is automatic because losing a tab
+  is an accident; a row is a rep saying "I am coming back to this".
+- **One route for create and update.** A rep who parks, keeps typing and parks
+  again means "update the thing I parked"; create-only leaves four rows for one
+  restaurant and no way to tell which is current. Saving onto a deleted draft is
+  a 404, not a silent create — a second row missing whatever the other save
+  added is worse than being told.
+- **Documents still expire after two hours** (`staging.TTL`). A draft resumed
+  later needs them re-uploaded, and the resume banner now says so — a rep who
+  is not told reads no "✓ Uploaded" anywhere and assumes the draft is broken.
+  Re-minting handles from stored blob names would undo the signature's whole
+  purpose: making a handle mean "this staff member uploaded this object".
+- **No audit-log entry per save.** That log is read during incidents and records
+  what happened TO a restaurant. A rep pressing save every few minutes would
+  bury the rows somebody is looking for.
+
+### Verified
+
+The migration was run up and down against a scratch database. ⚠️ Note for
+whoever does this next: **the full chain cannot run on SQLite** —
+`menu_items.customizable` is a literal `JSONB`, which the SQLite compiler
+refuses — so this was checked by stamping `a3f1c82d9e45` and upgrading one step.
+That is also why the suite builds its schema with `create_all` rather than
+migrations.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/models/onboarding_draft.py` — the table, `scrub`, `MAX_PAYLOAD_BYTES` |
+| Added | `alembic/versions/b7e4c1a90f33_onboarding_drafts.py` |
+| Changed | `app/api/admin.py` — list, save, get and delete |
+| Added | `frontend/components/admin/SavedDrafts.tsx` |
+| Changed | `frontend/.../onboarding/persist.ts` — `scrubbed`, `fromPayload`, `trial` |
+| Changed | `frontend/.../new/page.tsx` — park, resume via `?draft=`, delete on create |
+| Changed | `frontend/.../restaurants/page.tsx`, `lib/api.ts`, `models/__init__.py` |
+| Added | `tests/api/test_onboarding_drafts.py` (11) |
+| Changed | `tests/api/conftest.py` — the table the authorisation sweep needs |

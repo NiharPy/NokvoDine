@@ -59,14 +59,50 @@ export type Saved = {
    *  handles have expired. */
   stagedAt: number | null;
   step: StepId;
+  /**
+   * Whether this onboarding is a trial.
+   *
+   * ⚠️ **CARRIED SINCE §217, REVERSING A DELIBERATE OMISSION — AND §215 IS WHY.**
+   * The page's comment said a trial "is a decision made with the owner in the
+   * room; a rep resuming a week-old draft should re-make it rather than inherit
+   * it from a session they have forgotten." That was right when the trial only
+   * changed what was charged.
+   *
+   * §215 made the STEP GRAPH depend on it: a trial has no Plan step and its Pay
+   * step is "Create the restaurant". So dropping the flag on restore does not
+   * make a rep re-decide — it silently reopens a plan step for a sale that is
+   * not a sale, and the API refuses the plan it then collects. Resuming a
+   * PARKED draft is also an explicit act on a named restaurant, which is not
+   * the forgotten-session case that argument was about.
+   */
+  trial: boolean;
 };
+
+/**
+ * The state as it may leave this browser: no bank details, ever.
+ *
+ * ⚠️ **ONE PLACE, BECAUSE THERE ARE TWO DESTINATIONS NOW (§217).** The same
+ * state goes to sessionStorage on every keystroke and to `onboarding_drafts`
+ * when a rep parks it, and the strip must be identical — a scrub that lived
+ * only in `save` would have let a parked draft carry the account number that
+ * the automatic mirror has never carried. The server strips them again; this is
+ * the half that means they never leave the laptop.
+ */
+export function scrubbed(state: Saved): Saved {
+  return {
+    ...state,
+    draft: {
+      ...state.draft,
+      bank_account_number: "",
+      bank_ifsc: "",
+      bank_account_holder: "",
+    },
+  };
+}
 
 export function save(state: Saved): void {
   try {
-    sessionStorage.setItem(KEY, JSON.stringify({
-      ...state,
-      draft: { ...state.draft, bank_account_number: "", bank_ifsc: "", bank_account_holder: "" },
-    }));
+    sessionStorage.setItem(KEY, JSON.stringify(scrubbed(state)));
   } catch {
     // Private windows and quota refusals. The wizard still works in memory —
     // failing the save must never fail the visit.
@@ -101,7 +137,34 @@ export function load(): Saved | null {
   if (!raw) return null;
 
   try {
-    const parsed = JSON.parse(raw) as Partial<Saved>;
+    return fromPayload(JSON.parse(raw) as Partial<Saved>);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One saved shape, repaired into something the wizard can actually render.
+ *
+ * ⚠️ **SPLIT OUT OF `load` IN §217 BECAUSE THERE ARE TWO SOURCES NOW, AND BOTH
+ * NEED EVERY REPAIR.** A payload from `onboarding_drafts` is in exactly the
+ * same position as one from sessionStorage — written by whatever build was
+ * deployed when the rep pressed save, which may be weeks old — so it needs the
+ * same treatment and for stronger reasons: a parked draft can be far older than
+ * a tab.
+ *
+ *     a key that no longer exists   completed from `EMPTY_DRAFT`
+ *     a `delivery_mode` that went   reset to the default (see `MODES`)
+ *     an expired document handle    dropped, and the step wound back
+ *     a step that writes            refused — see `WRITES` below
+ *
+ * ⚠️ IT TAKES `Partial<Saved>` AND TRUSTS NONE OF IT. The server stores the
+ * payload opaquely and validates nothing about its shape, which is the right
+ * division — the form owns what a half-filled form means — so this is the only
+ * place that can make it safe.
+ */
+export function fromPayload(parsed: Partial<Saved> | null): Saved | null {
+  try {
     if (!parsed || typeof parsed !== "object" || !parsed.draft) return null;
 
     const fresh =
@@ -161,6 +224,9 @@ export function load(): Saved | null {
       staged,
       stagedAt: fresh ? (parsed.stagedAt ?? null) : null,
       step,
+      // A draft parked before §217 carries no flag; `false` is the right
+      // reading, because every onboarding before it was a sale.
+      trial: parsed.trial === true,
     };
   } catch {
     return null;

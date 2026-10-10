@@ -8,7 +8,12 @@ import DocumentUpload, {
 } from "@/components/admin/DocumentUpload";
 import EmbeddedSignup from "@/components/admin/EmbeddedSignup";
 import PlanPicker from "@/components/admin/PlanPicker";
-import { monthlyWithinBounds } from "@/lib/api";
+import {
+  deleteOnboardingDraft,
+  getOnboardingDraft,
+  monthlyWithinBounds,
+  saveOnboardingDraft,
+} from "@/lib/api";
 import BusinessStep from "@/components/admin/onboarding/BusinessStep";
 import Finished from "@/components/admin/onboarding/Finished";
 import MoneyStep from "@/components/admin/onboarding/MoneyStep";
@@ -86,6 +91,14 @@ export default function NewRestaurantPage() {
   const [created, setCreated] = useState<CreatedRestaurant | null>(null);
   const [done, setDone] = useState<ConnectResult | null>(null);
   const [restored, setRestored] = useState(false);
+  // ⚠️ **WHICH PARKED DRAFT THIS IS, OR null FOR ONE NOBODY HAS PARKED YET.**
+  // Held so a second save OVERWRITES rather than multiplying: a rep who parks,
+  // keeps typing and parks again means "update the thing I parked", and
+  // `saveOnboardingDraft` without an id would leave four rows for one
+  // restaurant with no way to tell which is current.
+  const [draftId, setDraftId] = useState<number | null>(null);
+  const [parking, setParking] = useState(false);
+  const [parkedAt, setParkedAt] = useState<string | null>(null);
 
   // ⚠️ RESTORE IN AN EFFECT, NEVER IN `useState`'s INITIALISER. sessionStorage
   // does not exist while Next renders this on the server, and reading it during
@@ -102,13 +115,9 @@ export default function NewRestaurantPage() {
   // renders different markup on the server and the client, which is a
   // hydration mismatch, and React answers one by discarding the tree.
   const loaded = useRef(false);
-  useEffect(() => {
-    if (loaded.current) return;
-    loaded.current = true;
-    const saved = persist.load();
-    if (!saved) return;
-    /* eslint-disable react-hooks/set-state-in-effect -- one-shot restore from
-       sessionStorage at mount; see the comment above. */
+
+  /** Apply one restored shape. Shared by both sources — see `fromPayload`. */
+  const apply = (saved: persist.Saved) => {
     setDraft(saved.draft);
     setPlan(saved.plan);
     setMonthlyPaise(saved.monthlyPaise);
@@ -116,16 +125,69 @@ export default function NewRestaurantPage() {
     setStagedAt(saved.stagedAt);
     setStep(saved.step);
     setFurthest(saved.step);
+    // ⚠️ THE TRIAL COMES BACK WITH IT SINCE §217. §215 made the step graph
+    // depend on it, so dropping it here would reopen a plan step for a sale
+    // that is not one — see `persist.Saved.trial`.
+    setTrialState(saved.trial);
     setRestored(true);
+  };
+
+  useEffect(() => {
+    if (loaded.current) return;
+    loaded.current = true;
+
+    /* eslint-disable react-hooks/set-state-in-effect -- one-shot restore at
+       mount; see the comment above. */
+    // ⚠️ **A `?draft=` IN THE URL WINS OVER sessionStorage, AND THAT ORDER IS
+    // THE POINT (§217).** The rep clicked Resume on a specific parked
+    // onboarding; the tab's automatic mirror is whatever they happened to be
+    // typing before, and letting it win would quietly open the wrong
+    // restaurant under the right name.
+    const parked = Number(
+      new URLSearchParams(window.location.search).get("draft"),
+    );
+    if (Number.isInteger(parked) && parked > 0) {
+      setDraftId(parked);
+      void (async () => {
+        try {
+          const detail = await getOnboardingDraft(parked);
+          const saved = persist.fromPayload(
+            detail.payload as Partial<persist.Saved>,
+          );
+          if (saved) apply(saved);
+        } catch (err) {
+          // ⚠️ THE WIZARD STILL OPENS. A draft a colleague deleted, or a
+          // network that dropped, must not leave the rep staring at an error
+          // page with an owner beside them — they can start typing, and the
+          // id is cleared so the first save parks a new draft rather than
+          // 404ing against a row that is gone.
+          setDraftId(null);
+          setProblem(
+            err instanceof ApiError
+              ? err.message
+              : "Could not open that saved draft. You can start a new one.",
+          );
+        }
+      })();
+      return;
+    }
+
+    const saved = persist.load();
+    if (saved) apply(saved);
     /* eslint-enable react-hooks/set-state-in-effect */
   }, []);
 
   // Mirrored on every change. Skipped until the restore has run, so an empty
   // first render cannot overwrite a draft that is about to be loaded.
+  //
+  // ⚠️ THE TAB MIRROR IS STILL AUTOMATIC AND THE PARKED DRAFT IS NOT. This
+  // runs on every keystroke; `park` below runs when a rep asks. Making the
+  // server save automatic would turn every abandoned visit into a row
+  // somebody has to tidy, and §217 chose an explicit act for that reason.
   useEffect(() => {
     if (!loaded.current || done) return;
-    persist.save({ draft, plan, monthlyPaise, staged, stagedAt, step });
-  }, [draft, plan, monthlyPaise, staged, stagedAt, step, done]);
+    persist.save({ draft, plan, monthlyPaise, staged, stagedAt, step, trial });
+  }, [draft, plan, monthlyPaise, staged, stagedAt, step, trial, done]);
 
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => {
     setRestored(false);
@@ -241,6 +303,76 @@ export default function NewRestaurantPage() {
     }
   }
 
+  /**
+   * Park this onboarding server-side so it can be resumed anywhere.
+   *
+   * ⚠️ **EXPLICIT, AND THAT IS THE DESIGN RATHER THAN AN OMISSION (§217).** The
+   * tab mirror above runs on every keystroke because losing a tab is an
+   * accident; a row in `onboarding_drafts` is a rep saying "I am coming back to
+   * this". Parking automatically would turn every abandoned visit into a row
+   * somebody has to tidy up.
+   *
+   * ⚠️ AND IT SENDS THE SCRUBBED STATE, THE SAME ONE sessionStorage GETS. Bank
+   * details have never left this browser and must not start now because the
+   * destination changed — `persist.scrubbed` is the one place that strips them,
+   * and the server strips them again.
+   */
+  async function park() {
+    setParking(true);
+    setProblem(null);
+    try {
+      const state = persist.scrubbed({
+        draft, plan, monthlyPaise, staged, stagedAt, step, trial,
+      });
+      const row = await saveOnboardingDraft({
+        ...(draftId === null ? {} : { id: draftId }),
+        // Falls back to a placeholder so an early park is still findable in
+        // the list — a row reading "" is one nobody can identify.
+        name: draft.name.trim() || "Unnamed restaurant",
+        step,
+        payload: state as unknown as Record<string, unknown>,
+      });
+      setDraftId(row.id);
+      setParkedAt(row.updated_at);
+    } catch (err) {
+      // ⚠️ A FAILED PARK MUST NOT LOSE THE VISIT. The tab mirror still holds
+      // everything, so the rep can keep working and try again — the message
+      // says what did not happen, not that anything was lost.
+      setProblem(
+        err instanceof ApiError
+          ? `${err.message} Nothing was lost — this tab still has the draft.`
+          : "Could not save this draft. Nothing was lost — this tab still has it.",
+      );
+    } finally {
+      setParking(false);
+    }
+  }
+
+  /**
+   * The restaurant now exists, so the parked draft has been consumed.
+   *
+   * ⚠️ **DELETED AT CREATION, NOT AT CONNECTION, AND THE TWO DIFFER (§217).**
+   * The browser mirror is cleared only once WhatsApp is connected, because
+   * until then the draft is all the rep has if something fails. A PARKED draft
+   * is the opposite: from the moment a restaurant exists, resuming it would run
+   * the create again and leave a SECOND restaurant with a second slug and a
+   * second subscription — the duplicate `persist.ts:WRITES` exists to prevent.
+   * It is gone the instant it could cause one.
+   *
+   * ⚠️ AND A FAILED DELETE IS SWALLOWED. The restaurant is created and the rep
+   * is mid-visit; a leftover row is tidy-up, not a reason to show them an error
+   * at the moment the money is about to move. The route is idempotent, so the
+   * drafts list can finish the job.
+   */
+  function onCreated(record: CreatedRestaurant) {
+    setCreated(record);
+    if (draftId === null) return;
+    const consumed = draftId;
+    setDraftId(null);
+    setParkedAt(null);
+    void deleteOnboardingDraft(consumed).catch(() => {});
+  }
+
   function startAnother() {
     persist.clear();
     setDraft(EMPTY_DRAFT);
@@ -253,6 +385,11 @@ export default function NewRestaurantPage() {
     setProblem(null);
     setCreated(null);
     setDone(null);
+    // ⚠️ THE PARKED ROW IS NOT DELETED HERE, ONLY FORGOTTEN. "Start over" is
+    // about this tab; silently destroying a row a colleague may be relying on
+    // is a different act, and the drafts list is where it belongs.
+    setDraftId(null);
+    setParkedAt(null);
     window.scrollTo({ top: 0 });
   }
 
@@ -272,6 +409,14 @@ export default function NewRestaurantPage() {
       {restored && (
         <p className="mb-5 max-w-2xl rounded-lg border border-black/10 bg-black/[0.03] px-3 py-2 text-sm text-neutral-600 dark:border-white/10 dark:bg-white/5 dark:text-neutral-400">
           Picked up where you left off.{" "}
+          {/* ⚠️ THE DOCUMENTS LINE IS NOT DECORATION (§217). A parked draft is
+              routinely older than the two-hour staging TTL, so `fromPayload`
+              has dropped its uploads and wound the step back — and a rep who
+              is not told that reads "✓ Uploaded" nowhere and assumes the
+              draft is broken. */}
+          {staged && Object.keys(staged).length === 0 && (
+            <>Any documents will need uploading again. </>
+          )}
           <button
             onClick={startAnother}
             className="underline underline-offset-4"
@@ -279,6 +424,38 @@ export default function NewRestaurantPage() {
             Start over
           </button>
         </p>
+      )}
+
+      {/* ⚠️ **PARKING IS OFFERED BEFORE THE RESTAURANT EXISTS AND NOT AFTER
+          (§217).** Once `created` is set there is a real row with a frozen
+          slug, and a draft of it would be a second copy of something already
+          saved — a rep who resumed it would create a duplicate. After that
+          point the restaurant's own console page is where it is finished. */}
+      {!created && (
+        <div className="mb-5 flex max-w-2xl flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={park}
+            disabled={parking}
+            className="rounded-lg border border-black/15 px-3 py-1.5 text-sm font-medium transition hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/5"
+          >
+            {parking
+              ? "Saving…"
+              : draftId === null
+                ? "Save as draft"
+                : "Update saved draft"}
+          </button>
+          {parkedAt && !parking && (
+            <span className="text-xs text-neutral-500">
+              Saved. Resume it from the restaurants page on any machine.
+            </span>
+          )}
+          {draftId !== null && !parkedAt && (
+            <span className="text-xs text-neutral-500">
+              Resumed from a saved draft.
+            </span>
+          )}
+        </div>
       )}
 
       <Stepper steps={steps} current={step} furthest={furthest} onJump={go} />
@@ -425,7 +602,7 @@ export default function NewRestaurantPage() {
             }}
             trial={trial}
             created={created}
-            onCreated={setCreated}
+            onCreated={onCreated}
           />
         </StepShell>
       )}

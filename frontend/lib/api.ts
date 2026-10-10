@@ -2622,6 +2622,71 @@ export const connectWhatsApp = (restaurantId: number, body: ConnectInput) =>
     { method: "POST", body: JSON.stringify(body) },
   );
 
+
+// ----------------------------------------------------- parked onboardings
+//
+// ⚠️ **A DRAFT IS NOT A RESTAURANT.** §124 put the first server-side write on
+// the wizard's pay step and these do not move it: a parked draft holds no slug,
+// takes no name, has no subscription and cannot trade. What they remove is the
+// browser's monopoly on the twenty minutes before that — see §217.
+
+/** A parked onboarding, as the drafts list shows it. No payload: that is the
+ *  whole form state per row, and a list of names does not need a dozen
+ *  half-filled forms. */
+export type OnboardingDraftSummary = {
+  id: number;
+  /** The restaurant name as typed, purely so the list is readable. Not a slug
+   *  and not unique — two reps may both have a half-finished "Paradise
+   *  Biryani", and neither has reserved anything. */
+  name: string;
+  step: string;
+  updated_at: string;
+  /** Whose visit this was. Drafts are not filtered to the caller: a draft a
+   *  colleague started is one a superadmin may finish. */
+  created_by_user_id: number;
+};
+
+export type OnboardingDraftDetail = OnboardingDraftSummary & {
+  /** The wizard's own `Saved` shape, opaque to the server. ⚠️ NEVER TRUSTED AS
+   *  A SHAPE — `onboarding/persist.ts:fromPayload` completes it against
+   *  `EMPTY_DRAFT` and drops what is no longer valid, exactly as it does for a
+   *  sessionStorage draft written by an older build. */
+  payload: Record<string, unknown>;
+};
+
+export const listOnboardingDrafts = () =>
+  request<OnboardingDraftSummary[]>("/api/admin/onboarding-drafts");
+
+export const getOnboardingDraft = (draftId: number) =>
+  request<OnboardingDraftDetail>(`/api/admin/onboarding-drafts/${draftId}`);
+
+/** Park an onboarding, or overwrite the one already parked.
+ *
+ *  ⚠️ PASS `id` TO UPDATE. One route does both, because a rep who saves, keeps
+ *  typing and saves again means "update the thing I parked" — and omitting the
+ *  id would leave four drafts of one restaurant with no way to tell which is
+ *  current. A 404 means a colleague deleted it; save without an id to keep the
+ *  work.
+ *
+ *  ⚠️ BANK DETAILS ARE STRIPPED BOTH ENDS. The caller should not send them and
+ *  the server removes them anyway. */
+export const saveOnboardingDraft = (body: {
+  id?: number;
+  name: string;
+  step: string;
+  payload: Record<string, unknown>;
+}) =>
+  request<OnboardingDraftSummary>("/api/admin/onboarding-drafts", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+/** ⚠️ IDEMPOTENT: a draft already gone is a success. The wizard deletes the
+ *  draft it resumed from once the restaurant exists, and that must not fail the
+ *  visit because a colleague tidied up first. */
+export const deleteOnboardingDraft = (draftId: number) =>
+  request<void>(`/api/admin/onboarding-drafts/${draftId}`, { method: "DELETE" });
+
 // ------------------------------------------------------------- subscriptions
 
 /** Signed PayU checkout fields; submit every returned field unchanged. */

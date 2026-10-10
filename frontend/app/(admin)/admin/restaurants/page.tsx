@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { PageHeader, EmptyState } from "@/components/PageHeader";
+import SavedDrafts from "@/components/admin/SavedDrafts";
 import {
   ApiError,
   listRestaurants,
@@ -133,6 +134,11 @@ export default function RestaurantsPage() {
           </Link>
         }
       />
+
+      {/* Above the restaurant list and outside it: a parked onboarding is not
+          a restaurant, and §124's line is that nothing is real until the
+          wizard's create step. */}
+      <SavedDrafts />
 
       <div className="mb-6 flex flex-wrap items-center gap-4">
         <input

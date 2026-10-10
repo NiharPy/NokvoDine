@@ -13,6 +13,12 @@ from app.models.inventory import (
     MovementReason,
 )
 from app.models.audit import AdminAuditEvent
+from app.models.onboarding_draft import (
+    BANK_KEYS,
+    MAX_PAYLOAD_BYTES,
+    OnboardingDraft,
+    scrub,
+)
 from app.models.cart import Cart, CartItem, CartStatus
 from app.models.catalog import PRESENT, CatalogProduct, ProductState
 from app.models.delivery import (
@@ -167,6 +173,10 @@ from app.models.whatsapp import (
 )
 
 __all__ = [
+    "BANK_KEYS",
+    "MAX_PAYLOAD_BYTES",
+    "OnboardingDraft",
+    "scrub",
     "InventoryMovement",
     "MovementReason",
     "MANUAL_REASONS",

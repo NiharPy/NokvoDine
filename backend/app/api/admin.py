@@ -37,7 +37,9 @@ merchant also uses.
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import (
@@ -51,6 +53,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,11 +73,14 @@ from app.identity.owner import SIGNS_IN, provision_owner
 from app.menu import routes as imports
 from app.core.storage import delete_blob
 from app.models import (
+    MAX_PAYLOAD_BYTES,
+    OnboardingDraft,
     Restaurant,
     RestaurantDocument,
     Subscription,
     SubscriptionStatus,
     User,
+    scrub,
 )
 from app.models import plan as plan_catalog
 from app.models.plan import MONTHLY_PAISE
@@ -1564,3 +1570,167 @@ async def staff_discard_menu_import(
     restaurant_id: int, import_id: int, db: SessionDep
 ) -> None:
     await imports.discard_import(db, restaurant_id, import_id)
+
+
+# ------------------------------------------------------- parked onboardings
+#
+# ⚠️ **A DRAFT IS NOT A RESTAURANT, AND THESE ROUTES MUST NOT BLUR THAT.** §124
+# put the first server-side write on the wizard's pay step and these do not move
+# it: a row in `onboarding_drafts` holds no slug, takes no name, has no
+# subscription, is invisible to diners and to the restaurant list, and cannot
+# trade. What they remove is only the browser's monopoly on the twenty minutes
+# before that.
+#
+# See `app/models/onboarding_draft.py` for why the payload is opaque JSON and
+# why bank details are stripped on the way in.
+
+
+class DraftIn(BaseModel):
+    """A parked onboarding, as the wizard sends it."""
+
+    #: Omitted to create, present to overwrite. ⚠️ ONE ROUTE FOR BOTH, BECAUSE
+    #: THE WIZARD CANNOT USEFULLY TELL THEM APART. A rep who saves, keeps
+    #: typing and saves again means "update the thing I parked", and a
+    #: create-only route would leave them with four drafts of one restaurant
+    #: and no way to know which is current.
+    id: int | None = None
+    name: str = Field(default="", max_length=120)
+    step: str = Field(default="business", max_length=32)
+    payload: dict = Field(default_factory=dict)
+
+
+class DraftOut(BaseModel):
+    id: int
+    name: str
+    step: str
+    updated_at: datetime
+    #: Who parked it, for a list a colleague may be reading. The id rather than
+    #: a name: this is a staff-only surface and a join per row to render
+    #: "Asha" is a cost with no reader asking for it yet.
+    created_by_user_id: int
+
+
+class DraftDetailOut(DraftOut):
+    """The list entry plus the form state itself, for a resume."""
+
+    payload: dict
+
+
+def _draft_out(row: OnboardingDraft) -> DraftOut:
+    return DraftOut(
+        id=row.id,
+        name=row.name,
+        step=row.step,
+        updated_at=as_utc(row.updated_at),
+        created_by_user_id=row.created_by_user_id,
+    )
+
+
+@router.get("/onboarding-drafts", response_model=list[DraftOut])
+async def list_onboarding_drafts(db: SessionDep, actor: SuperAdmin) -> list[DraftOut]:
+    """Every parked onboarding, newest first.
+
+    ⚠️ **NOT FILTERED TO THE CALLER, DELIBERATELY.** Every route here is
+    superadmin-only and a superadmin can already read every restaurant, so a
+    draft a colleague started is one they may finish — which is the point when
+    the rep who began it is on leave and the owner is waiting. `created_by`
+    answers "whose visit was this" instead of hiding it.
+
+    ⚠️ AND THE PAYLOAD IS NOT ON THE LIST. It is the whole form state per row;
+    sending every one of them to render a list of names would make the
+    restaurants page carry a dozen half-filled forms nobody asked to see.
+    """
+    rows = (
+        await db.execute(
+            select(OnboardingDraft).order_by(OnboardingDraft.updated_at.desc())
+        )
+    ).scalars().all()
+    return [_draft_out(row) for row in rows]
+
+
+@router.post(
+    "/onboarding-drafts",
+    response_model=DraftOut,
+    status_code=status.HTTP_200_OK,
+)
+async def save_onboarding_draft(
+    body: DraftIn, db: SessionDep, actor: SuperAdmin
+) -> DraftOut:
+    """Park an onboarding, or overwrite the one already parked.
+
+    ⚠️ **THE PAYLOAD IS SCRUBBED HERE AND NOT ONLY IN THE BROWSER.** The wizard
+    strips bank details before it sends, and this strips them again — the same
+    argument `RestaurantCreate._tax_identity_is_complete` makes about its own
+    rule: a form is a convenience, this is the boundary, and the route is
+    writable by anything holding a staff session.
+
+    ⚠️ AND THE SIZE IS BOUNDED. An unbounded JSON column on a writable route is
+    a row somebody can make arbitrarily large, and the ceiling is far above any
+    real draft — see `MAX_PAYLOAD_BYTES`.
+    """
+    payload = scrub(body.payload)
+    if len(json.dumps(payload)) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            "That draft is too large to park. Something is wrong with the "
+            "request rather than with the restaurant.",
+        )
+
+    if body.id is None:
+        row = OnboardingDraft(created_by_user_id=actor.id)
+        db.add(row)
+    else:
+        row = await db.get(OnboardingDraft, body.id)
+        if row is None:
+            # ⚠️ A 404 RATHER THAN A SILENT CREATE. A rep whose draft was
+            # deleted by a colleague mid-visit must be told, not handed a
+            # second row that looks like the first and is missing whatever the
+            # other save had added.
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                "That draft no longer exists. It may have been finished or "
+                "deleted — save it as a new draft to keep this work.",
+            )
+
+    row.name = body.name.strip()[:120]
+    row.step = body.step
+    row.payload = payload
+    await db.flush()
+
+    # ⚠️ NOT IN `admin_audit_log`. That log is read during incidents and
+    # records what happened TO a restaurant; a draft is not one, and a rep
+    # pressing save every few minutes would bury the rows somebody is actually
+    # looking for.
+    await db.commit()
+    await db.refresh(row)
+    return _draft_out(row)
+
+
+@router.get("/onboarding-drafts/{draft_id}", response_model=DraftDetailOut)
+async def get_onboarding_draft(
+    draft_id: int, db: SessionDep, actor: SuperAdmin
+) -> DraftDetailOut:
+    """One parked onboarding, with its form state, to resume from."""
+    row = await db.get(OnboardingDraft, draft_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such draft.")
+    return DraftDetailOut(**_draft_out(row).model_dump(), payload=row.payload)
+
+
+@router.delete(
+    "/onboarding-drafts/{draft_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_onboarding_draft(
+    draft_id: int, db: SessionDep, actor: SuperAdmin
+) -> None:
+    """Throw a parked onboarding away.
+
+    ⚠️ IDEMPOTENT: a draft that is already gone is a 204, not a 404. The
+    wizard deletes the draft it resumed from once the restaurant has been
+    created, and that call must not fail the visit because a colleague tidied
+    up first.
+    """
+    row = await db.get(OnboardingDraft, draft_id)
+    if row is not None:
+        await db.delete(row)
+        await db.commit()

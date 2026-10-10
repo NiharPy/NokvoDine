@@ -70,6 +70,11 @@ _TABLES = [
         # Every admin mutation writes here in the same transaction, so the
         # table is a genuine dependency of the routes, not just of its tests.
         "admin_audit_log",
+        # ⚠️ THE AUTHORISATION SWEEP WALKS THE DRAFT ROUTES, so the table has
+        # to exist even for tests that never park an onboarding — a missing
+        # one surfaces as a 500, which `test_a_superadmin_gets_past_the_gate`
+        # cannot tell apart from "past the gate".
+        "onboarding_drafts",
         # The menu-import routes are mounted on BOTH routers, so the
         # authorisation sweep walks them and they must be queryable — a
         # missing table would surface as a 500 and read as "past the gate".
