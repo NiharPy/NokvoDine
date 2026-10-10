@@ -2520,9 +2520,15 @@ export const getSignupConfig = () =>
  */
 export type CreateRestaurantInput = {
   restaurant: AdminRestaurantInput & { name: string };
-  /** One of `PLANS`. Required — a restaurant nobody agreed a price with is a
-   *  gap that only surfaces when somebody tries to bill it. */
-  plan_code: string;
+  /** One of `PLANS`. Required on a sale — a restaurant nobody agreed a price
+   *  with is a gap that only surfaces when somebody tries to bill it.
+   *
+   *  ⚠️ **AND IT MUST BE ABSENT ON A TRIAL (§215), WHICH IS WHY IT IS
+   *  OPTIONAL HERE.** `RestaurantCreateIn` returns a 422 for a trial that
+   *  names a plan or a price: a trial is sold with neither, and both are agreed
+   *  when it converts through `subscriptionCheckout`. Sending `null` or a
+   *  placeholder is not the same thing and is refused too. */
+  plan_code?: string;
   /** What the rep agreed this restaurant pays each month, in paise. Between
    *  `MIN_MONTHLY_PAISE` and `MONTHLY_PAISE`.
    *
@@ -2534,10 +2540,12 @@ export type CreateRestaurantInput = {
   business_type: BusinessType;
   /** Start a 7-day free trial instead of collecting a first payment.
    *
-   *  ⚠️ `plan_code` IS STILL REQUIRED AND IS NOT WHAT THE TRIAL GRANTS. It
-   *  records what the rep sold — the plan the owner is expected to convert to —
-   *  while the trial always unlocks the 6-month features. Dropping it for
-   *  trials would lose the only record of what was agreed in the room. */
+   *  ⚠️ **A TRIAL IS SOLD WITH NO PLAN AND NO PRICE (§215), AND THE API
+   *  REFUSES BOTH.** This used to require `plan_code` on the grounds that it
+   *  recorded what the rep sold — an argument §214 showed was hollow, because
+   *  `start_trial` overwrote the column seconds later and nothing put it back.
+   *  The trial grants the 1-month plan's features; the real plan is agreed at
+   *  conversion. */
   free_trial?: boolean;
   /** Signed handles from `stageDocument`. Required business documents depend on
    *  `business_type`; GSTIN is accepted and optional. */
@@ -2594,8 +2602,20 @@ export type ConnectResult = {
   owner: OwnerAccount;
 };
 
-/** ⚠️ REFUSES WITH 409 UNTIL THE RESTAURANT HAS PAID. The wizard's own gate is
- *  a convenience; this is the one that holds. */
+/**
+ * ⚠️ REFUSES WITH 409 UNTIL THE RESTAURANT IS ENTITLED TO TRADE. The wizard's
+ * own gate is a convenience; this is the one that holds.
+ *
+ * ⚠️ **"ENTITLED", NOT "PAID", SINCE §216 — a trial counts.** The gate asked
+ * `golive.paid`, which is False for a trial by design, so the last step of
+ * every trial onboarding was refused after the rep had already completed Meta's
+ * popup and spent its single-use code.
+ *
+ * ⚠️ AND IT IS CALLED FROM TWO PLACES NOW. The onboarding wizard's connect
+ * step, and `WhatsAppCard` on an existing restaurant that has no connection at
+ * all — the state an abandoned or refused popup leaves behind, which used to be
+ * a dead end.
+ */
 export const connectWhatsApp = (restaurantId: number, body: ConnectInput) =>
   request<ConnectResult>(
     `/api/admin/restaurants/${restaurantId}/whatsapp/connect`,
@@ -2636,10 +2656,29 @@ export function isPayUCheckout(
   return typeof maybe.action === "string" && !!maybe.action && !!maybe.fields;
 }
 
-export const startCheckout = (restaurantId: number) =>
+/**
+ * Register the mandate and collect month one.
+ *
+ * ⚠️ **`agreed` IS FOR A CONVERTING TRIAL AND NOTHING ELSE (§215).** A trial is
+ * created with no plan and no price, so its row carries a `monthly_paise` of 0
+ * — a figure outside the legal range, which is what makes it unmistakable for
+ * a deal — and the server refuses to build a mandate from it. Passing the plan
+ * and price here is what turns that row into a sale.
+ *
+ * ⚠️ AND IT IS REFUSED ON A ROW THAT ALREADY HAS A PRICE, with a 409. The
+ * amount is frozen onto a mandate the bank honours for the whole term, so
+ * re-pricing through this route would be a change nobody could see. The
+ * onboarding pay step still calls this with no argument at all.
+ */
+export const startCheckout = (
+  restaurantId: number,
+  agreed?: { plan_code: string; monthly_paise: number },
+) =>
   request<SubscriptionCheckout>(
     `/api/admin/restaurants/${restaurantId}/subscription/checkout`,
-    { method: "POST" },
+    agreed
+      ? { method: "POST", body: JSON.stringify(agreed) }
+      : { method: "POST" },
   );
 
 export type SubscriptionView = {
@@ -2652,7 +2691,8 @@ export type SubscriptionView = {
   plan_label: string;
   status:
     | "pending_mandate"
-    /** Seven days of the 6-month plan's features, paid for by nobody. Serves
+    /** Seven days of the 1-month plan's features (§214), paid for by nobody,
+     *  with no plan or price agreed at all (§215). Serves
      *  like `active`; reverts to `pending_mandate` when the window closes. */
     | "trialing"
     | "active"

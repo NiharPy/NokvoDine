@@ -36,13 +36,58 @@ import BankFields from "../BankFields";
 export default function MoneyStep({
   draft,
   set,
+  trial,
+  onTrialChange,
 }: {
   draft: Draft;
   set: <K extends keyof Draft>(key: K, value: Draft[K]) => void;
+  trial: boolean;
+  onTrialChange: (on: boolean) => void;
 }) {
   return (
     <Fields>
       <BankFields bank={draft} set={set} />
+
+      {/* ⚠️ **THE TRIAL DECISION MOVED HERE IN §215, OFF THE PLAN STEP.** A
+          trial is sold with no plan and no price, so the plan step is absent
+          from the rail on a trial — and a toggle cannot live on a screen it
+          removes. This step is the one before it, exists on both paths, and is
+          already the step about what the restaurant pays and gets paid.
+
+          ⚠️ IT IS STILL NOT PERSISTED WITH THE DRAFT. A trial is a decision
+          made with the owner in the room; a rep resuming a week-old draft
+          should re-make it rather than inherit it — and now that the step graph
+          depends on it, inheriting it would silently change which screens that
+          rep sees.
+
+          ⚠️ AND TICKING IT CHANGES THE RAIL IMMEDIATELY, which is the point. A
+          rep who sees "Plan" and "Pay" disappear has been told what a trial
+          means more plainly than a sentence could. */}
+      <label
+        className={`sm:col-span-2 flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition ${
+          trial
+            ? "border-sky-500/50 bg-sky-500/5"
+            : "border-black/10 hover:bg-black/[0.02] dark:border-white/10 dark:hover:bg-white/[0.03]"
+        }`}
+      >
+        <input
+          type="checkbox"
+          checked={trial}
+          onChange={(event) => onTrialChange(event.target.checked)}
+          className="mt-1"
+        />
+        <span className="text-sm">
+          <span className="font-medium">Start with a 7-day free trial</span>
+          <span className="mt-1 block text-neutral-600 dark:text-neutral-400">
+            No plan, no price and no payment today. The restaurant opens on the
+            1-month plan&rsquo;s features — Nokvo Dine access, taking orders
+            over WhatsApp. After seven days new orders stop until a plan is
+            agreed and the first month is paid, which is done from the
+            restaurant&rsquo;s own page.{" "}
+            <strong>One trial per restaurant, ever.</strong>
+          </span>
+        </span>
+      </label>
 
       {/* Stated rather than asked — see the module docstring. It is worth
           saying out loud on the form, because "their own rider" is an

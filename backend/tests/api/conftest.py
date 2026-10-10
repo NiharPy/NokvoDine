@@ -696,7 +696,12 @@ def onboard_body(**over) -> dict:
         "documents": staged_documents(),
     }
     body.update(over)
-    return body
+    # ⚠️ **A KEY SET TO None IS DROPPED, NOT SENT AS NULL (§215).** A trial is
+    # created with NO plan and NO price — `RestaurantCreateIn` refuses a trial
+    # that names either, and `None` is naming one. Without this, the only way
+    # for a test to say "omit this field" would be to rebuild the whole body by
+    # hand, which is the duplication this helper exists to prevent.
+    return {k: v for k, v in body.items() if v is not None}
 
 
 # ------------------------------------------------- the two-call onboarding flow

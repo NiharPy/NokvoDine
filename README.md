@@ -26245,3 +26245,258 @@ what a trial grants moves the test with it.
 | Changed | `tests/billing/test_trial.py` — asserts all three flags false, and `basic_1`/1 month on the row |
 | Changed | `tests/cart/test_analytics.py` — a trialling restaurant is refused analytics |
 | Changed | `tests/billing/test_lifecycle.py` — `term_months` matches the trial plan |
+
+## 215. A trial is sold with no plan, no price and no payment (2026-10-10)
+
+> payment is not rquired if it is trial mode, a plan must not be selected
+> either, fix that, plan around that properly
+
+Three things were wrong, and only the first was the one reported.
+
+### 1. The pay step told a trial it was setting up a payment, forever
+
+`PayStep` correctly skips `startCheckout` for a trial — §124's note says a trial
+"takes no mandate and opens no checkout". But its loading guard read:
+
+```js
+if (busy || !checkout || !created) return <p>Setting up the payment…</p>;
+```
+
+`checkout` is never set on a trial, so that guard never released. Every trial
+onboarding sat on **"Setting up the payment…"** permanently while the button
+beside it said "Skip for now" and worked. The screen described work it had
+deliberately decided not to do.
+
+The trial branch now comes BEFORE that guard and says what actually happened:
+the restaurant is created, nothing was charged, no plan was agreed.
+
+### 2. A plan was collected to be destroyed
+
+`RestaurantCreateIn` required `plan_code` even on a trial, justified as
+*"the only record of what was agreed in the room"*. §214 had already shown that
+argument to be hollow: `start_trial` overwrites `plan_code` seconds later and
+nothing ever puts it back. A rep agreed 12 months, the field carried it, and the
+row said `basic_1` forever.
+
+So a trial is now created with **neither** a plan nor a price, and the API
+**refuses** both:
+
+```
+free_trial + plan_code     → 422 "a free trial is started without a plan"
+free_trial + monthly_paise → 422 "a free trial is started without a price"
+```
+
+⚠️ **ABSENT RATHER THAN IGNORED, AND THAT IS THE WHOLE RULE.** Accepting a plan
+on a trial and quietly dropping it is precisely how the old behaviour looked
+correct for a year. A 422 is what makes "no plan is chosen here" true rather
+than merely documented.
+
+⚠️ **`plan_code` WENT OPTIONAL ON THE MODEL, NOT ON THE SALE.** A model-level
+`str | None` would have quietly made it skippable on a real sale, which is where
+the mandate's amount and cycle come from — so a validator requires it on every
+non-trial path.
+
+### The placeholder price, and why it is 0
+
+`monthly_paise` is not nullable, so a trial's row needs some figure until
+somebody converts. The list price is the dangerous choice: `consent_form` reads
+this column straight onto a mandate as `plan_amount`, `plan_max_amount` and
+`authorization_amount`, frozen for the whole term. A forgotten conversion would
+debit **₹7,500 a month that nobody ever said out loud** — the exact "pre-filled
+ceiling a rep can tab past" the wizard refuses to show.
+
+0 cannot do that and cannot be mistaken for a deal: `monthly_within_bounds`
+refuses it, so it sits outside the range a rep is allowed to agree. One
+predicate, `billing/service.price_is_agreed`, is asked by the gateway path, the
+checkout route and the staff card, so none of them can disagree about whether a
+restaurant has a deal. It is also the honest figure while the trial runs.
+
+### 3. A trial could only convert after the kitchen had already shut
+
+This one the tests found. `consent_form` checked `status is not pending_mandate`,
+and a trialling row is neither — so **the only way to pay was to let the window
+lapse**, which closes the kitchen first. A rep is supposed to chase a conversion
+before then; `SubscriptionOut.trial_days_left` exists for exactly that and says
+so: *"a rep chasing a conversion needs three days left"*.
+
+`_MANDATE_READY` now admits `trialing` as well, and it is safe for the reason
+the original check was written: that check protects a LIVE mandate from being
+re-registered — "a second month's payment and two mandates, where cancelling one
+would cancel nothing". A trialling subscription has no mandate at all. Registering
+here is the first one.
+
+⚠️ `active`, `past_due` and `cancelled` stay out. Each has a mandate behind it,
+which is the case the refusal is for.
+
+### Where the plan is chosen instead
+
+`POST .../subscription/checkout` now takes an optional `{plan_code,
+monthly_paise}`, and the staff `SubscriptionCard` grew the inputs for it. That
+route was already the conversion surface — it just had nothing to say.
+
+| | |
+|---|---|
+| no body | the ordinary path: the row chose both at onboarding. **Unchanged** — the wizard's pay step still POSTs nothing |
+| body, price unagreed | the conversion: written to the row, term taken from the plan |
+| body, price agreed | **409.** The amount is frozen on a mandate; re-pricing here would move a number nobody could see had moved |
+| no body, price unagreed | **422** naming the remedy, not a payment provider |
+
+The term comes from the plan, never from the request — `term_months` is the
+mandate's cycle count, and a caller-supplied one could disagree with the plan it
+was sold under.
+
+### The wizard's shape
+
+Plan and Pay are **absent from the rail** on a trial, not disabled:
+
+```
+TRIAL OFF   Owner · Ops · Money · Plan · Documents · Pay · Connect
+TRIAL ON    Owner · Ops · Money · Documents · Create · Connect
+                            └─ the trial is ticked here
+```
+
+⚠️ **`"pay"` IS RENAMED, NOT REMOVED, AND THE DISTINCTION IS LOAD-BEARING.** It
+is tempting to drop it — a trial collects nothing — and the first cut of this did.
+That step is also where the restaurant STOPS BEING A DRAFT and is created
+server-side, so dropping it leaves a trial onboarding with nothing that ever
+writes a row: the rep walks from the documents straight into Meta's popup and
+connects a WhatsApp number to a restaurant that does not exist. It keeps its id
+for the same reason — two ids would mean two code paths through the one call that
+must not run twice.
+
+⚠️ **THE TOGGLE MOVED TO THE MONEY STEP**, because a control cannot live on a
+screen it removes. It is one checkbox and the money step is already about what
+the restaurant pays and gets paid, so it did not earn a step of its own.
+
+⚠️ **TICKING IT CLEARS THE PLAN AND THE PRICE, AND CLAMPS BOTH `step` AND
+`furthest`.** The rail lets a rep revisit any visited step, so a plan can already
+be chosen when the trial is ticked — and the API now refuses a trial that names
+one. `furthest` matters as much as `step`: left pointing at the absent plan step
+its `findIndex` is -1, every pip computes as unreachable, and the rep faces a rail
+where nothing they already filled can be clicked.
+
+### Copy that had become false
+
+- `PlanPicker`'s trial card is **gone** — it moved, and its old text promised
+  "the 6-month plan's features" (false since §214).
+- `SubscriptionCard` said `{plan_label} features`, which rendered as **"1 Month
+  features"** once §214 landed — a term masquerading as a feature set. It now
+  names what a trial grants and names no plan, because none was agreed.
+- `Stepper` and `StepShell` read the live graph rather than `STEPS`. `StepShell`
+  renders "Step 5 of 7"; on a trial that was counting steps the trial does not
+  have.
+
+### Deliberately left alone
+
+- **The trial is still not persisted with the draft.** A trial is decided with
+  the owner in the room, and now that the step graph depends on it, inheriting
+  it from a forgotten session would silently change which screens a rep sees.
+- **`plan_code` is still overwritten by `start_trial`.** §214's note stands, but
+  it no longer destroys anything: there is nothing to lose, because nothing is
+  agreed at onboarding any more. The §214 concern is answered by removing the
+  false record rather than by preserving it.
+- **The owner still cannot convert themselves.** Conversion is rep-driven, which
+  is §124's shape for money and what `trial_days_left` already assumes.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `frontend/.../PayStep.tsx` — the trial branch precedes the `!checkout` guard |
+| Changed | `app/schemas/admin.py` — `plan_code` optional; a trial naming a plan or price is refused |
+| Changed | `app/api/admin.py` — the trial seeds its own plan and a price of 0 |
+| Changed | `app/billing/service.py` — `price_is_agreed`, `_MANDATE_READY` admits `trialing` |
+| Changed | `app/api/billing.py` — `CheckoutIn`, the conversion write, and two refusals |
+| Changed | `frontend/.../draft.ts` — `stepsFor`, `SKIPPED_ON_TRIAL` |
+| Changed | `frontend/.../Stepper.tsx`, `StepShell.tsx` — the live graph, not `STEPS` |
+| Changed | `frontend/.../MoneyStep.tsx` — the trial toggle; `PlanPicker.tsx` — it left |
+| Changed | `frontend/.../new/page.tsx` — the graph, the `ready` gate, `setTrial` |
+| Changed | `frontend/components/admin/SubscriptionCard.tsx` — the conversion inputs |
+| Changed | `frontend/lib/api.ts` — `startCheckout(id, agreed?)`, the input types |
+| Added | `tests/api/test_admin_onboard.py` (+4), `test_cashfree_checkout.py` (+6), `tests/billing/test_trial.py` (+2) |
+| Changed | `tests/api/conftest.py` — `onboard_body` drops a key passed as `None` |
+
+## 216. A restaurant whose WhatsApp never connected can connect it (2026-10-10)
+
+> also if failed to connect to whatsapp, they should be able to connect
+> whatsapp in superadmin console.
+
+Two separate faults, and the first is why the second was being hit so often.
+
+### 1. A trial could never connect WhatsApp at all
+
+`connect_whatsapp` gated on `golive.paid(subscription)`. §214 is explicit that
+`paid()` means *"money has actually arrived"* and is **False for a trial** — the
+module warns in capitals against widening it. So the last step of every trial
+onboarding answered:
+
+> This restaurant has not paid yet, so its WhatsApp cannot be connected.
+
+By then the rep had already completed Meta's popup, and **that code is
+single-use**. It was spent on a refusal. The restaurant sat created, entitled to
+trade for a week, and unreachable — the trial's whole purpose is a kitchen that
+takes orders, and a kitchen with no WABA cannot take one.
+
+The fix is the predicate that was written for this question: `entitled()` is
+`paid() OR trialling()`, and **`why_not` three lines below was already using
+it** — this gate was the one place still asking the narrower one. `paid()` is
+untouched, which is the §124 rule and the thing §214 warned not to widen.
+
+### 2. A failed popup left no row, and no row meant no remedy
+
+`WhatsAppCard` offered exactly one control, and it was gated:
+
+```js
+const stalled = connection !== null && status !== "live";
+```
+
+**Retry finishes a connection that exists.** If the popup never completed — the
+rep closed the tab, Meta refused the grant, the gate above 409'd — there is no
+`WhatsAppAccount` row at all. `test_a_waba_the_grant_does_not_cover_creates_nothing`
+asserts precisely that state and has for months: a restaurant that exists,
+cannot trade, and has no WABA. The card showed a status pill and nothing else,
+and onboarding is a one-way wizard nobody can re-enter for an existing
+restaurant. The restaurant was a dead end.
+
+So the card now runs Embedded Signup itself, and the two remedies are offered on
+the states they actually fix:
+
+| state | control | route |
+|---|---|---|
+| no row | run the popup — a fresh code | `POST .../whatsapp/connect` |
+| row, not live | Finish connecting — the stored token | `POST .../whatsapp/retry` |
+| row, live | nothing to do | — |
+
+⚠️ **NEVER BOTH AT ONCE.** A second popup against a connected restaurant would
+attach a second WABA. The server refuses that with a 409, and the card must not
+invite a rep into it either.
+
+⚠️ **AND `loaded` IS SEPARATE FROM `connection === null`, BECAUSE THAT MEANT TWO
+THINGS.** It is both "not fetched yet" and "fetched, and there is none" — and
+the popup hangs off the second. Without the flag the signup button flashes on
+every mount, inviting a rep to start a second WABA before the fetch has said
+there already is one. (This endpoint answers "no connection" with a 409, which
+is the state the popup is for, not a failure.)
+
+### Deliberately left alone
+
+- **`EmbeddedSignup` is reused, not re-implemented.** Its three expensive rules
+  — `FB.login` called synchronously inside the click, hints that may narrow but
+  never introduce, coexistence via `featureType` — are hard-won and must not be
+  forked.
+- **The owner still cannot do this.** The popup proves who the owner is and
+  creates their console account; it runs on a rep's laptop with the owner
+  beside them, which is §40's shape.
+- **No "disconnect" button.** The 409 suggests it, and it is a genuinely
+  destructive control attached to a live WABA. Separate decision.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `app/api/admin.py` — `connect_whatsapp` gates on `golive.entitled`, not `paid` |
+| Changed | `frontend/components/admin/WhatsAppCard.tsx` — the popup, and `loaded` |
+| Changed | `frontend/app/(admin)/.../[id]/page.tsx` — passes `restaurantName` |
+| Changed | `frontend/lib/api.ts` — `connectWhatsApp`'s stale "until it has paid" note |
+| Added | `tests/api/test_admin_onboard.py` (+2), `test_cashfree_checkout.py` (+1) |
+| Changed | `tests/api/test_cashfree_checkout.py`, `test_payu_checkout.py` — assert on the remedy, not the prefix |

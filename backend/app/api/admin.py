@@ -377,13 +377,24 @@ async def create_restaurant(
     # popup. They now run before MONEY MOVES, which is the same argument with
     # more at stake: a refusal after ₹7,500 has been collected is a refund
     # conversation, and there is no refund surface.
-    plan = plan_catalog.get(body.plan_code)
-    if plan is None:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"{body.plan_code!r} is not a plan. Choose one of: "
-            f"{', '.join(p.code for p in plan_catalog.PLANS)}.",
-        )
+    # ⚠️ **A TRIAL HAS NO PLAN TO RESOLVE (§215), AND `RestaurantCreateIn` HAS
+    # ALREADY REFUSED ONE.** The row still needs a code — the column is not
+    # nullable and there is no "no plan" plan — so it is seeded with the trial's
+    # own, which is what `start_trial` writes a few lines below anyway. Reading
+    # `body.plan_code` here would be reading a field the validator guarantees is
+    # None.
+    if body.free_trial:
+        from app.billing.trial import TRIAL_PLAN_CODE
+
+        plan = plan_catalog.BY_CODE[TRIAL_PLAN_CODE]
+    else:
+        plan = plan_catalog.get(body.plan_code)
+        if plan is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"{body.plan_code!r} is not a plan. Choose one of: "
+                f"{', '.join(p.code for p in plan_catalog.PLANS)}.",
+            )
 
     try:
         staged = [staging.read(handle) for handle in body.documents]
@@ -466,7 +477,24 @@ async def create_restaurant(
                 # ₹2,500–₹7,500, so this is a bound number by the time it gets
                 # here; omitted means nobody negotiated, which is what every
                 # restaurant signed up for before a rep could.
-                monthly_paise=body.monthly_paise or MONTHLY_PAISE,
+                #
+                # ⚠️ **EXCEPT ON A TRIAL, WHERE IT IS 0 AND 0 MEANS "NEVER
+                # AGREED" (§215).** A trial is sold without a price, and the
+                # column is not nullable, so some number has to sit here until
+                # somebody converts. The list price is the dangerous choice:
+                # `monthly_paise` is read straight onto the mandate by
+                # `billing/service.py:consent_form` and frozen for the whole
+                # term, so a forgotten conversion would debit ₹7,500 a month
+                # that nobody ever said out loud — the exact "pre-filled
+                # ceiling a rep can tab past" the wizard refuses to show.
+                #
+                # 0 cannot do that, and cannot be mistaken for a deal either:
+                # `monthly_within_bounds` refuses it, so it is outside the range
+                # a rep is allowed to agree, and `consent_form` now declines to
+                # build a mandate from a price that fails those bounds. It is
+                # also the honest figure while the trial runs — a trialling
+                # restaurant pays nothing a month.
+                monthly_paise=0 if body.free_trial else (body.monthly_paise or MONTHLY_PAISE),
                 status=SubscriptionStatus.pending_mandate,
                 # Cashfree is the production subscription gateway. PayU remains
                 # available for explicit test deployments during the migration.
@@ -575,7 +603,10 @@ async def create_restaurant(
         # renders this number and the owner reads it seconds before authorising
         # a mandate for it — a screen showing ₹7,500 over a ₹2,500 deal is the
         # one place that discrepancy would be noticed too late to be a typo.
-        monthly_paise=body.monthly_paise or MONTHLY_PAISE,
+        #
+        # ⚠️ AND 0 ON A TRIAL, MATCHING THE ROW. Nothing is charged, so the
+        # honest figure is nothing; the create step reads this to say so.
+        monthly_paise=0 if body.free_trial else (body.monthly_paise or MONTHLY_PAISE),
         term_months=plan.months,
     )
 
@@ -686,11 +717,26 @@ async def connect_whatsapp(
     subscription = await db.scalar(
         select(Subscription).where(Subscription.restaurant_id == restaurant_id)
     )
-    if not golive.paid(subscription):
+    # ⚠️ **`entitled`, NOT `paid`, AND THE DIFFERENCE WAS A DEAD TRIAL (§216).**
+    # `paid()` means "money has actually arrived" and is False for a trial by
+    # §214's explicit design — so this gate refused the last step of every trial
+    # onboarding with "This restaurant has not paid yet", after the rep had
+    # already completed Meta's popup. The code is single-use: it was spent on a
+    # refusal, and the restaurant sat open with no WhatsApp and no way to get
+    # one.
+    #
+    # A trial exists to let a kitchen trade for a week, and a kitchen with no
+    # WABA cannot take an order at all — so a trial that cannot connect is not a
+    # trial. `entitled()` is `paid() OR trialling()`, the predicate written for
+    # exactly this question, and `why_not` below was ALREADY using it: this gate
+    # was the one place still asking the narrower one.
+    #
+    # ⚠️ DO NOT "FIX" THIS BY WIDENING `paid()`. §124's rule and everything that
+    # asks "have they actually paid us" depend on it meaning only that.
+    if not golive.entitled(subscription):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            "This restaurant has not paid yet, so its WhatsApp cannot be "
-            "connected. "
+            "This restaurant cannot connect WhatsApp yet. "
             + (
                 golive.why_not(terms_accepted=True, subscription=subscription)
                 or "Complete the subscription payment first."

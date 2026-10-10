@@ -213,7 +213,7 @@ export default function RestaurantDetailPage() {
         <MenuJSONPaste base={staffMenuJSON(id)} />
       </div>
 
-      <WhatsAppCard restaurantId={id} />
+      <WhatsAppCard restaurantId={id} restaurantName={restaurant.name} />
 
       <Link
         href="/admin/restaurants"

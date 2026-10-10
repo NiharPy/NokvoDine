@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 
-import { STEPS, type StepId } from "./draft";
+import type { Step, StepId } from "./draft";
 
 /**
  * The chrome around one step: a heading, the fields, and the two buttons.
@@ -13,6 +13,7 @@ import { STEPS, type StepId } from "./draft";
  * spends a single-use Meta code.
  */
 export default function StepShell({
+  steps,
   step,
   subtitle,
   problem,
@@ -23,6 +24,11 @@ export default function StepShell({
   nextDisabled,
   footer,
 }: {
+  /** ⚠️ **THE LIVE GRAPH, NOT THE FULL `STEPS` (§215).** This renders "Step 5
+   *  of 7" and the step's own heading, both of which are wrong on a trial if
+   *  they count steps the trial does not have — and the pay step's heading is
+   *  "Create the restaurant" there, not "Payment". */
+  steps: Step[];
   step: StepId;
   subtitle: string;
   problem: string | null;
@@ -36,13 +42,13 @@ export default function StepShell({
   /** Anything that belongs below the buttons — the last step's warnings. */
   footer?: ReactNode;
 }) {
-  const index = STEPS.findIndex((entry) => entry.id === step);
-  const definition = STEPS[index];
+  const index = steps.findIndex((entry) => entry.id === step);
+  const definition = steps[index];
 
   return (
     <div className="max-w-2xl">
       <p className="text-xs font-medium uppercase tracking-wide text-neutral-500">
-        Step {index + 1} of {STEPS.length}
+        Step {index + 1} of {steps.length}
       </p>
       <h2 className="mt-1 text-xl font-semibold">{definition.title}</h2>
       <p className="mt-1.5 text-sm text-neutral-600 dark:text-neutral-400">

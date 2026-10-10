@@ -31,7 +31,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,12 +39,19 @@ import json as _json
 
 from app.billing import trial
 from app.billing import cancellation, cashfree, golive, payu, service
+from app.billing.service import price_is_agreed
 from app.core.admin import SuperAdmin
 from app.core.config import settings
 from app.core.db import as_utc, get_session
 from app.marketing.campaigns import is_campaign_txnid
 from app.models import Restaurant, Subscription
-from app.models.plan import BY_CODE
+from app.models.plan import (
+    BY_CODE,
+    MIN_MONTHLY_PAISE,
+    MONTHLY_PAISE,
+    PLANS,
+    monthly_within_bounds,
+)
 
 log = logging.getLogger("nokvo.billing")
 
@@ -100,6 +107,36 @@ class SubscriptionOut(BaseModel):
     #: What settling the rest of the term would cost TODAY, in paise. Quoted
     #: live rather than stored, because it shrinks as the term runs down.
     cancel_balance_paise: int = 0
+
+
+class CheckoutIn(BaseModel):
+    """The plan and price a rep agreed, for a trial that is converting (§215).
+
+    ⚠️ **OPTIONAL, BECAUSE THE ORDINARY PATH ALREADY CHOSE BOTH.** A restaurant
+    onboarded with a plan has them on its row before this route is ever called,
+    and the pay step POSTs here with no body at all. Making this required would
+    break that caller to serve the trial case.
+
+    ⚠️ AND THE RANGE IS ENFORCED HERE, NOT ONLY IN THE BROWSER — the same
+    argument `RestaurantCreateIn.monthly_paise` makes: this number is registered
+    on a mandate the bank honours for the whole term, so a typo that reached it
+    would debit the wrong sum every month until somebody re-registered.
+    """
+
+    plan_code: str | None = Field(default=None, min_length=1, max_length=32)
+    monthly_paise: int | None = Field(default=None)
+
+    @field_validator("monthly_paise")
+    @classmethod
+    def _within_bounds(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if not monthly_within_bounds(value):
+            raise ValueError(
+                f"the monthly price must be between "
+                f"{MIN_MONTHLY_PAISE // 100} and {MONTHLY_PAISE // 100} rupees"
+            )
+        return value
 
 
 class CheckoutOut(BaseModel):
@@ -201,7 +238,10 @@ async def show(
     response_model_exclude_none=True,
 )
 async def checkout(
-    restaurant_id: int, db: SessionDep, actor: SuperAdmin
+    restaurant_id: int,
+    db: SessionDep,
+    actor: SuperAdmin,
+    body: CheckoutIn | None = None,
 ) -> CheckoutOut:
     """The PayU form that registers the mandate and collects month one.
 
@@ -221,6 +261,56 @@ async def checkout(
     restaurant = await db.get(Restaurant, restaurant_id)
     if restaurant is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such restaurant.")
+
+    # ⚠️ **THE CONVERSION PATH FOR A TRIAL (§215), AND THE ONLY PLACE EITHER
+    # NUMBER IS CHOSEN FOR ONE.** A trial is sold with no plan and no price, so
+    # its row carries the trial plan and a `monthly_paise` of 0 — see
+    # `api/admin.py` and `billing/service.price_is_agreed`. Supplying them here
+    # is what turns that row into a sale.
+    #
+    # ⚠️ AND IT WRITES THEM ONLY WHILE THAT IS STILL TRUE. Once a price is
+    # agreed, re-POSTing this route must not be able to move it: the amount is
+    # frozen onto a mandate the bank honours for the whole term, and the pay
+    # step renders this route repeatedly — a refresh, a back button, a rep who
+    # clicked away. So an agreed row ignores a body rather than taking it, and
+    # says so instead of silently re-pricing.
+    if body is not None and (body.plan_code or body.monthly_paise is not None):
+        if price_is_agreed(row):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"This restaurant is already on {row.plan_code} at "
+                f"{row.monthly_paise // 100} rupees a month. Changing a plan "
+                f"after it is agreed means registering a new mandate, which "
+                f"this route does not do.",
+            )
+        plan = BY_CODE.get(body.plan_code or "")
+        if plan is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"{body.plan_code!r} is not a plan. Choose one of: "
+                f"{', '.join(p.code for p in PLANS)}.",
+            )
+        if body.monthly_paise is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "Agree a monthly price as well as a plan — the plan decides "
+                "the term, not the amount.",
+            )
+        row.plan_code = plan.code
+        row.term_months = plan.months
+        row.monthly_paise = body.monthly_paise
+        await db.commit()
+
+    # ⚠️ REFUSED HERE RATHER THAN LEFT TO THE GATEWAY BRANCHES, so a rep reading
+    # the console is told what to do instead of being handed a 409 that names a
+    # payment provider. `consent_form` refuses it too — that is the boundary,
+    # this is where somebody meets it.
+    if not price_is_agreed(row):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "This restaurant is on a free trial with no plan agreed yet. "
+            "Choose a plan and a monthly price to convert it.",
+        )
 
     return_url = _cashfree_return_url() if row.gateway == "cashfree" else _return_url()
     try:

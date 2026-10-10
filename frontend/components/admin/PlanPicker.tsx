@@ -15,6 +15,13 @@ const rupees = (paise: number) =>
 /**
  * Choosing the plan, during onboarding, with the owner watching.
  *
+ * ⚠️ **THE TRIAL TOGGLE IS NOT HERE ANY MORE (§215), AND MUST NOT COME BACK.**
+ * It used to sit below the cards as "a modifier on the sale, not a sixth plan".
+ * A trial is now sold with no plan and no price at all, which means this whole
+ * step is absent from the rail on a trial — so a toggle here would be a control
+ * that deletes the screen it is standing on. It lives on the money step, which
+ * is the step before this one and exists on both paths.
+ *
  * ⚠️ THE MONTHLY PRICE IS THE SAME ON EVERY CARD AND IS SHOWN THAT WAY. What
  * differs between plans is the term committed to and what that unlocks — never
  * the monthly price. Presenting longer terms as cheaper per month would be a
@@ -48,8 +55,6 @@ export default function PlanPicker({
   onChange,
   monthlyPaise,
   onMonthlyChange,
-  trial,
-  onTrialChange,
 }: {
   value: string | null;
   onChange: (code: string) => void;
@@ -57,8 +62,6 @@ export default function PlanPicker({
    *  unreadable — which is a state the step refuses to advance from. */
   monthlyPaise: number | null;
   onMonthlyChange: (paise: number | null, typed: string) => void;
-  trial: boolean;
-  onTrialChange: (on: boolean) => void;
 }) {
   // ⚠️ **NULL UNTIL THE PRICE IS BOTH ENTERED AND LEGAL, AND THE CARDS SHOW A
   // DASH UNTIL THEN.** This was `monthlyPaise ?? MONTHLY_PAISE`, which put
@@ -105,43 +108,6 @@ export default function PlanPicker({
         ))}
       </div>
 
-      {/* ⚠️ A MODIFIER ON THE SALE, NOT A SIXTH PLAN. It is deliberately not a
-          card in the grid above: a trial has no term, no price and no
-          commitment, and putting it beside five plans that have all three
-          invites a rep to present it as the cheap option rather than as a way
-          in. The plan chosen above still records what was actually sold. */}
-      <label
-        className={`flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition ${
-          trial
-            ? "border-sky-500/50 bg-sky-500/5"
-            : "border-black/10 hover:bg-black/[0.02] dark:border-white/10 dark:hover:bg-white/[0.03]"
-        }`}
-      >
-        <input
-          type="checkbox"
-          checked={trial}
-          onChange={(event) => onTrialChange(event.target.checked)}
-          className="mt-1"
-        />
-        <span className="text-sm">
-          <span className="font-medium">Start with a 7-day free trial</span>
-          {/* ⚠️ THIS SENTENCE IS READ OUT TO AN OWNER, AND §214 MADE THE OLD
-              ONE FALSE. It promised "the 6-month plan's features — marketing
-              and reminders", which is what a trial granted until the trial
-              plan was narrowed to `basic_1`. A rep quoting the old copy would
-              be selling a week of marketing that the server now refuses, and
-              the owner finds out by clicking a campaign button that says no.
-              The upgrade is named instead, because "what you get when you pay"
-              is the thing the trial is meant to sell. */}
-          <span className="mt-1 block text-neutral-600 dark:text-neutral-400">
-            The restaurant opens today on the 1-month plan&rsquo;s features —
-            Nokvo Dine access, taking orders over WhatsApp — and nothing is
-            charged. Marketing, reminders and analytics come with the plan above
-            once it is paid for. After seven days new orders stop.{" "}
-            <strong>One trial per restaurant, ever.</strong>
-          </span>
-        </span>
-      </label>
     </div>
   );
 }

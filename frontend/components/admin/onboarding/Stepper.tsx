@@ -1,6 +1,6 @@
 "use client";
 
-import { STEPS, type StepId } from "./draft";
+import type { Step, StepId } from "./draft";
 
 /**
  * Where the rep is, and how much is left.
@@ -18,17 +18,25 @@ import { STEPS, type StepId } from "./draft";
  * or a PAN card still missing.
  */
 export default function Stepper({
+  steps,
   current,
   furthest,
   onJump,
 }: {
+  /** ⚠️ **PASSED IN RATHER THAN IMPORTED, SINCE §215.** The rail is no longer a
+   *  fixed seven: a trial has no plan to choose and nothing to collect, so
+   *  `stepsFor` drops both of those steps. Reading the full `STEPS` here would
+   *  show a rep two steps they will never be taken to, which is the exact
+   *  "how many more of these are there?" question this component exists to
+   *  answer correctly. */
+  steps: Step[];
   current: StepId;
   /** The highest step reached so far. Everything up to here is revisitable. */
   furthest: StepId;
   onJump: (step: StepId) => void;
 }) {
-  const currentIndex = STEPS.findIndex((step) => step.id === current);
-  const furthestIndex = STEPS.findIndex((step) => step.id === furthest);
+  const currentIndex = steps.findIndex((step) => step.id === current);
+  const furthestIndex = steps.findIndex((step) => step.id === furthest);
 
   // ⚠️ A TICK MEANS VISITED, NOT "BEFORE WHERE I AM". Keyed on the current step
   // instead, going back to step 1 would strip the ticks off steps 2-5 — which
@@ -38,7 +46,7 @@ export default function Stepper({
   return (
     <nav aria-label="Onboarding progress" className="mb-8">
       <ol className="flex flex-wrap items-center gap-x-1 gap-y-2">
-        {STEPS.map((step, index) => {
+        {steps.map((step, index) => {
           const here = index === currentIndex;
           const done = !here && index < furthestIndex;
           const reachable = index <= furthestIndex;
@@ -71,7 +79,7 @@ export default function Stepper({
                 </span>
                 {step.short}
               </button>
-              {index < STEPS.length - 1 && (
+              {index < steps.length - 1 && (
                 <span aria-hidden className="text-neutral-300 dark:text-neutral-700">
                   ·
                 </span>

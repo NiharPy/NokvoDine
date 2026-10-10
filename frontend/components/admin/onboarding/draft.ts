@@ -179,6 +179,51 @@ export const STEPS = [
 
 export type StepId = (typeof STEPS)[number]["id"];
 
+/**
+ * Steps a trial never visits.
+ *
+ * ⚠️ **`"pay"` IS NOT IN HERE, AND MUST NOT BE ADDED.** It is tempting — a
+ * trial collects nothing — but that step is also where the restaurant STOPS
+ * BEING A DRAFT and is created server-side. Dropping it leaves a trial
+ * onboarding with nothing that ever writes a row: the rep walks from the
+ * documents straight to Meta's popup and connects a WhatsApp number to a
+ * restaurant that does not exist. It is renamed on a trial, not removed — see
+ * `stepsFor`.
+ */
+const SKIPPED_ON_TRIAL: readonly StepId[] = ["plan"];
+
+export type Step = { id: StepId; title: string; short: string };
+
+/**
+ * The steps this onboarding actually has, which depends on the trial (§215).
+ *
+ * ⚠️ **PLAN AND PAY ARE ABSENT ON A TRIAL, NOT DISABLED.** A trial is sold with
+ * no plan and no price — `RestaurantCreateIn` refuses both — and nothing is
+ * charged, so both screens would be screens a rep clicks through to do nothing.
+ * Removing them from the rail is also what keeps `Stepper`'s promise honest:
+ * its whole argument is that the rail answers "how many more of these are
+ * there?", and a rail that counts two steps nobody fills is a worse answer than
+ * no rail.
+ *
+ * ⚠️ AND THE PAY STEP IS RENAMED RATHER THAN REPLACED. It is still the step
+ * where the restaurant stops being a draft and is created server-side — the
+ * §124 shape is unchanged. What is gone on a trial is only the money, so it is
+ * called what it now does.
+ */
+export function stepsFor(trial: boolean): Step[] {
+  return STEPS.filter(
+    (step) => !trial || !SKIPPED_ON_TRIAL.includes(step.id),
+  ).map((step) =>
+    // ⚠️ THE SAME STEP ID EITHER WAY (`"pay"`), DELIBERATELY. The page branches
+    // on the id and `PayStep` creates the restaurant on both paths; two ids
+    // would mean two code paths through the one call that writes a row — the
+    // call that must not run twice.
+    trial && step.id === "pay"
+      ? { id: step.id, title: "Create the restaurant", short: "Create" }
+      : { ...step },
+  );
+}
+
 // ---------------------------------------------------------------- validation
 //
 // ⚠️ VALIDATED PER STEP, AND ONLY ON WHAT WAS TYPED. A rep can walk past any

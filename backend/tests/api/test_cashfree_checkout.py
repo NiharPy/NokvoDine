@@ -158,7 +158,12 @@ async def test_connecting_whatsapp_is_refused_until_the_restaurant_has_paid(
     )
 
     assert response.status_code == 409
-    assert "has not paid" in response.json()["detail"]
+    # ⚠️ ON THE REMEDY, NOT ON THE PREFIX. §216 changed the opening words from
+    # "has not paid" to "cannot connect WhatsApp yet", because a trialling
+    # restaurant is refused by neither — it is now allowed through. What must
+    # stay true of an UNPAID one is that the sentence names the payment, which
+    # is `why_not`'s half and the part a rep acts on.
+    assert "payment has not been collected" in response.json()["detail"]
 
 
 async def test_the_refusal_names_the_missing_payment(staff, db):
@@ -580,3 +585,151 @@ async def test_an_unknown_return_goes_somewhere_neutral(staff, db):
 
     assert response.status_code == 303
     assert response.headers["location"].endswith("/admin/restaurants")
+
+
+# ------------------------------------ converting a trial through the checkout
+#
+# ⚠️ **§215 MADE THIS ROUTE THE ONLY PLACE A TRIAL'S PLAN IS EVER CHOSEN.** A
+# trial is onboarded with no plan and no price, so without a way to supply them
+# here a trialling restaurant could never pay — its placeholder price is
+# refused by `consent_form` on purpose.
+
+
+async def _trial(client) -> dict:
+    """Onboard a restaurant on a trial: no plan, no price, nothing charged."""
+    return await _create(client, free_trial=True, plan_code=None)
+
+
+async def test_a_trial_cannot_check_out_without_a_plan(staff, db, gateway):
+    """⚠️ REFUSED IN THE ROUTE, NOT LEFT TO THE GATEWAY. A rep reading the
+    console is told what to do, rather than handed a 409 naming a payment
+    provider — and `consent_form` refuses it too, which is the boundary."""
+    rid = (await _trial(staff))["restaurant"]["id"]
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/subscription/checkout"
+    )
+
+    assert response.status_code == 422
+    assert "no plan agreed" in response.json()["detail"]
+
+
+async def test_supplying_the_agreed_deal_converts_the_trial(staff, db, gateway):
+    """The plan and the price land on the row and the session is minted."""
+    rid = (await _trial(staff))["restaurant"]["id"]
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/subscription/checkout",
+        json={"plan_code": "growth_12", "monthly_paise": 250_000},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["session_id"].startswith("sess_")
+
+    row = await db.scalar(
+        select(Subscription).where(Subscription.restaurant_id == rid)
+    )
+    await db.refresh(row)
+    assert row.plan_code == "growth_12"
+    # ⚠️ THE TERM COMES FROM THE PLAN, NOT FROM THE REQUEST. `term_months` is
+    # the mandate's cycle count; a caller-supplied one could disagree with the
+    # plan it was sold under and the bank would honour the request's.
+    assert row.term_months == 12
+    assert row.monthly_paise == 250_000
+
+
+async def test_a_price_outside_the_range_is_refused_at_conversion(
+    staff, db, gateway
+):
+    """Same bound as onboarding, and for the stronger reason: this number is
+    about to be frozen onto a mandate."""
+    rid = (await _trial(staff))["restaurant"]["id"]
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/subscription/checkout",
+        json={"plan_code": "basic_1", "monthly_paise": 900_000},
+    )
+
+    assert response.status_code == 422
+
+
+async def test_a_plan_cannot_be_changed_once_it_is_agreed(staff, db, gateway):
+    """⚠️ **A 409 RATHER THAN A SILENT RE-PRICE.** The pay step POSTs this route
+    repeatedly — a refresh, a back button, a rep who clicked away — and the
+    amount is frozen onto a mandate the bank honours for the whole term. Taking
+    a body on an agreed row would move a price nobody could see had moved."""
+    rid = (await _create(staff, plan_code="basic_1"))["restaurant"]["id"]
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/subscription/checkout",
+        json={"plan_code": "growth_12", "monthly_paise": 250_000},
+    )
+
+    assert response.status_code == 409
+    row = await db.scalar(
+        select(Subscription).where(Subscription.restaurant_id == rid)
+    )
+    assert row.plan_code == "basic_1"
+
+
+async def test_an_ordinary_checkout_still_takes_no_body(staff, db, gateway):
+    """⚠️ THE CALLER THAT MUST NOT BREAK. The onboarding pay step sends nothing
+    at all, and making the body required to serve the trial case would have
+    broken every non-trial onboarding."""
+    rid = (await _create(staff, plan_code="reminders_6"))["restaurant"]["id"]
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/subscription/checkout"
+    )
+
+    assert response.status_code == 200, response.text
+
+
+async def test_a_trial_converts_without_waiting_for_the_kitchen_to_shut(
+    staff, db, gateway
+):
+    """⚠️ **MID-TRIAL, WHICH `consent_form` REFUSED UNTIL §215.** Its status
+    check was `is not pending_mandate`, and a trialling row is neither — so the
+    only way to pay was to let the window lapse, which closes the kitchen
+    first. A rep is supposed to chase this BEFORE then; `trial_days_left` is on
+    the payload for exactly that.
+    """
+    from app.models.subscription import SubscriptionStatus
+
+    rid = (await _trial(staff))["restaurant"]["id"]
+    row = await db.scalar(
+        select(Subscription).where(Subscription.restaurant_id == rid)
+    )
+    assert row.status is SubscriptionStatus.trialing, "precondition"
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/subscription/checkout",
+        json={"plan_code": "reminders_6", "monthly_paise": 300_000},
+    )
+
+    assert response.status_code == 200, response.text
+
+
+async def test_a_trialling_restaurant_can_connect_whatsapp(staff, db, graph):
+    """⚠️ **THE WHOLE POINT OF A TRIAL IS A KITCHEN THAT TRADES FOR A WEEK, AND
+    IT CANNOT TRADE WITHOUT A WABA.**
+
+    `connect_whatsapp` gated on `golive.paid`, which is False for a trial by
+    §214's explicit design — `paid()` means "money has moved" and a trial has
+    moved none. So the last step of every trial onboarding answered "This
+    restaurant has not paid yet", the rep's single-use Meta code was spent on a
+    refusal, and the restaurant sat open-but-unreachable.
+
+    `entitled()` is the predicate that already draws this distinction, and
+    `why_not` was ALREADY using it — this gate was the one place that asked the
+    narrower question.
+    """
+    rid = (await _trial(staff))["restaurant"]["id"]
+    graph.happy()
+
+    response = await staff.post(
+        f"/api/admin/restaurants/{rid}/whatsapp/connect",
+        json={"code": "the-code"},
+    )
+
+    assert response.status_code == 200, response.text

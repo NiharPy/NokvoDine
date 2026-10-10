@@ -41,10 +41,17 @@ import {
  */
 export default function PayStep({
   input,
+  trial,
   created,
   onCreated,
 }: {
   input: CreateRestaurantInput;
+  /** ⚠️ **READ FROM A PROP, NOT FROM `input.free_trial`, AND THEY ARE THE SAME
+   *  FACT ON PURPOSE.** The render below branches on it before `created`
+   *  exists, which is the window the old code got wrong — see the trial branch
+   *  further down. Taking it as a prop keeps it available to the early
+   *  returns. */
+  trial: boolean;
   created: CreatedRestaurant | null;
   onCreated: (result: CreatedRestaurant) => void;
 }) {
@@ -92,6 +99,46 @@ export default function PayStep({
         <p className="mt-2 text-red-800/80 dark:text-red-200/70">
           Nothing has been charged. Go back and try again, or check with
           engineering if this keeps happening.
+        </p>
+      </div>
+    );
+  }
+
+  // ⚠️ **THE TRIAL BRANCH COMES BEFORE THE `!checkout` GUARD, AND THAT ORDER IS
+  // THE BUG THIS FIXES (§215).** A trial deliberately never calls
+  // `startCheckout`, so `checkout` stays null forever — and the guard below
+  // reads a null `checkout` as "still loading". Every trial onboarding sat on
+  // "Setting up the payment…" permanently, while the button beside it said
+  // "Skip for now" and worked. The screen described work it had decided not to
+  // do.
+  if (trial) {
+    if (busy || !created) {
+      return (
+        <p className="text-sm text-neutral-500">Creating the restaurant…</p>
+      );
+    }
+    return (
+      <div className="max-w-xl">
+        {created.settlement_warning && (
+          <p role="status" className="mb-4 text-sm text-amber-700 dark:text-amber-300">
+            {created.settlement_warning} Retry registration from this
+            restaurant’s Food payment settlements card after onboarding.
+          </p>
+        )}
+        <div className="rounded-lg border border-sky-500/40 bg-sky-500/5 px-4 py-3">
+          <p className="text-sm font-medium">
+            {created.restaurant.name} is created, on a 7-day free trial.
+          </p>
+          <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
+            Nothing has been charged and no plan has been agreed — that happens
+            when the trial converts, from this restaurant’s own page in the
+            console. The kitchen opens as soon as the owner accepts the terms
+            and WhatsApp is connected.
+          </p>
+        </div>
+        <p className="mt-4 text-sm text-neutral-600 dark:text-neutral-400">
+          After seven days new orders stop until a plan is agreed and the first
+          month is paid.
         </p>
       </div>
     );

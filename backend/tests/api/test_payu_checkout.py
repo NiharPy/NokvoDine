@@ -92,7 +92,12 @@ async def test_connecting_whatsapp_is_refused_until_the_restaurant_has_paid(
     )
 
     assert response.status_code == 409
-    assert "has not paid" in response.json()["detail"]
+    # ⚠️ ON THE REMEDY, NOT ON THE PREFIX. §216 changed the opening words from
+    # "has not paid" to "cannot connect WhatsApp yet", because a trialling
+    # restaurant is refused by neither — it is now allowed through. What must
+    # stay true of an UNPAID one is that the sentence names the payment, which
+    # is `why_not`'s half and the part a rep acts on.
+    assert "payment has not been collected" in response.json()["detail"]
 
 
 async def test_the_refusal_names_the_missing_payment(staff, db):

@@ -704,7 +704,7 @@ class RestaurantCreateIn(BaseModel):
     #: ⚠️ REQUIRED, AND NOW LOAD-BEARING RATHER THAN ADMINISTRATIVE. It used to
     #: record what price was agreed; since §124 it decides what is charged
     #: minutes later, on the same screen.
-    plan_code: str = Field(min_length=1, max_length=32)
+    plan_code: str | None = Field(default=None, min_length=1, max_length=32)
 
     #: What the rep agreed this restaurant pays each month, in paise.
     #:
@@ -737,13 +737,53 @@ class RestaurantCreateIn(BaseModel):
 
     #: Start a 7-day free trial instead of collecting a first payment.
     #:
-    #: ⚠️ **`plan_code` IS STILL REQUIRED WHEN THIS IS TRUE, AND IS NOT WHAT THE
-    #: TRIAL GRANTS.** It records what the rep actually sold — the plan the
-    #: owner is expected to convert to — while the trial itself always unlocks
-    #: `app/billing/trial.py:TRIAL_PLAN_CODE`. Dropping the field for trials
-    #: would lose the only record of what was agreed in the room, and every
-    #: conversion conversation a fortnight later starts from nothing.
+    #: ⚠️ **AND A TRIAL IS SOLD WITHOUT A PLAN OR A PRICE SINCE §215.** This
+    #: field used to insist on `plan_code` precisely because it was "the only
+    #: record of what was agreed in the room" — an argument §214 showed was
+    #: already hollow: `start_trial` overwrites `plan_code` with the trial plan
+    #: seconds later, and nothing ever puts it back, so the field recorded
+    #: nothing. A plan a rep could not honour, collected to be destroyed.
+    #:
+    #: Nothing is agreed on a trial now. The plan and the price are chosen when
+    #: somebody actually converts, through
+    #: `POST /subscription/checkout`, which is the first moment either number
+    #: means anything.
     free_trial: bool = False
+
+    @model_validator(mode="after")
+    def _a_trial_is_sold_without_a_plan(self) -> "RestaurantCreateIn":
+        """A plan and a price belong to a sale, and a trial is not one yet.
+
+        ⚠️ **ABSENT RATHER THAN IGNORED, AND THE DIFFERENCE IS THE WHOLE RULE.**
+        Accepting a `plan_code` on a trial and quietly dropping it is how the
+        old behaviour looked correct for a year: a rep agreed 12 months, the
+        field carried it, and `start_trial` threw it away. A 422 is what makes
+        "no plan is chosen here" true rather than merely documented.
+
+        ⚠️ AND A NON-TRIAL STILL CANNOT BE CREATED WITHOUT ONE. `plan_code`
+        became optional on the model for the trial's sake only; it is required
+        on every other path, which is where the mandate's amount and cycle come
+        from.
+        """
+        if self.free_trial:
+            if self.plan_code is not None:
+                raise ValueError(
+                    "a free trial is started without a plan — the plan and the "
+                    "price are agreed when it converts, not now"
+                )
+            if self.monthly_paise is not None:
+                raise ValueError(
+                    "a free trial is started without a price — nothing is "
+                    "charged, so there is nothing to agree yet"
+                )
+            return self
+
+        if not (self.plan_code or "").strip():
+            raise ValueError(
+                "plan_code is required: it decides what the mandate charges "
+                "and for how many months"
+            )
+        return self
 
     #: Determines which business documents are required. A sole proprietor is
     #: not incorporated, so requiring a certificate of incorporation there makes

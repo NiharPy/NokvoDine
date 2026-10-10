@@ -263,3 +263,50 @@ async def test_the_countdown_never_reads_zero_while_open(db, restaurant):
 
     subscription.trial_ends_at = datetime.now(UTC) - timedelta(minutes=5)
     assert trial.days_left(subscription) is None
+
+
+# ------------------------------------- converting a trial that agreed nothing
+#
+# ⚠️ **THIS IS THE OTHER HALF OF §215, AND WITHOUT IT A TRIAL IS A DEAD END.**
+# A trial is sold with no plan and no price, so its row carries the trial plan
+# and a `monthly_paise` of 0 — a figure outside the range a rep may agree,
+# which is exactly what makes it unmistakable for a deal. Something has to be
+# able to turn that into a sale, and `POST .../subscription/checkout` is it.
+
+
+async def test_a_trials_placeholder_price_cannot_become_a_mandate(db, restaurant):
+    """⚠️ THE REFUSAL THAT MAKES 0 SAFE TO STORE.
+
+    `consent_form` freezes `monthly_paise` onto a mandate as `plan_amount`,
+    `plan_max_amount` and `authorization_amount`, which the bank honours for
+    the whole term. A placeholder reaching that call would debit a real account
+    forever on a price nobody said out loud — so the check sits in the module
+    where the number stops being editable, not only in the browser.
+    """
+    from app.billing.service import price_is_agreed
+
+    row = await _subscription(db, restaurant, monthly_paise=0)
+    await trial.start_trial(db, restaurant)
+    await db.commit()
+
+    assert price_is_agreed(row) is False
+
+
+async def test_an_agreed_price_is_what_makes_a_row_convertible(db, restaurant):
+    """The same predicate, the other way — so the card and the gateway path
+    cannot disagree about whether a restaurant has a deal."""
+    from app.billing.service import price_is_agreed
+    from app.models.plan import MIN_MONTHLY_PAISE, MONTHLY_PAISE
+
+    agreed = await _subscription(db, restaurant, monthly_paise=MIN_MONTHLY_PAISE)
+    assert price_is_agreed(agreed) is True
+
+    agreed.monthly_paise = MONTHLY_PAISE
+    assert price_is_agreed(agreed) is True
+
+    # ⚠️ AND A FIGURE ABOVE THE CEILING IS NOT "AGREED" EITHER. Nobody may sign
+    # a restaurant up for more than the sheet allows, so a row carrying one is
+    # as unusable as a placeholder — and failing closed is the safe direction
+    # for a number a mandate is about to freeze.
+    agreed.monthly_paise = MONTHLY_PAISE + 1
+    assert price_is_agreed(agreed) is False

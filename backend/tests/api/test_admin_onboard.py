@@ -587,7 +587,9 @@ async def test_a_trial_attaches_to_the_subscription_the_same_call_created(
     graph.happy()
 
     created = await client.post(
-        "/api/admin/restaurants", json=_body(free_trial=True)
+        "/api/admin/restaurants",
+        # No plan and no price: §215 refuses a trial that names either.
+        json=_body(free_trial=True, plan_code=None),
     )
 
     assert created.status_code == 201, created.text
@@ -606,3 +608,159 @@ async def test_a_trial_attaches_to_the_subscription_the_same_call_created(
     assert row.trial_started_at is not None
     # The trial grants its own plan, not whatever the rep sold.
     assert row.plan_code == TRIAL_PLAN_CODE
+
+
+# ------------------------------------- a trial is sold with no plan (§215)
+
+
+async def test_a_trial_is_refused_if_it_names_a_plan(staff, db, graph):
+    """⚠️ **ABSENT, NOT IGNORED, AND THAT IS THE WHOLE RULE.** Accepting a plan
+    on a trial and quietly dropping it is how the old behaviour looked correct
+    for a year: a rep agreed 12 months, the field carried it, `start_trial`
+    overwrote it, and nothing ever put it back (§214). A 422 is what makes "no
+    plan is chosen here" true rather than merely documented.
+    """
+    client, _ = staff
+    graph.happy()
+
+    refused = await client.post(
+        "/api/admin/restaurants",
+        json=_body(free_trial=True, plan_code="growth_12"),
+    )
+
+    assert refused.status_code == 422
+    assert "without a plan" in refused.text
+    assert await _restaurants(db) == []
+
+
+async def test_a_trial_is_refused_if_it_names_a_price(staff, db, graph):
+    """Nothing is charged on a trial, so there is no price to agree yet."""
+    client, _ = staff
+    graph.happy()
+
+    refused = await client.post(
+        "/api/admin/restaurants",
+        json=_body(free_trial=True, plan_code=None, monthly_paise=500_000),
+    )
+
+    assert refused.status_code == 422
+    assert "without a price" in refused.text
+    assert await _restaurants(db) == []
+
+
+async def test_a_sale_still_cannot_be_created_without_a_plan(staff, db, graph):
+    """⚠️ `plan_code` WENT OPTIONAL ON THE MODEL FOR THE TRIAL'S SAKE ONLY. It
+    is where the mandate's amount and cycle come from, so every other path
+    still requires it — and a model-level `str | None` would otherwise have
+    quietly made it skippable on a real sale."""
+    client, _ = staff
+    graph.happy()
+
+    refused = await client.post(
+        "/api/admin/restaurants", json=_body(plan_code=None)
+    )
+
+    assert refused.status_code == 422
+    assert "plan_code is required" in refused.text
+    assert await _restaurants(db) == []
+
+
+async def test_a_trial_row_carries_a_price_that_cannot_become_a_mandate(
+    staff, db, graph
+):
+    """⚠️ **0 MEANS "NEVER AGREED", AND THE POINT IS WHAT IT IS *NOT*.**
+
+    `monthly_paise` is not nullable, so a trial needs some figure until
+    somebody converts. The list price is the dangerous one: `consent_form`
+    reads this column straight onto a mandate and freezes it for the whole
+    term, so a forgotten conversion would debit ₹7,500 a month that nobody
+    ever said out loud.
+
+    0 is outside the range a rep may agree, which is what makes it
+    unmistakable — and `price_is_agreed` is the one predicate both the card and
+    the gateway path ask.
+    """
+    from app.billing.service import price_is_agreed
+    from app.models import Subscription
+
+    client, _ = staff
+    graph.happy()
+
+    created = await client.post(
+        "/api/admin/restaurants", json=_body(free_trial=True, plan_code=None)
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["monthly_paise"] == 0
+
+    row = await db.scalar(
+        select(Subscription).where(
+            Subscription.restaurant_id == created.json()["restaurant"]["id"]
+        )
+    )
+    assert row.monthly_paise == 0
+    assert price_is_agreed(row) is False
+
+
+# -------------------------- connecting a restaurant the wizard left behind
+#
+# ⚠️ **§216: A REFUSED POPUP LEAVES NO CONNECTION ROW, AND THAT USED TO BE A
+# DEAD END.** `test_a_waba_the_grant_does_not_cover_creates_nothing` above
+# asserts exactly that state — a restaurant that exists, cannot trade and has
+# no WABA. `retry` cannot help: it finishes a connection that exists, and there
+# is none. The onboarding wizard is one-way and cannot be re-entered for an
+# existing restaurant, so the staff console's `WhatsAppCard` now runs the popup
+# itself against `POST .../whatsapp/connect` — and these are the server-side
+# facts that makes true.
+
+
+async def test_a_restaurant_whose_popup_failed_can_connect_on_a_second_attempt(
+    staff, graph, db
+):
+    """The recovery the console now offers, proven at the HTTP layer.
+
+    ⚠️ IT IS A FRESH CODE, NOT A RETRY. Meta's authorization code is single-use,
+    so the first attempt's is gone — the second attempt is a whole new popup,
+    which is why this goes through `connect` rather than `retry`.
+    """
+    client, _ = staff
+    graph.happy()
+
+    # The confused-deputy refusal: a paid restaurant, and no connection at all.
+    refused = await onboard(client, db, waba_id="waba-someone-else")
+    assert refused.status_code == 503
+    assert await _accounts(db) == []
+
+    restaurant = (await _restaurants(db))[0]
+
+    # The rep runs the popup again from the restaurant's own page, this time
+    # claiming nothing the grant does not cover.
+    again = await client.post(
+        f"/api/admin/restaurants/{restaurant.id}/whatsapp/connect",
+        json={"code": "a-fresh-code"},
+    )
+
+    assert again.status_code == 200, again.text
+    assert len(await _accounts(db)) == 1
+
+
+async def test_a_second_popup_is_refused_once_a_connection_exists(
+    staff, graph, db
+):
+    """⚠️ THE GUARD THE CARD MUST NOT INVITE A REP PAST. A second popup against
+    a connected restaurant would attach a SECOND WABA, so the server refuses —
+    and `WhatsAppCard` only offers the popup when there is no row, offering
+    Retry instead when there is one."""
+    client, _ = staff
+    graph.happy()
+
+    await onboard(client, db)
+    restaurant = (await _restaurants(db))[0]
+
+    again = await client.post(
+        f"/api/admin/restaurants/{restaurant.id}/whatsapp/connect",
+        json={"code": "another-code"},
+    )
+
+    assert again.status_code == 409
+    assert "already has a WhatsApp connection" in again.json()["detail"]
+    assert len(await _accounts(db)) == 1

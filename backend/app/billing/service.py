@@ -50,7 +50,7 @@ from app.models import (
     SubscriptionCharge,
     SubscriptionStatus,
 )
-from app.models.plan import BY_CODE
+from app.models.plan import BY_CODE, monthly_within_bounds
 
 log = logging.getLogger("nokvo.billing")
 
@@ -551,6 +551,47 @@ def _plan_paise(row: Subscription) -> int:
     return row.monthly_paise
 
 
+#: Statuses a FIRST mandate may still be registered from.
+#:
+#: ⚠️ **`trialing` IS IN HERE SINCE §215, AND WITHOUT IT A TRIAL COULD ONLY
+#: CONVERT AFTER IT HAD ALREADY LAPSED.** The check used to be
+#: `is not pending_mandate`, which refused a restaurant in the middle of its
+#: trial — so a rep who agreed a plan on day three had to wait for the window to
+#: close and the kitchen to shut before they could take the payment.
+#: `SubscriptionOut.trial_days_left` exists precisely so they chase it BEFORE
+#: then: "a rep chasing a conversion needs three days left".
+#:
+#: ⚠️ AND IT IS SAFE FOR THE REASON THE ORIGINAL CHECK WAS WRITTEN. What that
+#: check protects against is re-registering over a LIVE mandate — "a second
+#: month's payment and two mandates, where cancelling one would cancel
+#: nothing". A trialling subscription has no mandate at all: `start_trial`
+#: refuses a row with any charge collected, and nothing registers one while a
+#: trial runs. Registering here is the first one, which is the whole intent.
+#:
+#: ⚠️ DO NOT ADD `active`, `past_due` OR `cancelled`. Each of those has a
+#: mandate behind it, and that is exactly the case the refusal is for.
+_MANDATE_READY = frozenset(
+    {SubscriptionStatus.pending_mandate, SubscriptionStatus.trialing}
+)
+
+
+def price_is_agreed(row) -> bool:
+    """Whether this subscription's monthly price is one a rep actually agreed.
+
+    ⚠️ **0 MEANS "NEVER AGREED", AND IT IS THE TRIAL'S PLACEHOLDER (§215).** A
+    trial is sold with no plan and no price; `monthly_paise` is not nullable, so
+    `api/admin.py` seeds it with 0 — a figure `monthly_within_bounds` refuses,
+    which is exactly what makes it unmistakable for a deal.
+
+    The check belongs here because this module is where the number stops being
+    editable: `consent_form` freezes it onto a mandate as `plan_amount`,
+    `plan_max_amount` and `authorization_amount`, which the bank honours for the
+    whole term. A placeholder that reached that call would debit a real account
+    forever on a price nobody said out loud.
+    """
+    return monthly_within_bounds(row.monthly_paise)
+
+
 async def consent_form(
     db: AsyncSession,
     row: Subscription,
@@ -599,7 +640,16 @@ async def consent_form(
         plan = BY_CODE.get(row.plan_code)
         if plan is None:
             raise cashfree.CashfreeError(f"{row.plan_code!r} is not a known plan")
-        if row.status is not SubscriptionStatus.pending_mandate:
+        # ⚠️ BEFORE THE NETWORK CALL AND BEFORE `mandate_txnid` IS MINTED.
+        # See `price_is_agreed` — a trial's placeholder must never be frozen
+        # onto a mandate.
+        if not price_is_agreed(row):
+            raise cashfree.CashfreeError(
+                "this restaurant's monthly price has never been agreed, so "
+                "there is nothing to register a mandate for. Agree a plan and "
+                "a price on this restaurant first."
+            )
+        if row.status not in _MANDATE_READY:
             raise cashfree.CashfreeError(f"this subscription is {row.status.value}, not awaiting a mandate")
         today = datetime.now(UTC).date()
         if not row.mandate_txnid:
@@ -642,7 +692,14 @@ async def consent_form(
     plan = BY_CODE.get(row.plan_code)
     if plan is None:
         raise payu.PayUError(f"{row.plan_code!r} is not a known plan")
-    if row.status is not SubscriptionStatus.pending_mandate:
+    if not price_is_agreed(row):
+        # Same refusal as the Cashfree branch above, and for the same reason.
+        raise payu.PayUError(
+            "this restaurant's monthly price has never been agreed, so there "
+            "is nothing to register a mandate for. Agree a plan and a price on "
+            "this restaurant first."
+        )
+    if row.status not in _MANDATE_READY:
         # Re-registering would take a second month's payment and leave two
         # mandates, where cancelling one would cancel nothing.
         raise payu.PayUError(

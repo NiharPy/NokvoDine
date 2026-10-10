@@ -4,11 +4,15 @@ import { useEffect, useState } from "react";
 
 import { openPayUCheckout } from "@/lib/payu";
 import { openSubscriptionCheckout as openCashfreeSubscriptionCheckout } from "@/lib/cashfree";
-import { formatPaise } from "@/lib/money";
+import { formatPaise, parseRupeesToPaise } from "@/lib/money";
 import {
   ApiError,
+  MIN_MONTHLY_PAISE,
+  MONTHLY_PAISE,
+  PLANS,
   getSubscription,
   isPayUCheckout,
+  monthlyWithinBounds,
   startCheckout,
   type SubscriptionView,
 } from "@/lib/api";
@@ -75,6 +79,12 @@ export default function SubscriptionCard({
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [missing, setMissing] = useState(false);
+  // ⚠️ THE CONVERSION INPUTS (§215), EMPTY RATHER THAN PREFILLED. Same argument
+  // the wizard's price box makes: a box carrying ₹7,500 is a box a rep can tab
+  // past, and the restaurant is then signed up for a figure nobody said out
+  // loud. The term is likewise unchosen until somebody chooses it.
+  const [term, setTerm] = useState<string | null>(null);
+  const [price, setPrice] = useState("");
 
   useEffect(() => {
     (async () => {
@@ -93,7 +103,15 @@ export default function SubscriptionCard({
     setBusy(true);
     setProblem(null);
     try {
-      const checkout = await startCheckout(restaurantId);
+      // ⚠️ THE DEAL IS SENT ONLY WHEN THERE ISN'T ONE YET. An agreed row
+      // refuses a body with a 409 — the amount is already frozen on a mandate
+      // — so the ordinary "take the first payment" click must send nothing.
+      const checkout = await startCheckout(
+        restaurantId,
+        unagreed && term && agreedPaise !== null
+          ? { plan_code: term, monthly_paise: agreedPaise }
+          : undefined,
+      );
       // ⚠️ NO HIDDEN FORM AND NO NEXT-TICK SUBMIT ANY MORE. PayU needed the
       // inputs rendered before they could be posted; Cashfree takes a session
       // id, so the click opens checkout directly.
@@ -128,6 +146,25 @@ export default function SubscriptionCard({
   }
 
   const unpaid = row.charges_collected === 0;
+  // ⚠️ **"NEVER AGREED" IS A PRICE OUTSIDE THE LEGAL RANGE, NOT A STATUS
+  // (§215).** The server uses the same test — `billing/service.price_is_agreed`
+  // — so the card and the endpoint cannot disagree about whether this
+  // restaurant has a deal. Keyed on the trial's status instead, a trial whose
+  // window had already expired (status `pending_mandate`) would be offered a
+  // payment button with no plan behind it, and the 422 would arrive after the
+  // click.
+  // ⚠️ **`trialing` COUNTS, AND LEAVING IT OUT WAS THE WHOLE POINT OF §215's
+  // SERVER FIX.** A rep is meant to chase a conversion while the trial is still
+  // running — `trial_days_left` is on the payload for that — and the server now
+  // registers a first mandate from either status. Keyed on `pending_mandate`
+  // alone, this card would hide the only control that converts a trial until
+  // the window had lapsed and the kitchen had already shut.
+  const convertible =
+    row.status === "pending_mandate" || row.status === "trialing";
+  const unagreed = !monthlyWithinBounds(row.monthly_paise);
+  const agreedPaise = parseRupeesToPaise(price);
+  const priceOk = agreedPaise !== null && monthlyWithinBounds(agreedPaise);
+  const canConvert = !unagreed || (Boolean(term) && priceOk);
 
   return (
     <section className={`rounded-xl border p-5 ${TONE[row.status]}`}>
@@ -144,7 +181,11 @@ export default function SubscriptionCard({
            not what is happening — printing both invites a rep to read the wrong
            one to an owner who has paid nothing. */
         <p className="mt-3 text-base">
-          <strong>Free trial</strong> — {row.plan_label} features.{" "}
+          {/* ⚠️ NOT "{plan_label} features" ANY MORE. A trial carries `basic_1`
+              since §214, so that read "1 Month features" — a term masquerading
+              as a feature set. What a trial grants is said plainly, and no plan
+              is named because §215 means none was agreed. */}
+          <strong>Free trial</strong> — Nokvo Dine access, no plan agreed.{" "}
           {trialLine(row)}
         </p>
       ) : (
@@ -190,15 +231,67 @@ export default function SubscriptionCard({
         <p className="mt-3 text-sm text-red-700 dark:text-red-300">{problem}</p>
       )}
 
-      {unpaid && row.status === "pending_mandate" && (
+      {unpaid && convertible && unagreed && (
+        /* ⚠️ **THE ONLY PLACE A TRIAL'S PLAN IS EVER CHOSEN (§215).** Onboarding
+           a trial agrees nothing — no plan, no price, no payment — so this is
+           where the sale actually happens. Without it a trial is a dead end:
+           the row's placeholder price cannot become a mandate, by design. */
+        <div className="mt-4 rounded-lg border border-black/10 bg-white/60 p-3 dark:border-white/10 dark:bg-black/30">
+          <p className="text-sm font-medium">Agree a plan to convert this trial</p>
+          <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-400">
+            Nothing was agreed at onboarding. The term and the monthly price are
+            registered on the mandate and cannot be changed afterwards without
+            registering a new one.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {PLANS.map((option) => (
+              <button
+                key={option.code}
+                type="button"
+                onClick={() => setTerm(option.code)}
+                aria-pressed={term === option.code}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                  term === option.code
+                    ? "border-neutral-900 bg-neutral-900 text-white dark:border-white dark:bg-white dark:text-neutral-900"
+                    : "border-black/15 hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
+                }`}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <label className="mt-3 block text-xs font-medium">
+            Monthly price
+            <input
+              value={price}
+              onChange={(event) => setPrice(event.target.value)}
+              inputMode="numeric"
+              placeholder={`₹${MIN_MONTHLY_PAISE / 100}–${MONTHLY_PAISE / 100}`}
+              className="mt-1 w-full rounded-lg border border-black/15 bg-transparent px-3 py-2 text-sm tabular-nums outline-none transition focus:border-neutral-500 dark:border-white/15"
+            />
+          </label>
+          {price.trim() && !priceOk && (
+            <p className="mt-1.5 text-xs text-red-700 dark:text-red-300">
+              Between ₹{(MIN_MONTHLY_PAISE / 100).toLocaleString("en-IN")} and ₹
+              {(MONTHLY_PAISE / 100).toLocaleString("en-IN")} a month.
+            </p>
+          )}
+        </div>
+      )}
+
+      {unpaid && convertible && (
         <>
           <button
             type="button"
             onClick={takePayment}
-            disabled={busy}
+            disabled={busy || !canConvert}
             className="mt-4 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
           >
-            {busy ? "Opening PayU…" : "Take the first payment"}
+            {busy
+              ? "Opening the payment page…"
+              : unagreed && !canConvert
+                ? "Choose a term and a price"
+                : "Take the first payment"}
           </button>
           <p className="mt-2 text-xs text-neutral-600 dark:text-neutral-400">
             The owner should enter their own card or UPI ID — the mandate is
