@@ -545,6 +545,12 @@ class MetaOnboardingProvider:
         as multipart form-data, which is the only documented way to replace a
         flow's JSON.
 
+        ⚠️ **THREE OUTCOMES, NOT TWO: CREATED, UPDATED, OR ADOPTED.** A DRAFT
+        carrying `name` is updated in place; a PUBLISHED one is returned
+        untouched, because the name IS the version and there is therefore
+        nothing to change about it. See the branch below for what refusing that
+        third case cost.
+
         NOT PUBLISHED HERE. Publishing is one-way — Meta's own words are that a
         published flow "cannot be deleted or updated afterwards" — and it needs
         a verified business and healthy messaging quality that are not this
@@ -584,32 +590,62 @@ class MetaOnboardingProvider:
         flow_id = str(existing.get("id") or "")
         status = str(existing.get("status") or "").upper()
         if status == "PUBLISHED":
-            # ⚠️ **REFUSED, AND THE REASON CHANGED UNDER US — THE REFUSAL DID
-            # NOT.** This said Meta "rejects the update anyway". It no longer
-            # does: the Lifecycle of a Flow page documents editing a published
-            # Flow by updating its metadata or Flow JSON, and the API reference's
-            # own status blurb ("cannot be deleted or updated afterwards") is
-            # stale. Checked against Meta's docs on 2026-10-04, not assumed.
+            # ⚠️ **ADOPTED, NOT REFUSED — AND THE REFUSAL TOOK EVERY FLOW ON THE
+            # ONLY LIVE TENANT OUT OF SERVICE (§223).**
             #
-            # ⚠️ **AND EDITING IS STILL THE WRONG THING FOR THIS CALLER TO DO,
-            # WHICH IS WHY THE BEHAVIOUR IS UNCHANGED.** An edit returns the
-            # Flow to DRAFT — "After that, the Flow returns to the 'Draft'
-            # state" — and a DRAFT renders only to numbers holding a role on the
-            # app (§44). This function is reached by the hourly reconciler, so
-            # letting it edit a live Flow would take every tenant's checkout out
-            # of service until somebody noticed and republished. Meta also keeps
-            # only the last 5 versions.
+            # Refusing to EDIT a published Flow is right, and nothing below
+            # edits one. An edit returns it to DRAFT — Meta's Lifecycle page:
+            # "After that, the Flow returns to the 'Draft' state" — and a DRAFT
+            # renders only to numbers holding a role on the app (§44). This
+            # function is reached by the hourly reconciler, so an edit here
+            # would take every tenant's checkout out of service until somebody
+            # noticed and republished. (The older reason, that Meta "rejects
+            # the update anyway", is stale: editing a published Flow is
+            # documented. Checked 2026-10-04.)
             #
-            # Editing a published Flow is therefore a deliberate, human act:
-            # `python -m app.onboarding.flows publish`, behind the manual
-            # workflow gated on typing PUBLISH. Note "some old Flows still don't
-            # support editing" either — those have to be cloned.
-            raise OnboardingError(
-                f"flow {flow_id} is PUBLISHED; this reconciler will not edit it "
-                "(an edit returns it to DRAFT and stops it reaching diners). "
-                "Publish deliberately, or clone it.",
-                permanent=True,
+            # ⚠️ **WHAT WAS WRONG IS THAT IT ALSO REFUSED TO RETURN THE ID.**
+            # Every caller stores what this returns and every caller catches
+            # this exception into a `log.warning` — so a `raise` here does not
+            # protect a published Flow, it just leaves the COLUMN null. And a
+            # null column is not a degraded rung, it is no rung: `offer()`
+            # reports `not_provisioned` and the tenant falls to the chat path
+            # forever, because the next tick asks the same question and gets
+            # the same refusal. Permanent by construction.
+            #
+            # ⚠️ **MEASURED, NOT REASONED.** Restaurant 15 on 2026-10-11, the
+            # only tenant in production. `diagnose flow-published` listed
+            # `NOKVO Dine order`, `NOKVO Dine customize`, `NOKVO Dine
+            # tracking`, `NOKVO Dine order v2.1` and `NOKVO Dine order v3.5` —
+            # every name the code asks for — all PUBLISHED on the WABA, while
+            # `flows status` showed all five columns NULL. The one flow that
+            # worked was `NOKVO Dine table v2`, the only one the reconciler had
+            # created ITSELF as a draft, so the column was written before
+            # anyone published it. Six flows provisioned, one usable.
+            #
+            # ⚠️ **AND A NAME MATCH IS NOT A GUESS, BECAUSE THE NAME IS THE
+            # VERSION.** That rule is stated on every `NAME` constant in
+            # `app/chat/`: changed JSON means a new name, because a published
+            # Flow cannot be corrected in place. So a PUBLISHED Flow carrying
+            # exactly the name we just asked for IS the Flow that name refers
+            # to, already live and needing nothing done to it. Recording its id
+            # costs no Graph call and changes nothing on Meta's side.
+            #
+            # Reaching this line at all means we LOST the id of a live Flow —
+            # each `_provision_*` returns early when its stored id still
+            # carries the current name. So this is recovery, and it is the only
+            # route back. `diagnose flow-published` remains how JSON drift
+            # between a published object and `flow_json()` is found; it is a
+            # different question from whether we know the object's id.
+            log.warning(
+                "adopting PUBLISHED flow %s named %r on waba %s — it was live "
+                "and untracked; not edited",
+                flow_id, name, waba_id,
             )
+            return {
+                "id": flow_id,
+                "status": status,
+                "validation_errors": existing.get("validation_errors") or [],
+            }
 
         updated = await self._request(
             "POST",

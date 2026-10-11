@@ -27173,3 +27173,144 @@ a deployment with a CDN would have listed, and the same silent outcome.
 | Fixed | `frontend/next.config.ts` — `NEXT_PUBLIC_IMAGE_HOST` is a list |
 | Changed | `app/storage_check.py` — prints the emitted host, warns on an unset CDN |
 | Changed | `.env.prod.example` — what the variable has to cover, and why |
+
+## 223. Every flow on the only live tenant was published, and untracked (2026-10-11)
+
+> dine-in table is not working, its not sending the flow
+>
+> none of the flows are working for restaurant 15, can you look into it?
+
+Two questions, one root cause underneath the second. Diagnosed against
+production read-only, through `diagnose.yml` — the laptop cannot reach the
+database and does not need to.
+
+### What production actually said
+
+`Diagnose → dine-in`:
+
+```
+ordering_table_flow_enabled is true for restaurants [1], sending in published.
+  15  TSK Kokapet   dine-in off  phone set   1 table(s)  · 0/12 photographed
+```
+
+`Diagnose → flow-published`:
+
+```
+1664840652026418  PUBLISHED  NOKVO Dine table v2    (superseded…)
+2782355308825171  PUBLISHED  NOKVO Dine order v3.5  (superseded…)
+2386916785460746  PUBLISHED  NOKVO Dine order v2.1  (superseded…)
+1536258854490942  PUBLISHED  NOKVO Dine tracking    (superseded…)
+1376573964626580  PUBLISHED  NOKVO Dine customize   (superseded…)
+1426173412812830  PUBLISHED  NOKVO Dine order       (superseded…)
+  checkout v3: not provisioned
+  checkout v2: not provisioned
+```
+
+Every name the code asks for, published on the WABA. Every column holding its
+id, NULL — except `table_flow_id`.
+
+### Dine-in: two gates, neither of them a bug
+
+1. **`restaurants.dine_in_enabled` was off.** `_seat_from_scan` returns None
+   before it even looks for a table code, so the diner got the ordinary
+   greeting. `Repair → dine-in` with `restaurant_id=15, dine_in=on` is the task
+   that writes it; **still outstanding at the time of writing** — the dispatch
+   was refused locally as a production write, and it is one command.
+2. **`ordering_pilot_restaurant_ids` was `[1]`** — an id no restaurant has.
+
+The second gate is the interesting one. **`table_flow.enabled` no longer reads
+the pilot list.** Every other gated feature copies the same two-part test
+because none of them has a per-tenant gate; dine-in does, and it is the column
+above — written by `app.dine_in.enable set`, the command that exists *because*
+nothing else could write it. Consulting a shared list as well meant a kitchen
+could be switched on by the one command built to switch it on, pass every check
+that command reports, and still get the conversational path.
+
+The list was stale precisely because it is shared by seven features that each
+want a different answer. Fixing it there would have meant giving TSK Kokapet
+fast checkout, batch ordering **and diner payments** — and `payments.enabled`'s
+own warning is that switching it on makes every new order invisible to the
+kitchen until it is paid for. A gate with one tenant's name in it cannot be
+both.
+
+`app/dine_in/enable.py` stopped naming the list too. Reporting a check that no
+longer happens is worse than not reporting it.
+
+### The outage underneath: a refusal that could not be recovered from
+
+`ensure_order_flow` raised on finding a PUBLISHED flow already carrying the name
+it was asked for:
+
+```
+flow 2782355308825171 is PUBLISHED; this reconciler will not edit it
+```
+
+**Refusing to edit was right. Also refusing to return the id was the bug.**
+Every caller stores what that function returns, and every caller catches the
+exception into a `log.warning` — so the raise protected nothing and left the
+*column* null. A null column is not a degraded rung, it is no rung:
+`not_provisioned`, the chat path, and the next tick asking the same question and
+getting the same refusal. Permanent by construction, and it reads on every
+dashboard as "this tenant was never set up".
+
+The one flow that worked is the proof: `NOKVO Dine table v2` is the only object
+the reconciler created **itself**, as a draft, so the column was written before
+anybody published it.
+
+A name match is not a guess. The name **is** the version — stated on every
+`NAME` constant in `app/chat/` — so a published flow carrying the name we just
+asked for *is* that flow, already live and needing nothing done to it.
+Recording its id costs no Graph call. Reaching that branch at all means we lost
+the id of a live flow, because each `_provision_*` returns early while its
+stored id still carries the current name. So it is recovery, and it was the only
+route back that was not a hand-typed UPDATE against production.
+
+### Two instruments that were lying
+
+Both found while reading the reports above, and both the same drift this
+repository keeps paying for.
+
+**`flows status` crashed on the first account.** `_tracking_endpoint()` became
+`_tracking_endpoint(account)` when endpoints went per-WABA; the call site in
+`app/onboarding/flows.py` never followed. `TypeError` after restaurant 15
+printed, nothing for anyone else — in the tool written to make "why is this
+tenant not getting flows" answerable.
+
+**The WABA inventory called the live dine-in flow "superseded".** `_flow_inventory`
+retyped the flow columns instead of reading `flows.FLOWS`, and omitted
+`table_flow_id`. That line was read during this diagnosis and said the exact
+opposite of the truth. `FLOWS` is at the top of `app/onboarding/flows.py`
+because this list had already drifted three times; this was the fourth, and the
+worst, because the instrument asserted that nothing was wrong. It now reads the
+table, and the table flow is diffed alongside v2 and v3 — it is endpoint-backed
+too, so it has both failure modes that diff exists to find.
+
+### Deliberately left alone
+
+- **`ordering_pilot_restaurant_ids` still says `[1]`.** Six features still read
+  it, and whether TSK Kokapet should have diner payments is a commercial
+  decision, not a fix for this. It is now visible rather than load-bearing for
+  dine-in.
+- **The adopted flows keep the `endpoint_uri` they were born with.**
+  `_repair_tracking_endpoint` repairs the tracker only. These objects were
+  created by this codebase on this account, so their endpoint is already this
+  tenant's — but `Diagnose → flow-published` now prints and compares it for the
+  table flow as well, which is where that would show up.
+- **No republish.** Nothing here edits a published flow, which is the whole
+  point of the change.
+- **12 dishes, 0 photographed.** The form renders as titles. `menu_data` omits
+  the key rather than sending a broken image, so it orders food perfectly well;
+  `Repair → thumbnails` cannot help until a dish has a photograph.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `app/onboarding/meta.py` — a PUBLISHED name match is adopted, not refused |
+| Fixed | `app/onboarding/flows.py` — `_tracking_endpoint(a)`, so `status` survives row one |
+| Fixed | `app/diagnose.py` — inventory reads `flows.FLOWS`; the table flow is diffed |
+| Changed | `app/chat/table_flow.py` — `enabled` drops the pilot list |
+| Changed | `app/dine_in/enable.py` — the report stops naming a gate nobody reads |
+| Pinned | published-and-untracked recovery, end to end, against the real `ensure_order_flow` |
+| Pinned | the pilot list does not gate dine-in; the deployment switch still does |
+| Pinned | `flows status` prints every account; the inventory never says "superseded" about a flow we hold |

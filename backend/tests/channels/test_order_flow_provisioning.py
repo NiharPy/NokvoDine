@@ -18,7 +18,7 @@ import json
 
 import pytest
 
-from app.onboarding.meta import MetaOnboardingProvider, OnboardingError
+from app.onboarding.meta import MetaOnboardingProvider
 
 WABA = "1883338595976435"
 TOKEN = "EAA-test"
@@ -141,19 +141,80 @@ async def test_a_flow_belonging_to_another_name_is_left_alone(
     assert graph.calls[1]["path"] == f"{WABA}/flows"  # created, not updated
 
 
-async def test_a_published_flow_is_refused_rather_than_attempted(
+async def test_a_published_flow_is_adopted_rather_than_edited(
     provider, monkeypatch
 ):
-    """Meta rejects the update anyway; swallowing that would leave the tenant on
-    an old layout while reporting success."""
+    """⚠️ **THE REFUSAL THAT TOOK EVERY FLOW ON THE LIVE TENANT OUT OF SERVICE.**
+
+    This used to raise, reasoning that "Meta rejects the update anyway;
+    swallowing that would leave the tenant on an old layout while reporting
+    success". The first clause became false — editing a published Flow is
+    documented — and the second was answering a question nobody had asked. The
+    caller is not offered an old layout: every one of them stores what this
+    returns and catches this exception into a `log.warning`, so the raise left
+    the COLUMN NULL, and a null column means `not_provisioned` and the chat
+    path, on every tick, forever.
+
+    Restaurant 15 on 2026-10-11, the only tenant in production: five flow names
+    the code asks for, all PUBLISHED on the WABA, all five columns NULL. The
+    only flow that worked was the one the reconciler had created itself as a
+    draft — so the column was written before anybody published it.
+
+    ⚠️ ADOPTION IS NOT AN EDIT, which is the whole reason it is allowed. One
+    Graph call, the list; nothing is written to Meta.
+    """
     graph = _Graph({"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]})
     monkeypatch.setattr(provider, "_request", graph)
 
-    with pytest.raises(OnboardingError) as caught:
+    result = await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    assert result["id"] == "9001", "the id is the thing the caller needs"
+    assert result["status"] == "PUBLISHED"
+    assert result["validation_errors"] == []
+    assert len(graph.calls) == 1, "adopting must not write to Meta"
+
+
+async def test_adoption_is_announced_rather_than_silent(
+    provider, monkeypatch, caplog
+):
+    """⚠️ IT MEANS WE LOST THE ID OF A LIVE FLOW, which is worth a line.
+
+    Each `_provision_*` returns early while its stored id still carries the
+    current name, so reaching the adoption branch at all says the column was
+    null or pointed elsewhere. Recovering silently would make the next
+    occurrence just as hard to find as this one was.
+    """
+    import logging
+
+    graph = _Graph({"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]})
+    monkeypatch.setattr(provider, "_request", graph)
+
+    with caplog.at_level(logging.WARNING):
         await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
 
-    assert "PUBLISHED" in str(caught.value)
-    assert len(graph.calls) == 1
+    assert "9001" in caplog.text
+    assert NAME in caplog.text
+    assert "not edited" in caplog.text
+
+
+async def test_a_published_flow_is_never_edited_back_into_draft(
+    provider, monkeypatch
+):
+    """⚠️ **THE HALF OF THE OLD REFUSAL THAT WAS RIGHT, PINNED SEPARATELY.**
+
+    An edit returns a Flow to DRAFT — Meta's Lifecycle page — and a DRAFT
+    renders only to numbers holding a role on the app. This function is reached
+    by the hourly reconciler, so a `POST /<FLOW_ID>/assets` against a published
+    object would take a live checkout out of service until somebody noticed.
+    Adoption must not have quietly become an update.
+    """
+    graph = _Graph({"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]})
+    monkeypatch.setattr(provider, "_request", graph)
+
+    await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    assert [c["method"] for c in graph.calls] == ["GET"]
+    assert not any("assets" in c["path"] for c in graph.calls)
 
 
 async def test_validation_errors_are_returned_rather_than_swallowed(

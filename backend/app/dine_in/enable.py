@@ -123,20 +123,23 @@ async def _menu(db, restaurant_id: int) -> tuple[int, int, int]:
 def _setting_note() -> str:
     """The deployment-wide gate, said once at the top of `status`.
 
-    ⚠️ `ordering_pilot_restaurant_ids` IS REPORTED EVEN WHEN EMPTY, because
-    `app/core/config.py` warns in capitals that "EMPTY MEANS EVERY RESTAURANT,
-    NOT NONE" — a reader who assumes the opposite is the failure this line is
-    here to prevent.
+    ⚠️ **`ordering_pilot_restaurant_ids` IS GONE FROM HERE, AND REPORTING IT WAS
+    WORSE THAN NOT REPORTING IT (§223).** This line used to name the pilot list
+    as dine-in's second gate, which was true of the code and is the reason the
+    report could be read in full, agreed with in full, and still not explain why
+    a table got the chat path: the list held `[1]`, the only tenant is 15, and
+    nothing on screen connected a stale id in a shared list to "dine-in off".
+    `table_flow.enabled` no longer consults it — dine-in's per-tenant gate is
+    the column this very command writes — so naming it here would now describe a
+    check that does not happen. Deployment switch, then the column, and the
+    column is the per-restaurant answer.
     """
     if not settings.ordering_table_flow_enabled:
         return (
             "ordering_table_flow_enabled is FALSE for this deployment — no table "
             "scan reaches the Flow\n  anywhere, whatever the column below says."
         )
-    pilots = settings.ordering_pilot_restaurant_ids
-    where = (
-        f"restaurants {sorted(pilots)}" if pilots else "EVERY restaurant (the list is empty)"
-    )
+    where = "every restaurant whose dine-in column below is on"
     published = "published" if settings.ordering_table_flow_published else "DRAFT mode"
     # ⚠️ **THE FOURTH GATE, ADDED LATE AND REPORTED HERE FOR §197's REASON.**
     # §205 made how a table PAYS a deployment setting and this report did not

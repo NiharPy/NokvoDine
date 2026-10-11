@@ -852,3 +852,179 @@ async def test_a_flow_that_still_carries_its_name_is_left_alone(
 # not match `cart_flow_v2_id`, so it could not see the two checkout flows this
 # file's history is entirely about. A guard blind to what it guards reports
 # green, which is worse than not having one.
+
+
+# --------------------------------------------- published, live, and untracked
+#
+# ⚠️ **PRODUCTION, 2026-10-11, RESTAURANT 15 — THE ONLY TENANT.** Every flow
+# name the code asks for existed on the WABA and was PUBLISHED; every column
+# holding its id was NULL. Six flows provisioned, one usable: `NOKVO Dine table
+# v2`, the only one the reconciler had created ITSELF as a draft, so its column
+# was written before anybody published it.
+#
+# `ensure_order_flow` raised on a PUBLISHED name match, each `_provision_*`
+# caught that into a `log.warning`, and the column stayed null — so the next
+# tick asked the same question and got the same refusal. Permanent, and
+# invisible: the symptom is `not_provisioned` on the send path, which reads as
+# "this tenant was never set up".
+
+
+class PublishedWaba(FakeMeta):
+    """A WABA already holding a PUBLISHED flow under every name we ask for.
+
+    ⚠️ **IT DRIVES THE REAL `ensure_order_flow`, NOT A STUB.** `FakeMeta` above
+    answers with a fresh id for any name, which is the one shape that cannot
+    reproduce this: the bug lives in the branch that decides what to do about an
+    existing PUBLISHED object, so a fake that never has one tests nothing.
+    """
+
+    def __init__(self, names: tuple[str, ...]) -> None:
+        super().__init__()
+        self.published = {name: f"live-{i}" for i, name in enumerate(names, 1)}
+        self.writes: list[tuple[str, str]] = []
+
+    def _provider(self, monkeypatch):
+        from app.onboarding.meta import MetaOnboardingProvider
+
+        monkeypatch.setattr(
+            "app.core.config.settings.whatsapp_app_id", "1380264684311808"
+        )
+        monkeypatch.setattr("app.core.config.settings.whatsapp_app_secret", "s")
+        provider = MetaOnboardingProvider()
+
+        async def _request(method, path, **kwargs):
+            if method == "GET" and path.endswith("/flows"):
+                return {
+                    "data": [
+                        {"id": fid, "name": name, "status": "PUBLISHED"}
+                        for name, fid in self.published.items()
+                    ]
+                }
+            self.writes.append((method, path))
+            return {"id": "newly-created"}
+
+        provider._request = _request  # noqa: SLF001
+        return provider
+
+    def bind(self, monkeypatch) -> None:
+        provider = self._provider(monkeypatch)
+
+        async def _ensure(waba_id, token, name, flow_json, endpoint_uri=None):
+            self.calls.append(name)
+            return await provider.ensure_order_flow(
+                waba_id, token, name, flow_json, endpoint_uri=endpoint_uri
+            )
+
+        self.ensure_order_flow = _ensure
+
+
+async def test_published_flows_with_null_columns_are_recovered(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ **THE OUTAGE, END TO END: SIX FLOWS LIVE, EVERY COLUMN NULL.**
+
+    Before §223 this asserted nothing could be done. `ensure_order_flow` raised
+    `OnboardingError(permanent=True)` on each name match, `repair_flows`
+    reported "repaired nothing", and the tenant stayed on the chat path with no
+    route back short of a hand-typed UPDATE against production.
+    """
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.chat import table_flow
+    from app.onboarding.service import (
+        CUSTOMIZE_FLOW_NAME,
+        ORDER_FLOW_NAME,
+        TRACKING_FLOW_NAME,
+    )
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    assert account.cart_flow_id is None, "production's starting state"
+
+    meta = PublishedWaba(
+        (
+            ORDER_FLOW_NAME,
+            CUSTOMIZE_FLOW_NAME,
+            TRACKING_FLOW_NAME,
+            v2.NAME,
+            v3.NAME,
+            table_flow.NAME,
+        )
+    )
+    meta.bind(monkeypatch)
+
+    fixed = await _service(db, meta).repair_flows(account)
+
+    assert set(fixed) >= {
+        "cart", "customize", "tracking", "checkout_v2", "checkout_v3", "table",
+    }, f"every live flow must be recovered, got {fixed}"
+    # The ids are Meta's own, not newly minted objects abandoning live ones.
+    assert account.cart_flow_id == meta.published[ORDER_FLOW_NAME]
+    assert account.customize_flow_id == meta.published[CUSTOMIZE_FLOW_NAME]
+    assert account.tracking_flow_id == meta.published[TRACKING_FLOW_NAME]
+    assert account.cart_flow_v2_id == meta.published[v2.NAME]
+    assert account.cart_flow_v3_id == meta.published[v3.NAME]
+    assert account.table_flow_id == meta.published[table_flow.NAME]
+
+
+async def test_recovery_does_not_touch_a_single_published_flow(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ **THE RULE THE OLD REFUSAL EXISTED TO KEEP, AND IT STILL HOLDS.**
+
+    An edit returns a Flow to DRAFT, and a DRAFT renders only to numbers holding
+    a role on the Meta app — so a reconciler that edited a live checkout would
+    take every tenant out of service until somebody noticed and republished.
+    Recovery reads the WABA listing and writes nothing.
+    """
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.chat import table_flow
+    from app.onboarding.service import (
+        CUSTOMIZE_FLOW_NAME,
+        ORDER_FLOW_NAME,
+        TRACKING_FLOW_NAME,
+    )
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    meta = PublishedWaba(
+        (
+            ORDER_FLOW_NAME,
+            CUSTOMIZE_FLOW_NAME,
+            TRACKING_FLOW_NAME,
+            v2.NAME,
+            v3.NAME,
+            table_flow.NAME,
+        )
+    )
+    meta.bind(monkeypatch)
+
+    await _service(db, meta).repair_flows(account)
+
+    assert meta.writes == [], f"a published flow was written to: {meta.writes}"
+
+
+async def test_a_name_with_no_published_flow_is_still_created(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ ADOPTION MUST NOT HAVE BECOME "NEVER CREATE ANYTHING".
+
+    A WABA holding some of our names and not others is the ordinary case — the
+    one a version bump produces. The bumped name has no object yet and must get
+    one, as a DRAFT, exactly as before.
+    """
+    from app.chat import table_flow
+    from app.onboarding.service import ORDER_FLOW_NAME
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    # Everything published except the table flow, whose NAME has just moved on.
+    meta = PublishedWaba((ORDER_FLOW_NAME,))
+    meta.bind(monkeypatch)
+
+    await _service(db, meta).repair_flows(account)
+
+    assert account.cart_flow_id == meta.published[ORDER_FLOW_NAME], "adopted"
+    assert account.table_flow_id == "newly-created", "created"
+    assert any(
+        method == "POST" and path.endswith("/flows") for method, path in meta.writes
+    ), f"the missing flow was never created: {meta.writes}"
+    assert table_flow.NAME in meta.calls

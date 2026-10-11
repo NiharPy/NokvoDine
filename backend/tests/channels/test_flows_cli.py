@@ -15,6 +15,8 @@ whatever the command line did.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.onboarding import flows
@@ -124,6 +126,56 @@ def test_every_flow_column_on_the_model_is_in_the_table():
     assert in_table - on_model == set(), "table names a column the model lacks"
 
 
+async def test_the_inventory_never_calls_a_flow_we_send_superseded():
+    """⚠️ **THE FOURTH DRIFT OF THE SAME LIST, IN THE REPORT BUILT TO BE
+    BELIEVED (§223).**
+
+    `app/diagnose.py:_flow_inventory` retyped the flow columns instead of
+    reading `FLOWS`, and omitted `table_flow_id`. So a WABA listing printed the
+    dine-in form we actively send as "(superseded; still tappable in old
+    chats)" — and that line was read during the 2026-10-11 diagnosis of
+    restaurant 15, where it said the exact opposite of the truth: the column was
+    set and the object was live.
+
+    The three earlier drifts of this list were costly because the id was
+    stored, so nothing looked wrong. This one was worse: the instrument
+    asserted that nothing was wrong.
+    """
+    import app.diagnose as diagnose
+
+    held = {attr: f"id-{i}" for i, (_, attr) in enumerate(flows.FLOWS, 1)}
+    account = SimpleNamespace(waba_id="waba-1", **held)
+
+    class _Listing:
+        async def get(self, url, **kwargs):
+            return SimpleNamespace(
+                json=lambda: {
+                    "data": [
+                        {"id": flow_id, "name": attr, "status": "PUBLISHED"}
+                        for attr, flow_id in held.items()
+                    ]
+                }
+            )
+
+    # Captured through the module's own printing, which is what an operator
+    # reads — asserting on `ours` directly would pass against the retyped list.
+    import contextlib
+    import io
+
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        await diagnose._flow_inventory(_Listing(), "v23.0", "tok", account)
+    printed = buffer.getvalue().splitlines()
+
+    assert "superseded" not in buffer.getvalue(), (
+        "a flow whose id we hold was reported as one we no longer send"
+    )
+    for _, attr in flows.FLOWS:
+        assert any(f"<- {attr}" in line for line in printed), (
+            f"{attr} is held on the account and the inventory did not say so"
+        )
+
+
 def test_the_names_are_unique_and_match_repairs_vocabulary():
     """An operator who read "repaired checkout_v3" should be able to type
     `publish 1 checkout_v3`. The names are shared on purpose."""
@@ -201,3 +253,60 @@ def test_the_probe_stores_nothing_it_could_be_mistaken_for():
     """
     assert flows.PROBE_NAME not in [label for label, _ in flows.FLOWS]
     assert "probe" not in [label for label, _ in flows.FLOWS]
+
+
+# ------------------------------------------------- status, over every account
+
+
+async def test_status_reports_every_account_and_not_only_the_first(
+    db, restaurant, other_restaurant, make_account, monkeypatch, capsys
+):
+    """⚠️ **THE REPORT USED TO DIE ON THE FIRST ROW, AND THE ID BEING SET IS
+    WHAT MADE THAT INVISIBLE.**
+
+    `_status` ends each account with a note about why the tracker could not
+    provision, and it called `_tracking_endpoint()` with no argument — true when
+    the line was written, false since the endpoint became one per WABA. So the
+    command raised `TypeError` after printing the FIRST restaurant and printed
+    nothing for any other, which is the §68 shape in the tool built to make §68
+    answerable: `flows status` is what somebody runs to find out why a tenant is
+    not getting flows, and on a deployment with more than one tenant it answered
+    for one of them and then crashed.
+
+    Measured against production on 2026-10-11 while diagnosing why a table scan
+    sent no Flow: restaurant 15 printed, then the traceback.
+
+    ⚠️ TWO ACCOUNTS, BECAUSE ONE CANNOT CATCH IT. The first row is printed
+    before the crash, so a single-account test passes against the bug.
+    """
+    first = await make_account(restaurant)
+    second = await make_account(other_restaurant)
+    # One has no tracker, so the note that crashed is actually reached; the
+    # other has one, so the branch that skips it is exercised too.
+    first.tracking_flow_id = None
+    second.tracking_flow_id = "tracking-1"
+    await db.commit()
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _session():
+        yield db
+
+    monkeypatch.setattr(flows, "SessionLocal", _session)
+    # ⚠️ NO GRAPH CALL. `_meta_status` asks Meta for each stored flow's status;
+    # what this test is about is the loop around it.
+    monkeypatch.setattr(flows, "_meta_status", lambda account: _none())
+
+    assert await flows._status() == 0
+
+    out = capsys.readouterr().out
+    assert f"restaurant {restaurant.id}" in out
+    assert f"restaurant {other_restaurant.id}" in out, (
+        "the second account was never printed — the report died on the first"
+    )
+
+
+async def _none() -> dict[str, str]:
+    """`_meta_status`'s answer when it cannot ask. Awaited, so it is a coroutine."""
+    return {}

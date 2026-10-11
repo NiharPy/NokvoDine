@@ -44,6 +44,35 @@ async def test_status_names_the_deployment_gate_before_any_row(db, restaurant, c
     assert "whatever the column below says" in out
 
 
+async def test_status_does_not_name_the_pilot_list_as_a_dine_in_gate(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ **THE REPORT THAT COULD BE READ IN FULL AND STILL NOT EXPLAIN IT.**
+
+    `_setting_note` used to name `ordering_pilot_restaurant_ids` as dine-in's
+    second gate, and in production on 2026-10-11 that list held `[1]` while the
+    only tenant was 15 — so a table scan got the chat path and the one report
+    built to answer "what is blocking dine-in" printed the blocker as ordinary
+    configuration. §223 removed the check from `table_flow.enabled`; naming it
+    here would now describe a check that does not happen, which is the worse of
+    the two failures.
+    """
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_pilot_restaurant_ids",
+        [restaurant.id + 1000],
+    )
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "ordering_table_flow_enabled is true" in out
+    assert "pilot" not in out.lower(), "a gate that is no longer read"
+    assert str(restaurant.id + 1000) not in out
+
+
 async def test_turning_it_on_says_it_still_will_not_work(db, restaurant, capsys):
     """The write succeeds and the feature does not. Both get said."""
     assert await set_state(db, restaurant.id, "on") == 0
@@ -85,8 +114,14 @@ async def test_a_ready_restaurant_is_told_it_is_ready_and_in_draft(
     monkeypatch.setattr(
         "app.dine_in.enable.settings.ordering_table_flow_published", False
     )
+    # ⚠️ **A LIST THIS RESTAURANT IS NOT IN, WHICH USED TO BE `[]`.** Empty was
+    # the only value that let this test pass while the pilot list gated
+    # dine-in, so the line pinned the fixture rather than the behaviour. §223
+    # stopped `table_flow.enabled` reading the list, and a value that excludes
+    # this tenant is what proves it.
     monkeypatch.setattr(
-        "app.dine_in.enable.settings.ordering_pilot_restaurant_ids", []
+        "app.dine_in.enable.settings.ordering_pilot_restaurant_ids",
+        [restaurant.id + 1000],
     )
     restaurant.whatsapp_phone = "919000000000"
     await db.commit()

@@ -144,10 +144,34 @@ EXAMPLE_IMAGE = (
 
 
 def enabled(restaurant_id: int) -> bool:
-    return settings.ordering_table_flow_enabled and (
-        not settings.ordering_pilot_restaurant_ids
-        or restaurant_id in settings.ordering_pilot_restaurant_ids
-    )
+    """Whether this deployment sends the dine-in form at all.
+
+    ⚠️ **NO PILOT LIST, AND READING ONE HERE MADE THE DOCUMENTED SWITCH A
+    PLACEBO (§223).** Every other gated feature copies the same two-part test —
+    a deployment switch AND `ordering_pilot_restaurant_ids` — because none of
+    them has a per-tenant gate of its own. Dine-in does: `restaurants.
+    dine_in_enabled`, the column `app/dine_in/enable.py` exists to write and
+    `_seat_from_scan` checks before it will even recognise a table code. Asking
+    the pilot list as well means a restaurant can be switched on by the one
+    command built to switch it on, pass every check that command reports, and
+    still silently get the conversational path.
+
+    Measured in production on 2026-10-11: the list held `[1]`, a restaurant id
+    that does not exist — the only tenant is 15 — so `offer` returned
+    `not_enabled` for the one kitchen doing table service, and `flows status`
+    showed a PUBLISHED `NOKVO Dine table v2` that nothing could send. The list
+    had gone stale because it is shared with six features that each want a
+    different answer, which is the second argument for not consulting it here:
+    the only way to let one tenant order at a table was to also give them fast
+    checkout, batch ordering and diner payments — and `payments.enabled`'s own
+    warning is that switching it on makes every new order invisible to the
+    kitchen until it is paid for.
+
+    `restaurant_id` is kept in the signature. The caller has it, every sibling
+    `enabled()` takes it, and a per-tenant refusal belongs here if one is ever
+    needed again.
+    """
+    return settings.ordering_table_flow_enabled
 
 
 def flow_json() -> dict:

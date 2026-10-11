@@ -243,12 +243,23 @@ async def _status() -> int:
             # The tracker is the only flow with a data-exchange endpoint, so it
             # can be null while the other two are fine — a different fault with
             # the same symptom. See README §68.
+            #
+            # ⚠️ **PER ACCOUNT, AND CALLING IT WITH NO ARGUMENT CRASHED THE WHOLE
+            # REPORT.** `_tracking_endpoint` took no argument when this line was
+            # written and takes one now — one endpoint per WABA, because a
+            # request that names no tenant cannot have its private key chosen.
+            # The call here was never updated, so `flows status` raised
+            # `TypeError` on the FIRST account and printed nothing for any of
+            # the others: the §68 shape once more, where the tool built to make
+            # a thing answerable is the thing that is broken. Verified against
+            # production on 2026-10-11 — restaurant 15 printed, then the
+            # traceback.
             from app.onboarding.service import _tracking_endpoint
 
-            if not a.tracking_flow_id and _tracking_endpoint() is None:
+            if not a.tracking_flow_id and _tracking_endpoint(a) is None:
                 print(
-                    "  ⚠️ tracking flow cannot provision: PUBLIC_BASE_URL or "
-                    "DELIVERY_CALLBACK_TOKEN is unset"
+                    "  ⚠️ tracking flow cannot provision: PUBLIC_BASE_URL is "
+                    "unset, or this account has no flow_endpoint_token"
                 )
             print()
     return 0

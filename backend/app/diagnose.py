@@ -693,6 +693,7 @@ async def _flow_published() -> int:
     from app.channels.meta import GRAPH_VERSION
     from app.chat import order_flow_v2 as v2
     from app.chat import order_flow_v3 as v3
+    from app.chat import table_flow
     from app.core import crypto
     from app.core.crypto import decrypt_json
     from app.onboarding.service import _tracking_endpoint
@@ -731,9 +732,18 @@ async def _flow_published() -> int:
                 # is tapped, with no call to our endpoint at all — which is a
                 # different fault from every one this file already reports.
                 await _flow_inventory(http, GRAPH_VERSION, token, a)
+                # ⚠️ **THE TABLE FLOW IS DIFFED TOO, AND LEAVING IT OUT WAS
+                # THE SAME BLIND SPOT ONE LINE UP.** It is endpoint-backed like
+                # v2 and v3 — `_provision_table_flow` passes `endpoint_uri` —
+                # so it has both failure modes this diff exists to find: JSON
+                # that no longer matches `flow_json()`, and an `endpoint_uri`
+                # frozen at whatever it was created with. §221 bumped its NAME,
+                # which is precisely when the published object and the code
+                # answering it can part company.
                 for label, attr, module in (
                     ("checkout v3", "cart_flow_v3_id", v3),
                     ("checkout v2", "cart_flow_v2_id", v2),
+                    ("table", "table_flow_id", table_flow),
                 ):
                     flow_id = getattr(a, attr, None)
                     if not flow_id:
@@ -759,12 +769,21 @@ async def _flow_inventory(http, graph_version, token, account) -> None:
         print(f"  cannot list this WABA's flows ({type(exc).__name__})")
         return
 
+    # ⚠️ **FROM `flows.FLOWS`, NOT RETYPED — AND THE RETYPED VERSION LIED ABOUT
+    # THE ONE FLOW THAT MATTERED (§223).** This tuple omitted `table_flow_id`,
+    # so a WABA listing printed the dine-in form we actively send as
+    # "(superseded; still tappable in old chats)". Read during the 2026-10-11
+    # diagnosis of restaurant 15, that line says the opposite of the truth: the
+    # column was set and the object was live.
+    #
+    # `app/onboarding/flows.py` put `FLOWS` at the top of itself after the same
+    # list drifted from the model three times, and its comment names the cost
+    # exactly — "every occurrence was silent in the same way, because the id was
+    # stored". This was a fourth occurrence, in the report built to be believed.
+    from app.onboarding.flows import FLOWS
+
     ours = {
-        str(getattr(account, attr, "") or ""): attr
-        for attr in (
-            "cart_flow_id", "customize_flow_id", "tracking_flow_id",
-            "menu_flow_id", "cart_flow_v2_id", "cart_flow_v3_id",
-        )
+        str(getattr(account, attr, "") or ""): attr for _, attr in FLOWS
     }
     print("  every flow object on this WABA:")
     for row in listed.get("data") or []:
