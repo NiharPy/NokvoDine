@@ -27421,3 +27421,82 @@ ladder would not catch it because the send succeeds.
 | Changed | `app/diagnose.py` — `cart (static)` and `customize` are diffed too |
 | Pinned | a published tracker is refused and a draft one is still repointed |
 | Pinned | the publish form's options match `flows.FLOWS`, and both steps pass one |
+
+## 225. "The name is the version" is an invariant nothing enforced (2026-10-11)
+
+§223 adopted a PUBLISHED flow carrying the name the code asked for, on the
+argument that **the name IS the version** — stated on every `NAME` constant in
+`app/chat/`, and the reason a JSON change means a new name. The rule is real.
+Nothing enforces it, and production disproved it the same afternoon.
+
+### The measurement that mattered
+
+Adding the two static flows to `flow-published` (§224) was meant to close an
+unknown. It found one:
+
+```
+  cart (static) 1426173412812830
+    status      PUBLISHED
+    ⚠️ THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS
+
+  customize 1376573964626580
+    status      PUBLISHED
+    JSON        identical to this checkout's definition ✅
+```
+
+**`cart_flow_id` is gated by nothing.** v2, v3 and the table flow each sit
+behind a switch; the static cart flow sits behind the column being set, and it
+is a live send path — `CartFlow.offer` in `app/chat/navigation.py`, the rung
+below v2 in §103's ladder. With v2 and v3 pilot-gated off for restaurant 15, it
+is *the* rung the checkout uses.
+
+So §223 took a correct null column — `_flow_skipped("cart", "not_provisioned")`,
+falling through to the button cart, which works — and replaced it with a
+published form whose JSON this code does not build. That is a regression
+introduced in the fix, and it reached diners.
+
+### Adoption verifies now
+
+`ensure_order_flow` reads the published `FLOW_JSON` asset and compares it before
+recording an id. Published and identical: adopted, as §223 intended. Published
+and different: refused, which leaves the column null — **the behaviour §223
+removed, restored for the one case that actually warranted it.** A null column
+is the right answer for a flow that cannot work; that is what the ladder is for.
+
+The refusal names the remedy, because a published flow cannot be corrected in
+place — the edit that would fix it is the edit that demotes it to DRAFT (§224).
+Bump `NAME`, let the reconciler mint a replacement, publish that.
+
+⚠️ **AND "COULD NOT READ" IS NOT "DIFFERS".** An unreadable asset listing or a
+CDN hiccup adopts anyway and logs `JSON UNREADABLE`, for the reason
+`_flow_named` already answers True when it cannot ask: conflating the two would
+re-create the original outage out of a transient failure.
+
+### Also fixed
+
+The endpoint comparison §224 added warned on every run for the two static
+flows, whose `endpoint_uri` is correctly `None` — they carry their data in the
+send payload and have no data-exchange contract. It now says
+`none (static flow)`, and warns on the inverse instead: an endpoint-backed flow
+with nothing registered, which opens and never calls us. A report that cries
+wolf about two of five rows is one whose other warnings stop being read.
+
+### Where restaurant 15 stands
+
+| flow | state |
+|---|---|
+| table | **working** — published, endpoint correct, JSON identical, key VALID, `dine_in_enabled` on |
+| customize | published, JSON identical — safe to keep adopted |
+| cart (static) | published, **JSON drifted** — no longer adopted; falls back to the button cart |
+| checkout v2 / v3 | published, stale endpoint **and** drifted JSON; pilot-gated off, so unreachable |
+| tracking | **DRAFT** since §224 demoted it; needs one deliberate republish |
+| menu | never provisioned; `NOKVO Dine add items v1` is not on the WABA |
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `app/onboarding/meta.py` — adoption compares the published JSON first |
+| Added | `app/onboarding/meta.py` — `published_flow_json`, two hops, no bearer on the CDN one |
+| Fixed | `app/diagnose.py` — a static flow is not warned about for having no endpoint |
+| Pinned | drifted JSON is refused and names the remedy; unreadable JSON still adopts |

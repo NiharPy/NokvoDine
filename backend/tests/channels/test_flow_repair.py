@@ -907,6 +907,12 @@ class PublishedWaba(FakeMeta):
                         for name, fid in self.published.items()
                     ]
                 }
+            # ⚠️ **THE ASSET LISTING, BECAUSE ADOPTION VERIFIES NOW (§225).**
+            # An empty list reads as "could not be read", which is deliberately
+            # NOT "differs" — so these tests still adopt, and the flow they are
+            # about (a live object whose id we lost) is still recovered.
+            if method == "GET" and path.endswith("/assets"):
+                return {"data": []}
             self.writes.append((method, path))
             return {"id": "newly-created"}
 

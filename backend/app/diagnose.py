@@ -855,9 +855,22 @@ async def _diff_one_flow(
     # which is how a tracker pointed at a dead ngrok tunnel for weeks.
     # Same shape as §119's `repair_flows` and §120's `_rung`: the instrument
     # sharing the blind spot of the thing it measures.
-    print(f"    endpoint    {endpoint}")
-    if endpoint != want_endpoint:
+    # ⚠️ **A STATIC FLOW HAS NO ENDPOINT AND MUST NOT BE WARNED ABOUT (§225).**
+    # Adding `cart (static)` and `customize` to this diff (§224) made it compare
+    # their `endpoint_uri` — `None`, correctly, since they carry their data in
+    # the send payload and have no data-exchange contract at all — against this
+    # tenant's URI, and print a warning on every run. A report that cries wolf
+    # about two of its five rows is one whose other warnings stop being read.
+    print(f"    endpoint    {endpoint or 'none (static flow)'}")
+    if endpoint and endpoint != want_endpoint:
         print(f"                ⚠️ this tenant's endpoint is {want_endpoint}")
+    elif not endpoint and want_endpoint and module.__name__.endswith(
+        ("order_flow_v2", "order_flow_v3", "table_flow", "tracking_flow")
+    ):
+        # The inverse is a real fault: an endpoint-backed flow with no endpoint
+        # registered opens and nothing on our side is ever called.
+        print(f"                ⚠️ this flow is endpoint-backed and Meta has "
+              f"none registered; it should be {want_endpoint}")
     preview = (meta.get("preview") or {}).get("preview_url")
     if preview:
         print(f"    preview     {preview}")

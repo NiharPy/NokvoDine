@@ -18,7 +18,7 @@ import json
 
 import pytest
 
-from app.onboarding.meta import MetaOnboardingProvider
+from app.onboarding.meta import MetaOnboardingProvider, OnboardingError
 
 WABA = "1883338595976435"
 TOKEN = "EAA-test"
@@ -141,8 +141,54 @@ async def test_a_flow_belonging_to_another_name_is_left_alone(
     assert graph.calls[1]["path"] == f"{WABA}/flows"  # created, not updated
 
 
+def _assets(flow_json=FLOW):
+    """Meta's `/assets` answer, and the CDN body behind it.
+
+    `published_flow_json` makes two hops — the asset listing through Graph, then
+    an unauthenticated GET of the pre-signed `download_url` — so a fake that
+    scripts only the first makes every adoption read as UNREADABLE.
+    """
+    import json as _json
+
+    class _CDN:
+        status_code = 200
+        text = _json.dumps(flow_json)
+
+    async def _get(url, **kwargs):
+        return _CDN()
+
+    return (
+        {"data": [{"asset_type": "FLOW_JSON", "download_url": "https://cdn/x"}]},
+        _get,
+    )
+
+
+@pytest.fixture
+def cdn(monkeypatch):
+    """Answer the CDN hop with whatever JSON the test says is published."""
+    def _install(flow_json=FLOW):
+        listing, getter = _assets(flow_json)
+
+        class _Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url, **kwargs):
+                return await getter(url, **kwargs)
+
+        monkeypatch.setattr(
+            "app.onboarding.meta.httpx.AsyncClient", lambda **kw: _Client()
+        )
+        return listing
+
+    return _install
+
+
 async def test_a_published_flow_is_adopted_rather_than_edited(
-    provider, monkeypatch
+    provider, monkeypatch, cdn
 ):
     """⚠️ **THE REFUSAL THAT TOOK EVERY FLOW ON THE LIVE TENANT OUT OF SERVICE.**
 
@@ -163,7 +209,10 @@ async def test_a_published_flow_is_adopted_rather_than_edited(
     ⚠️ ADOPTION IS NOT AN EDIT, which is the whole reason it is allowed. One
     Graph call, the list; nothing is written to Meta.
     """
-    graph = _Graph({"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]})
+    listing = cdn(FLOW)
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]}, listing
+    )
     monkeypatch.setattr(provider, "_request", graph)
 
     result = await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
@@ -171,11 +220,13 @@ async def test_a_published_flow_is_adopted_rather_than_edited(
     assert result["id"] == "9001", "the id is the thing the caller needs"
     assert result["status"] == "PUBLISHED"
     assert result["validation_errors"] == []
-    assert len(graph.calls) == 1, "adopting must not write to Meta"
+    assert [c["method"] for c in graph.calls] == ["GET", "GET"], (
+        "adopting must not write to Meta"
+    )
 
 
 async def test_adoption_is_announced_rather_than_silent(
-    provider, monkeypatch, caplog
+    provider, monkeypatch, caplog, cdn
 ):
     """⚠️ IT MEANS WE LOST THE ID OF A LIVE FLOW, which is worth a line.
 
@@ -186,7 +237,10 @@ async def test_adoption_is_announced_rather_than_silent(
     """
     import logging
 
-    graph = _Graph({"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]})
+    listing = cdn(FLOW)
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]}, listing
+    )
     monkeypatch.setattr(provider, "_request", graph)
 
     with caplog.at_level(logging.WARNING):
@@ -198,7 +252,7 @@ async def test_adoption_is_announced_rather_than_silent(
 
 
 async def test_a_published_flow_is_never_edited_back_into_draft(
-    provider, monkeypatch
+    provider, monkeypatch, cdn
 ):
     """⚠️ **THE HALF OF THE OLD REFUSAL THAT WAS RIGHT, PINNED SEPARATELY.**
 
@@ -208,13 +262,16 @@ async def test_a_published_flow_is_never_edited_back_into_draft(
     object would take a live checkout out of service until somebody noticed.
     Adoption must not have quietly become an update.
     """
-    graph = _Graph({"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]})
+    listing = cdn(FLOW)
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]}, listing
+    )
     monkeypatch.setattr(provider, "_request", graph)
 
     await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
 
-    assert [c["method"] for c in graph.calls] == ["GET"]
-    assert not any("assets" in c["path"] for c in graph.calls)
+    assert [c["method"] for c in graph.calls] == ["GET", "GET"], "reads only"
+    assert not any(c.get("files") for c in graph.calls), "no JSON was uploaded"
 
 
 async def test_validation_errors_are_returned_rather_than_swallowed(
@@ -252,3 +309,60 @@ async def test_the_generated_flow_json_survives_a_round_trip():
     from app.chat import flow as flowmod
 
     assert json.loads(json.dumps(flowmod.flow_json())) == flowmod.flow_json()
+
+
+async def test_a_published_flow_whose_json_differs_is_not_adopted(
+    provider, monkeypatch, cdn
+):
+    """⚠️ **§223 ADOPTED ON TRUST AND PUT A BROKEN FORM IN FRONT OF DINERS.**
+
+    The argument was that the name IS the version — stated on every `NAME`
+    constant in `app/chat/` — so a PUBLISHED flow bearing the name we just asked
+    for must be the flow that name refers to. The rule is real and nothing
+    enforces it. Within hours, restaurant 15's static cart flow (`cart_flow_id`,
+    which NO switch gates, the rung below v2 in the checkout ladder) was sending
+    a published object whose JSON is not what this code builds — where a NULL
+    column had correctly been falling through to the button cart.
+
+    A null column is the RIGHT answer for a flow that cannot work. Adoption is
+    an improvement only where the published object is what this code builds.
+    """
+    listing = cdn({"version": "7.0", "screens": [{"id": "SOMETHING_ELSE"}]})
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]}, listing
+    )
+    monkeypatch.setattr(provider, "_request", graph)
+
+    with pytest.raises(OnboardingError) as caught:
+        await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    message = str(caught.value)
+    assert "not what this code builds" in message
+    assert "bump NAME" in message, "the refusal must name the remedy"
+    assert not any(c.get("files") for c in graph.calls), "and it changed nothing"
+
+
+async def test_unreadable_published_json_is_adopted_and_said_so(
+    provider, monkeypatch, caplog
+):
+    """⚠️ **"COULD NOT READ" IS NOT "DIFFERS", AND CONFLATING THEM WOULD UNDO
+    §223.** A CDN hiccup, or a flow Meta lists no FLOW_JSON asset for, must not
+    strand a tenant on the chat path again — that was the original outage, and
+    `_flow_named` already answers True when it cannot ask, for the same reason.
+
+    It is adopted, and the log says the JSON was UNREADABLE so the optimism is
+    on the record rather than implied.
+    """
+    import logging
+
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]},
+        {"data": []},  # Meta lists no FLOW_JSON asset
+    )
+    monkeypatch.setattr(provider, "_request", graph)
+
+    with caplog.at_level(logging.WARNING, logger="nokvo.onboarding.meta"):
+        result = await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    assert result["id"] == "9001"
+    assert "UNREADABLE" in caplog.text

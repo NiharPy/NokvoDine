@@ -636,10 +636,47 @@ class MetaOnboardingProvider:
             # route back. `diagnose flow-published` remains how JSON drift
             # between a published object and `flow_json()` is found; it is a
             # different question from whether we know the object's id.
+            # ⚠️ **VERIFIED BEFORE ADOPTED, AND §223 TOOK THAT ON TRUST
+            # (§225).** The argument for adoption was that the name IS the
+            # version, so a PUBLISHED flow bearing the name we just asked for
+            # must be the flow that name refers to. The rule is real and
+            # nothing enforces it: within hours of adopting, restaurant 15's
+            # static cart flow — `cart_flow_id`, which NO switch gates, the
+            # rung below v2 in §103's checkout ladder — was sending a published
+            # object whose JSON is not what this code builds, where a NULL
+            # column had correctly been falling through to the button cart.
+            #
+            # A null column is the right answer for a flow that cannot work.
+            # That is what `_flow_skipped("cart", "not_provisioned")` means and
+            # it is why the ladder has rungs. Adoption is only an improvement
+            # where the published object IS what this code builds.
+            published = None
+            try:
+                published = await self.published_flow_json(flow_id, token)
+            except Exception as exc:  # noqa: BLE001 — unreadable is not differs
+                log.warning(
+                    "could not read published JSON for flow %s (%s)",
+                    flow_id, exc,
+                )
+            if published is not None and published != flow_json:
+                # ⚠️ RAISED, WHICH LEAVES THE COLUMN NULL — the behaviour §223
+                # removed, restored for the one case that actually warranted
+                # it. A published flow cannot be corrected in place, because
+                # the edit that would fix it returns it to DRAFT (§224), so the
+                # remedy is a NEW object: bump `NAME`, let the reconciler mint
+                # it, publish deliberately.
+                raise OnboardingError(
+                    f"flow {flow_id} is PUBLISHED as {name!r} but its JSON is "
+                    "not what this code builds, so it is not safe to adopt — "
+                    "bump NAME to mint a replacement and publish that. "
+                    "`diagnose flow-published` shows the difference.",
+                    permanent=True,
+                )
             log.warning(
                 "adopting PUBLISHED flow %s named %r on waba %s — it was live "
-                "and untracked; not edited",
+                "and untracked; JSON %s; not edited",
                 flow_id, name, waba_id,
+                "verified" if published is not None else "UNREADABLE",
             )
             return {
                 "id": flow_id,
@@ -706,6 +743,48 @@ class MetaOnboardingProvider:
             "GET", flow_id, token=token, params={"fields": "endpoint_uri"}
         )
         return result.get("endpoint_uri")
+
+    async def published_flow_json(self, flow_id: str, token: str) -> dict | None:
+        """The Flow JSON Meta actually holds for this flow, or None.
+
+        ⚠️ **BECAUSE "THE NAME IS THE VERSION" IS AN INVARIANT NOTHING ENFORCES
+        (§225).** Every `NAME` constant in `app/chat/` states the rule — changed
+        JSON means a new name — and §223 leaned on it to adopt a PUBLISHED flow
+        bearing the name we asked for. Production disproved it the same day:
+        `NOKVO Dine order`, `NOKVO Dine order v2.1` and `NOKVO Dine order v3.5`
+        all carried their current name and JSON that is not what this code
+        builds. An aspiration is not a check.
+
+        ⚠️ TWO CALLS, AND THE SECOND CARRIES NO BEARER. Meta answers
+        `/<id>/assets` with a pre-signed CDN `download_url` on a different host,
+        and the house rule is that a credential goes to the service it belongs
+        to and nowhere else — `app/diagnose.py:_diff_one_flow` reads the same
+        pair the same way.
+
+        None means "could not be read", which is NOT the same as "differs" and
+        must never be treated as such by a caller deciding whether to adopt.
+        """
+        import json as _json
+
+        assets = await self._request("GET", f"{flow_id}/assets", token=token)
+        url = next(
+            (
+                item.get("download_url")
+                for item in assets.get("data") or []
+                if item.get("asset_type") == "FLOW_JSON"
+            ),
+            None,
+        )
+        if not url:
+            return None
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            response = await http.get(url)
+        if response.status_code != 200:
+            return None
+        try:
+            return _json.loads(response.text)
+        except ValueError:
+            return None
 
     async def flow_state_of(
         self, flow_id: str, token: str
