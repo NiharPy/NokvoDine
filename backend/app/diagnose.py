@@ -691,6 +691,8 @@ async def _flow_published() -> int:
     import httpx
 
     from app.channels.meta import GRAPH_VERSION
+    from app.chat import customize as customizemod
+    from app.chat import flow as flowmod
     from app.chat import order_flow_v2 as v2
     from app.chat import order_flow_v3 as v3
     from app.chat import table_flow
@@ -740,10 +742,21 @@ async def _flow_published() -> int:
                 # frozen at whatever it was created with. §221 bumped its NAME,
                 # which is precisely when the published object and the code
                 # answering it can part company.
+                # ⚠️ **THE TWO STATIC FLOWS ARE DIFFED TOO, AND THEY ARE THE
+                # ONES NOTHING GATES (§224).** v2, v3 and the table flow all
+                # sit behind a switch; `cart_flow_id` and `customize_flow_id`
+                # sit behind nothing but the column being set — so a drifted
+                # published object on either reaches a diner the moment an id
+                # is recorded, and §223's adoption records ids. They carry no
+                # endpoint, so only the JSON half of this diff applies to them;
+                # that is the half that decides whether a `navigate` payload
+                # renders against the screens Meta actually holds.
                 for label, attr, module in (
                     ("checkout v3", "cart_flow_v3_id", v3),
                     ("checkout v2", "cart_flow_v2_id", v2),
                     ("table", "table_flow_id", table_flow),
+                    ("cart (static)", "cart_flow_id", flowmod),
+                    ("customize", "customize_flow_id", customizemod),
                 ):
                     flow_id = getattr(a, attr, None)
                     if not flow_id:

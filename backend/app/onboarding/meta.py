@@ -707,6 +707,26 @@ class MetaOnboardingProvider:
         )
         return result.get("endpoint_uri")
 
+    async def flow_state_of(
+        self, flow_id: str, token: str
+    ) -> tuple[str | None, str | None]:
+        """`(status, endpoint_uri)` for one flow. One call, both answers.
+
+        ⚠️ **STATUS IS HERE BECAUSE REPOINTING AN ENDPOINT IS AN EDIT (§224).**
+        An edit returns a published Flow to DRAFT, so anything about to change a
+        flow has to know whether it is live first — and asking in two calls
+        invites a caller that asks only the convenient one, which is exactly how
+        `_repair_tracking_endpoint` came to demote a live tracker.
+        """
+        result = await self._request(
+            "GET", flow_id, token=token, params={"fields": "status,endpoint_uri"}
+        )
+        status = result.get("status")
+        return (
+            str(status).upper() if status else None,
+            result.get("endpoint_uri"),
+        )
+
     async def set_business_encryption(
         self, phone_number_id: str, token: str, public_pem: str
     ) -> bool:

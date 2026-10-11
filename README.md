@@ -27314,3 +27314,110 @@ too, so it has both failure modes that diff exists to find.
 | Pinned | published-and-untracked recovery, end to end, against the real `ensure_order_flow` |
 | Pinned | the pilot list does not gate dine-in; the deployment switch still does |
 | Pinned | `flows status` prints every account; the inventory never says "superseded" about a flow we hold |
+
+## 224. Adoption made two broken flows reachable, and one of them got demoted (2026-10-11)
+
+> how to make it work instantly with flows?
+
+§223 recorded five published-and-untracked flow ids for restaurant 15. Four
+things followed within the minute, three of them unwelcome. The answer to the
+question above is **dine-in works now and the rest deliberately does not yet** —
+and the reason is worth writing down, because "the id is recorded" and "the flow
+works" turn out to be different facts.
+
+### Dine-in: green on every measurement
+
+| | |
+|---|---|
+| `table_flow_id` | `1664840652026418` |
+| Meta status | PUBLISHED, and `ordering_table_flow_published` is true, so `draft=False` matches |
+| `endpoint_uri` | this tenant's own — `…/flows/Oy6nig…` |
+| published JSON | **identical to `table_flow.flow_json()`** |
+| Flow key | `Meta says VALID`, private half stored |
+| gates | deployment switch true, pilot list no longer read (§223), `dine_in_enabled` now **on** |
+
+One command did it — `Repair → dine-in 15 on` — because everything else was
+already true. A table scan now seats the diner and sends the form.
+
+### What adoption also did: a reconciler demoted a live tracker
+
+`_repair_tracking_endpoint` repointed the tracker's `endpoint_uri`, which had
+been frozen at an older `flow_endpoint_token` (`…/xF4rfq…`). **Repointing is an
+edit, and Meta answers an edit by returning the Flow to DRAFT.** `NOKVO Dine
+tracking` went PUBLISHED → DRAFT at 09:14Z, and the next `flow-published` run
+printed `⚠️ will not open for a diner` against it.
+
+The hazard was documented in the right place and asked in the wrong one.
+`meta.set_flow_endpoint`'s docstring already said "Safe on a DRAFT"; this
+function never checked, because for as long as it existed a tracker with a stale
+endpoint always had an id given to it at CREATE time — so the published case
+could not arise. §223 made it arise.
+
+It now refuses, at ERROR, naming the remedy. **Refusing is not leaving it
+broken, it is leaving it no more broken:** a published tracker on a dead
+endpoint opens to an error, while a DRAFT one cannot be opened at all *and*
+needs a deliberate republish to undo, with Meta keeping only the last five
+versions. A reconciler must not take a live object out of service in order to
+improve it. `flow_state_of` asks for `status` and `endpoint_uri` in one call,
+so a caller cannot ask only the convenient half.
+
+### And the workflow that publishes could not publish
+
+`publish-flows.yml` invoked `flows publish <id> --yes` with no flow name. The
+CLI stopped accepting that on purpose — `publish <id> --yes` used to publish
+every draft on the account, so shipping dine-in would have taken `checkout_v3`
+live as a side effect — and gained `test_publishing_without_a_name_refuses` to
+prove it. The workflow was never given an input to pass, so its Publish step has
+exited 2 ever since, with no `|| true` to hide it. **Last green run 2026-09-27.**
+
+Found by needing it: the tracker demoted above could not be republished by the
+only workflow that publishes. It now takes a `flow` choice whose options are
+pinned against `flows.FLOWS`, and both steps pass it — the dry run too, because
+that log is the record of what the next step made permanent.
+
+### Checkout v2 and v3: reachable ids, unusable flows
+
+Both adopted ids are PUBLISHED and both are wrong in two ways at once:
+
+```
+endpoint    https://dine.nokvo.org/api/webhooks/flows/xF4rfqZ…   (stale token)
+            ⚠️ this tenant's endpoint is …/flows/Oy6nigAvYsj…
+            ⚠️ THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS
+```
+
+**`ordering_pilot_restaurant_ids = [1]` is the only reason this is not already
+hurting diners.** `order_flow_v3.enabled(15)` is false, so neither is sent. The
+stale list that broke dine-in is, for these two, currently load-bearing.
+
+Making them work is **not** instant and must not be rushed, because a published
+flow cannot be corrected in place — the edit that would fix it is the edit that
+demotes it, which is the mistake above. The order is: bump `NAME` (the version
+*is* the name), let the reconciler mint a fresh DRAFT carrying the current JSON
+and this tenant's endpoint, publish it deliberately, **then** add 15 to the pilot
+list. Un-gating first would send a form that opens to an error, and §103's
+ladder would not catch it because the send succeeds.
+
+### Deliberately left alone
+
+- **`cart_flow_id` and `customize_flow_id` are now recorded and gated by
+  nothing.** Unlike v2, v3 and the table flow they sit behind no switch, so a
+  drifted published object reaches a diner the moment an id exists — and §223
+  recorded one for each. They are static, so only the JSON half of the diff
+  applies; both are now in `flow-published`, which is how that question becomes
+  answerable. **Unmeasured at the time of writing.**
+- **`menu_flow_id` stays NULL.** `repair_flows` has never provisioned it;
+  `NOKVO Dine add items v1` is not on the WABA at all. A different gap.
+- **`repair_flows`' docstring still says `activate()` calls "the three
+  `_provision_*` methods".** It calls seven. Left for a pass that reads the
+  whole docstring rather than patching one sentence of it.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `app/onboarding/service.py` — a PUBLISHED tracker is never repointed into DRAFT |
+| Fixed | `.github/workflows/publish-flows.yml` — takes the flow name the CLI requires |
+| Added | `app/onboarding/meta.py` — `flow_state_of`, status and endpoint in one call |
+| Changed | `app/diagnose.py` — `cart (static)` and `customize` are diffed too |
+| Pinned | a published tracker is refused and a draft one is still repointed |
+| Pinned | the publish form's options match `flows.FLOWS`, and both steps pass one |

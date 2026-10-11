@@ -25,8 +25,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2].parent
 
 #: The dispatchable workflows whose `task` input drives a `case`. `deploy.yml`
-#: and `ci.yml` have no task menu; `publish-flows.yml` takes a restaurant and a
-#: confirmation, not a choice of work.
+#: and `ci.yml` have no task menu; `publish-flows.yml` has a choice but no
+#: `case` — it passes the value straight to the CLI, which is what
+#: `test_publish_flows_names_the_flow_it_publishes` checks instead.
 WORKFLOWS = ("repair.yml", "diagnose.yml")
 
 
@@ -126,3 +127,64 @@ def test_reads_live_in_diagnose_and_writes_in_repair():
         "a write in diagnose.yml makes that file's stated contract untrue"
     )
     assert "app.dine_in.enable set" in repair
+
+
+# ----------------------------------------------------- the irreversible one
+
+
+def test_publish_flows_names_the_flow_it_publishes():
+    """⚠️ **THIS WORKFLOW COULD NOT PUBLISH ANYTHING FOR TWO WEEKS (§224).**
+
+    `flows publish <id> --yes` used to publish EVERY draft on the account, so
+    shipping dine-in would have taken `checkout_v3` live as a side effect — a
+    flow deliberately held in draft. The CLI was given a mandatory flow name and
+    a test for the refusal (`test_publishing_without_a_name_refuses`), and this
+    file was never given an input to pass: the Publish step has exited 2 ever
+    since, with no `|| true` to hide it. Last green run 2026-09-27.
+
+    The pair that drifted is the CLI's signature and this YAML, and nothing
+    connects them — the same shape as every other entry in this file. The cost
+    was found the hard way: a tracker demoted to DRAFT on 2026-10-11 could not
+    be republished by the only workflow that publishes.
+    """
+    from app.onboarding import flows
+
+    doc = _load("publish-flows.yml")
+    inputs = doc[True]["workflow_dispatch"]["inputs"]
+
+    assert "flow" in inputs, "no input naming which flow to publish"
+    offered = set(inputs["flow"]["options"])
+    vocabulary = {label for label, _ in flows.FLOWS} | {flows.EVERY}
+    assert offered == vocabulary, (
+        "the form and the CLI disagree about what can be published"
+    )
+
+    # ⚠️ BOTH STEPS, because the dry run is the record of what the next step
+    # made permanent. A dry run that refused while the publish went ahead would
+    # put the wrong thing in the log for an irreversible act.
+    runs = [
+        step["run"]
+        for step in doc["jobs"]["publish"]["steps"]
+        if "flows publish" in step.get("run", "")
+    ]
+    assert len(runs) == 2, "expected a dry run and a publish"
+    for run in runs:
+        assert "inputs.flow" in run, (
+            "a publish step that passes no flow name exits 2"
+        )
+
+
+def test_publish_flows_still_demands_the_typed_confirmation():
+    """The guard that makes the choice above safe to add. Publishing is one-way,
+    and §192's rule is that it is typed by a person who has read what they are
+    about to make permanent."""
+    doc = _load("publish-flows.yml")
+    inputs = doc[True]["workflow_dispatch"]["inputs"]
+
+    assert inputs["confirm"]["required"] is True
+    refusals = [
+        step["run"]
+        for step in doc["jobs"]["publish"]["steps"]
+        if "PUBLISH" in step.get("run", "") and "exit 1" in step.get("run", "")
+    ]
+    assert refusals, "nothing refuses a mistyped confirmation"

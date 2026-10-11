@@ -834,7 +834,9 @@ class OnboardingService:
         if not (account.tracking_flow_id and want):
             return
         try:
-            have = await meta.flow_endpoint_of(account.tracking_flow_id, token)
+            status, have = await meta.flow_state_of(
+                account.tracking_flow_id, token
+            )
         except Exception as exc:  # noqa: BLE001 — a probe must not fail a repair
             log.warning(
                 "restaurant %s: could not read the tracker's endpoint (%s)",
@@ -842,6 +844,37 @@ class OnboardingService:
             )
             return
         if have == want:
+            return
+        # ⚠️ **NEVER ON A PUBLISHED FLOW, AND THIS COST A LIVE TRACKER (§224).**
+        # Repointing is an EDIT, and Meta's answer to an edit is to return the
+        # Flow to DRAFT — which renders to nobody but role-holders.
+        # `meta.set_flow_endpoint`'s own docstring already said "Safe on a
+        # DRAFT"; this function never asked, because while it existed a tracker
+        # with a stale endpoint always had an id given to it at CREATE time, so
+        # the published case could not arise.
+        #
+        # §223 made it arise. Adopting a published-and-untracked flow fills the
+        # column, this then ran against a PUBLISHED object, and restaurant 15's
+        # `NOKVO Dine tracking` went PUBLISHED → DRAFT on 2026-10-11 at 09:14Z.
+        # Measured, not theorised: the next `diagnose flow-published` printed
+        # "⚠️ will not open for a diner" against it.
+        #
+        # ⚠️ **AND REFUSING IS NOT "LEAVING IT BROKEN", IT IS LEAVING IT NO MORE
+        # BROKEN.** A published tracker on a dead endpoint opens to an error; a
+        # DRAFT one cannot be opened at all AND needs a deliberate republish to
+        # undo, with Meta keeping only the last five versions. A reconciler must
+        # not take a live object out of service in order to improve it — that is
+        # `flows publish`'s job, behind the workflow gated on typing PUBLISH.
+        # ERROR, not WARNING, because somebody has to act on it.
+        if status == "PUBLISHED":
+            log.error(
+                "restaurant %s: tracker %s is PUBLISHED and points at %s, not "
+                "this tenant's own — NOT repointed, because an edit would "
+                "return it to DRAFT and stop it reaching diners. Repoint and "
+                "republish deliberately: flows publish %s tracking",
+                account.restaurant_id, account.tracking_flow_id, have,
+                account.restaurant_id,
+            )
             return
         try:
             await meta.set_flow_endpoint(account.tracking_flow_id, token, want)

@@ -37,6 +37,13 @@ class FakeMeta:
     async def flow_endpoint_of(self, flow_id, token):
         return self.registered_endpoint
 
+    #: What Meta says this flow's status is. DRAFT by default, because that is
+    #: what `ensure_order_flow` creates and what a repoint is safe on.
+    flow_status = "DRAFT"
+
+    async def flow_state_of(self, flow_id, token):
+        return self.flow_status, self.registered_endpoint
+
     async def set_flow_endpoint(self, flow_id, token, endpoint_uri):
         self.registered_endpoint = endpoint_uri
         self.repointed.append((flow_id, endpoint_uri))
@@ -1028,3 +1035,87 @@ async def test_a_name_with_no_published_flow_is_still_created(
         method == "POST" and path.endswith("/flows") for method, path in meta.writes
     ), f"the missing flow was never created: {meta.writes}"
     assert table_flow.NAME in meta.calls
+
+
+# ------------------------------------------- a repoint must not demote a flow
+
+
+async def test_a_published_tracker_is_not_repointed_into_draft(
+    db, restaurant, make_account, monkeypatch, caplog
+):
+    """⚠️ **§223 BROKE THIS AND PRODUCTION SHOWED IT WITHIN THE MINUTE.**
+
+    Repointing an endpoint is an EDIT, and Meta answers an edit by returning the
+    Flow to DRAFT — which renders to nobody but role-holders. While a tracker's
+    id could only have come from a CREATE, a stale endpoint always sat on a
+    DRAFT and the question never arose. Adoption fills the column from a
+    PUBLISHED object, so it arose immediately: restaurant 15's `NOKVO Dine
+    tracking` went PUBLISHED → DRAFT on 2026-10-11 at 09:14Z, and the next
+    `flow-published` run printed "will not open for a diner" against it.
+
+    ⚠️ REFUSING LEAVES IT NO MORE BROKEN, which is the whole argument. A
+    published tracker on a dead endpoint opens to an error; a DRAFT one cannot
+    be opened at all and needs a deliberate republish to undo. A reconciler does
+    not take a live object out of service to improve it.
+    """
+    import logging
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.cart_flow_id = "a"
+    account.customize_flow_id = "b"
+    account.tracking_flow_id = "live-tracker"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_v2_id = "v2"
+    account.cart_flow_v3_id = "v3"
+    account.table_flow_id = "table"
+    await db.commit()
+
+    from app.onboarding import service as service_mod
+
+    async def _named(acct, name, flow_id):
+        return True
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+
+    meta = FakeMeta()
+    meta.flow_status = "PUBLISHED"
+    meta.registered_endpoint = "https://somewhere.else/api/webhooks/flows/old"
+
+    with caplog.at_level(logging.ERROR):
+        await _service(db, meta).repair_flows(account)
+
+    assert meta.repointed == [], "a PUBLISHED flow was edited back into DRAFT"
+    assert "NOT repointed" in caplog.text, "and nobody was told"
+    assert "flows publish" in caplog.text, "the refusal must name the remedy"
+
+
+async def test_a_draft_tracker_is_still_repointed(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ THE CASE THE GUARD MUST NOT SWALLOW. A dead ngrok tunnel and then a
+    shared callback token both left a DRAFT tracker pointing nowhere, and
+    repointing one is free — it is already out of service."""
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.cart_flow_id = "a"
+    account.customize_flow_id = "b"
+    account.tracking_flow_id = "draft-tracker"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.cart_flow_v2_id = "v2"
+    account.cart_flow_v3_id = "v3"
+    account.table_flow_id = "table"
+    await db.commit()
+
+    from app.onboarding import service as service_mod
+
+    async def _named(acct, name, flow_id):
+        return True
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+
+    meta = FakeMeta()
+    meta.flow_status = "DRAFT"
+    meta.registered_endpoint = "https://somewhere.else/api/webhooks/flows/old"
+
+    await _service(db, meta).repair_flows(account)
+
+    assert [flow_id for flow_id, _ in meta.repointed] == ["draft-tracker"]

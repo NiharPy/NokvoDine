@@ -20,9 +20,34 @@ on:
   workflow_dispatch:
     inputs:
       restaurant_id:
-        description: Restaurant id whose DRAFT flows should be published
+        description: Restaurant id whose DRAFT flow should be published
         required: true
         type: string
+      # ⚠️ **WITHOUT THIS THE WORKFLOW COULD NOT PUBLISH ANYTHING (§224).** It
+      # invoked `flows publish <id> --yes` with no flow name, and the CLI stopped
+      # accepting that deliberately: `publish <id> --yes` used to publish EVERY
+      # draft on the account, so shipping dine-in would have taken `checkout_v3`
+      # live as a side effect. The CLI grew the argument and gained a test for
+      # the refusal; this file was never given the input to pass, so the Publish
+      # step has exited 2 since. Last green run 2026-09-27 — before the change.
+      #
+      # ⚠️ A CLOSED CHOICE, matching `flows.FLOWS`' vocabulary exactly, so an
+      # operator who read "repaired checkout_v3" can pick `checkout_v3`. `all`
+      # is listed last and still has to be chosen on purpose.
+      flow:
+        description: Which flow to publish - this cannot be undone
+        required: true
+        default: tracking
+        type: choice
+        options:
+          - tracking
+          - table
+          - cart
+          - customize
+          - checkout_v2
+          - checkout_v3
+          - menu
+          - all
       confirm:
         description: Type PUBLISH to confirm this cannot be undone
         required: true
@@ -60,7 +85,8 @@ jobs:
           # No `--yes`: the CLI lists the drafts and exits 2. This is the record
           # of what the next step made permanent, in the same log.
           $COMPOSE exec -T api \
-            python -m app.onboarding.flows publish "${{ inputs.restaurant_id }}" || true
+            python -m app.onboarding.flows publish \
+              "${{ inputs.restaurant_id }}" "${{ inputs.flow }}" || true
           echo "::endgroup::"
 
       - name: Publish
@@ -71,5 +97,6 @@ jobs:
           set -euo pipefail
           echo "::group::publish"
           $COMPOSE exec -T api \
-            python -m app.onboarding.flows publish "${{ inputs.restaurant_id }}" --yes
+            python -m app.onboarding.flows publish \
+              "${{ inputs.restaurant_id }}" "${{ inputs.flow }}" --yes
           echo "::endgroup::"
