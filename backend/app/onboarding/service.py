@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.channels import registry, routing
 from app.core import crypto
+from app.chat.flow_publish import forget_flow_status, record_flow_status
 from app.core.config import settings
 from app.models.restaurant import Restaurant
 from app.models.whatsapp import (
@@ -80,12 +81,33 @@ def _tracking_endpoint(account: WhatsAppAccount) -> str | None:
     return f"{base}/api/webhooks/flows/{account.flow_endpoint_token}"
 
 
-async def _flow_named(account, name: str, flow_id: str) -> bool:
-    """Whether `flow_id` is still the flow we call `name`.
+async def _flow_named(
+    account, name: str, flow_id: str, flow_json: dict | None = None
+) -> bool:
+    """Whether `flow_id` is still the flow this code builds and calls `name`.
 
     Answers True when it cannot ask — an unreadable credential or an
     unreachable Graph must not cause a perfectly good flow to be re-minted,
     which is the one failure mode worse than a stale id.
+
+    ⚠️ **THE NAME WAS NEVER ENOUGH, AND §223 PROVED IT THE EXPENSIVE WAY
+    (§226).** This asked Meta one question — does the stored id still carry our
+    name — on the strength of the rule that the name IS the version. Production
+    holds three flows that carry their current name with JSON this code does not
+    build, so a name match let a drifted PUBLISHED object stay recorded, and
+    `_provision_*`'s early return then meant nothing ever looked again.
+
+    That was survivable while a drifted id could only arrive by someone editing
+    a flow in the Builder. §223 made it arrivable by adoption, and §225's
+    verification only runs at adoption time — so the id recorded before it
+    shipped would have stayed forever. Pass `flow_json` and the question becomes
+    the one a caller actually needs answered.
+
+    ⚠️ **FALSE HERE IS NOT "DELETE IT", IT IS "LOOK AGAIN".** The caller nulls
+    the column and calls `ensure_order_flow`, which UPDATES a drifted DRAFT in
+    place and refuses a drifted PUBLISHED one (§225) — leaving the column null,
+    which is the honest representation of a flow that cannot work and what the
+    ladder's lower rungs are for.
     """
     from app.core.crypto import CredentialsUnavailable, decrypt_json
 
@@ -111,7 +133,33 @@ async def _flow_named(account, name: str, flow_id: str) -> bool:
         return True
     if response.status_code != 200:
         return True
-    return (response.json() or {}).get("name") == name
+    if (response.json() or {}).get("name") != name:
+        return False
+    if flow_json is None:
+        return True
+
+    # ⚠️ ONE EXTRA READ, ON A LOOP THAT RUNS HOURLY, AND ONLY FOR A FLOW WE
+    # ALREADY HOLD AN ID FOR. The alternative is the state this exists to end:
+    # a recorded id for a form that will not render, invisible because the id
+    # is set — §68's shape, which this repository has now paid for five times.
+    from app.onboarding.meta import MetaOnboardingProvider
+
+    try:
+        published = await MetaOnboardingProvider().published_flow_json(
+            flow_id, token
+        )
+    except Exception:  # noqa: BLE001 — unreadable is not differs
+        return True
+    if published is None:
+        return True
+    if published == flow_json:
+        return True
+    log.warning(
+        "restaurant %s: flow %s still named %r but its JSON is not what this "
+        "code builds — looking again",
+        account.restaurant_id, flow_id, name,
+    )
+    return False
 
 
 def _repair_blocked(reason: str, restaurant_id: int | None) -> None:
@@ -679,6 +727,21 @@ class OnboardingService:
         # be asked at all.
         await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
+        # ⚠️ **THE TWO STATIC FLOWS WERE NEVER IN THIS PASS, AND ONE OF THEM IS
+        # THE LEAST GATED FLOW IN THE PRODUCT (§226).** `cart_flow_id` is
+        # checked by nothing but `CartFlow.offer` finding it non-null, so a
+        # drifted published object behind it reaches every diner whose checkout
+        # falls past v2 — which, for a tenant outside the pilot list, is every
+        # diner. It was invisible here for exactly the reason the comment above
+        # names: the id is set, therefore not missing, therefore never looked
+        # at. §223 recorded a drifted one and §225's verification only runs at
+        # adoption time, so without this the id it recorded would have stayed.
+        #
+        # Each provisioner is guarded by `_flow_named`, which compares the JSON
+        # now, so the cost of being here is one Graph read per flow per hour and
+        # the benefit is that drift stops being permanent.
+        await self._provision_order_flow(account, meta, token)
+        await self._provision_customize_flow(account, meta, token)
         # Same blind spot, same remedy: the table flow has a NAME too, and a
         # bumped one is set, therefore not missing, therefore never looked at.
         await self._provision_table_flow(account, meta, token)
@@ -729,6 +792,26 @@ class OnboardingService:
         """
         from app.chat import flow as flowmod
 
+        # ⚠️ **GUARDED SINCE §226, BECAUSE THIS NOW RUNS ON EVERY TICK.** It had
+        # no guard while `repair_flows` only reached it for a NULL column; it is
+        # in the unconditional pass now, so without this a healthy flow would be
+        # re-adopted hourly and log a WARNING each time — noise that makes a real
+        # adoption unfindable, which is the failure `_repair_blocked` exists to
+        # avoid. `_flow_named` compares the JSON as well as the name, so falling
+        # through means the published object genuinely is not what we build.
+        if account.cart_flow_id and await _flow_named(
+            account, ORDER_FLOW_NAME, account.cart_flow_id, flowmod.flow_json(),
+        ):
+            return
+        if account.cart_flow_id:
+            log.info(
+                "restaurant %s: order flow %s is not '%s' any more; "
+                "re-provisioning",
+                account.restaurant_id, account.cart_flow_id, ORDER_FLOW_NAME,
+            )
+            account.cart_flow_id = None
+            forget_flow_status(account, "cart_flow_id")
+
         try:
             result = await meta.ensure_order_flow(
                 account.waba_id, token, ORDER_FLOW_NAME, flowmod.flow_json()
@@ -752,6 +835,7 @@ class OnboardingService:
             return
 
         account.cart_flow_id = result.get("id") or None
+        record_flow_status(account, "cart_flow_id", result.get("status"))
         log.info(
             "restaurant %s: order flow %s ready",
             account.restaurant_id, account.cart_flow_id,
@@ -766,6 +850,21 @@ class OnboardingService:
         button picker. Neither absence stops anyone ordering.
         """
         from app.chat import customize as customizemod
+
+        if account.customize_flow_id and await _flow_named(
+            account, CUSTOMIZE_FLOW_NAME, account.customize_flow_id,
+            customizemod.flow_json(),
+        ):
+            return
+        if account.customize_flow_id:
+            log.info(
+                "restaurant %s: customize flow %s is not '%s' any more; "
+                "re-provisioning",
+                account.restaurant_id, account.customize_flow_id,
+                CUSTOMIZE_FLOW_NAME,
+            )
+            account.customize_flow_id = None
+            forget_flow_status(account, "customize_flow_id")
 
         try:
             result = await meta.ensure_order_flow(
@@ -790,6 +889,7 @@ class OnboardingService:
             return
 
         account.customize_flow_id = result.get("id") or None
+        record_flow_status(account, "customize_flow_id", result.get("status"))
         log.info(
             "restaurant %s: customize flow %s ready",
             account.restaurant_id, account.customize_flow_id,
@@ -973,7 +1073,8 @@ class OnboardingService:
         from app.chat import table_flow
 
         if account.table_flow_id and await _flow_named(
-            account, table_flow.NAME, account.table_flow_id
+            account, table_flow.NAME, account.table_flow_id,
+            table_flow.flow_json(),
         ):
             return
         if account.table_flow_id:
@@ -982,6 +1083,7 @@ class OnboardingService:
                 account.restaurant_id, account.table_flow_id, table_flow.NAME,
             )
             account.table_flow_id = None
+            forget_flow_status(account, "table_flow_id")
         endpoint = _tracking_endpoint(account)
         if endpoint is None:
             log.info(
@@ -1011,6 +1113,7 @@ class OnboardingService:
             return
 
         account.table_flow_id = result.get("id") or None
+        record_flow_status(account, "table_flow_id", result.get("status"))
 
     async def _provision_order_flow_v3(self, account, meta, token: str) -> None:
         """The consolidated checkout flow. Same contract as its siblings.
@@ -1024,7 +1127,7 @@ class OnboardingService:
         from app.chat import order_flow_v3 as v3
 
         if account.cart_flow_v3_id and await _flow_named(
-            account, v3.NAME, account.cart_flow_v3_id
+            account, v3.NAME, account.cart_flow_v3_id, v3.flow_json(),
         ):
             return
         if account.cart_flow_v3_id:
@@ -1040,6 +1143,7 @@ class OnboardingService:
                 account.restaurant_id, account.cart_flow_v3_id, v3.NAME,
             )
             account.cart_flow_v3_id = None
+            forget_flow_status(account, "cart_flow_v3_id")
         endpoint = _tracking_endpoint(account)
         if endpoint is None:
             log.info(
@@ -1072,6 +1176,7 @@ class OnboardingService:
             return
 
         account.cart_flow_v3_id = result.get("id") or None
+        record_flow_status(account, "cart_flow_v3_id", result.get("status"))
 
     async def _provision_order_flow_v2(self, account, meta, token: str) -> None:
         """The endpoint-backed checkout flow. Same contract as its siblings.
@@ -1097,7 +1202,7 @@ class OnboardingService:
         # consent ticks in §143 could have been merged, deployed and still never
         # reached a diner.
         if account.cart_flow_v2_id and await _flow_named(
-            account, v2.NAME, account.cart_flow_v2_id
+            account, v2.NAME, account.cart_flow_v2_id, v2.flow_json(),
         ):
             return
         if account.cart_flow_v2_id:
@@ -1106,6 +1211,7 @@ class OnboardingService:
                 account.restaurant_id, account.cart_flow_v2_id, v2.NAME,
             )
             account.cart_flow_v2_id = None
+            forget_flow_status(account, "cart_flow_v2_id")
         endpoint = _tracking_endpoint(account)
         if endpoint is None:
             # Same precondition as the tracker: a data-exchange flow without a
@@ -1140,6 +1246,7 @@ class OnboardingService:
             return
 
         account.cart_flow_v2_id = result.get("id") or None
+        record_flow_status(account, "cart_flow_v2_id", result.get("status"))
         log.info(
             "restaurant %s: checkout v2 %s ready (DRAFT)",
             account.restaurant_id, account.cart_flow_v2_id,
@@ -1197,6 +1304,7 @@ class OnboardingService:
             return
 
         account.tracking_flow_id = result.get("id") or None
+        record_flow_status(account, "tracking_flow_id", result.get("status"))
         log.info(
             "restaurant %s: tracking flow %s ready",
             account.restaurant_id, account.tracking_flow_id,

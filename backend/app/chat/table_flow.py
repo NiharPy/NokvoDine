@@ -56,6 +56,7 @@ import logging
 import secrets
 
 from app.channels import payloads
+from app.chat.flow_publish import published_flow
 from app.core.config import settings
 from app.core.money import rupees
 from app.models.order import FulfilmentMode
@@ -674,7 +675,15 @@ async def offer(db, account, restaurant, diner: str, table_label: str):
         # and the endpoint answers with it. Sending both renders the stale copy
         # first and then replaces it.
         live=True,
-        draft=not settings.ordering_table_flow_published,
+        # ⚠️ **THIS TENANT'S FLOW, NOT THE DEPLOYMENT'S (§226).** The setting is
+        # the fallback for an account whose status nobody has observed; it used
+        # to be the whole answer, and a Flow belongs to a WABA. Every flow is
+        # born DRAFT, so with the flag true a newly onboarded restaurant had its
+        # form refused at the wire — `app/chat/flow_publish.py`.
+        draft=not published_flow(
+            account, "table_flow_id",
+            default=settings.ordering_table_flow_published,
+        ),
     )
 
 

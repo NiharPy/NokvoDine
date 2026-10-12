@@ -781,3 +781,74 @@ async def test_a_replayed_submission_places_nothing_twice(
     from app.models.order import Order
 
     assert len((await db.execute(select(Order))).scalars().all()) == 1
+
+
+# ------------------------------------------- publish status, per tenant (§226)
+
+
+async def test_a_draft_flow_is_sent_as_a_draft_whatever_the_deployment_says(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ **THE BUG THAT WOULD HAVE BROKEN RESTAURANT 16 ON DAY ONE.**
+
+    `ordering_table_flow_published` is a deployment-wide boolean and it decided
+    `mode: draft` for every send. A Flow belongs to one WABA and
+    `ensure_order_flow` creates every one as a DRAFT, so with the flag true — as
+    it is in production — a newly onboarded tenant's form is sent as published
+    while the object is a draft. Meta's answer: "(#131009) Sending a flow in a
+    draft state requires setting the mode to 'draft'". The send fails, the diner
+    gets the covering text and no form, which is the symptom §223 started from.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_published", True)
+    account = SimpleNamespace(
+        table_flow_id="flow-1",
+        restaurant_id=restaurant.id,
+        flow_status={"table_flow_id": "DRAFT"},
+    )
+
+    sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
+
+    assert sent is not None
+    assert sent["interactive"]["action"]["parameters"]["mode"] == "draft", (
+        "a DRAFT flow sent without mode=draft is refused at the wire"
+    )
+
+
+async def test_a_published_flow_is_not_sent_as_a_draft(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ THE SILENT HALF OF THE PAIR. `mode: draft` on a live flow delivers to
+    nobody but numbers holding a role on the Meta app — an accepted response, a
+    message id, and nothing on the phone, which is how 2026-08-29 was spent."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_published", False)
+    account = SimpleNamespace(
+        table_flow_id="flow-1",
+        restaurant_id=restaurant.id,
+        flow_status={"table_flow_id": "PUBLISHED"},
+    )
+
+    sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
+
+    assert "mode" not in sent["interactive"]["action"]["parameters"]
+
+
+async def test_an_unrecorded_tenant_still_follows_the_deployment_flag(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ ADDITIVE, NOT A CUTOVER. Every existing account has an empty
+    `flow_status`, so an unobserved flow must behave exactly as it did before —
+    otherwise deploying this changes what the live tenant is sent."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_published", True)
+    account = SimpleNamespace(
+        table_flow_id="flow-1", restaurant_id=restaurant.id, flow_status=None,
+    )
+
+    sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
+
+    assert "mode" not in sent["interactive"]["action"]["parameters"]

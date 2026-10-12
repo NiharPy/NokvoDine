@@ -33,6 +33,9 @@ class FakeMeta:
         self.keys: list[tuple[str, str]] = []
         self.repointed: list[tuple[str, str]] = []
         self.registered_endpoint: str | None = None
+        #: What Meta says a flow this fake CREATES is. `ensure_order_flow`
+        #: never publishes, so DRAFT is the only honest default.
+        self.created_status = "DRAFT"
 
     async def flow_endpoint_of(self, flow_id, token):
         return self.registered_endpoint
@@ -69,8 +72,15 @@ class FakeMeta:
         self.calls.append(name)
         if self.fail:
             raise RuntimeError("Meta said no")
+        # ⚠️ **`status` IS PART OF THE ANSWER AND THIS FAKE USED TO OMIT IT
+        # (§226).** The real `ensure_order_flow` reports DRAFT for a flow it
+        # created, and `whatsapp_accounts.flow_status` — which decides
+        # `mode: draft` per tenant — is written from exactly this key. A fake
+        # that answers without it makes every provisioning path look like it
+        # recorded nothing, which is the behaviour the tests are here to reject.
         return {
             "id": f"flow-{len(self.calls)}",
+            "status": self.created_status,
             "validation_errors": self.validation_errors,
         }
 
@@ -796,7 +806,7 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
 
     # Meta says neither stored id carries the current name any more — which is
     # what a version bump looks like from here.
-    async def _named(acct, name, flow_id):
+    async def _named(acct, name, flow_id, flow_json=None):
         return False
 
     monkeypatch.setattr(service_mod, "_flow_named", _named)
@@ -813,7 +823,17 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     from app.chat import table_flow
 
     assert set(fixed) >= {"checkout_v2", "checkout_v3", "table"}
-    assert meta.calls == [v2.NAME, v3.NAME, table_flow.NAME]
+    # ⚠️ **CART AND CUSTOMIZE JOINED THIS PASS IN §226.** They were absent for
+    # the reason the pass exists to defeat — the id is set, therefore not
+    # missing, therefore never looked at — and `cart_flow_id` is the least
+    # gated flow in the product, so a drifted published object behind it
+    # reaches every diner whose checkout falls past v2. The ORDER is the one
+    # `repair_flows` calls them in.
+    from app.onboarding.service import CUSTOMIZE_FLOW_NAME, ORDER_FLOW_NAME
+
+    assert meta.calls == [
+        v2.NAME, v3.NAME, ORDER_FLOW_NAME, CUSTOMIZE_FLOW_NAME, table_flow.NAME,
+    ]
     assert account.cart_flow_v2_id != "old-v2-object"
     assert account.cart_flow_v3_id != "old-v3-object"
     assert account.table_flow_id != "old-table-object"
@@ -837,7 +857,7 @@ async def test_a_flow_that_still_carries_its_name_is_left_alone(
     account.table_flow_id = "good-table"
     await db.commit()
 
-    async def _named(acct, name, flow_id):
+    async def _named(acct, name, flow_id, flow_json=None):
         return True
 
     monkeypatch.setattr(service_mod, "_flow_named", _named)
@@ -1078,7 +1098,7 @@ async def test_a_published_tracker_is_not_repointed_into_draft(
 
     from app.onboarding import service as service_mod
 
-    async def _named(acct, name, flow_id):
+    async def _named(acct, name, flow_id, flow_json=None):
         return True
 
     monkeypatch.setattr(service_mod, "_flow_named", _named)
@@ -1113,7 +1133,7 @@ async def test_a_draft_tracker_is_still_repointed(
 
     from app.onboarding import service as service_mod
 
-    async def _named(acct, name, flow_id):
+    async def _named(acct, name, flow_id, flow_json=None):
         return True
 
     monkeypatch.setattr(service_mod, "_flow_named", _named)
@@ -1125,3 +1145,97 @@ async def test_a_draft_tracker_is_still_repointed(
     await _service(db, meta).repair_flows(account)
 
     assert [flow_id for flow_id, _ in meta.repointed] == ["draft-tracker"]
+
+
+# ------------------------------------- the status is recorded, per tenant (§226)
+
+
+async def test_provisioning_records_what_meta_said_the_status_is(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ **RECORDED WHERE IT IS LEARNT, OR THE SEND PATH GUESSES.**
+
+    `whatsapp_accounts.flow_status` is what decides `mode: draft` per tenant, and
+    the moment Meta's answer is in hand is the only cheap moment to know it — the
+    send path cannot call Graph. A freshly created flow is a DRAFT, so a tenant
+    onboarded onto a deployment whose `ordering_table_flow_published` is true
+    must come out of provisioning KNOWN to be a draft, not inheriting the flag.
+    """
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+
+    meta = FakeMeta()
+    await _service(db, meta).repair_flows(account)
+
+    assert account.flow_status, "nothing was recorded"
+    # `FakeMeta` answers the way Meta does for a CREATE: a new object, DRAFT.
+    assert account.flow_status.get("table_flow_id") == "DRAFT"
+    assert account.flow_status.get("cart_flow_id") == "DRAFT"
+
+    from app.chat.flow_publish import published_flow
+
+    assert published_flow(account, "table_flow_id", default=True) is False, (
+        "a flow just created as a draft must not be sent as published"
+    )
+
+
+async def test_adoption_records_published_so_the_send_stops_saying_draft(
+    db, restaurant, make_account, monkeypatch
+):
+    """The §223 case: a live object whose id we lost. Recovering the id without
+    recording that it is PUBLISHED would leave a published flow being sent with
+    `mode: draft` on any deployment whose flag is false — delivered to nobody
+    but role-holders, silently."""
+    from app.chat import order_flow_v2 as v2
+    from app.chat import order_flow_v3 as v3
+    from app.chat import table_flow
+    from app.onboarding.service import (
+        CUSTOMIZE_FLOW_NAME,
+        ORDER_FLOW_NAME,
+        TRACKING_FLOW_NAME,
+    )
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    meta = PublishedWaba(
+        (
+            ORDER_FLOW_NAME, CUSTOMIZE_FLOW_NAME, TRACKING_FLOW_NAME,
+            v2.NAME, v3.NAME, table_flow.NAME,
+        )
+    )
+    meta.bind(monkeypatch)
+
+    await _service(db, meta).repair_flows(account)
+
+    from app.chat.flow_publish import published_flow
+
+    assert account.flow_status.get("table_flow_id") == "PUBLISHED"
+    assert published_flow(account, "table_flow_id", default=False) is True
+
+
+async def test_a_replaced_flow_sheds_the_old_objects_status(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ A NAME BUMP MINTS A NEW OBJECT AND IT STARTS AS A DRAFT. Carrying
+    PUBLISHED forward from the flow it replaces is the loud failure: the send
+    says published, Meta says draft, and nothing reaches the table."""
+    from app.onboarding import service as service_mod
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.table_flow_id = "the-old-published-one"
+    account.flow_status = {"table_flow_id": "PUBLISHED"}
+    await db.commit()
+
+    async def _named(acct, name, flow_id, flow_json=None):
+        return False  # the stored id carries the PREVIOUS name
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+    from app.core.config import settings as _settings
+
+    monkeypatch.setattr(_settings, "public_base_url", "https://dine.example")
+
+    meta = FakeMeta()
+    await _service(db, meta).repair_flows(account)
+
+    assert account.table_flow_id != "the-old-published-one"
+    assert account.flow_status.get("table_flow_id") == "DRAFT", (
+        "the replacement inherited the status of the flow it replaced"
+    )

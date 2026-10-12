@@ -27500,3 +27500,124 @@ wolf about two of five rows is one whose other warnings stop being read.
 | Added | `app/onboarding/meta.py` — `published_flow_json`, two hops, no bearer on the CDN one |
 | Fixed | `app/diagnose.py` — a static flow is not warned about for having no endpoint |
 | Pinned | drifted JSON is refused and names the remedy; unreadable JSON still adopts |
+
+## 226. The flows are multi-tenant; several mechanisms around them were not (2026-10-12)
+
+> start fixing multitenancy bugs related to flows
+
+A Flow object is a child of a WABA — `POST /<WABA_ID>/flows` — so it cannot be
+shared between tenants. Every restaurant needs its own copy of all seven,
+each created, validated, published, endpointed and keyed, with an hourly
+reconciler as the only thing enforcing it. The architecture is right. Several of
+the mechanisms around it had drifted back to single-tenant assumptions, and with
+exactly one live tenant nothing surfaced them.
+
+⚠️ **EVERY BUG BELOW WAS INVISIBLE FOR THE SAME REASON: THERE IS ONE TENANT.**
+§223–§225 were spent on flows that were published and untracked; this is the
+set that would have broken **restaurant 16 on the day it onboarded**.
+
+### 1. "Is the flow published" had a deployment-wide answer
+
+`ordering_table_flow_published` and `ordering_flow_v3_published` are single
+booleans, and they decide whether a send carries `mode: draft`. Publish status
+is a property of a flow OBJECT, which is per tenant, and `ensure_order_flow`
+creates every one as a DRAFT. Meta refuses the mismatch from both sides, and
+only one is loud:
+
+| | |
+|---|---|
+| flag says published, flow is DRAFT | `(#131009) Sending a flow in a draft state requires setting the mode to 'draft'` — the send fails, the diner gets the covering text and **no form** |
+| flag says draft, flow IS published | `mode: draft` on a live flow delivers to nobody but role-holders: accepted response, a message id, silence |
+
+Production has that flag **true**, and a new tenant's flows are born DRAFT. So
+the first symptom of onboarding restaurant 16 would have been *"dine-in is not
+working, it's not sending the flow"* — the words §223 started from, for an
+entirely different reason.
+
+`whatsapp_accounts.flow_status` now records what Meta said each flow is, keyed
+by the id column's own name so there is no second vocabulary to keep in step
+with `flows.FLOWS`. `app/chat/flow_publish.py` is the only thing that reads it.
+
+⚠️ **"NOT OBSERVED" IS NOT "DRAFT".** Every existing account has an empty
+`flow_status`, so an unrecorded flow falls back to the deployment flag — today's
+behaviour exactly. Additive, not a cutover, and the flag keeps working as the
+kill switch it is used as.
+
+The status is recorded at each of the three moments it is learnt: provisioning
+(DRAFT, from `ensure_order_flow`'s own answer), adoption (PUBLISHED, §223), and
+`flows publish`. It is **dropped** wherever a provisioner nulls its column — a
+name bump mints a new object that starts as a draft, and inheriting PUBLISHED
+from the flow it replaces is the loud failure.
+
+### 2. A name match was never enough to keep an id
+
+`_flow_named` asked Meta one question: does the stored id still carry our name.
+That rested on the rule that the name IS the version, which §225 measured as
+false — production holds three flows carrying their current name with drifted
+JSON. A name match therefore let a drifted PUBLISHED object stay recorded, and
+each `_provision_*`'s early return meant nothing looked again. §225's
+verification only runs at adoption time, so **the drifted `cart_flow_id` it
+recorded would have stayed forever.** It compares the JSON now, so drift stops
+being permanent: a drifted DRAFT is updated in place, a drifted PUBLISHED one is
+refused and the column goes back to null.
+
+### 3. The two static flows were in no periodic pass at all
+
+`repair_flows` only reached `_provision_order_flow` and
+`_provision_customize_flow` when their column was NULL — the exact blind spot
+the unconditional pass below them exists to defeat, which had been written for
+v2, v3 and the table flow and not for these. `cart_flow_id` is the **least
+gated flow in the product**: nothing checks it but `CartFlow.offer` finding it
+non-null, so for a tenant outside the pilot list it is the rung every checkout
+lands on. Both are in the pass now, each guarded by `_flow_named`.
+
+### Already fixed earlier in this sequence, same family
+
+- **`flows status` crashed after the first account** (§223) — `_tracking_endpoint()`
+  lost its `account` argument when endpoints became per-WABA and the call site
+  never followed. A defect you can only *have* with more than one tenant, in the
+  tool built to diagnose tenants.
+- **The WABA inventory called the live dine-in flow "superseded"** (§223) — a
+  retyped column list missing `table_flow_id`.
+- **`ordering_pilot_restaurant_ids`** (§223) — one global value gating six
+  features for all tenants, holding `[1]` while the only tenant was 15. Dine-in
+  no longer reads it; the other six still do.
+
+There is precedent for this exact class in the repository's own history:
+`set_business_encryption`'s comment records that `app/flow_keys.py` once only
+addressed `settings.platform_phone_number_id`, so "every restaurant's number
+held nothing and every tracker was undecryptable from the day it was
+provisioned". Built per-platform, needed per-tenant.
+
+### Checked and found already correct
+
+- **`app/api/flows.py`** resolves the tenant from the endpoint token in the URL,
+  decrypts with *that* account's private key, and refuses a `flow_token` whose
+  order belongs to another restaurant. Properly per-tenant.
+- **The flow endpoint and the encryption key** are per WABA and per phone number
+  respectively, following Meta's guidance to Solution Partners.
+- **No caches** in the flow modules, keyed or otherwise.
+- **No unfiltered account query** on a send path; `diagnose`'s one
+  `select(WhatsAppAccount)` builds a `restaurant_id`-keyed map.
+
+### Deliberately left alone
+
+- **`ordering_pilot_restaurant_ids` still says `[1]`**, and six features still
+  read it. Whether TSK Kokapet should have diner payments is a commercial
+  decision.
+- **`menu_flow_id` is in no provisioner.** `repair_flows` has never built it.
+- **The tracker is still DRAFT** since §224 demoted it, and `flow_status` will
+  now record that correctly — which is what makes the one remaining republish
+  visible rather than something to remember.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `alembic/…_flow_publish_status_per_tenant.py` — `whatsapp_accounts.flow_status` |
+| Added | `app/chat/flow_publish.py` — the per-tenant predicate and its recorders |
+| Fixed | `app/chat/table_flow.py`, `app/chat/order_flow_v3.py` — `mode: draft` is per tenant |
+| Fixed | `app/onboarding/service.py` — status recorded/dropped; `_flow_named` compares JSON; cart and customize join the periodic pass |
+| Fixed | `app/onboarding/flows.py` — `publish` records PUBLISHED; `status` prints what we recorded beside what Meta says |
+| Pinned | a DRAFT flow is sent as a draft and a PUBLISHED one is not, whatever the deployment flag says |
+| Pinned | an unobserved flow still follows the flag; a replacement never inherits its predecessor's status |

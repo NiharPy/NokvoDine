@@ -73,6 +73,7 @@ import sys
 
 from sqlalchemy import select
 
+from app.chat.flow_publish import record_flow_status
 from app.core.crypto import decrypt_json
 from app.core.db import SessionLocal
 from app.models import WhatsAppAccount
@@ -234,6 +235,18 @@ async def _status() -> int:
                     # exactly what makes it invisible everywhere else.
                     mark = "  ⚠️ never reaches a diner" if state == "DRAFT" else ""
                     suffix = f"  [{state}]{mark}"
+                    # ⚠️ **AND WHAT WE RECORDED, BECAUSE THAT IS WHAT THE SEND
+                    # PATH READS (§226).** `flow_status` decides `mode: draft`
+                    # per tenant. Meta's answer and ours disagreeing is its own
+                    # fault — a flow published outside `flows publish`, or a
+                    # status recorded before someone edited the object — and it
+                    # is invisible unless both are on the same line.
+                    recorded = (a.flow_status or {}).get(label)
+                    if recorded is None:
+                        suffix += "  (status not recorded; the send falls back "
+                        suffix += "to the deployment flag)"
+                    elif str(recorded).upper() != state:
+                        suffix += f"  ⚠️ we recorded {recorded}"
                 print(f"  {label:<18}{value or 'NULL'}{suffix}")
             if not live and a.cart_flow_id:
                 print(
@@ -419,7 +432,17 @@ async def _publish(
                 log.exception("publishing %s (%s) failed", attr, flow_id)
                 ok = False
             print(f"  {attr}: {'PUBLISHED' if ok else 'FAILED'}")
+            # ⚠️ **RECORDED, OR THE SEND PATH STILL THINKS IT IS A DRAFT
+            # (§226).** `whatsapp_accounts.flow_status` is what decides whether
+            # a send carries `mode: draft`, per tenant, and publishing is the
+            # moment the answer changes. Leaving it unrecorded would mean a
+            # successfully published flow kept being sent as a draft — rendering
+            # to nobody but role-holders, with an accepted API response and a
+            # message id, which is the silent half of §103's pair.
+            if ok:
+                record_flow_status(account, attr, "PUBLISHED")
             failed = failed or not ok
+        await db.commit()
         return 1 if failed else 0
 
 

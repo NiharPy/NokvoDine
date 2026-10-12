@@ -49,6 +49,7 @@ from app.chat import flow as flowmod
 from app.chat import order_flow_v2 as v2
 from app.chat import render
 from app.chat import table_flow
+from app.chat.flow_publish import published_flow
 from app.core.config import settings
 from app.core.money import includes_phrase, rupees
 from app.dine_in import sittings
@@ -1260,7 +1261,13 @@ async def _send(
         # ⚠️ DRAFT UNTIL SOMEBODY HAS WALKED IT ON A HANDSET. §103's rule, and
         # the reason v2 shipped the way it did: a published flow can never be
         # edited, so the rehearsal has to happen while editing is still legal.
-        draft=not settings.ordering_flow_v3_published,
+        # ⚠️ PER TENANT SINCE §226, for `table_flow`'s reason: a Flow belongs
+        # to a WABA and is born DRAFT, so one deployment-wide boolean is wrong
+        # for every tenant not in the same state as the first.
+        draft=not published_flow(
+            account, "cart_flow_v3_id",
+            default=settings.ordering_flow_v3_published,
+        ),
     )
 
 

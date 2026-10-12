@@ -285,6 +285,27 @@ class WhatsAppAccount(Base):
     #: screen anything else navigates into.
     table_flow_id: Mapped[str | None] = mapped_column(String(64))
 
+    #: What Meta says each of the flows above IS — `{"table_flow_id":
+    #: "PUBLISHED", "cart_flow_v3_id": "DRAFT", …}`, keyed by the id column's
+    #: own name.
+    #:
+    #: ⚠️ **PER TENANT, BECAUSE "IS IT PUBLISHED" WAS A DEPLOYMENT-WIDE BOOLEAN
+    #: AND A FLOW BELONGS TO A WABA (§226).** `ordering_table_flow_published`
+    #: decides whether a send carries `mode: draft`, and Meta refuses the
+    #: mismatch from both sides — "(#131009) Sending a flow in a draft state
+    #: requires setting the mode to 'draft'" one way, and delivery to nobody but
+    #: role-holders the other. Every flow is CREATED as a draft and published
+    #: deliberately, so with two tenants the single flag is wrong for one of
+    #: them. In production it is true while a new tenant's flows are born DRAFT:
+    #: the next restaurant onboarded would have had its dine-in form refused at
+    #: the wire, which is the symptom §223 started from.
+    #:
+    #: ⚠️ EMPTY MEANS "NOT OBSERVED", NOT "DRAFT". Nothing is recorded until a
+    #: provision, an adoption or a publish says so, and an unrecorded flow falls
+    #: back to the deployment flag — so this is additive rather than a cutover.
+    #: `published_flow` below is the only thing that should read it.
+    flow_status: Mapped[dict | None] = mapped_column(JSONColumn)
+
     #: ⚠️ THIS TENANT'S OWN FLOW ENDPOINT PATH, AND IT IS WHAT PICKS THE KEY.
     #:
     #: A Flow data-exchange request carries `{encrypted_flow_data,

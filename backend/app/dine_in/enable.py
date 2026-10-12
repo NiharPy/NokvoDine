@@ -140,7 +140,15 @@ def _setting_note() -> str:
             "scan reaches the Flow\n  anywhere, whatever the column below says."
         )
     where = "every restaurant whose dine-in column below is on"
-    published = "published" if settings.ordering_table_flow_published else "DRAFT mode"
+    # ⚠️ **A FALLBACK NOW, NOT THE ANSWER (§226).** This flag used to decide
+    # `mode: draft` for every tenant; a Flow belongs to a WABA and is born
+    # DRAFT, so the send path reads `whatsapp_accounts.flow_status` per tenant
+    # and uses this only where nothing has been observed. Said as a default so
+    # nobody reads the header as a statement about a particular restaurant —
+    # `flows status` prints the recorded value per account.
+    published = (
+        "published" if settings.ordering_table_flow_published else "DRAFT mode"
+    )
     # ⚠️ **THE FOURTH GATE, ADDED LATE AND REPORTED HERE FOR §197's REASON.**
     # §205 made how a table PAYS a deployment setting and this report did not
     # grow with it — which is exactly the drift §197 wrote a test about. It
@@ -155,7 +163,8 @@ def _setting_note() -> str:
     )
     return (
         f"ordering_table_flow_enabled is true for {where}, sending in "
-        f"{published}.\n  Money: {tab}."
+        f"{published} where a tenant's flow status is unrecorded.\n"
+        f"  Money: {tab}."
     )
 
 
