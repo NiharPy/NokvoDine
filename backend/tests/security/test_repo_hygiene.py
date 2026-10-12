@@ -99,10 +99,15 @@ CONFIG_NOT_CREDENTIAL = {
     # boot failure, and `false` is both the safe value and the true one until
     # Cashfree enables Easy Split on the merchant account.
     "DINER_PAYMENTS_SPLIT_ENABLED",
-    # README §125. Four names that are configuration in the same sense as
-    # DEBUG above: two switches, a Deepgram LANGUAGE (`multi` or `te`), and a
-    # list of restaurant ids. None is a credential — `DEEPGRAM_API_KEY` is, and
-    # is deliberately NOT on this list.
+    # README §125. Configuration in the same sense as DEBUG above: switches and
+    # a Deepgram LANGUAGE (`multi` or `te`). None is a credential —
+    # `DEEPGRAM_API_KEY` is, and is deliberately NOT on this list.
+    #
+    # ⚠️ "FOUR NAMES ... AND A LIST OF RESTAURANT IDS" UNTIL §227. The list was
+    # `ORDERING_PILOT_RESTAURANT_IDS`, the tenant cohort that is now deleted;
+    # the count moved with it. A comment naming a membership it no longer has is
+    # how this file's own subject — a stale template — gets into the tests
+    # guarding against stale templates.
     #
     # ⚠️ AND A BLANK BOOLEAN IS NOT A SAFE DEFAULT, IT IS A BOOT FAILURE.
     # pydantic parses `INBOUND_QUEUE_ENABLED=` as the empty string and raises
@@ -113,7 +118,15 @@ CONFIG_NOT_CREDENTIAL = {
     "INBOUND_QUEUE_ENABLED", "VOICE_ORDERING_ENABLED",
     # §132: an opt-in feature switch, not a credential. Templates keep it off.
     "DINER_PAYMENTS_ENABLED",
-    "DEEPGRAM_LANGUAGE", "ORDERING_PILOT_RESTAURANT_IDS",
+    "DEEPGRAM_LANGUAGE",
+    # §229. Whether provisioning publishes the flow it just created. Not a
+    # credential, and here for the blank-boolean reason above: pydantic parses
+    # `FLOWS_AUTOPUBLISH=` as the empty string and raises `bool_parsing`, so a
+    # template shipping it blank would hand somebody a file that refuses to
+    # start. It ships `true`, which is both the intended value and the visible
+    # one — a restaurant onboarded with it unset would go live with seven
+    # DRAFT flows and need an engineer.
+    "FLOWS_AUTOPUBLISH",
     # README §157. A hostname on a private compose network, and it carries no
     # secret to carry: the redis service has no password and no published port
     # — `docker-compose.prod.yml` argues at length that the absence of `ports:`
