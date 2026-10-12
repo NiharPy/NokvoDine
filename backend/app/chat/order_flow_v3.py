@@ -851,10 +851,8 @@ def fits(groups: list) -> bool:
 
 
 def enabled(restaurant_id: int) -> bool:
-    return settings.ordering_flow_v3_enabled and (
-        not settings.ordering_pilot_restaurant_ids
-        or restaurant_id in settings.ordering_pilot_restaurant_ids
-    )
+    # §227: no tenant cohort, for `order_flow_v2.enabled`'s reason.
+    return settings.ordering_flow_v3_enabled
 
 
 @dataclass(frozen=True)

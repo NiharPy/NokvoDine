@@ -300,8 +300,9 @@ class InboxWorker:
                     if allowed:
                         account = (await db.execute(select(WhatsAppAccount).where(
                             WhatsAppAccount.restaurant_id == restaurant_id))).scalar_one_or_none()
-                        pilot = not settings.ordering_pilot_restaurant_ids or restaurant_id in settings.ordering_pilot_restaurant_ids
-                        if not settings.voice_ordering_enabled or not pilot:
+                        # §227: no tenant cohort — the deployment switch is
+                        # the whole gate.
+                        if not settings.voice_ordering_enabled:
                             raise VoiceError("not_enabled")
                         if account is None or account.provider.value != row.provider:
                             raise VoiceError("provider_mismatch")

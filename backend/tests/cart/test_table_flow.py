@@ -341,38 +341,12 @@ async def seated(db, restaurant, monkeypatch):
     return row
 
 
-async def test_the_pilot_list_does_not_gate_dine_in(
-    db, restaurant, menu, seated, monkeypatch
-):
-    """⚠️ **THE STALE SHARED LIST THAT MADE THE DINE-IN SWITCH A PLACEBO (§223).**
-
-    `enabled` used to copy the two-part test every other gated feature uses —
-    a deployment switch AND `ordering_pilot_restaurant_ids`. Dine-in is the one
-    feature that does not need the second half: `restaurants.dine_in_enabled` is
-    its per-tenant gate, written by `app.dine_in.enable set` and checked in
-    `_seat_from_scan` before a table code is even recognised.
-
-    The cost was measured in production on 2026-10-11. The list held `[1]` — an
-    id no restaurant has, the only tenant being 15 — so a kitchen switched on by
-    the one command built to switch it on, passing every check that command
-    reports, with a PUBLISHED `NOKVO Dine table v2` sitting on its WABA, got the
-    conversational path and a `not_enabled` counter nobody was watching. The
-    list is shared with six features that each want a different answer, so the
-    only way to fix it there would have been to give that tenant fast checkout,
-    batch ordering and diner payments as well.
-
-    ⚠️ A LIST THAT EXCLUDES THIS RESTAURANT, not an empty one. Empty means EVERY
-    restaurant, so an empty list passes against the bug.
-    """
-    from app.core.config import settings
-
-    monkeypatch.setattr(
-        settings, "ordering_pilot_restaurant_ids", [restaurant.id + 1000]
-    )
-    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
-
-    assert table_flow.enabled(restaurant.id) is True
-    assert await table_flow.offer(db, account, restaurant, ALICE, "7") is not None
+# ⚠️ **`test_the_pilot_list_does_not_gate_dine_in` LIVED HERE UNTIL §227.** It
+# pinned that `table_flow.enabled` ignores `ordering_pilot_restaurant_ids`, which
+# §223 had just stopped reading. §227 deleted the setting outright — every
+# restaurant gets every feature — so there is no longer a list to be ignored and
+# the assertion cannot be written. The history is README §223; the half that
+# survives is the deployment switch below.
 
 
 async def test_the_deployment_switch_still_refuses(

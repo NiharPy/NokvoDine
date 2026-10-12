@@ -218,7 +218,6 @@ def test_splitting_on_means_the_ledger_stays_empty(monkeypatch, restaurant):
     from app.orders import payments
 
     monkeypatch.setattr(settings, "diner_payments_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
     # Splitting ON: a vendor is required before a diner can be charged.
     monkeypatch.setattr(settings, "diner_payments_split_enabled", True)

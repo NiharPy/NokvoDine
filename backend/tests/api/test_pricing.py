@@ -185,6 +185,13 @@ async def test_a_kitchen_with_no_tables_is_told_so_and_says_nothing(
     never had, for a service you do not offer, is worse than no paragraph — and
     it crowds out the two that do apply.
     """
+    # ⚠️ STATED, NOT INHERITED. Dine-in defaults ON since §227 — every
+    # restaurant gets every feature — so a test about the kitchen that does NOT
+    # offer it has to turn it off rather than take the column default for
+    # granted. What the card does with each answer is what this is about.
+    owner.dine_in_enabled = False
+    await db.commit()
+
     assert (await client.get("/api/pricing")).json()["dine_in_enabled"] is False
 
     owner.dine_in_enabled = True

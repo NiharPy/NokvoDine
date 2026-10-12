@@ -67,10 +67,14 @@ def enabled(restaurant: Restaurant) -> bool:
     # be paid — by bank transfer, against the ledger.
     if settings.diner_payments_split_enabled and not restaurant.cashfree_vendor_id:
         return False
-    return (
-        not settings.ordering_pilot_restaurant_ids
-        or restaurant.id in settings.ordering_pilot_restaurant_ids
-    )
+    # ⚠️ **§227: NO COHORT, AND `diner_payments_enabled` IS NOW THE WHOLE
+    # ANSWER — WHICH IS WHY IT WAS SET FALSE IN THE SAME CHANGE.** Payments
+    # were off for the live tenant only because a stale cohort list excluded
+    # it; removing the list without flipping the switch would have turned
+    # them ON, which is the opposite of what was intended. The guards above
+    # are the real ones: a deployment switch, and a settlement account where
+    # Cashfree is doing the splitting.
+    return True
 
 
 def txnid_for(order_id: int, on: date | None = None) -> str:

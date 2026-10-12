@@ -259,11 +259,29 @@ class Restaurant(Base):
     #: defaults false per row and has no such footgun — and dine-in is a thing a
     #: restaurant HAS (tables, with stickers on them), not a rollout cohort.
     #:
-    #: Defaults false, so this changes nothing for any existing row: a scan at a
-    #: restaurant that has not turned it on falls through to the ordinary
-    #: greeting, exactly as an unknown code does.
+    #: ⚠️ **DEFAULTS TRUE SINCE §227, AND DEFAULTING FALSE MADE IT UNREACHABLE.**
+    #: §196 wrote that "a capability column with no mechanism to set it is a
+    #: feature that cannot be turned on", and built `app/dine_in/enable.py` to
+    #: set it. That command is a terminal command behind a GitHub workflow —
+    #: nothing in onboarding writes this, the console has no field for it, and
+    #: there is no API that PATCHes it. So the mechanism exists and an ENGINEER
+    #: is it: every restaurant onboarded arrived with dine-in off and stayed
+    #: that way until somebody remembered. §196's own sentence, one level up.
+    #:
+    #: Every restaurant gets every feature, so the default is yes. What a
+    #: restaurant that does not do table service has is no tables — and
+    #: `_seat_from_scan` already requires an ACTIVE TABLE ROW matching the
+    #: scanned code for this restaurant, so a kitchen with none is inert
+    #: whatever this says. The column stays because the console reads it
+    #: (`api/pricing.py` keys the dine-in fee copy on it) and because turning
+    #: table service OFF for a kitchen that has tables is a real thing to want;
+    #: it is no longer the thing standing between a new tenant and the feature.
+    #:
+    #: ⚠️ THE MIGRATION ALSO BACKFILLS EXISTING ROWS, because a column whose
+    #: default changed describes new rows only — and "all restaurants" has to
+    #: mean the ones already here.
     dine_in_enabled: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=text("false"), nullable=False
+        Boolean, default=True, server_default=text("true"), nullable=False
     )
 
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)

@@ -23,6 +23,13 @@ async def _table(db, restaurant, *, code="TBLK7M2P", active=True):
 
 
 async def test_status_changes_nothing(db, restaurant, capsys):
+    # ⚠️ STATED, NOT INHERITED. Dine-in defaults ON since §227, so a test
+    # about the OFF state has to say so — it used to come free from the
+    # column default, which is exactly the kind of unstated premise that
+    # makes a suite fail for a reason unrelated to what it asserts.
+    restaurant.dine_in_enabled = False
+    await db.commit()
+
     assert await status(db) == 0
 
     out = capsys.readouterr().out
@@ -60,10 +67,6 @@ async def test_status_does_not_name_the_pilot_list_as_a_dine_in_gate(
     monkeypatch.setattr(
         "app.dine_in.enable.settings.ordering_table_flow_enabled", True
     )
-    monkeypatch.setattr(
-        "app.dine_in.enable.settings.ordering_pilot_restaurant_ids",
-        [restaurant.id + 1000],
-    )
 
     assert await status(db) == 0
 
@@ -75,6 +78,13 @@ async def test_status_does_not_name_the_pilot_list_as_a_dine_in_gate(
 
 async def test_turning_it_on_says_it_still_will_not_work(db, restaurant, capsys):
     """The write succeeds and the feature does not. Both get said."""
+    # ⚠️ STATED, NOT INHERITED. Dine-in defaults ON since §227, so a test
+    # about the OFF state has to say so — it used to come free from the
+    # column default, which is exactly the kind of unstated premise that
+    # makes a suite fail for a reason unrelated to what it asserts.
+    restaurant.dine_in_enabled = False
+    await db.commit()
+
     assert await set_state(db, restaurant.id, "on") == 0
 
     await db.refresh(restaurant)
@@ -119,10 +129,6 @@ async def test_a_ready_restaurant_is_told_it_is_ready_and_in_draft(
     # dine-in, so the line pinned the fixture rather than the behaviour. §223
     # stopped `table_flow.enabled` reading the list, and a value that excludes
     # this tenant is what proves it.
-    monkeypatch.setattr(
-        "app.dine_in.enable.settings.ordering_pilot_restaurant_ids",
-        [restaurant.id + 1000],
-    )
     restaurant.whatsapp_phone = "919000000000"
     await db.commit()
     await _table(db, restaurant)
@@ -182,6 +188,13 @@ async def test_a_misspelt_state_is_refused_rather_than_written(
     """⚠️ THE WHOLE REASON THIS IS A CLI AND NOT AN UPDATE. `"0"`, `"true"` and
     `"no"` all read as plausible in a form field, and a tool that guesses
     between them guesses wrong on a production row eventually."""
+    # ⚠️ STATED, NOT INHERITED. Dine-in defaults ON since §227, so a test
+    # about the OFF state has to say so — it used to come free from the
+    # column default, which is exactly the kind of unstated premise that
+    # makes a suite fail for a reason unrelated to what it asserts.
+    restaurant.dine_in_enabled = False
+    await db.commit()
+
     for value in ("true", "1", "yes", "enabled", ""):
         assert await set_state(db, restaurant.id, value) == 1
 
@@ -218,6 +231,13 @@ async def test_status_lists_blockers_even_when_dine_in_is_off(
     number. The command is read to find out what is blocking *before* the switch
     is thrown, so suppressing the answer until after inverts its purpose.
     """
+    # ⚠️ STATED, NOT INHERITED. Dine-in defaults ON since §227, so a test
+    # about the OFF state has to say so — it used to come free from the
+    # column default, which is exactly the kind of unstated premise that
+    # makes a suite fail for a reason unrelated to what it asserts.
+    restaurant.dine_in_enabled = False
+    await db.commit()
+
     assert restaurant.dine_in_enabled is False
     assert restaurant.whatsapp_phone is None
 
@@ -236,6 +256,13 @@ async def test_status_marks_an_enabled_restaurant_louder_than_a_disabled_one(
     restaurant would bury the row that matters — and it is answered by saying
     it differently, not by not saying it. `⚠️` means on and broken; a
     parenthetical means it would not work if turned on."""
+    # ⚠️ STATED, NOT INHERITED. Dine-in defaults ON since §227, so a test
+    # about the OFF state has to say so — it used to come free from the
+    # column default, which is exactly the kind of unstated premise that
+    # makes a suite fail for a reason unrelated to what it asserts.
+    restaurant.dine_in_enabled = False
+    await db.commit()
+
     assert await status(db) == 0
     off = capsys.readouterr().out
     assert "would block" in off
@@ -459,3 +486,48 @@ async def test_status_states_the_proportion_photographed_not_just_the_extremes(
     # And still not a blocker: two unphotographed dishes sell food.
     assert "would block" not in out
     assert "⚠️" not in out
+
+
+# ------------------------------------------- the default, since §227
+
+
+async def test_a_new_restaurant_takes_table_orders_without_an_engineer(db):
+    """⚠️ **§196's OWN COMPLAINT, ONE LEVEL UP.**
+
+    §196 added `restaurants.dine_in_enabled`, found that nothing wrote it, and
+    wrote: "a capability column with no mechanism to set it is a feature that
+    cannot be turned on". The mechanism it built is `app.dine_in.enable set` — a
+    terminal command, now behind a GitHub workflow. Onboarding does not write
+    this column, the console has no field for it, and no API PATCHes it. So the
+    mechanism existed and an ENGINEER was it: every restaurant onboarded arrived
+    with table ordering off and stayed off until somebody remembered.
+
+    Every restaurant gets every feature, so the default is yes. A kitchen that
+    does not do table service has no tables, and `_seat_from_scan` requires an
+    active table row matching the scanned code — so this grants nothing to a
+    restaurant that cannot use it.
+    """
+    from app.models.restaurant import Restaurant
+
+    fresh = Restaurant(name="Opened This Morning", slug="opened-this-morning")
+    db.add(fresh)
+    await db.commit()
+    await db.refresh(fresh)
+
+    assert fresh.dine_in_enabled is True, (
+        "a newly onboarded restaurant cannot take table orders until an "
+        "engineer dispatches a workflow"
+    )
+
+
+async def test_turning_it_off_is_still_possible(db, restaurant, capsys):
+    """⚠️ DEFAULTING ON IS NOT THE SAME AS REMOVING THE SWITCH. A kitchen that
+    HAS tables and wants to stop table service for a while is a real thing, and
+    the console reads this column to decide whether to show the dine-in fee
+    copy at all."""
+    assert restaurant.dine_in_enabled is True
+
+    assert await set_state(db, restaurant.id, "off") == 0
+    await db.refresh(restaurant)
+
+    assert restaurant.dine_in_enabled is False

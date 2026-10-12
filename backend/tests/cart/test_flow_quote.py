@@ -99,7 +99,6 @@ async def _cart(db, restaurant, menu):
 def _paying(monkeypatch, restaurant):
     """The production shape: money is taken, so the footer is a pay button."""
     monkeypatch.setattr(settings, "diner_payments_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
     restaurant.cashfree_vendor_id = "rest1"
 
 
@@ -107,7 +106,6 @@ def _placing(monkeypatch):
     """No payment and no fast checkout, so a submission places immediately."""
     monkeypatch.setattr(settings, "diner_payments_enabled", False)
     monkeypatch.setattr(settings, "ordering_fast_checkout", False)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
 async def _address_screen(db, account, session, **data):

@@ -194,7 +194,6 @@ def v2_on(monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "ordering_flow_v2_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
 async def _account(db, restaurant, **kwargs):

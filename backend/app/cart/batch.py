@@ -50,10 +50,9 @@ def enabled(restaurant_id, *, voice: bool = False):
     """
     if not (settings.ordering_batch_enabled or voice):
         return False
-    return (
-        not settings.ordering_pilot_restaurant_ids
-        or restaurant_id in settings.ordering_pilot_restaurant_ids
-    )
+    # §227: every restaurant gets every feature; the switch above is the
+    # whole gate now.
+    return True
 
 
 async def extract(decision, message: str, restaurant_id: int | None = None) -> BatchRequest:

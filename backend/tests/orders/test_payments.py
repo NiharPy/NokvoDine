@@ -335,17 +335,22 @@ async def test_a_failed_refund_is_recorded_not_lost(db, restaurant, monkeypatch)
 # ------------------------------------------------- the gate, and what it guards
 
 
-def test_diner_payments_are_off_until_three_things_agree(monkeypatch, restaurant):
-    """⚠️ A RESTAURANT MISSING ANY OF THEM WOULD STOP RECEIVING ORDERS.
+def test_diner_payments_are_off_until_two_things_agree(monkeypatch, restaurant):
+    """⚠️ A RESTAURANT MISSING EITHER OF THEM WOULD STOP RECEIVING ORDERS.
 
     With payments on, `place_order` produces something no kitchen can see. A
     restaurant with no settlement account would park every order in
     `pending_payment` forever, and the first symptom would be a quiet day —
-    not an error. So the switch, the pilot list and a vendor id must all agree.
+    not an error. So the switch and a vendor id must agree.
+
+    ⚠️ **THREE THINGS UNTIL §227, AND THE THIRD WAS A TENANT COHORT.**
+    `ordering_pilot_restaurant_ids` was the list that decided which restaurants
+    were allowed this; every restaurant gets every feature now, so the deployment
+    switch is the whole of that question. The cohort is not a safety net worth
+    keeping: it held `[1]` while the only tenant was 15, so it had silently been
+    answering "nobody" for six features at once (README §223).
     """
     from app.core.config import settings
-
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
     monkeypatch.setattr(settings, "diner_payments_enabled", False)
     restaurant.cashfree_vendor_id = "rest1"
@@ -358,10 +363,27 @@ def test_diner_payments_are_off_until_three_things_agree(monkeypatch, restaurant
     restaurant.cashfree_vendor_id = "rest1"
     assert payments.enabled(restaurant) is True
 
-    monkeypatch.setattr(
-        settings, "ordering_pilot_restaurant_ids", [restaurant.id + 1]
+
+def test_the_deployment_switch_is_the_only_thing_holding_payments_back(
+    monkeypatch, restaurant
+):
+    """⚠️ **THE CORRECTION §227 HAD TO MAKE IN THE SAME BREATH.**
+
+    Payments were off for the live tenant only because the cohort list excluded
+    it — `diner_payments_enabled` was already true. So removing the cohort
+    without flipping that switch would have turned payments ON for a trading
+    restaurant, parking every new order in `pending_payment`, invisible to the
+    kitchen. The switch was set false in Key Vault in the same change, and this
+    pins that it is now load-bearing on its own.
+    """
+    from app.core.config import settings
+
+    restaurant.cashfree_vendor_id = "rest1"
+    monkeypatch.setattr(settings, "diner_payments_enabled", False)
+
+    assert payments.enabled(restaurant) is False, (
+        "with no cohort left, this switch is the only thing that can say no"
     )
-    assert payments.enabled(restaurant) is False
 
 
 async def test_an_unpaid_order_never_reaches_the_console(db, restaurant, gateway):
@@ -611,7 +633,6 @@ async def test_a_paying_diner_is_not_asked_to_confirm_first(
 
     monkeypatch.setattr(settings, "ordering_fast_checkout", True)
     monkeypatch.setattr(settings, "diner_payments_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
     restaurant.cashfree_vendor_id = "rest1"
     await db.commit()
 
@@ -649,7 +670,6 @@ async def test_fast_checkout_still_confirms_when_nobody_is_paying(
 
     monkeypatch.setattr(settings, "ordering_fast_checkout", True)
     monkeypatch.setattr(settings, "diner_payments_enabled", False)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
     reviewed, placed = [], []
 

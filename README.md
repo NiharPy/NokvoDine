@@ -27621,3 +27621,95 @@ provisioned". Built per-platform, needed per-tenant.
 | Fixed | `app/onboarding/flows.py` — `publish` records PUBLISHED; `status` prints what we recorded beside what Meta says |
 | Pinned | a DRAFT flow is sent as a draft and a PUBLISHED one is not, whatever the deployment flag says |
 | Pinned | an unobserved flow still follows the flag; a replacement never inherits its predecessor's status |
+
+## 227. Every restaurant gets every feature (2026-10-12)
+
+> all the restaurants get all the features, that means all the tables
+
+A product decision, and it deletes more code than it adds. §226 was heading
+towards *building out* per-tenant gating; the answer is that there is no cohort
+to model.
+
+### The cohort is gone, not emptied
+
+`ordering_pilot_restaurant_ids` gated seven things: fast checkout, checkout v2,
+checkout v3, batch ordering, voice ordering, diner payments, and — until §223 —
+the dine-in form. Each already had its own deployment switch; the list decided
+*which tenants were allowed it*.
+
+**Deleted rather than set to `[]`, because an empty list and a stale one are
+indistinguishable at a glance** and the stale reading is the expensive one. It
+held `[1]` — an id no restaurant has, while the only tenant was 15 — so six
+features were off for the one kitchen trading on them, and the report that
+should have said so printed the list as ordinary configuration (§223).
+
+Each feature keeps its own switch, which is the honest unit. Whether a
+deployment has a capability turned on is a different question from which tenants
+are allowed it, and the answer to the second is now *all of them*. A restaurant
+that cannot use a feature is described by its own data — no tables to scan, no
+settlement account — not by membership of a cohort.
+
+### ⚠️ Removing the cohort would have switched diner payments ON
+
+This is the correction that mattered, and it was nearly made backwards.
+`diner_payments_enabled` was already `true` in Key Vault; payments were off for
+TSK Kokapet **only** because the cohort excluded it. So deleting the list while
+leaving the switch alone would have turned payments on for a trading
+restaurant — every new order parked in `pending_payment`, invisible to the
+kitchen, which is exactly what `payments.enabled`'s docstring warns about.
+
+`DINER_PAYMENTS_ENABLED` is now `false` in Key Vault. Behaviour is unchanged
+today; turning payments on is one deliberate flip of the switch that actually
+names them.
+
+### Dine-in defaulted to off, and only an engineer could change it
+
+`restaurants.dine_in_enabled` defaults false, and the **only** writer in the
+codebase is `app/dine_in/enable.py` — a terminal command behind a GitHub
+workflow. Onboarding does not set it. The console has no field. No API PATCHes
+it.
+
+So every restaurant onboarded arrived with table ordering off and stayed off
+until somebody remembered to dispatch a workflow. That is §196's own
+sentence — *"a capability column with no mechanism to set it is a feature that
+cannot be turned on"* — one level up: the mechanism exists, and an engineer is
+it.
+
+It defaults **true** now, and the migration backfills existing rows, because "all
+restaurants" has to include the ones already here. The column stays, for two
+reasons: the console reads it (`api/pricing.py` keys the dine-in fee copy on
+it), and turning table service off for a kitchen that *has* tables is a real
+thing to want. It is simply no longer what stands between a new tenant and the
+feature — and a kitchen with no tables is inert regardless, because
+`_seat_from_scan` requires an active table row matching the scanned code.
+
+### What this does NOT grant
+
+Nothing reaches a diner that could not already work. The ladder still degrades:
+a null `cart_flow_v3_id` falls to v2, then the static flow, then buttons. v2 and
+v3 remain unusable for restaurant 15 — stale endpoint and drifted JSON (§225) —
+and are now unreachable for the honest reason rather than the accidental one:
+their ids are null, not because a list excluded the tenant.
+
+### Deliberately left alone
+
+- **`dine_in_running_tab` is still deployment-wide.** Whether a table pays per
+  round or runs a tab settled by staff is a commercial term per restaurant, and
+  it is one boolean. A real gap, and a different change — it wants a column and
+  a console field, not a flag.
+- **Endpoint repair still covers only the tracker.** v3 and the table flow are
+  endpoint-backed too and `endpoint_uri` is set at create only, so a flow that
+  outlives an endpoint-token change keeps a dead endpoint. Live bug, named in
+  §226, still open.
+- **The tracker is still DRAFT** since §224 demoted it.
+
+### Changed
+
+| | |
+|---|---|
+| Deleted | `ordering_pilot_restaurant_ids` — the field, its six reads, and its env-example entries |
+| Changed | Key Vault `diner-payments-enabled` → `false`, so payments stay off by their own switch |
+| Changed | `restaurants.dine_in_enabled` defaults true; migration backfills existing rows |
+| Pinned | a newly created restaurant takes table orders without an engineer, and can still be turned off |
+| Pinned | the deployment switch is the only thing that can refuse payments now |
+| Pinned | voice bypasses the batch switch by design, and `voice_ordering_enabled` is what refuses it |

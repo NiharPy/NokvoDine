@@ -30,7 +30,6 @@ from app.router.taxonomy import Intent
 def pilot(monkeypatch):
     monkeypatch.setattr(settings, "ordering_fast_checkout", True)
     monkeypatch.setattr(settings, "ordering_batch_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
 async def home(db, restaurant):

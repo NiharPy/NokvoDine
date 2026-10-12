@@ -94,15 +94,47 @@ async def test_a_voice_note_with_no_confirmation_does_not_invent_one(db, restaur
 def test_voice_implies_batch_even_with_the_flag_off(monkeypatch, restaurant):
     """⚠️ THE SINGLE-ITEM FALLBACK DROPS ITEMS SILENTLY, WHICH IS THE BUG."""
     monkeypatch.setattr(settings, "ordering_batch_enabled", False)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
     assert batch.enabled(restaurant.id) is False
     assert batch.enabled(restaurant.id, voice=True) is True
 
 
-def test_voice_does_not_escape_the_pilot_gate(monkeypatch, restaurant):
+def test_voice_deliberately_bypasses_the_batch_switch(monkeypatch, restaurant):
+    """⚠️ **THIS USED TO ASSERT THE OPPOSITE, AND THE GATE IT NAMED IS GONE.**
+
+    It was `test_voice_does_not_escape_the_pilot_gate`: voice bypasses
+    `ordering_batch_enabled` by design — a spoken order is parsed as a batch
+    whether or not typed batching is on — and `ordering_pilot_restaurant_ids`
+    was the backstop that still refused. §227 deleted that cohort, so the
+    backstop is gone and the bypass is total.
+
+    That is correct rather than alarming, because voice has a switch of its own
+    and it is checked EARLIER: `app/messaging/inbox.py` refuses with
+    `VoiceError("not_enabled")` unless `voice_ordering_enabled` is set, long
+    before this function is reached. Reaching here with `voice=True` means that
+    gate has already said yes.
+    """
     monkeypatch.setattr(settings, "ordering_batch_enabled", False)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [restaurant.id + 1])
-    assert batch.enabled(restaurant.id, voice=True) is False
+
+    assert batch.enabled(restaurant.id) is False, "typed batching stays off"
+    assert batch.enabled(restaurant.id, voice=True) is True, (
+        "a spoken order is a batch regardless; `voice_ordering_enabled` is its gate"
+    )
+
+
+def test_the_voice_switch_is_what_actually_refuses_a_spoken_order():
+    """⚠️ NAMED HERE SO THE BYPASS ABOVE IS NOT READ AS 'NOTHING STOPS VOICE'.
+
+    The refusal lives in the inbox, before any of this: a deployment with
+    `voice_ordering_enabled` false raises `VoiceError("not_enabled")` on the
+    audio branch and never transcribes anything.
+    """
+    import inspect
+
+    from app.messaging import inbox
+
+    source = inspect.getsource(inbox)
+    assert "voice_ordering_enabled" in source
+    assert 'VoiceError("not_enabled")' in source
 
 
 # ---------------------------------------------------------------- the reply

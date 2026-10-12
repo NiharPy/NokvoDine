@@ -26,7 +26,6 @@ ALICE = "919000000001"
 @pytest.fixture(autouse=True)
 def flow_on(monkeypatch):
     monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
 async def _seated(db, restaurant, diner=ALICE, *, account=True):

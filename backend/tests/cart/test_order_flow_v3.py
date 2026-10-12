@@ -23,7 +23,6 @@ from tests.cart.test_customize_flow import _group
 @pytest.fixture(autouse=True)
 def on(monkeypatch):
     monkeypatch.setattr(settings, "ordering_flow_v3_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
 def entry_screen(db_session_slot):

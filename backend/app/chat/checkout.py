@@ -19,10 +19,9 @@ STAGE = "checkout_review"
 
 
 def enabled(restaurant_id: int) -> bool:
-    return settings.ordering_fast_checkout and (
-        not settings.ordering_pilot_restaurant_ids
-        or restaurant_id in settings.ordering_pilot_restaurant_ids
-    )
+    # §227: every restaurant gets every feature, so the only question left
+    # is whether this deployment has fast checkout turned on.
+    return settings.ordering_fast_checkout
 
 
 async def _fingerprint(db, restaurant, diner, address, fee):

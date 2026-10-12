@@ -26,7 +26,6 @@ BOB = "919000000002"
 @pytest.fixture(autouse=True)
 def flow_on(monkeypatch):
     monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
-    monkeypatch.setattr(settings, "ordering_pilot_restaurant_ids", [])
 
 
 class _Channel:

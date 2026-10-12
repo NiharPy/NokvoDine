@@ -169,7 +169,20 @@ class Settings(BaseSettings):
     # ⚠️ EMPTY MEANS EVERY RESTAURANT, NOT NONE. Every `ordering_*` flag above
     # and voice below is scoped by this list, so leaving it empty while turning
     # one of them on ships that feature to every tenant at once.
-    ordering_pilot_restaurant_ids: list[int] = []
+    # ⚠️ **RETIRED IN §227 — EVERY RESTAURANT GETS EVERY FEATURE.** This was
+    # a tenant cohort: a list of restaurant ids that, with each feature's own
+    # deployment switch, decided who got it. It is gone rather than emptied,
+    # because an empty list and a stale one are indistinguishable at a glance
+    # and the stale reading is the expensive one — it held `[1]`, an id no
+    # restaurant has, while the only tenant was 15, so SIX features were off
+    # for the one kitchen trading on them and the report that should have said
+    # so named the list as ordinary configuration (README §223).
+    #
+    # Each feature keeps its own switch, which is the honest unit: whether a
+    # deployment has a capability turned on is a different question from which
+    # tenants are allowed it, and the answer to the second is now 'all of
+    # them'. A restaurant that cannot use a feature is described by its own
+    # data — no tables to scan, no settlement account — not by a cohort.
 
     # ------------------------------------------------------- marketing campaigns
     #

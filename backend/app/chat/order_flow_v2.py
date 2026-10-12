@@ -823,10 +823,9 @@ async def exchange(db, account, session, request) -> dict:
 def enabled(restaurant_id: int) -> bool:
     from app.core.config import settings
 
-    return settings.ordering_flow_v2_enabled and (
-        not settings.ordering_pilot_restaurant_ids
-        or restaurant_id in settings.ordering_pilot_restaurant_ids
-    )
+    # §227: no tenant cohort. The ladder below this rung is what handles a
+    # tenant that cannot use it — a null id falls through to the static flow.
+    return settings.ordering_flow_v2_enabled
 
 
 async def offer(db, account, restaurant, diner: str):
