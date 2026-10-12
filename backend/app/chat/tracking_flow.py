@@ -86,12 +86,19 @@ async def offer(db, restaurant_id: int, diner_wa_id: str, order_code: str, body:
     # `draft=False` below — Meta refuses it outright. Returning None means the
     # caller sends its message without a tracker button instead of having the
     # whole send fail.
-    from app.chat.flow_publish import known_draft
+    from app.chat.flow_publish import known_draft, no_flow_key
 
-    if known_draft(account, "tracking_flow_id"):
+    if known_draft(account, "tracking_flow_id") or no_flow_key(account):
         from app.chat.navigation import _flow_skipped
 
-        _flow_skipped("tracking", "draft", restaurant_id)
+        # §231: the tracker is the flow this failure was FIRST found on — "every
+        # restaurant's number held nothing and every tracker was undecryptable
+        # from the day it was provisioned", months before anyone noticed.
+        _flow_skipped(
+            "tracking",
+            "draft" if known_draft(account, "tracking_flow_id") else "no_key",
+            restaurant_id,
+        )
         return None
     order = (await db.execute(select(Order).where(
         Order.restaurant_id == restaurant_id,

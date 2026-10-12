@@ -14,6 +14,8 @@ having been asked early at all.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from app.chat import render
@@ -503,6 +505,11 @@ async def connected(db, restaurant):
 
     account = WhatsAppAccount(
         restaurant_id=restaurant.id,
+        # ⚠️ **§231: AN ENDPOINT-BACKED FLOW NEEDS A REGISTERED KEY.** Meta
+        # encrypts the exchange with whatever key the SENDING NUMBER holds, so
+        # `offer` declines when there is none rather than sending a form nobody
+        # can open. A row created without this column has none.
+        flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
         provider=ChannelProvider.gupshup,
         status=ConnectionStatus.live,
         phone_number_id=PNID,

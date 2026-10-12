@@ -11,6 +11,8 @@ purpose: it must never gain an endpoint. This one must have exactly one.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import re
 
 import pytest
@@ -200,6 +202,11 @@ async def _account(db, restaurant, **kwargs):
     from app.models.whatsapp import ChannelProvider, ConnectionStatus, WhatsAppAccount
 
     row = WhatsAppAccount(
+        # ⚠️ **§231: AN ENDPOINT-BACKED FLOW NEEDS A REGISTERED KEY.** Meta
+        # encrypts the exchange with whatever key the SENDING NUMBER holds,
+        # so `offer` declines when there is none rather than sending a form
+        # nobody can open.
+        flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
         restaurant_id=restaurant.id, provider=ChannelProvider.meta_cloud,
         status=ConnectionStatus.live, phone_number_id="pn-v2",
         cart_flow_id="static-flow", **kwargs,

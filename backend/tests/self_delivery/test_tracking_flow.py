@@ -16,6 +16,8 @@ identifies its own order by a hash lookup with no session state involved.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from sqlalchemy import select
 
@@ -82,6 +84,13 @@ async def account(db, restaurant):
         phone_number_id="1342343178954784",
         waba_id="1883338595976435",
         tracking_flow_id="9988776655",
+        # ⚠️ **§231: THE TRACKER IS WHERE THIS FAILURE WAS FIRST FOUND.** Meta
+        # encrypts the exchange with whatever key the SENDING NUMBER holds, and
+        # `set_business_encryption`'s own comment records what happened when
+        # none did: "every restaurant's number held nothing and every tracker
+        # was undecryptable from the day it was provisioned". `offer` declines
+        # without one now, so a row that is expected to SEND must hold it.
+        flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
     )
     db.add(row)
     await db.commit()

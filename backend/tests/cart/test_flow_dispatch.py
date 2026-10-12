@@ -1,5 +1,6 @@
 """Chat requests must reach the same Flows as their interactive controls."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,11 @@ class Recorder:
 @pytest.fixture
 async def chat(monkeypatch, sessions, db, restaurant):
     account = WhatsAppAccount(
+        # ⚠️ **§231: AN ENDPOINT-BACKED FLOW NEEDS A REGISTERED KEY.** Meta
+        # encrypts the exchange with whatever key the SENDING NUMBER holds,
+        # so `offer` declines when there is none rather than sending a form
+        # nobody can open.
+        flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
         restaurant_id=restaurant.id, provider=ChannelProvider.gupshup,
         status=ConnectionStatus.live, phone_number_id="flow-phone",
         cart_flow_id="cart-flow", tracking_flow_id="tracking-flow",

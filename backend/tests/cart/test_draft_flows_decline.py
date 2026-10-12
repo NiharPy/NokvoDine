@@ -21,6 +21,7 @@ have switched off the live tenant's working forms.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,11 @@ from app.models.table import RestaurantTable
 from tests.cart.conftest import DINER
 
 pytestmark = pytest.mark.asyncio
+
+#: A number that HAS a Flow encryption key registered. §231 declines every
+#: endpoint-backed flow without one, because Meta encrypts the exchange with
+#: whatever key the sending number holds and nothing can read it otherwise.
+_KEYED = datetime(2026, 10, 1, tzinfo=UTC)
 
 ALICE = DINER
 
@@ -105,6 +111,12 @@ async def test_a_newly_onboarded_restaurant_falls_back_instead_of_sending_a_draf
         table_flow_id="flow-1",
         restaurant_id=restaurant.id,
         flow_status={"table_flow_id": "DRAFT"},
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
     )
 
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None, (
@@ -132,6 +144,12 @@ async def test_the_refusal_is_counted_so_it_stays_answerable(
         table_flow_id="flow-1",
         restaurant_id=restaurant.id,
         flow_status={"table_flow_id": "DRAFT"},
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
     )
 
     await table_flow.offer(db, account, restaurant, ALICE, "7")
@@ -151,6 +169,12 @@ async def test_a_published_flow_is_still_sent(
         table_flow_id="flow-1",
         restaurant_id=restaurant.id,
         flow_status={"table_flow_id": "PUBLISHED"},
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
     )
 
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is not None
@@ -165,6 +189,97 @@ async def test_an_unrecorded_tenant_is_still_sent_the_form(
     monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
     account = SimpleNamespace(
         table_flow_id="flow-1", restaurant_id=restaurant.id, flow_status=None,
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
+    )
+
+    assert await table_flow.offer(db, account, restaurant, ALICE, "7") is not None
+
+
+# ------------------------------------- no encryption key, no exchange (§231)
+
+
+async def test_a_number_with_no_flow_key_declines_instead_of_sending(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """⚠️ **THE LAST "THE SEND SUCCEEDED AND IT STILL CANNOT WORK" CASE.**
+
+    Meta encrypts a data-exchange payload with whatever public key is registered
+    against the number the flow was SENT from. With none registered the message
+    is accepted, the diner taps it, and `app/api/flows.py` logs "flow request
+    could not be decrypted" while the diner reads "Something went wrong".
+    Nothing failed on the way out, so §103's ladder never ran.
+
+    `_provision_flow_key` is best-effort like every provisioner — it catches,
+    warns, and lets the onboarding finish — so a tenant whose key upload was
+    refused gets published, validated, correctly endpointed flows that nobody
+    can open.
+
+    ⚠️ **AND THIS HAS HAPPENED.** `set_business_encryption`'s own comment: "every
+    restaurant's number held nothing and every tracker was undecryptable from
+    the day it was provisioned."
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
+    account = SimpleNamespace(
+        table_flow_id="flow-1",
+        restaurant_id=restaurant.id,
+        flow_status={"table_flow_id": "PUBLISHED"},
+        flow_key_uploaded_at=None,
+    )
+
+    assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None, (
+        "a form nothing can decrypt must not be sent"
+    )
+
+
+async def test_the_key_refusal_is_counted_apart_from_the_others(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """§68: `no_key` is its own cause. "Not provisioned" and "nobody can decrypt
+    it" have different fixes, and a single counter cannot tell them apart."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
+    seen: list[tuple[str, str, int]] = []
+
+    from app.chat import navigation
+
+    monkeypatch.setattr(
+        navigation, "_flow_skipped",
+        lambda flow, reason, rid: seen.append((flow, reason, rid)),
+    )
+    account = SimpleNamespace(
+        table_flow_id="flow-1",
+        restaurant_id=restaurant.id,
+        flow_status={"table_flow_id": "PUBLISHED"},
+        flow_key_uploaded_at=None,
+    )
+
+    await table_flow.offer(db, account, restaurant, ALICE, "7")
+
+    assert ("table_flow", "no_key", restaurant.id) in seen
+
+
+async def test_a_registered_key_sends_as_normal(
+    db, restaurant, menu, seated, monkeypatch
+):
+    """The decline must be narrow — a tenant holding a key is unaffected."""
+    from datetime import UTC, datetime
+
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ordering_table_flow_enabled", True)
+    account = SimpleNamespace(
+        table_flow_id="flow-1",
+        restaurant_id=restaurant.id,
+        flow_status={"table_flow_id": "PUBLISHED"},
+        flow_key_uploaded_at=datetime.now(UTC),
     )
 
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is not None

@@ -854,12 +854,15 @@ async def offer(db, account, restaurant, diner: str):
     # §228: a DRAFT renders for nobody and the static flow below works. Folded
     # into the same condition the other two refusals use, because every one of
     # them means "use the surface below".
-    from app.chat.flow_publish import known_draft
+    # §231 joins §228 here: a flow nothing can decrypt is as unusable as a
+    # draft, and the static flow below needs no key at all.
+    from app.chat.flow_publish import known_draft, no_flow_key
 
     if (
         not enabled(restaurant.id)
         or not getattr(account, "cart_flow_v2_id", None)
         or known_draft(account, "cart_flow_v2_id")
+        or no_flow_key(account)
     ):
         return None
 

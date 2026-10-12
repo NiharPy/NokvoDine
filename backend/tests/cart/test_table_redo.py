@@ -80,6 +80,11 @@ async def _seated(db, restaurant, *diners, account=True):
                 table_flow_id="table-flow",
                 waba_id="w",
                 phone_number_id="p",
+                # ⚠️ **§231: AN ENDPOINT-BACKED FLOW NEEDS A REGISTERED KEY.**
+                # Meta encrypts the exchange with whatever key the SENDING
+                # NUMBER holds, so `offer` declines when there is none rather
+                # than sending a form nobody can open.
+                flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
             )
         )
     await db.commit()

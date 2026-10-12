@@ -138,7 +138,13 @@ async def test_a_live_account_missing_every_flow_is_repaired(
         # `repair_flows` reporting a flow it did not provision — or provisioning
         # one it does not report — is the drift this assertion exists to catch.
         "table",
+        # ⚠️ **§231, AND ITS ABSENCE WAS NOT A STALE ID.** `menu_picker` returns
+        # None without `menu_flow_id` and NOTHING EVER SET IT — there was no
+        # provisioner at all — so the middle rung of the menu ladder had never
+        # worked on any tenant that has ever existed.
+        "menu",
     }
+    assert account.menu_flow_id is not None
     assert account.table_flow_id is not None
     assert account.cart_flow_id is not None
     assert account.customize_flow_id is not None
@@ -161,7 +167,9 @@ async def test_repair_only_touches_what_is_missing(
 
     # "key" too: the account has flows but has never had an encryption key,
     # which is exactly the production state this feature was written for.
-    assert set(fixed) == {"tracking", "key", "checkout_v2", "checkout_v3", "table"}
+    assert set(fixed) == {
+        "tracking", "key", "checkout_v2", "checkout_v3", "table", "menu",
+    }
     assert account.cart_flow_id == "already-here", "must not be repointed"
     # ⚠️ THE CONSTANTS, NOT THE STRINGS. A flow's NAME IS ITS VERSION — bumping
     # it is how a published flow gets replaced, because Meta cannot update one —
@@ -172,11 +180,12 @@ async def test_repair_only_touches_what_is_missing(
 
     from app.chat import table_flow
 
+    from app.chat import menu_picker
+
     assert meta.calls == [
         "NOKVO Dine tracking", v2.NAME, v3.NAME, table_flow.NAME,
-    ], (
-        "only the two that were missing"
-    )
+        menu_picker.NAME,
+    ], "only the ones that were missing"
 
 
 async def test_an_account_with_everything_makes_no_api_call(
@@ -191,6 +200,7 @@ async def test_an_account_with_everything_makes_no_api_call(
     account.cart_flow_v3_id = "e"
     # §191 added a fourth flow; an account without it IS missing one.
     account.table_flow_id = "f"
+    account.menu_flow_id = "f-menu"
     await db.commit()
 
     meta = FakeMeta()
@@ -311,7 +321,12 @@ async def test_a_missing_endpoint_skips_only_the_tracker(
 
     fixed = await _service(db, FakeMeta()).repair_flows(account)
 
-    assert set(fixed) == {"cart", "customize", "key"}
+    # ⚠️ **AND THE MENU FLOW, WHICH NEEDS NO ENDPOINT EITHER (§231).** That is
+    # the point of it as a rung: `terminal: true`, a `complete` footer, every
+    # label baked into the send payload — so a deployment with no
+    # `PUBLIC_BASE_URL` still gets a quantity form, where before it got a plain
+    # category list.
+    assert set(fixed) == {"cart", "customize", "key", "menu"}
     assert account.tracking_flow_id is None
 
 
@@ -703,6 +718,7 @@ async def test_a_tracker_pointing_somewhere_stale_is_repointed(
     account.cart_flow_v3_id = "e"
     # §191 added a fourth flow; an account without it IS missing one.
     account.table_flow_id = "f"
+    account.menu_flow_id = "f-menu"
     await db.commit()
 
     meta = FakeMeta()
@@ -732,6 +748,7 @@ async def test_a_tracker_already_pointing_correctly_is_left_alone(
     account.cart_flow_v3_id = "e"
     # §191 added a fourth flow; an account without it IS missing one.
     account.table_flow_id = "f"
+    account.menu_flow_id = "f-menu"
     await db.commit()
 
     meta = FakeMeta()
@@ -770,6 +787,7 @@ async def test_the_reconciler_revisits_an_account_with_nothing_missing(
     account.cart_flow_v3_id = "e"
     # §191 added a fourth flow; an account without it IS missing one.
     account.table_flow_id = "f"
+    account.menu_flow_id = "f-menu"
     await db.commit()
 
     meta = FakeMeta()
@@ -813,6 +831,7 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     account.cart_flow_v2_id = "old-v2-object"
     account.cart_flow_v3_id = "old-v3-object"
     account.table_flow_id = "old-table-object"
+    account.menu_flow_id = "old-table-object-menu"
     await db.commit()
 
     # Meta says neither stored id carries the current name any more — which is
@@ -834,6 +853,7 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     from app.chat import table_flow
 
     assert set(fixed) >= {"checkout_v2", "checkout_v3", "table"}
+    assert account.menu_flow_id is not None
     # ⚠️ **CART AND CUSTOMIZE JOINED THIS PASS IN §226.** They were absent for
     # the reason the pass exists to defeat — the id is set, therefore not
     # missing, therefore never looked at — and `cart_flow_id` is the least
@@ -849,9 +869,11 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     # ⚠️ **THE TRACKER JOINED THIS PASS IN §229** — the last flow still reached
     # only when its column was NULL, which is how restaurant 15's stayed DRAFT
     # and unrecorded after §224 demoted it. The ORDER is `repair_flows`' own.
+    from app.chat import menu_picker
+
     assert meta.calls == [
         v2.NAME, v3.NAME, ORDER_FLOW_NAME, CUSTOMIZE_FLOW_NAME,
-        TRACKING_FLOW_NAME, table_flow.NAME,
+        TRACKING_FLOW_NAME, table_flow.NAME, menu_picker.NAME,
     ]
     assert account.cart_flow_v2_id != "old-v2-object"
     assert account.cart_flow_v3_id != "old-v3-object"
@@ -874,6 +896,7 @@ async def test_a_flow_that_still_carries_its_name_is_left_alone(
     account.cart_flow_v2_id = "good-v2"
     account.cart_flow_v3_id = "good-v3"
     account.table_flow_id = "good-table"
+    account.menu_flow_id = "good-table-menu"
     await db.commit()
 
     async def _named(acct, name, flow_id, flow_json=None, attr=None):
@@ -926,7 +949,11 @@ class PublishedWaba(FakeMeta):
 
     def __init__(self, names: tuple[str, ...]) -> None:
         super().__init__()
-        self.published = {name: f"live-{i}" for i, name in enumerate(names, 1)}
+        #: name -> id of the flows ALREADY LIVE on this fake WABA. Named `live`
+        #: rather than `published` because `FakeMeta.published` is the list of
+        #: ids `publish_flow` was asked to publish — §229 — and the two are
+        #: different facts.
+        self.live = {name: f"live-{i}" for i, name in enumerate(names, 1)}
         self.writes: list[tuple[str, str]] = []
 
     def _provider(self, monkeypatch):
@@ -943,7 +970,7 @@ class PublishedWaba(FakeMeta):
                 return {
                     "data": [
                         {"id": fid, "name": name, "status": "PUBLISHED"}
-                        for name, fid in self.published.items()
+                        for name, fid in self.live.items()
                     ]
                 }
             # ⚠️ **THE ASSET LISTING, BECAUSE ADOPTION VERIFIES NOW (§225).**
@@ -1010,12 +1037,12 @@ async def test_published_flows_with_null_columns_are_recovered(
         "cart", "customize", "tracking", "checkout_v2", "checkout_v3", "table",
     }, f"every live flow must be recovered, got {fixed}"
     # The ids are Meta's own, not newly minted objects abandoning live ones.
-    assert account.cart_flow_id == meta.published[ORDER_FLOW_NAME]
-    assert account.customize_flow_id == meta.published[CUSTOMIZE_FLOW_NAME]
-    assert account.tracking_flow_id == meta.published[TRACKING_FLOW_NAME]
-    assert account.cart_flow_v2_id == meta.published[v2.NAME]
-    assert account.cart_flow_v3_id == meta.published[v3.NAME]
-    assert account.table_flow_id == meta.published[table_flow.NAME]
+    assert account.cart_flow_id == meta.live[ORDER_FLOW_NAME]
+    assert account.customize_flow_id == meta.live[CUSTOMIZE_FLOW_NAME]
+    assert account.tracking_flow_id == meta.live[TRACKING_FLOW_NAME]
+    assert account.cart_flow_v2_id == meta.live[v2.NAME]
+    assert account.cart_flow_v3_id == meta.live[v3.NAME]
+    assert account.table_flow_id == meta.live[table_flow.NAME]
 
 
 async def test_recovery_does_not_touch_a_single_published_flow(
@@ -1028,6 +1055,7 @@ async def test_recovery_does_not_touch_a_single_published_flow(
     take every tenant out of service until somebody noticed and republished.
     Recovery reads the WABA listing and writes nothing.
     """
+    from app.chat import menu_picker
     from app.chat import order_flow_v2 as v2
     from app.chat import order_flow_v3 as v3
     from app.chat import table_flow
@@ -1046,6 +1074,7 @@ async def test_recovery_does_not_touch_a_single_published_flow(
             v2.NAME,
             v3.NAME,
             table_flow.NAME,
+            menu_picker.NAME,
         )
     )
     meta.bind(monkeypatch)
@@ -1074,7 +1103,7 @@ async def test_a_name_with_no_published_flow_is_still_created(
 
     await _service(db, meta).repair_flows(account)
 
-    assert account.cart_flow_id == meta.published[ORDER_FLOW_NAME], "adopted"
+    assert account.cart_flow_id == meta.live[ORDER_FLOW_NAME], "adopted"
     assert account.table_flow_id == "newly-created", "created"
     assert any(
         method == "POST" and path.endswith("/flows") for method, path in meta.writes
@@ -1113,6 +1142,7 @@ async def test_a_published_tracker_is_not_repointed_into_draft(
     account.cart_flow_v2_id = "v2"
     account.cart_flow_v3_id = "v3"
     account.table_flow_id = "table"
+    account.menu_flow_id = "table-menu"
     await db.commit()
 
     from app.onboarding import service as service_mod
@@ -1162,6 +1192,7 @@ async def test_a_draft_tracker_is_still_repointed(
     account.cart_flow_v2_id = "v2"
     account.cart_flow_v3_id = "v3"
     account.table_flow_id = "table"
+    account.menu_flow_id = "table-menu"
     await db.commit()
 
     from app.onboarding import service as service_mod
@@ -1216,6 +1247,7 @@ async def test_adoption_records_published_so_the_send_stops_saying_draft(
     recording that it is PUBLISHED would leave a published flow being sent with
     `mode: draft` on any deployment whose flag is false — delivered to nobody
     but role-holders, silently."""
+    from app.chat import menu_picker
     from app.chat import order_flow_v2 as v2
     from app.chat import order_flow_v3 as v3
     from app.chat import table_flow
@@ -1342,6 +1374,7 @@ async def test_an_existing_draft_is_published_on_a_later_tick(
     account.cart_flow_v2_id = "v2"
     account.cart_flow_v3_id = "v3"
     account.table_flow_id = "table"
+    account.menu_flow_id = "table-menu"
     await db.commit()
 
     # Meta says every stored id still carries our name, and the tracker is a
@@ -1382,6 +1415,7 @@ async def test_the_sweep_never_touches_a_flow_nobody_has_looked_at(
     account.cart_flow_v2_id = "v2"
     account.cart_flow_v3_id = "v3"
     account.table_flow_id = "table"
+    account.menu_flow_id = "table-menu"
     account.flow_status = None
     await db.commit()
 

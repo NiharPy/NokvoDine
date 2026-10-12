@@ -85,6 +85,37 @@ def known_draft(account, attr: str) -> bool:
     return str(recorded).upper() != PUBLISHED
 
 
+def no_flow_key(account) -> bool:
+    """Whether this NUMBER holds no Flow encryption key, so nothing can open.
+
+    ⚠️ **THE LAST "THE SEND SUCCEEDED AND IT STILL CANNOT WORK" CASE (§231).**
+    Meta encrypts a data-exchange payload with whatever public key is registered
+    against the number the flow was SENT from. With none registered, the flow
+    message is accepted, the diner taps it, our endpoint cannot decrypt the
+    request — `app/api/flows.py` logs "flow request could not be decrypted" —
+    and the diner sees "Something went wrong". Nothing failed on the way out, so
+    §103's ladder never ran.
+
+    `_provision_flow_key` is best-effort like every other provisioner: it
+    catches its own exception, warns, and lets the onboarding finish. So a
+    tenant whose key upload was refused gets published, validated, correctly
+    endpointed flows that cannot be opened by anyone.
+
+    ⚠️ **AND THIS HAS HAPPENED.** `meta.set_business_encryption`'s own comment
+    records it: `app/flow_keys.py` only ever addressed
+    `settings.platform_phone_number_id`, so "every restaurant's number held
+    nothing and every tracker was undecryptable from the day it was
+    provisioned". That was months before anyone noticed, because a tracker is
+    secondary. The checkout is not.
+
+    ⚠️ **ONLY FOR THE FOUR FLOWS THAT HAVE AN ENDPOINT.** The static cart,
+    customize and `menu_picker` forms carry their data in the send payload and
+    are never decrypted, so a missing key costs them nothing — declining them
+    would take away surfaces that work.
+    """
+    return getattr(account, "flow_key_uploaded_at", None) is None
+
+
 def record_flow_status(account, attr: str, status: str | None) -> None:
     """Remember what Meta said `attr`'s flow is. Called wherever that is learnt.
 

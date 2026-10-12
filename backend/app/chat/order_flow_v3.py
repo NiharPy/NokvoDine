@@ -49,7 +49,11 @@ from app.chat import flow as flowmod
 from app.chat import order_flow_v2 as v2
 from app.chat import render
 from app.chat import table_flow
-from app.chat.flow_publish import known_draft, published_flow
+from app.chat.flow_publish import (
+    known_draft,
+    no_flow_key,
+    published_flow,
+)
 from app.core.config import settings
 from app.core.money import includes_phrase, rupees
 from app.dine_in import sittings
@@ -1115,6 +1119,13 @@ async def offer(db, account, restaurant, diner: str):
     if known_draft(account, "cart_flow_v3_id"):
         _flow_skipped("checkout_v3", "draft", restaurant.id)
         return None
+    # ⚠️ **§231: NO KEY MEANS NOTHING CAN DECRYPT THE EXCHANGE.** Meta encrypts
+    # with whatever public key the SENDING NUMBER holds; with none the send is
+    # accepted, the diner taps, and our endpoint cannot read the request. A
+    # succeeding send is the one thing the ladder cannot route around.
+    if no_flow_key(account):
+        _flow_skipped("checkout_v3", "no_key", restaurant.id)
+        return None
 
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner)  # noqa: SLF001
     if not lines:
@@ -1166,6 +1177,10 @@ async def browse(db, account, restaurant, diner: str):
     # §228: a draft menu renders for nobody; `menu_picker` below works.
     if known_draft(account, "cart_flow_v3_id"):
         _flow_skipped("browse_v3", "draft", restaurant.id)
+        return None
+    # §231: and neither does one nothing can decrypt.
+    if no_flow_key(account):
+        _flow_skipped("browse_v3", "no_key", restaurant.id)
         return None
 
     return await _send(

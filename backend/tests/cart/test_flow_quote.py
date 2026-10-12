@@ -50,6 +50,11 @@ DOOR_LAT, DOOR_LNG = 17.4239, 78.4738
 
 async def _account(db, restaurant):
     row = WhatsAppAccount(
+        # ⚠️ **§231: AN ENDPOINT-BACKED FLOW NEEDS A REGISTERED KEY.** Meta
+        # encrypts the exchange with whatever key the SENDING NUMBER holds,
+        # so `offer` declines when there is none rather than sending a form
+        # nobody can open.
+        flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
         restaurant_id=restaurant.id, provider=ChannelProvider.meta_cloud,
         status=ConnectionStatus.live, phone_number_id="pn-v2",
         cart_flow_id="static-flow", cart_flow_v2_id="v2-flow",

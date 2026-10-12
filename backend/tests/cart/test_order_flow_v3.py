@@ -6,6 +6,7 @@ endpoint's reply, not in an `If`.
 """
 
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,11 @@ from app.models.menu_option import MAX_GROUPS
 from app.models.order import FulfilmentMode
 from tests.cart.conftest import DINER
 from tests.cart.test_customize_flow import _group
+
+#: A number that HAS a Flow encryption key registered. §231 declines every
+#: endpoint-backed flow without one: Meta encrypts the exchange with whatever
+#: key the sending number holds, and with none nothing can read the request.
+_KEYED = datetime(2026, 10, 1, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +86,10 @@ async def test_a_cart_that_asks_nothing_opens_on_quantities(
     db, restaurant, menu
 ):
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
-    account = SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,
+    )
 
     offered = await v3.offer(db, account, restaurant, DINER)
 
@@ -135,7 +144,10 @@ async def test_a_dish_with_questions_reaches_them_from_the_cart(
         restaurant.id, DINER, menu["chicken_biryani"].id, 2,
         {str(spice.id): str(chosen.id)},
     )
-    account = SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,
+    )
 
     offered = await v3.offer(db, account, restaurant, DINER)
 
@@ -168,7 +180,10 @@ async def test_questions_that_overflow_the_pool_skip_the_screen(
     """More questions than slots means none of them — never a silent subset."""
     monkeypatch.setattr(v3, "fits", lambda pairs: False)
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
-    account = SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,
+    )
 
     await v3.offer(db, account, restaurant, DINER)
 
@@ -180,7 +195,10 @@ async def test_it_stays_a_draft_until_someone_says_it_is_published(
 ):
     """⚠️ §103's rule. A published flow can never be edited."""
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
-    account = SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,
+    )
 
     offered = await v3.offer(db, account, restaurant, DINER)
     assert offered["interactive"]["action"]["parameters"]["mode"] == "draft"
@@ -311,7 +329,10 @@ async def test_asking_to_check_out_twice_leaves_both_messages_answerable(
     from app.chat.navigation import _session
 
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
-    account = SimpleNamespace(cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231
+    )
 
     first = await v3.offer(db, account, restaurant, DINER)
     second = await v3.offer(db, account, restaurant, DINER)
@@ -335,7 +356,10 @@ async def test_a_reset_still_kills_every_open_form(db, restaurant, menu):
     from app.chat.navigation import _session
 
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
-    account = SimpleNamespace(cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231
+    )
     await v3.offer(db, account, restaurant, DINER)
 
     session = await _session(db, restaurant.id, DINER)
@@ -357,7 +381,10 @@ async def test_a_send_records_which_flow_object_it_used(db, restaurant, menu):
     and whoever investigates finds a completely healthy endpoint.
     """
     await CartService(db).add_item(restaurant.id, DINER, menu["butter_naan"].id, 4)
-    account = SimpleNamespace(cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        cart_flow_v3_id="flow-abc", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231
+    )
 
     await v3.offer(db, account, restaurant, DINER)
 
@@ -383,7 +410,17 @@ async def _session_for(db, restaurant):
 
 
 def _account(restaurant):
-    return SimpleNamespace(cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id)
+    """The shared stand-in for a provisioned WABA.
+
+    ⚠️ `flow_key_uploaded_at` IS NOT DECORATION (§231). v3 is endpoint-backed,
+    Meta encrypts the exchange with whatever key the sending number holds, and
+    `offer`/`browse` decline when there is none — so an account without it is
+    one that cannot send, which is a different test.
+    """
+    return SimpleNamespace(
+        cart_flow_v3_id="v3-flow", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,
+    )
 
 
 async def _section_id(db, restaurant, title="Mains"):

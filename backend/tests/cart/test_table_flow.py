@@ -16,6 +16,7 @@ exchange would have a second placement path reachable by a redelivered request.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +30,11 @@ from app.models.table import RestaurantTable
 from tests.cart.conftest import DINER
 
 pytestmark = pytest.mark.asyncio
+
+#: A number that HAS a Flow encryption key registered. §231 declines every
+#: endpoint-backed flow without one, because Meta encrypts the exchange with
+#: whatever key the sending number holds and nothing can read it otherwise.
+_KEYED = datetime(2026, 10, 1, tzinfo=UTC)
 
 ALICE = DINER
 BOB = "919000000088"
@@ -396,7 +402,10 @@ async def test_the_deployment_switch_still_refuses(
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "ordering_table_flow_enabled", False)
-    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        table_flow_id="flow-1", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231: a number with no key cannot decrypt
+    )
 
     assert table_flow.enabled(restaurant.id) is False
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None
@@ -429,7 +438,10 @@ async def test_a_big_menu_now_gets_the_form_instead_of_the_chat_path(
     squeezes the per-section cap to 1 to prove the form still sends.
     """
     monkeypatch.setattr(table_flow, "MAX_DISHES_PER_SECTION", 1)
-    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        table_flow_id="flow-1", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231: a number with no key cannot decrypt
+    )
 
     sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
 
@@ -447,13 +459,18 @@ async def test_the_offer_falls_back_when_nothing_is_available(
         return []
 
     monkeypatch.setattr(table_flow, "sections_for", nothing)
-    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        table_flow_id="flow-1", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231: a number with no key cannot decrypt
+    )
 
     assert await table_flow.offer(db, account, restaurant, ALICE, "7") is None
 
 
 async def test_the_offer_sends_a_live_draft_form(db, restaurant, menu, seated):
-    account = SimpleNamespace(table_flow_id="flow-1")
+    account = SimpleNamespace(
+        table_flow_id="flow-1", flow_key_uploaded_at=_KEYED,  # §231
+    )
 
     sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
 
@@ -505,7 +522,10 @@ def _request(action: str, screen: str | None, data: dict):
 @pytest.fixture
 async def opened(db, restaurant, menu, seated):
     """Alice has the form open, with its slot recorded."""
-    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        table_flow_id="flow-1", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231: a number with no key cannot decrypt
+    )
     await table_flow.offer(db, account, restaurant, ALICE, "7")
     from app.chat.navigation import _session
 
@@ -703,7 +723,10 @@ async def test_two_diners_pick_into_one_cart(db, restaurant, menu, seated):
 
     table = seated
     await sittings.open_at(db, table, BOB, display_name="Bob")
-    account = SimpleNamespace(table_flow_id="flow-1", restaurant_id=restaurant.id)
+    account = SimpleNamespace(
+        table_flow_id="flow-1", restaurant_id=restaurant.id,
+        flow_key_uploaded_at=_KEYED,  # §231: a number with no key cannot decrypt
+    )
     from app.chat.navigation import _session
 
     for diner, dish in ((ALICE, "chicken_biryani"), (BOB, "butter_naan")):
@@ -820,6 +843,12 @@ async def test_an_unpublished_deployment_stamps_mode_draft(
     monkeypatch.setattr(settings, "ordering_table_flow_published", False)
     account = SimpleNamespace(
         table_flow_id="flow-1", restaurant_id=restaurant.id, flow_status=None,
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
     )
 
     sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
@@ -841,6 +870,12 @@ async def test_a_published_flow_is_not_sent_as_a_draft(
         table_flow_id="flow-1",
         restaurant_id=restaurant.id,
         flow_status={"table_flow_id": "PUBLISHED"},
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
     )
 
     sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
@@ -859,6 +894,12 @@ async def test_an_unrecorded_tenant_still_follows_the_deployment_flag(
     monkeypatch.setattr(settings, "ordering_table_flow_published", True)
     account = SimpleNamespace(
         table_flow_id="flow-1", restaurant_id=restaurant.id, flow_status=None,
+        # ⚠️ **§231 REQUIRES A REGISTERED FLOW KEY TO SEND.** A number
+        # holding none cannot have a data-exchange payload decrypted, so
+        # `offer` declines rather than sending a form nobody can open. A
+        # real `WhatsAppAccount` always has the column; a SimpleNamespace
+        # has to say so.
+        flow_key_uploaded_at=_KEYED,
     )
 
     sent = await table_flow.offer(db, account, restaurant, ALICE, "7")

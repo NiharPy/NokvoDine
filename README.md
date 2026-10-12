@@ -28006,3 +28006,83 @@ and §229 publishes it, with no window where the flow is unavailable.
 | Pinned | the pay label on a running tab — the branch every diner saw and no test covered |
 | Pinned | two kitchens disagreeing about the tab, and `status` saying which is which |
 | Pinned | all four endpoint-backed flows are checked, and a published one is still refused |
+
+## 231. The menu rung that never worked, and the key nothing checked (2026-10-13)
+
+Two gaps, both the same failure as §228 wearing different clothes: something
+the ladder could not route around.
+
+### `menu_flow_id` had no provisioner at all
+
+`menu_picker.offer` returns None when `account.menu_flow_id` is falsy. Nothing
+in this codebase ever set it — `activate()` called six provisioners and
+`repair_flows` knew six names. So the column was NULL on **every tenant that
+has ever existed**, `NOKVO Dine add items v1` was on no WABA, and the middle
+rung of the menu ladder returned None every time it was reached. v3, then
+nothing, then a plain category list.
+
+⚠️ **AND IT RETURNED SILENTLY**, against §68's rule, so nothing counted it
+either. The §68 shape with a twist: the id was not merely unset, **the code to
+set it was absent**, so no repair could have found it.
+
+`_provision_menu_flow` exists now, with the same `_flow_named` guard, the same
+`validation_errors` read-back, and §229's publish. It passes no `endpoint_uri`
+because it is static — `terminal: true`, a `complete` footer, every label baked
+into the send payload — which is exactly what makes it a useful rung beneath
+the ones that need an endpoint and a key. A deployment with no `PUBLIC_BASE_URL`
+now gets a quantity form where it used to get a text list.
+
+### Nothing checked whether the number holds a Flow key
+
+Meta encrypts a data-exchange payload with whatever public key is registered
+against the number the flow was **sent from**. With none registered:
+
+```
+flow provisioned ✓ published ✓ endpoint correct ✓
+  → sent, accepted, message id returned
+  → diner taps
+  → api/flows.py: "flow request could not be decrypted"
+  → diner reads "Something went wrong"
+```
+
+The send succeeded, so the ladder never ran — §228's exact shape. And
+`_provision_flow_key` is best-effort like every provisioner: it catches, warns,
+and lets the onboarding finish. So a tenant whose key upload was refused gets
+published, validated, correctly endpointed flows that **nobody can open**.
+
+⚠️ **THIS HAS HAPPENED, AND FOR MONTHS.** `set_business_encryption`'s own
+comment: `app/flow_keys.py` only ever addressed
+`settings.platform_phone_number_id`, so "every restaurant's number held nothing
+and every tracker was undecryptable from the day it was provisioned". Nobody
+noticed because a tracker is secondary. The checkout is not.
+
+`no_flow_key` declines the four endpoint-backed flows — tracker, v2, v3, table
+— under their own counted reason, `no_key`. The three static ones are
+untouched: they carry their data in the send payload and are never decrypted, so
+declining them would remove surfaces that work.
+
+### What the test churn was actually saying
+
+Fourteen test accounts had to gain `flow_key_uploaded_at`, which is worth
+noticing rather than glossing: **every one of them was asserting that a flow
+gets sent to a number holding no key.** The suite had encoded the bug as the
+expected behaviour. The premise is stated explicitly now, which is the same
+correction §227 made for `dine_in_enabled` and §230 for the running tab.
+
+### Deliberately left alone
+
+- **The key itself is still best-effort.** A refused upload leaves the tenant on
+  the conversational path rather than a broken form, which is the right trade;
+  making onboarding fail on it would discard a verified WhatsApp connection over
+  a key that the hourly repair will retry anyway.
+- **`menu_picker`'s other silent returns** — `batch.enabled` false, no items —
+  are now the only uncounted ones left in that file. Smaller fish.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `OnboardingService._provision_menu_flow` — the seventh flow, in `activate` and the repair |
+| Added | `flow_publish.no_flow_key`, and a `no_key` decline on all four endpoint-backed flows |
+| Pinned | a number with no key declines instead of sending, counted apart from `draft` |
+| Pinned | the menu flow is provisioned, published, and needs no endpoint |

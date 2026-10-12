@@ -566,6 +566,7 @@ class OnboardingService:
         await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
         await self._provision_table_flow(account, meta, token)
+        await self._provision_menu_flow(account, meta, token)
         await self._provision_marketing_templates(account, meta, token)
         await self._transition(
             account,
@@ -660,6 +661,11 @@ class OnboardingService:
                 # Its own entry for `checkout_v2`'s reason: a tenant that has
                 # everything else still has to get this one.
                 ("table", "table_flow_id"),
+                # ⚠️ **ADDED IN §231, AND ITS ABSENCE WAS NOT A STALE ID BUT A
+                # MISSING PROVISIONER.** `menu_picker` returns None without
+                # this column and nothing ever set it, so the rung had never
+                # worked on any tenant.
+                ("menu", "menu_flow_id"),
             )
             if not getattr(account, attr, None)
         ]
@@ -720,6 +726,7 @@ class OnboardingService:
             account.cart_flow_v2_id,
             account.cart_flow_v3_id,
             account.table_flow_id,
+            account.menu_flow_id,
         )
         # ⚠️ THE KEY BEFORE THE TRACKER, whatever order `missing` was built in.
         # A tracker registered against an endpoint whose number holds no key is
@@ -738,6 +745,8 @@ class OnboardingService:
                     await self._provision_order_flow_v3(account, meta, token)
                 elif name == "table":
                     await self._provision_table_flow(account, meta, token)
+                elif name == "menu":
+                    await self._provision_menu_flow(account, meta, token)
                 else:
                     await self._provision_tracking_flow(account, meta, token)
             except Exception:  # noqa: BLE001
@@ -798,6 +807,10 @@ class OnboardingService:
         # DRAFT, §228 declines a DRAFT, and the ladder runs. And it cannot touch
         # a flow nobody has looked at — `flow_status` is only written by a
         # provisioner or by `_flow_named`, both of which have just run.
+        # ⚠️ BEFORE THE SWEEP, like every other provisioner. A flow created or
+        # re-minted on this tick must be publishable on this tick.
+        await self._provision_menu_flow(account, meta, token)
+
         if settings.flows_autopublish:
             for _, attr in _flow_columns():
                 flow_id = getattr(account, attr, None)
@@ -813,13 +826,14 @@ class OnboardingService:
             account.cart_flow_v2_id,
             account.cart_flow_v3_id,
             account.table_flow_id,
+            account.menu_flow_id,
         )
         fixed = [
             name
             for name, was, now in zip(
                 (
                     "cart", "customize", "tracking", "key",
-                    "checkout_v2", "checkout_v3", "table",
+                    "checkout_v2", "checkout_v3", "table", "menu",
                 ),
                 before, after, strict=True
             )
@@ -1338,6 +1352,64 @@ class OnboardingService:
         record_flow_status(account, "cart_flow_v3_id", result.get("status"))
         await self._autopublish(
             account, meta, token, "cart_flow_v3_id", account.cart_flow_v3_id
+        )
+
+    async def _provision_menu_flow(self, account, meta, token: str) -> None:
+        """The paged quantity form `menu_picker` sends. Same contract as above.
+
+        ⚠️ **THIS DID NOT EXIST UNTIL §231, AND THE RUNG HAD NEVER WORKED.**
+        `menu_picker.offer` returns None when `account.menu_flow_id` is falsy,
+        and nothing in this file ever set it — `activate()` called six
+        provisioners and `repair_flows` knew six names. So the column was NULL
+        on every tenant that has ever existed, `NOKVO Dine add items v1` was on
+        no WABA, and the middle rung of the menu ladder returned None every
+        time it was reached. v3, then nothing, then a plain category list.
+        §68's shape once more, with a twist: the id was not merely unset, the
+        CODE TO SET IT was absent, so no repair could find it.
+        """
+        from app.chat import menu_picker
+
+        if account.menu_flow_id and await _flow_named(
+            account, menu_picker.NAME, account.menu_flow_id,
+            menu_picker.flow_json(), attr="menu_flow_id",
+        ):
+            return
+        if account.menu_flow_id:
+            log.info(
+                "restaurant %s: menu flow %s is not '%s' any more; "
+                "re-provisioning",
+                account.restaurant_id, account.menu_flow_id, menu_picker.NAME,
+            )
+            account.menu_flow_id = None
+            forget_flow_status(account, "menu_flow_id")
+
+        try:
+            # ⚠️ NO `endpoint_uri`. It is a STATIC flow — `terminal: true`, a
+            # `complete` footer, every label baked into the send payload — so
+            # it needs no endpoint and no encryption key, which is exactly why
+            # it is a useful rung beneath the ones that do.
+            result = await meta.ensure_order_flow(
+                account.waba_id, token, menu_picker.NAME, menu_picker.flow_json()
+            )
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.warning(
+                "restaurant %s: menu flow not provisioned (%s)",
+                account.restaurant_id, exc,
+            )
+            return
+
+        errors = result.get("validation_errors") or []
+        if errors:
+            log.error(
+                "restaurant %s: menu flow %s has %d validation error(s): %s",
+                account.restaurant_id, result.get("id"), len(errors), errors[:2],
+            )
+            return
+
+        account.menu_flow_id = result.get("id") or None
+        record_flow_status(account, "menu_flow_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "menu_flow_id", account.menu_flow_id
         )
 
     async def _provision_order_flow_v2(self, account, meta, token: str) -> None:

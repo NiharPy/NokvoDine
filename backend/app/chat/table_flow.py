@@ -56,7 +56,11 @@ import logging
 import secrets
 
 from app.channels import payloads
-from app.chat.flow_publish import known_draft, published_flow
+from app.chat.flow_publish import (
+    known_draft,
+    no_flow_key,
+    published_flow,
+)
 from app.core.config import settings
 from app.core.money import rupees
 from app.models.order import FulfilmentMode
@@ -639,6 +643,13 @@ async def offer(db, account, restaurant, diner: str, table_label: str):
     # nothing, because every account predates the column.
     if known_draft(account, "table_flow_id"):
         _flow_skipped("table_flow", "draft", restaurant.id)
+        return None
+    # ⚠️ **§231: NO KEY MEANS NOTHING CAN DECRYPT THE EXCHANGE.** Meta encrypts
+    # with whatever public key the SENDING NUMBER holds; with none the send is
+    # accepted, the diner taps, and our endpoint cannot read the request. A
+    # succeeding send is the one thing the ladder cannot route around.
+    if no_flow_key(account):
+        _flow_skipped("table_flow", "no_key", restaurant.id)
         return None
 
     sections = await sections_for(db, restaurant.id)

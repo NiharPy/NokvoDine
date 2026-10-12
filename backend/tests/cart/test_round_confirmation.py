@@ -9,6 +9,8 @@ from one place, the scan branch.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from app.cart.service import CartService
@@ -48,6 +50,11 @@ async def _seated(db, restaurant, diner=ALICE, *, account=True):
         db.add(
             WhatsAppAccount(
                 restaurant_id=restaurant.id,
+                # ⚠️ **§231: AN ENDPOINT-BACKED FLOW NEEDS A REGISTERED KEY.** Meta
+                # encrypts the exchange with whatever key the SENDING NUMBER holds, so
+                # `offer` declines when there is none rather than sending a form nobody
+                # can open. A row created without this column has none.
+                flow_key_uploaded_at=datetime(2026, 10, 1, tzinfo=UTC),
                 provider=ChannelProvider.meta_cloud,
                 table_flow_id="table-flow",
                 waba_id="w",
