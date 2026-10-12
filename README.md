@@ -27813,3 +27813,96 @@ the product to work.
 | Fixed | `table_flow`, `order_flow_v3` (both entries), `order_flow_v2`, `CartFlow`, `CustomizeFlow`, `tracking_flow` — decline a known draft |
 | Pinned | a newly onboarded restaurant falls back instead of sending a dead form, and the reason is counted |
 | Pinned | a published flow is still sent, and an unrecorded one is still sent |
+
+## 229. Provisioning publishes, so onboarded means working (2026-10-12)
+
+> i need to get published as well
+
+§228 made an unpublished flow harmless — declined, with the ladder running
+beneath it. This makes it unnecessary. Publishing was the product's **last
+manual step**: `activate()` created all seven flows and an engineer had to
+notice and run `flows publish`, which is §196's sentence about a capability
+column applied to a capability *step*.
+
+### Failing is safe, and that is the whole licence
+
+Publishing needs a verified business and healthy messaging quality that this
+code cannot assert, so Meta will sometimes refuse. The chain that makes doing it
+automatically defensible:
+
+```
+ensure_order_flow creates a DRAFT
+  → validation_errors read back; a bad layout never stores an id at all
+  → _autopublish calls POST /<FLOW_ID>/publish
+       ├─ accepted → flow_status records PUBLISHED → sent as published
+       └─ refused  → stays DRAFT, logged at ERROR
+                   → §228 declines it
+                   → the diner gets the conversational path
+```
+
+**The worst case of §229 is the behaviour that existed before it.** Nothing
+reaches the publish step without Meta having validated the layout, and nothing
+that fails to publish reaches a diner as a dead card.
+
+### Two paths, because provisioning cannot reach the tenants already here
+
+**On create** — covers every restaurant onboarded from now on. Six provisioners,
+one `_autopublish` call each, right after the id is stored.
+
+**On every tick** — a sweep over the flow columns publishing anything *recorded*
+as not-PUBLISHED. The existing tenants' flows already exist, so no provisioner
+creates anything for them and a DRAFT among them would sit forever. Restaurant
+15's tracker was exactly that: demoted by §224's endpoint repoint, and still
+being sent with `draft=False` for Meta to refuse.
+
+⚠️ **THE SWEEP ACTS ONLY ON WHAT SOMETHING HAS OBSERVED.** `flow_status` is
+written by a provisioner or by `_flow_named`, both of which have just run.
+Unrecorded is never treated as draft — publishing is close to one-way, and doing
+it on a guess is not a thing to automate.
+
+### The gap that made the sweep possible
+
+`flow_status` was written only by the provisioners, and a healthy flow never
+reaches one — it early-returns on the name check. So **every flow that simply
+worked stayed unrecorded**: `flows status` printed "status not recorded" for all
+of them, §228's decline could never fire, and nothing could find a DRAFT to
+publish. I flagged this as an honest gap in §226 and it turned out to be
+load-bearing.
+
+`_flow_named` already asks Meta about every tracked flow. It asks for
+`name,status` now and records what it sees — one extra field on a call that was
+already being made, and all three problems close at once.
+
+### And the tracker finally joined the periodic pass
+
+It was the last flow reached only when its column was NULL — the exact blind
+spot §226's comments describe for cart and customize. That is *why* restaurant
+15's tracker stayed DRAFT and invisible: nothing looked at it, so nothing
+recorded its status, so §228 could not decline it and §229 could not publish it.
+It has a `_flow_named` guard now, like its siblings, so being in the pass costs
+one Graph read an hour.
+
+### Deliberately left alone
+
+- **`FLOWS_AUTOPUBLISH` can be turned off**, and the cost of it being on is
+  named: the DRAFT rehearsal — a form rendering to role-holders only before
+  anyone else sees it — is no longer automatic. `flows probe` and
+  `flow-published`'s preview URL are the deliberate ways to rehearse.
+- **`flows publish` stays.** A flow that Meta refused today may publish
+  tomorrow, and an operator wanting to force one should not have to wait for a
+  tick.
+- **v2/v3 for restaurant 15 still will not publish** — their ids are null
+  because the published objects' JSON drifted (§225). A `NAME` bump mints
+  replacements, which this will then publish on its own.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `flows_autopublish`, on by default, with the rehearsal cost stated |
+| Added | `OnboardingService._autopublish` — publishes a clean flow, never raises |
+| Fixed | `_flow_named` asks for `status` and records it, closing §226's open gap |
+| Fixed | the tracker joins the periodic pass, with a guard |
+| Added | a per-tick sweep publishing anything recorded as a draft |
+| Pinned | a refused publish leaves a draft, logs the cause, and still completes onboarding |
+| Pinned | an existing draft is published on a later tick; an unobserved flow never is |

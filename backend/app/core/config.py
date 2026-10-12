@@ -128,6 +128,29 @@ class Settings(BaseSettings):
     # the feature on sends the form to the rehearsal audience. Flipping
     # `published` sends it to diners, and it can only be flipped truthfully once
     # the flow has actually been published.
+    # ⚠️ **PUBLISH A FLOW THE MOMENT IT IS PROVISIONED AND VALIDATES CLEAN
+    # (§229).** `activate()` creates all seven flows for a new tenant and
+    # nothing published them, so a restaurant went live with seven DRAFTS —
+    # objects that render only to a number holding a role on the Meta app. The
+    # engineer who had to notice and run `flows publish` was the product's last
+    # manual step, and §196's sentence applies to it exactly: a capability
+    # whose only mechanism is a person is a capability that is usually off.
+    #
+    # ⚠️ **WHAT MAKES THIS SAFE IS THAT FAILING IS SAFE.** Publishing needs a
+    # verified business and healthy messaging quality, neither of which this
+    # code can assert, so it will sometimes be refused. A refusal leaves the
+    # flow a DRAFT, and since §228 a DRAFT is DECLINED rather than sent — the
+    # diner gets the conversational path instead of a card that does nothing.
+    # So the worst case of auto-publishing is the behaviour we already had.
+    #
+    # ⚠️ **AND IT ONLY EVER PUBLISHES A FLOW META HAS ALREADY VALIDATED.** Each
+    # provisioner reads `validation_errors` back and refuses to store the id at
+    # all when Meta reports any, so nothing reaches the publish step without a
+    # clean layout. What it cannot check is a form that validates and still
+    # reads badly — that is what `flows probe` and `flow-published`'s preview
+    # URL are for, and the cost of this switch is that the rehearsal is no
+    # longer automatic. Turn it off to get the rehearsal back.
+    flows_autopublish: bool = True
     ordering_table_flow_enabled: bool = False
     ordering_table_flow_published: bool = False
     # How long a table sitting may sit untouched before the sweeper closes it.

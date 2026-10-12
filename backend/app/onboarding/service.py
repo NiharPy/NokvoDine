@@ -81,8 +81,22 @@ def _tracking_endpoint(account: WhatsAppAccount) -> str | None:
     return f"{base}/api/webhooks/flows/{account.flow_endpoint_token}"
 
 
+#: Every flow column, for the periodic publish sweep. ⚠️ FROM
+#: `app/onboarding/flows.py`, not retyped — that table exists because this list
+#: drifted from the model four times, and the fourth was a report that lied
+#: about which flow was live (README §223).
+def _flow_columns():
+    from app.onboarding.flows import FLOWS
+
+    return FLOWS
+
+
 async def _flow_named(
-    account, name: str, flow_id: str, flow_json: dict | None = None
+    account,
+    name: str,
+    flow_id: str,
+    flow_json: dict | None = None,
+    attr: str | None = None,
 ) -> bool:
     """Whether `flow_id` is still the flow this code builds and calls `name`.
 
@@ -126,14 +140,24 @@ async def _flow_named(
         async with httpx.AsyncClient(timeout=15.0) as http:
             response = await http.get(
                 f"https://graph.facebook.com/{GRAPH_VERSION}/{flow_id}",
-                params={"fields": "name"},
+                params={"fields": "name,status"},
                 headers={"Authorization": f"Bearer {token}"},
             )
     except Exception:  # noqa: BLE001
         return True
     if response.status_code != 200:
         return True
-    if (response.json() or {}).get("name") != name:
+    answer = response.json() or {}
+    # ⚠️ **RECORDED HERE BECAUSE THIS IS THE ONLY PLACE THAT ASKS (§229).**
+    # `whatsapp_accounts.flow_status` is written by the provisioners, and a
+    # healthy flow never reaches one — it early-returns on the line below. So
+    # every flow that simply WORKS stayed unrecorded, `flows status` said
+    # "status not recorded" for all of them, §228's decline could never fire,
+    # and nothing could find a DRAFT to publish. One extra field on a Graph
+    # call this function already makes closes all three.
+    if attr:
+        record_flow_status(account, attr, answer.get("status"))
+    if answer.get("name") != name:
         return False
     if flow_json is None:
         return True
@@ -742,9 +766,35 @@ class OnboardingService:
         # the benefit is that drift stops being permanent.
         await self._provision_order_flow(account, meta, token)
         await self._provision_customize_flow(account, meta, token)
+        # ⚠️ **AND THE TRACKER, WHICH WAS THE LAST FLOW NOT IN THIS PASS
+        # (§229).** It was reached only when its column was NULL — the exact
+        # blind spot the comments above describe — so a tracker that existed was
+        # never looked at again. That is how restaurant 15's stayed DRAFT and
+        # invisible after §224 demoted it: nothing recorded its status, so
+        # §228's decline could not fire and it kept being sent with
+        # `draft=False` for Meta to refuse.
+        await self._provision_tracking_flow(account, meta, token)
         # Same blind spot, same remedy: the table flow has a NAME too, and a
         # bumped one is set, therefore not missing, therefore never looked at.
         await self._provision_table_flow(account, meta, token)
+
+        # ⚠️ **PUBLISH WHAT IS STILL A DRAFT, EVERY TICK (§229).** Provisioning
+        # publishes a flow it just created, which covers every tenant onboarded
+        # from here on. It does not cover the ones already here: their flows
+        # exist, so no provisioner creates anything, and a DRAFT among them
+        # would sit forever — restaurant 15's tracker is exactly that, left
+        # DRAFT by §224's endpoint repoint.
+        #
+        # Safe for the same reason the create path is: a refusal leaves it a
+        # DRAFT, §228 declines a DRAFT, and the ladder runs. And it cannot touch
+        # a flow nobody has looked at — `flow_status` is only written by a
+        # provisioner or by `_flow_named`, both of which have just run.
+        if settings.flows_autopublish:
+            for _, attr in _flow_columns():
+                flow_id = getattr(account, attr, None)
+                recorded = (account.flow_status or {}).get(attr)
+                if flow_id and recorded is not None and recorded != "PUBLISHED":
+                    await self._autopublish(account, meta, token, attr, flow_id)
 
         after = (
             account.cart_flow_id,
@@ -777,6 +827,65 @@ class OnboardingService:
             )
         return fixed
 
+    async def _autopublish(
+        self, account, meta, token: str, attr: str, flow_id: str | None
+    ) -> None:
+        """Publish a flow we just provisioned, if it validated clean (§229).
+
+        ⚠️ **THIS IS THE STEP THAT MADE "ONBOARDED" MEAN "WORKING".** Every
+        `_provision_*` creates a DRAFT and nothing published it, so a restaurant
+        went live with seven objects that render only to a number holding a role
+        on the Meta app — and the only mechanism was an engineer noticing and
+        running `flows publish`. §196's sentence about a capability column
+        applies to a capability STEP just as well.
+
+        ⚠️ **FAILING IS SAFE, WHICH IS THE WHOLE LICENCE FOR DOING THIS
+        AUTOMATICALLY.** Publishing needs a verified business and healthy
+        messaging quality that this code cannot assert, so Meta will sometimes
+        refuse. A refusal leaves the flow a DRAFT, and since §228 a DRAFT is
+        DECLINED rather than sent: the diner gets the conversational path
+        instead of a card that does nothing. The worst case is the behaviour
+        that existed before this method.
+
+        ⚠️ **AND IT NEVER PUBLISHES SOMETHING IT DID NOT JUST VALIDATE.** Each
+        caller reaches this only after reading `validation_errors` back and
+        finding none — Meta answers 200 and puts a broken layout in the body, so
+        that read is what stands between this and publishing a form that cannot
+        render. A flow we ADOPTED (§223) is already published and never arrives
+        here, because the status recorded for it says so.
+
+        Raises nothing: a tenant whose flow cannot be published must still
+        finish onboarding.
+        """
+        from app.chat.flow_publish import PUBLISHED, record_flow_status
+
+        if not settings.flows_autopublish or not flow_id:
+            return
+        if (account.flow_status or {}).get(attr) == PUBLISHED:
+            return
+        try:
+            ok = await meta.publish_flow(flow_id, token)
+        except Exception as exc:  # noqa: BLE001 — never fails an onboarding
+            log.error(
+                "restaurant %s: %s %s could not be published (%s) — it stays a "
+                "DRAFT, so the send path will decline it and the ladder runs",
+                account.restaurant_id, attr, flow_id, exc,
+            )
+            return
+        if not ok:
+            log.error(
+                "restaurant %s: Meta refused to publish %s %s — it stays a "
+                "DRAFT. A verified business and healthy messaging quality are "
+                "required; `diagnose platform` reads the second.",
+                account.restaurant_id, attr, flow_id,
+            )
+            return
+        record_flow_status(account, attr, PUBLISHED)
+        log.info(
+            "restaurant %s: %s %s published",
+            account.restaurant_id, attr, flow_id,
+        )
+
     async def _provision_order_flow(self, account, meta, token: str) -> None:
         """Give this WABA NOKVO's order flow. Never fails an onboarding.
 
@@ -801,6 +910,7 @@ class OnboardingService:
         # through means the published object genuinely is not what we build.
         if account.cart_flow_id and await _flow_named(
             account, ORDER_FLOW_NAME, account.cart_flow_id, flowmod.flow_json(),
+            attr="cart_flow_id",
         ):
             return
         if account.cart_flow_id:
@@ -836,6 +946,9 @@ class OnboardingService:
 
         account.cart_flow_id = result.get("id") or None
         record_flow_status(account, "cart_flow_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "cart_flow_id", account.cart_flow_id
+        )
         log.info(
             "restaurant %s: order flow %s ready",
             account.restaurant_id, account.cart_flow_id,
@@ -853,7 +966,7 @@ class OnboardingService:
 
         if account.customize_flow_id and await _flow_named(
             account, CUSTOMIZE_FLOW_NAME, account.customize_flow_id,
-            customizemod.flow_json(),
+            customizemod.flow_json(), attr="customize_flow_id",
         ):
             return
         if account.customize_flow_id:
@@ -890,6 +1003,9 @@ class OnboardingService:
 
         account.customize_flow_id = result.get("id") or None
         record_flow_status(account, "customize_flow_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "customize_flow_id", account.customize_flow_id
+        )
         log.info(
             "restaurant %s: customize flow %s ready",
             account.restaurant_id, account.customize_flow_id,
@@ -1074,7 +1190,7 @@ class OnboardingService:
 
         if account.table_flow_id and await _flow_named(
             account, table_flow.NAME, account.table_flow_id,
-            table_flow.flow_json(),
+            table_flow.flow_json(), attr="table_flow_id",
         ):
             return
         if account.table_flow_id:
@@ -1114,6 +1230,9 @@ class OnboardingService:
 
         account.table_flow_id = result.get("id") or None
         record_flow_status(account, "table_flow_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "table_flow_id", account.table_flow_id
+        )
 
     async def _provision_order_flow_v3(self, account, meta, token: str) -> None:
         """The consolidated checkout flow. Same contract as its siblings.
@@ -1128,6 +1247,7 @@ class OnboardingService:
 
         if account.cart_flow_v3_id and await _flow_named(
             account, v3.NAME, account.cart_flow_v3_id, v3.flow_json(),
+            attr="cart_flow_v3_id",
         ):
             return
         if account.cart_flow_v3_id:
@@ -1177,6 +1297,9 @@ class OnboardingService:
 
         account.cart_flow_v3_id = result.get("id") or None
         record_flow_status(account, "cart_flow_v3_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "cart_flow_v3_id", account.cart_flow_v3_id
+        )
 
     async def _provision_order_flow_v2(self, account, meta, token: str) -> None:
         """The endpoint-backed checkout flow. Same contract as its siblings.
@@ -1203,6 +1326,7 @@ class OnboardingService:
         # reached a diner.
         if account.cart_flow_v2_id and await _flow_named(
             account, v2.NAME, account.cart_flow_v2_id, v2.flow_json(),
+            attr="cart_flow_v2_id",
         ):
             return
         if account.cart_flow_v2_id:
@@ -1247,6 +1371,9 @@ class OnboardingService:
 
         account.cart_flow_v2_id = result.get("id") or None
         record_flow_status(account, "cart_flow_v2_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "cart_flow_v2_id", account.cart_flow_v2_id
+        )
         log.info(
             "restaurant %s: checkout v2 %s ready (DRAFT)",
             account.restaurant_id, account.cart_flow_v2_id,
@@ -1261,6 +1388,27 @@ class OnboardingService:
         before this flow existed. Nothing here may fail an onboarding.
         """
         from app.chat import tracking_flow as trackingmod
+
+        # ⚠️ **GUARDED SINCE §229, BECAUSE THIS NOW RUNS ON EVERY TICK.** It had
+        # no guard while `repair_flows` reached it only for a NULL column; it is
+        # in the unconditional pass now — that is what finally makes a demoted
+        # tracker visible — so without this a healthy one would be re-uploaded
+        # hourly. `_flow_named` records the status while it is there, which is
+        # the whole reason the tracker needed to be in the pass at all.
+        if account.tracking_flow_id and await _flow_named(
+            account, TRACKING_FLOW_NAME, account.tracking_flow_id,
+            trackingmod.flow_json(), attr="tracking_flow_id",
+        ):
+            return
+        if account.tracking_flow_id:
+            log.info(
+                "restaurant %s: tracker %s is not '%s' any more, or its JSON "
+                "has moved on; re-provisioning",
+                account.restaurant_id, account.tracking_flow_id,
+                TRACKING_FLOW_NAME,
+            )
+            account.tracking_flow_id = None
+            forget_flow_status(account, "tracking_flow_id")
 
         if _tracking_endpoint(account) is None:
             log.warning(
@@ -1305,6 +1453,9 @@ class OnboardingService:
 
         account.tracking_flow_id = result.get("id") or None
         record_flow_status(account, "tracking_flow_id", result.get("status"))
+        await self._autopublish(
+            account, meta, token, "tracking_flow_id", account.tracking_flow_id
+        )
         log.info(
             "restaurant %s: tracking flow %s ready",
             account.restaurant_id, account.tracking_flow_id,
