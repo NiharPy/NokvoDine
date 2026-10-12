@@ -525,7 +525,14 @@ def items_data(section_title: str, dishes: list, *, in_cart: int = 0) -> dict:
     }
 
 
-def cart_data(table_label: str, lines: list, totals, orderers=None) -> tuple[dict, dict]:
+def cart_data(
+    table_label: str,
+    lines: list,
+    totals,
+    orderers=None,
+    *,
+    running_tab: bool = True,
+) -> tuple[dict, dict]:
     """The review screen, and the slot→line map its quantities submit under.
 
     The map is what turns a submitted `q3` back into a cart line —
@@ -547,7 +554,7 @@ def cart_data(table_label: str, lines: list, totals, orderers=None) -> tuple[dic
         # the amount and what happens, and promises no payment page.
         "pay_label": (
             f"Send to the kitchen · {rupees(totals.total_paise)}"
-            if settings.dine_in_running_tab
+            if running_tab
             else f"Pay {rupees(totals.total_paise)}"
         ),
     }
@@ -796,7 +803,16 @@ async def exchange(db, account, session, request) -> dict:
 
         lines, totals = await CartNavigation(db)._view(restaurant_id, diner)  # noqa: SLF001
         orderers = await sittings.labels_at(db, restaurant_id, diner)
-        data, slots = cart_data(table_label, lines[:MAX_LINES], totals, orderers)
+        # §230: the kitchen's own term, not the deployment's. `cart_data` is a
+        # pure render function and cannot read a column, so it is asked here —
+        # `exchange` holds only the id, hence the load.
+        from app.models.restaurant import Restaurant
+
+        kitchen = await db.get(Restaurant, restaurant_id)
+        data, slots = cart_data(
+            table_label, lines[:MAX_LINES], totals, orderers,
+            running_tab=bool(kitchen is None or kitchen.dine_in_running_tab),
+        )
         _put_slot(session, SLOT, {**stored, "screen": CART, "slots": slots})
         await db.commit()
         return {"screen": CART, "data": data}

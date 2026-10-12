@@ -400,7 +400,11 @@ async def test_an_occupied_table_shows_what_it_owes(
     from app.orders.service import OrderService
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now. The kitchen here is
+    # `owner`, and the column already defaults ON — stated anyway, because this
+    # test is about what a table OWES and that only exists on a tab.
+    owner.dine_in_running_tab = True
+
     table, _ = await _occupied(db, owner)
     dish = await _dish(db, owner)
     await CartService(db).add_item(owner.id, "919000000001", dish.id, 2)

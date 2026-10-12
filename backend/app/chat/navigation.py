@@ -985,7 +985,11 @@ class CartNavigation:
             sitting = await self._db.get(TableSitting, order.table_sitting_id)
             if sitting is not None and sitting.table is not None:
                 label = sitting.table.label
-            if settings.dine_in_running_tab:
+            # §230: per restaurant. Loaded rather than assumed — the order
+            # names its kitchen, and whether that kitchen runs a tab decides
+            # whether a running total is the truth to show.
+            kitchen = await self._db.get(Restaurant, order.restaurant_id)
+            if kitchen is not None and kitchen.dine_in_running_tab:
                 tab_paise, _ = await sittings.tab(
                     self._db, order.table_sitting_id
                 )

@@ -430,8 +430,13 @@ class OrderService:
         # `app/dine_in/sittings.py:settle`. Delivery and collection are
         # untouched — they pay before the kitchen starts, which is §124's rule
         # and the whole reason `payments.enabled` exists.
+        # §230: the kitchen's own term, not the deployment's. A restaurant that
+        # charges per round and one that runs a tab cannot both be right about a
+        # single switch, and this decides whether the order is born `new` or
+        # `pending_payment` — i.e. whether the kitchen can see it.
         on_the_tab = (
-            settings.dine_in_running_tab
+            db_restaurant is not None
+            and db_restaurant.dine_in_running_tab
             and totals.mode is FulfilmentMode.dine_in
         )
         born = (

@@ -188,7 +188,15 @@ class Settings(BaseSettings):
     # dine-in round is born `pending_payment`, which `OWED` excludes, so the tab
     # is always zero and every one of those paths behaves exactly as it did
     # before. One switch, one behaviour.
-    dine_in_running_tab: bool = False
+    # ⚠️ **RETIRED IN §230 — IT IS `restaurants.dine_in_running_tab` NOW.** A
+    # deployment-wide boolean was the wrong shape for a COMMERCIAL TERM: it
+    # decides what a diner is told after every round, whether §209's round
+    # confirmation and "Order more" button are reachable, and whether a dine-in
+    # order is born `new` or `pending_payment` — i.e. whether the kitchen can
+    # see it. Two kitchens cannot both be right about one switch. Deleted rather
+    # than left unread, for `ordering_pilot_restaurant_ids`' reason (§227): a
+    # setting nothing consults is a setting somebody will set and then wonder
+    # about. A value left in a .env or Key Vault is ignored.
     # ⚠️ EMPTY MEANS EVERY RESTAURANT, NOT NONE. Every `ordering_*` flag above
     # and voice below is scoped by this list, so leaving it empty while turning
     # one of them on ships that feature to every tenant at once.

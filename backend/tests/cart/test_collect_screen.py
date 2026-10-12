@@ -107,8 +107,17 @@ def test_the_name_was_bumped_for_this():
     caught: the screen graph gained a ROOT, so every tenant needed a new object
     and the old one could never be corrected into it. ⚠️ **v3.5 SPLITS THAT ONE
     SCREEN IN TWO** — SECTIONS, then ITEMS — which moves the root again.
+
+    ⚠️ **v3.6 IS THE FIRST BUMP MADE FOR DRIFT RATHER THAN FOR A CHANGE**, and
+    it is the case this pin exists to prevent happening unnoticed. `diagnose
+    flow-published` measured restaurant 15's live object against this definition
+    and reported that they disagree — so an earlier edit shipped without a bump,
+    exactly as the paragraph above warns, and the published object has been
+    unable to reach a diner ever since. §225 refuses to adopt a drifted flow, so
+    the column went null and the tenant lost the rung; this bump mints the
+    replacement and §229 publishes it.
     """
-    assert v3.NAME == "NOKVO Dine order v3.5"
+    assert v3.NAME == "NOKVO Dine order v3.6"
 
 
 # ----------------------------------------------------------------- the data

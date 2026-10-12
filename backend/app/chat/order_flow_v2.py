@@ -50,7 +50,16 @@ log = logging.getLogger("nokvo.chat.order_flow_v2")
 #: that can never reach a diner.
 #:
 #: Bumped for: consent ticks (§143).
-NAME = "NOKVO Dine order v2.1"
+#:
+#: ⚠️ **BUMPED TO MINT A REPLACEMENT FOR A DRIFTED PUBLISHED OBJECT (§230).**
+#: `diagnose flow-published` measured restaurant 15's live object against this
+#: definition and reported "THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS".
+#: A published flow cannot be corrected in place — the edit that would fix it
+#: returns it to DRAFT (§224) — so §225 refuses to adopt a drifted one and
+#: leaves the column null, which costs the tenant this rung of the ladder. The
+#: name IS the version: bumping it is how a replacement gets minted, and §229
+#: publishes that replacement on its own.
+NAME = "NOKVO Dine order v2.2"
 SLOT = "order_v2"
 
 FLOW_VERSION = "7.0"

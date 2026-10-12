@@ -26,9 +26,14 @@ BOB = "919000000002"
 
 @pytest.fixture(autouse=True)
 def tab_on(monkeypatch):
+    """⚠️ **IT NO LONGER TURNS THE TAB ON, BECAUSE THE TAB IS ON BY DEFAULT.**
+    §230 moved `dine_in_running_tab` from a deployment switch to a restaurant
+    column that defaults true, so this fixture has nothing to set — there is no
+    `restaurant` in scope here anyway. What it still does is the half that
+    matters to these tests: make `payments.enabled` say yes, so a bill can be
+    raised at all."""
     from app.orders import payments as pay
 
-    monkeypatch.setattr(settings, "dine_in_running_tab", True)
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
 
 

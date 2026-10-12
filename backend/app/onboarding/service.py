@@ -48,7 +48,16 @@ log = logging.getLogger("nokvo.onboarding")
 #: rather than by stored id is what makes provisioning idempotent across a
 #: reconnect: the id changes when a WABA is replaced, the name does not, and a
 #: second flow called the same thing is how a WABA ends up with two.
-ORDER_FLOW_NAME = "NOKVO Dine order"
+#:
+#: ⚠️ **BUMPED TO MINT A REPLACEMENT FOR A DRIFTED PUBLISHED OBJECT (§230).**
+#: `diagnose flow-published` measured restaurant 15's live object against this
+#: definition and reported "THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS".
+#: A published flow cannot be corrected in place — the edit that would fix it
+#: returns it to DRAFT (§224) — so §225 refuses to adopt a drifted one and
+#: leaves the column null, which costs the tenant this rung of the ladder. The
+#: name IS the version: bumping it is how a replacement gets minted, and §229
+#: publishes that replacement on its own.
+ORDER_FLOW_NAME = "NOKVO Dine order static v2"
 
 #: The flow that asks a dish's customization questions. A separate flow, and
 #: therefore a separate name and a separate id — see
@@ -668,7 +677,7 @@ class OnboardingService:
         # reached a single diner.
         #
         # The empty loop below costs nothing when `missing` is empty;
-        # `_repair_tracking_endpoint` and the two checkout provisioners then run
+        # `_repair_flow_endpoints` and the two checkout provisioners then run
         # as their own comments promise. `_repair_endpoint_only` is gone with
         # it: a lighter duplicate of a path that now always runs is a second
         # definition waiting to drift.
@@ -739,7 +748,7 @@ class OnboardingService:
 
         # ⚠️ RUNS WHETHER OR NOT ANYTHING WAS MISSING. A stale endpoint is
         # invisible to the `missing` list by construction — the flow id is set.
-        await self._repair_tracking_endpoint(account, meta, token)
+        await self._repair_flow_endpoints(account, meta, token)
         # Same reasoning, same blind spot: a checkout flow whose NAME has moved
         # on is set, therefore not missing, therefore never looked at.
         #
@@ -1024,7 +1033,7 @@ class OnboardingService:
             return
         if not (token and account.waba_id):
             return
-        await self._repair_tracking_endpoint(account, self._meta(), token)
+        await self._repair_flow_endpoints(account, self._meta(), token)
         # ⚠️ AND THE CHECKOUT FLOW, for the same reason the endpoint is checked
         # here: a STALE one is invisible to the `missing` list by construction,
         # because the id is set. That is exactly the §68 shape this method's
@@ -1033,8 +1042,39 @@ class OnboardingService:
         # repair reporting "nothing missing".
         await self._provision_order_flow_v3(account, self._meta(), token)
 
-    async def _repair_tracking_endpoint(self, account, meta, token: str) -> None:
-        """Point an EXISTING tracker at this tenant's own endpoint.
+    #: The flows that carry a data-exchange endpoint, and therefore the ones
+    #: whose `endpoint_uri` can go stale.
+    #:
+    #: ⚠️ **THREE, AND ONLY ONE OF THEM WAS EVER REPAIRED (§230).** The tracker
+    #: was the first endpoint-backed flow and this repair was written for it by
+    #: name. v3 and the dine-in form came later, both pass `endpoint_uri`, and
+    #: both were silently left out — so a flow that outlived an endpoint-token
+    #: change kept calling a dead URL forever. Measured on restaurant 15: v2 and
+    #: v3 pointed at `…/flows/xF4rfq…` while the account's own token was
+    #: `…/flows/Oy6nig…`.
+    ENDPOINT_BACKED = (
+        "tracking_flow_id",
+        "cart_flow_v3_id",
+        "cart_flow_v2_id",
+        "table_flow_id",
+    )
+
+    async def _repair_flow_endpoints(self, account, meta, token: str) -> None:
+        """Point every endpoint-backed flow at this tenant's own endpoint.
+
+        ⚠️ **IT WAS `_repair_tracking_endpoint` AND IT COVERED ONE FLOW OF FOUR
+        (§230).** `ensure_order_flow` passes `endpoint_uri` only when it
+        CREATES, so an existing flow's endpoint is frozen at whatever it was
+        born with — and the repair for that was written for the tracker, by
+        name, before three more endpoint-backed flows existed.
+        """
+        for attr in self.ENDPOINT_BACKED:
+            await self._repair_one_endpoint(account, meta, token, attr)
+
+    async def _repair_one_endpoint(
+        self, account, meta, token: str, attr: str
+    ) -> None:
+        """Point ONE existing flow at this tenant's own endpoint.
 
         ⚠️ THE CASE `repair_flows` STRUCTURALLY COULD NOT SEE. It provisions
         what is MISSING, and a tracker whose id is set is not missing — so a
@@ -1046,17 +1086,16 @@ class OnboardingService:
         Reads Meta's registered value rather than assuming; a no-op when it
         already matches, so this is safe on every tick.
         """
+        flow_id = getattr(account, attr, None)
         want = _tracking_endpoint(account)
-        if not (account.tracking_flow_id and want):
+        if not (flow_id and want):
             return
         try:
-            status, have = await meta.flow_state_of(
-                account.tracking_flow_id, token
-            )
+            status, have = await meta.flow_state_of(flow_id, token)
         except Exception as exc:  # noqa: BLE001 — a probe must not fail a repair
             log.warning(
-                "restaurant %s: could not read the tracker's endpoint (%s)",
-                account.restaurant_id, exc,
+                "restaurant %s: could not read %s's endpoint (%s)",
+                account.restaurant_id, attr, exc,
             )
             return
         if have == want:
@@ -1084,25 +1123,25 @@ class OnboardingService:
         # ERROR, not WARNING, because somebody has to act on it.
         if status == "PUBLISHED":
             log.error(
-                "restaurant %s: tracker %s is PUBLISHED and points at %s, not "
-                "this tenant's own — NOT repointed, because an edit would "
-                "return it to DRAFT and stop it reaching diners. Repoint and "
-                "republish deliberately: flows publish %s tracking",
-                account.restaurant_id, account.tracking_flow_id, have,
-                account.restaurant_id,
+                "restaurant %s: %s %s is PUBLISHED and points at %s, not this "
+                "tenant's own — NOT repointed, because an edit would return it "
+                "to DRAFT and stop it reaching diners. The remedy is a NEW "
+                "object: bump its NAME and let the reconciler mint one, which "
+                "is created with the right endpoint and published by §229.",
+                account.restaurant_id, attr, flow_id, have,
             )
             return
         try:
-            await meta.set_flow_endpoint(account.tracking_flow_id, token, want)
+            await meta.set_flow_endpoint(flow_id, token, want)
         except Exception as exc:  # noqa: BLE001
             log.warning(
-                "restaurant %s: tracker endpoint not repointed (%s)",
-                account.restaurant_id, exc,
+                "restaurant %s: %s endpoint not repointed (%s)",
+                account.restaurant_id, attr, exc,
             )
             return
         log.warning(
-            "restaurant %s: tracker endpoint repointed from %s to this tenant's own",
-            account.restaurant_id, have,
+            "restaurant %s: %s endpoint repointed from %s to this tenant's own",
+            account.restaurant_id, attr, have,
         )
 
     async def _provision_flow_key(self, account, meta, token: str) -> None:

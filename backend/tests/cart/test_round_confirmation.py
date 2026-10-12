@@ -71,7 +71,11 @@ async def test_a_round_is_confirmed_as_a_round_not_as_a_bill(
     from app.orders import payments as pay
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
     await _seated(db, restaurant)
     await CartService(db).add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
 
@@ -97,7 +101,10 @@ async def test_the_running_total_is_not_claimed_when_there_is_none(
     from app.orders import payments as pay
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: False)
-    monkeypatch.setattr(settings, "dine_in_running_tab", False)
+    # §230: per restaurant now. Stated explicitly, because the column defaults
+    # ON — this test is about the kitchen that charges per round.
+    restaurant.dine_in_running_tab = False
+
     await _seated(db, restaurant)
     await CartService(db).add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
 
@@ -116,7 +123,11 @@ async def test_the_confirmation_carries_the_order_more_button(
     from app.orders import payments as pay
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
     await _seated(db, restaurant)
     await CartService(db).add_item(restaurant.id, ALICE, menu["butter_naan"].id, 2)
 

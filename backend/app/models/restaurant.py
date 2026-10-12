@@ -284,6 +284,25 @@ class Restaurant(Base):
         Boolean, default=True, server_default=text("true"), nullable=False
     )
 
+    #: Whether this kitchen runs a TAB — one bill settled by staff when the
+    #: table leaves — or charges for each round as it is sent.
+    #:
+    #: ⚠️ **A COLUMN SINCE §230, AND IT WAS A DEPLOYMENT-WIDE BOOLEAN (§205).**
+    #: That is the wrong shape for what it decides. It is a COMMERCIAL TERM: it
+    #: changes what a diner is told after every round, whether the round
+    #: confirmation and "Order more" button (§209) are reachable at all, and
+    #: whether an order is born `new` or `pending_payment`. A kitchen that wants
+    #: money per round and one that runs a tab cannot both be right about a
+    #: single `DINE_IN_RUNNING_TAB`, and with two tenants one of them is wrong
+    #: about how it gets paid.
+    #:
+    #: Defaults TRUE, which is both the modern behaviour §205 built and the
+    #: value production was already running. The migration backfills, so no
+    #: existing kitchen changes how it charges.
+    dine_in_running_tab: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+
     prep_time_minutes: Mapped[int] = mapped_column(Integer, default=30)
 
     # ------------------------------------------------------ operating rules

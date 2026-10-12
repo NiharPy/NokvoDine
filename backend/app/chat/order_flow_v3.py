@@ -76,7 +76,16 @@ log = logging.getLogger("nokvo.chat.order_flow_v3")
 #: Bumped again for: the MENU screen — the order now STARTS inside the form, so
 #: the screen graph gained a root and every tenant needs the new object.
 #: Bumped again for: that one screen becoming two — SECTIONS, then ITEMS.
-NAME = "NOKVO Dine order v3.5"
+#:
+#: ⚠️ **BUMPED TO MINT A REPLACEMENT FOR A DRIFTED PUBLISHED OBJECT (§230).**
+#: `diagnose flow-published` measured restaurant 15's live object against this
+#: definition and reported "THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS".
+#: A published flow cannot be corrected in place — the edit that would fix it
+#: returns it to DRAFT (§224) — so §225 refuses to adopt a drifted one and
+#: leaves the column null, which costs the tenant this rung of the ladder. The
+#: name IS the version: bumping it is how a replacement gets minted, and §229
+#: publishes that replacement on its own.
+NAME = "NOKVO Dine order v3.6"
 SLOT = "order_v3"
 
 FLOW_VERSION = v2.FLOW_VERSION

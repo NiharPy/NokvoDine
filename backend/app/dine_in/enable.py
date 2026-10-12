@@ -155,12 +155,13 @@ def _setting_note() -> str:
     # decides what a diner is told after every round: with it off they are asked
     # for money per round, and the round confirmation and "Order more" button
     # §209 added are never reached.
-    tab = (
-        "a running tab settled by staff"
-        if settings.dine_in_running_tab
-        else "PAID PER ROUND — dine_in_running_tab is false, so §205's tab and "
-        "§209's round confirmation are both inert"
-    )
+    # ⚠️ **PER RESTAURANT SINCE §230, SO IT MOVED OUT OF THIS HEADER.** It was
+    # a deployment-wide boolean and this line stated it once at the top. It is a
+    # commercial term now — a column each kitchen answers for itself — so a
+    # single sentence here would be the same mistake the pilot list made:
+    # describing a per-tenant fact as deployment configuration. Each row says
+    # which it is.
+    tab = "per restaurant — see the `tab`/`per round` on each row below"
     return (
         f"ordering_table_flow_enabled is true for {where}, sending in "
         f"{published} where a tenant's flow status is unrecorded.\n"
@@ -252,11 +253,14 @@ async def status(db) -> int:
         # for the wrong reason. §197 recorded working out that `whatsapp_phone`
         # was set that exact way, from a line that did not appear.
         phone = "phone set" if r.whatsapp_phone else "phone MISSING"
+        # §230: how THIS kitchen charges a table. `per round` is worth a glance
+        # because §205's tab and §209's round confirmation are both inert on it.
+        money = "tab" if r.dine_in_running_tab else "per round"
         sitting = f"  {open_sittings} open" if open_sittings else ""
 
         print(
             f"  {r.id:>4}  {r.name[:36]:<36} dine-in {state}  {phone:<13}"
-            f"{tables} table(s){sitting}{note}"
+            f"{money:<10}{tables} table(s){sitting}{note}"
         )
     return 0
 

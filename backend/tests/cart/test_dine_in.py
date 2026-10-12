@@ -743,7 +743,11 @@ async def test_a_dine_in_round_goes_to_the_kitchen_unpaid(
     from app.core.config import settings as _settings
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(_settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
 
     await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
     served = await orders.place_order(restaurant.id, ALICE)
@@ -771,7 +775,11 @@ async def test_closing_a_table_that_still_owes_is_refused(
     from app.core.config import settings as _settings
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(_settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
     await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 2)
     served = await orders.place_order(restaurant.id, ALICE)
 
@@ -799,7 +807,11 @@ async def test_the_tab_is_the_sum_of_the_rounds(
     from app.core.config import settings as _settings
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(_settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
     await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
     first = await orders.place_order(restaurant.id, ALICE)
     await carts.add_item(restaurant.id, BOB, menu["butter_naan"].id, 2)
@@ -957,7 +969,10 @@ async def test_with_the_tab_off_nothing_about_dine_in_changes(
     from app.orders import payments as pay
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(_settings, "dine_in_running_tab", False)
+    # §230: per restaurant now. Stated explicitly, because the column defaults
+    # ON — this test is about the kitchen that charges per round.
+    restaurant.dine_in_running_tab = False
+
 
     await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
     unpaid = await orders.place_order(restaurant.id, ALICE)

@@ -531,3 +531,68 @@ async def test_turning_it_off_is_still_possible(db, restaurant, capsys):
     await db.refresh(restaurant)
 
     assert restaurant.dine_in_enabled is False
+
+
+# ----------------------------------------- the running tab, per kitchen (§230)
+
+
+async def test_the_running_tab_is_a_per_restaurant_term(db, restaurant):
+    """⚠️ **A COMMERCIAL TERM IN A DEPLOYMENT-WIDE BOOLEAN UNTIL §230.**
+
+    `DINE_IN_RUNNING_TAB` decided what a diner is told after every round,
+    whether §209's round confirmation and "Order more" button were reachable at
+    all, and whether a dine-in order was born `new` or `pending_payment` — which
+    is whether the kitchen can see it. Two kitchens cannot both be right about
+    one switch, so the moment there were two tenants one of them was wrong about
+    how it gets paid.
+
+    Defaults true: §205's behaviour, and the value production was already set
+    to, so the migration changes nobody's terms.
+    """
+    from app.models.restaurant import Restaurant
+
+    assert restaurant.dine_in_running_tab is True
+
+    other = Restaurant(name="Charges Per Round", slug="charges-per-round")
+    other.dine_in_running_tab = False
+    db.add(other)
+    await db.commit()
+    await db.refresh(other)
+
+    assert other.dine_in_running_tab is False
+    await db.refresh(restaurant)
+    assert restaurant.dine_in_running_tab is True, (
+        "one kitchen's terms must not move another's"
+    )
+
+
+async def test_status_says_how_each_kitchen_charges(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ **IT USED TO BE ONE SENTENCE IN THE HEADER, AND THAT IS NOW A LIE.**
+
+    `_setting_note` stated the tab once at the top because it was deployment
+    configuration. Per restaurant, a single sentence would be the mistake the
+    pilot list made — describing a per-tenant fact as a deployment fact — so
+    each row says which it is.
+    """
+    from app.models.restaurant import Restaurant
+
+    # The header returns early — and says so — when the deployment switch is
+    # off, which is the test default. The money line sits past that.
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+    other = Restaurant(name="Charges Per Round", slug="charges-per-round")
+    other.dine_in_running_tab = False
+    db.add(other)
+    await db.commit()
+
+    assert await status(db) == 0
+    out = capsys.readouterr().out
+
+    assert "per restaurant" in out, "the header must stop claiming one answer"
+    tab_row = next(l for l in out.splitlines() if restaurant.name[:20] in l)
+    round_row = next(l for l in out.splitlines() if "Charges Per Round" in l)
+    assert "tab" in tab_row
+    assert "per round" in round_row

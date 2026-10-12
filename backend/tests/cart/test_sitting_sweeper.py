@@ -287,7 +287,11 @@ async def test_the_sweeper_leaves_a_table_that_still_owes(
     from app.orders.service import OrderService
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
 
     table = await _table(db, restaurant)
     sitting = await _sitting(db, restaurant, table, opened_minutes_ago=400)
@@ -329,7 +333,11 @@ async def test_a_settled_table_is_swept_normally(
     from app.orders.service import OrderService
 
     monkeypatch.setattr(pay, "enabled", lambda restaurant: True)
-    monkeypatch.setattr(settings, "dine_in_running_tab", True)
+    # §230: the tab is a per-restaurant column now, and it defaults ON — this
+    # line was `monkeypatch.setattr(settings, "dine_in_running_tab", True)`
+    # and is kept as an explicit premise rather than inherited from a default.
+    restaurant.dine_in_running_tab = True
+
 
     table = await _table(db, restaurant)
     sitting = await _sitting(db, restaurant, table, opened_minutes_ago=400)

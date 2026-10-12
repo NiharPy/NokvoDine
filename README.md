@@ -27906,3 +27906,103 @@ one Graph read an hour.
 | Added | a per-tick sweep publishing anything recorded as a draft |
 | Pinned | a refused publish leaves a draft, logs the cause, and still completes onboarding |
 | Pinned | an existing draft is published on a later tick; an unobserved flow never is |
+
+## 230. The three things §229 left open (2026-10-12)
+
+Each was named in §226 or §229 as deliberately unfixed. All three are the same
+shape: something written for the first case that never grew when more cases
+arrived.
+
+### 1. Three drifted flows, three bumped names
+
+`diagnose flow-published` measured restaurant 15's live objects against the
+code and reported `THE PUBLISHED JSON IS NOT WHAT THIS CODE BUILDS` for the
+static cart flow, v2.1 and v3.5. §225 refuses to adopt a drifted flow, so all
+three columns went null and the tenant lost those rungs.
+
+A published flow cannot be corrected in place — the edit that would fix it
+returns it to DRAFT (§224) — so the only remedy is a new object, and **the name
+is how one gets minted**:
+
+| | | |
+|---|---|---|
+| `NOKVO Dine order` | → | `NOKVO Dine order static v2` |
+| `NOKVO Dine order v2.1` | → | `NOKVO Dine order v2.2` |
+| `NOKVO Dine order v3.5` | → | `NOKVO Dine order v3.6` |
+
+§229 publishes each replacement on its own, so this is the whole fix.
+
+⚠️ **v3.6 IS THE FIRST BUMP MADE FOR DRIFT RATHER THAN FOR A CHANGE**, and
+`test_the_name_was_bumped_for_this` is the pin that exists to stop exactly that
+— an edit shipping without a bump. It did not catch this one, because it
+asserts the name matches a *literal* rather than matching the published object.
+The instrument that caught it was `flow-published`, added in §223.
+
+The static flow's new name says `static` because "NOKVO Dine order" and "NOKVO
+Dine order v2" were about to mean two unrelated things on the same WABA.
+
+### 2. The running tab is the kitchen's term, not the deployment's
+
+`DINE_IN_RUNNING_TAB` was one boolean deciding what a diner is told after every
+round, whether §209's round confirmation and "Order more" button are reachable
+at all, and whether a dine-in order is born `new` or `pending_payment` — which
+is whether the kitchen can **see** it.
+
+That is a commercial term. Two kitchens cannot both be right about one switch,
+so the moment there were two tenants one of them was wrong about how it gets
+paid. It is `restaurants.dine_in_running_tab` now, defaulting true — §205's
+behaviour and the value production already had — with the migration
+backfilling, so nobody's terms change.
+
+The setting is **deleted**, for §227's reason: a setting nothing consults is one
+somebody will set and then wonder about. Four reads moved onto the column;
+`cart_data` takes it as an argument because a pure render function cannot read a
+row. And `enable.py`'s header stopped stating it once at the top — a single
+sentence about a per-tenant fact is the mistake the pilot list made — so each
+row now says `tab` or `per round`.
+
+⚠️ **ONE HALF OF §205's LABEL HAD NEVER BEEN TESTED.** Its own note says the
+wording "has to be honest in both worlds", and only the per-round branch was
+asserted — while the setting it keyed on defaulted *false* in tests and *true*
+in production. **The label every real diner saw was the one no test covered.**
+Both branches are pinned now.
+
+### 3. Endpoint repair covered one flow of four
+
+`ensure_order_flow` passes `endpoint_uri` only when it CREATES, so an existing
+flow's endpoint is frozen at whatever it was born with. The repair for that was
+written for the tracker — by name, in both the method and its docstring —
+before v2, v3 and the dine-in form existed. All four are endpoint-backed; three
+were never checked.
+
+Measured on restaurant 15: v2 and v3 pointed at `…/flows/xF4rfq…` while the
+account's own token was `…/flows/Oy6nig…`. A flow that outlives an
+endpoint-token change calls a dead URL forever and opens to an error.
+
+`_repair_flow_endpoints` now walks `ENDPOINT_BACKED` and checks each. §224's
+guard stands: a PUBLISHED flow is **not** repointed, because the edit demotes
+it. But the remedy it names has changed — it used to say `flows publish`, the
+second half of repoint-then-republish, which takes a live flow out of service in
+between. **A NAME bump mints a new object that is born with the right endpoint**
+and §229 publishes it, with no window where the flow is unavailable.
+
+### Deliberately left alone
+
+- **`menu_flow_id` is still in no provisioner.** `NOKVO Dine add items v1` has
+  never existed on the WABA, and `menu_picker` is a fallback rung that works
+  without it. A real gap, and a different one.
+- **The drifted objects stay on the WABA.** They are published and a message in
+  somebody's chat still embeds them; `flow-published` lists them as superseded,
+  which is the honest state.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | three flow `NAME`s bumped, so the reconciler mints replacements §229 publishes |
+| Added | `restaurants.dine_in_running_tab` + migration with backfill; the setting deleted |
+| Changed | `_repair_tracking_endpoint` → `_repair_flow_endpoints`, covering all four |
+| Changed | the refusal to repoint a live flow now names a NAME bump, not a republish |
+| Pinned | the pay label on a running tab — the branch every diner saw and no test covered |
+| Pinned | two kitchens disagreeing about the tab, and `status` saying which is which |
+| Pinned | all four endpoint-backed flows are checked, and a published one is still refused |

@@ -310,7 +310,12 @@ async def test_the_cart_data_names_who_ordered_what(db, restaurant, menu):
     ]
 
     data, slots = table_flow.cart_data(
-        "Table 7", lines, totals, {ALICE: "Alice"}
+        "Table 7", lines, totals, {ALICE: "Alice"},
+        # ⚠️ **PASSED SINCE §230, AND IT USED TO COME FROM A SETTING.** The
+        # per-round label is what a kitchen that charges each round shows, and
+        # that is now a column rather than a deployment switch — so the branch
+        # has to be chosen here rather than inherited from a test-env default.
+        running_tab=False,
     )
 
     assert "Chicken Biryani · Alice" in data["l1_label"]
@@ -319,7 +324,42 @@ async def test_the_cart_data_names_who_ordered_what(db, restaurant, menu):
     assert data["l2_visible"] is False
     assert data["l2_label"] == table_flow.EMPTY, "never an empty string"
     assert slots == {"q1": cart.items[0].id}
-    assert data["pay_label"].startswith("Pay ₹")
+    assert data["pay_label"].startswith("Pay ₹"), (
+        "a kitchen charging per round promises a payment"
+    )
+
+
+async def test_the_pay_label_tells_the_truth_on_a_running_tab(
+    db, restaurant, menu
+):
+    """⚠️ **THE OTHER HALF, WHICH NOTHING PINNED (§230).** §205's note says the
+    wording "has to be honest in both worlds", and only the per-round world was
+    asserted — while the deployment setting it keyed on defaulted false in the
+    test environment and true in production. So the label every real diner saw
+    was the one no test covered.
+    """
+    carts = CartService(db)
+    await carts.add_item(restaurant.id, ALICE, menu["chicken_biryani"].id, 1)
+    cart = await carts.get_cart(restaurant.id, ALICE)
+    totals = await carts.calculate_totals(cart, restaurant.id)
+    lines = [
+        SimpleNamespace(
+            name="Chicken Biryani",
+            quantity=1,
+            unit_price_paise=32000,
+            cart_item_id=cart.items[0].id,
+            added_by_wa_id=ALICE,
+        )
+    ]
+
+    data, _ = table_flow.cart_data(
+        "Table 7", lines, totals, {ALICE: "Alice"}, running_tab=True,
+    )
+
+    assert data["pay_label"].startswith("Send to the kitchen"), (
+        "on a tab the round is sent, not paid for — the money comes at settle"
+    )
+    assert "Pay" not in data["pay_label"], "it must promise no payment page"
 
 
 # ------------------------------------------------------------------ the offer

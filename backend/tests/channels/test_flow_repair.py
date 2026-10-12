@@ -1131,7 +1131,21 @@ async def test_a_published_tracker_is_not_repointed_into_draft(
 
     assert meta.repointed == [], "a PUBLISHED flow was edited back into DRAFT"
     assert "NOT repointed" in caplog.text, "and nobody was told"
-    assert "flows publish" in caplog.text, "the refusal must name the remedy"
+    # ⚠️ **THE REMEDY CHANGED IN §230 AND THE NEW ONE IS THE RIGHT ONE.** This
+    # used to say `flows publish`, which is the second half of repoint-then-
+    # republish — a sequence that takes a live flow out of service in between.
+    # A NAME bump mints a NEW object, and `ensure_order_flow` passes
+    # `endpoint_uri` when it CREATES, so the replacement is born correct and
+    # §229 publishes it without the flow ever being unavailable.
+    assert "bump its NAME" in caplog.text, "the refusal must name the remedy"
+
+    # ⚠️ **ALL FOUR, WHICH IS §230.** The repair was written for the tracker by
+    # name, and v2, v3 and the table flow are endpoint-backed too — so a stale
+    # endpoint on any of them was invisible. Measured on restaurant 15: v2 and
+    # v3 pointed at a retired token while the account's own had moved on.
+    for attr in ("tracking_flow_id", "cart_flow_v3_id", "cart_flow_v2_id",
+                 "table_flow_id"):
+        assert attr in caplog.text, f"{attr}'s endpoint was never checked"
 
 
 async def test_a_draft_tracker_is_still_repointed(
