@@ -30,6 +30,7 @@ from app.cart.options import default_selection, groups_for
 from app.cart.service import CartService
 from app.channels import payloads
 from app.chat import render
+from app.chat.flow_publish import known_draft
 from app.chat.address import (
     AddressBook,
     AddressResolver,
@@ -1699,6 +1700,14 @@ class CartFlow:
             # you find out it needs repairing.
             _flow_skipped("cart", "not_provisioned", restaurant.id)
             return None
+        # ⚠️ **§228: A DRAFT RENDERS FOR NOBODY, SO THE BUTTON CART IS BETTER.**
+        # `ensure_order_flow` never publishes, so a newly onboarded restaurant's
+        # static flow is a DRAFT — and sending one SUCCEEDS, which is the single
+        # outcome this ladder cannot route around. An unrecorded status declines
+        # nothing: every account predates the column.
+        if known_draft(account, "cart_flow_id"):
+            _flow_skipped("cart", "draft", restaurant.id)
+            return None
 
         lines, totals = await self._nav._view(restaurant.id, diner_wa_id)  # noqa: SLF001
         if not flowmod.fits(lines):
@@ -2434,6 +2443,12 @@ class CustomizeFlow:
             return await self._nav._add(restaurant, diner_wa_id, item)  # noqa: SLF001
 
         flow_id = getattr(account, "customize_flow_id", None)
+        # §228: a DRAFT customize form renders for nobody, and the button picker
+        # below asks the same questions. Counted, because "why is it using
+        # buttons" has to stay answerable.
+        if flow_id and known_draft(account, "customize_flow_id"):
+            _flow_skipped("customize", "draft", restaurant.id)
+            flow_id = None
         if not flow_id or not customizemod.fits(groups):
             # The button path cannot pre-tick anything — a reply button is a
             # question, not a form — so an inference is simply not offered

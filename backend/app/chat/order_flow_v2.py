@@ -842,7 +842,16 @@ async def offer(db, account, restaurant, diner: str):
     from app.channels import payloads
     import secrets as _secrets
 
-    if not enabled(restaurant.id) or not getattr(account, "cart_flow_v2_id", None):
+    # §228: a DRAFT renders for nobody and the static flow below works. Folded
+    # into the same condition the other two refusals use, because every one of
+    # them means "use the surface below".
+    from app.chat.flow_publish import known_draft
+
+    if (
+        not enabled(restaurant.id)
+        or not getattr(account, "cart_flow_v2_id", None)
+        or known_draft(account, "cart_flow_v2_id")
+    ):
         return None
 
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner)  # noqa: SLF001

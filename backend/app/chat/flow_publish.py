@@ -56,6 +56,35 @@ def published_flow(account, attr: str, *, default: bool) -> bool:
     return str(recorded).upper() == PUBLISHED
 
 
+def known_draft(account, attr: str) -> bool:
+    """Whether we KNOW this tenant's `attr` flow will render for nobody.
+
+    ⚠️ **THREE-VALUED, AND THAT IS THE WHOLE POINT (§228).** `published_flow`
+    collapses the question to a bool because the send has to stamp `mode: draft`
+    or not. This one is for the earlier decision — whether to send the form at
+    all — and there the middle value matters:
+
+      * recorded PUBLISHED → send it
+      * recorded anything else → **decline**, because a DRAFT renders only for a
+        number holding a role on the Meta app. Every other recipient gets an
+        accepted API response, a message id, and silence.
+      * not recorded → do NOT decline. Every account predates this column, so
+        declining on silence would stop the live tenant's working forms.
+
+    ⚠️ **DECLINING IS WHAT MAKES THE LADDER WORK, AND NOTHING DID IT BEFORE.**
+    `activate()` provisions all seven flows and `ensure_order_flow` never
+    publishes, so a newly onboarded restaurant has seven DRAFTs. `offer`'s
+    other refusals — not_enabled, not_provisioned, no_dishes — all fall through
+    to a surface that works; this case did not exist, so the send SUCCEEDED and
+    the diner got a form that does nothing. A send that succeeds is the one
+    thing §103's ladder cannot route around.
+    """
+    recorded = (getattr(account, "flow_status", None) or {}).get(attr)
+    if recorded is None:
+        return False
+    return str(recorded).upper() != PUBLISHED
+
+
 def record_flow_status(account, attr: str, status: str | None) -> None:
     """Remember what Meta said `attr`'s flow is. Called wherever that is learnt.
 

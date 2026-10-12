@@ -49,7 +49,7 @@ from app.chat import flow as flowmod
 from app.chat import order_flow_v2 as v2
 from app.chat import render
 from app.chat import table_flow
-from app.chat.flow_publish import published_flow
+from app.chat.flow_publish import known_draft, published_flow
 from app.core.config import settings
 from app.core.money import includes_phrase, rupees
 from app.dine_in import sittings
@@ -1096,6 +1096,16 @@ async def offer(db, account, restaurant, diner: str):
     if not getattr(account, "cart_flow_v3_id", None):
         _flow_skipped("checkout_v3", "not_provisioned", restaurant.id)
         return None
+    # ⚠️ **A DRAFT RENDERS FOR NOBODY, SO DECLINE AND LET THE LADDER RUN
+    # (§228).** `activate()` provisions every flow and `ensure_order_flow` never
+    # publishes, so a newly onboarded restaurant has seven DRAFTS. Sending one
+    # anyway succeeds — accepted response, message id — and shows the diner a
+    # form that does nothing, which is the one failure §103's ladder cannot
+    # route around. Silence here is NOT a draft: an unrecorded status declines
+    # nothing, because every account predates the column.
+    if known_draft(account, "cart_flow_v3_id"):
+        _flow_skipped("checkout_v3", "draft", restaurant.id)
+        return None
 
     lines, totals = await CartNavigation(db)._view(restaurant.id, diner)  # noqa: SLF001
     if not lines:
@@ -1143,6 +1153,10 @@ async def browse(db, account, restaurant, diner: str):
         return None
     if not getattr(account, "cart_flow_v3_id", None):
         _flow_skipped("browse_v3", "not_provisioned", restaurant.id)
+        return None
+    # §228: a draft menu renders for nobody; `menu_picker` below works.
+    if known_draft(account, "cart_flow_v3_id"):
+        _flow_skipped("browse_v3", "draft", restaurant.id)
         return None
 
     return await _send(

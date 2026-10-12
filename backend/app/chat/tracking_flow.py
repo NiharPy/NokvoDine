@@ -81,6 +81,18 @@ async def offer(db, restaurant_id: int, diner_wa_id: str, order_code: str, body:
     ))).scalar_one_or_none()
     if account is None or not account.tracking_flow_id:
         return None
+    # ⚠️ **§228, AND THIS ONE IS NOT HYPOTHETICAL.** §224 demoted restaurant
+    # 15's tracker to DRAFT by repointing its endpoint, and a DRAFT is sent with
+    # `draft=False` below — Meta refuses it outright. Returning None means the
+    # caller sends its message without a tracker button instead of having the
+    # whole send fail.
+    from app.chat.flow_publish import known_draft
+
+    if known_draft(account, "tracking_flow_id"):
+        from app.chat.navigation import _flow_skipped
+
+        _flow_skipped("tracking", "draft", restaurant_id)
+        return None
     order = (await db.execute(select(Order).where(
         Order.restaurant_id == restaurant_id,
         Order.diner_wa_id == diner_wa_id,

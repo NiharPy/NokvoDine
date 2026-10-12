@@ -27713,3 +27713,103 @@ their ids are null, not because a list excluded the tenant.
 | Pinned | a newly created restaurant takes table orders without an engineer, and can still be turned off |
 | Pinned | the deployment switch is the only thing that can refuse payments now |
 | Pinned | voice bypasses the batch switch by design, and `voice_ordering_enabled` is what refuses it |
+
+## 228. A draft flow renders for nobody, so decline and let the ladder run (2026-10-12)
+
+> are flows now created and published for every restaurant onboarded?
+>
+> yes fix it
+
+Created: yes, all seven, automatically, the moment an account is promoted to
+live. **Published: no, and nothing automates it** — `publish_flow` has exactly
+one caller, the `flows publish` CLI behind the workflow gated on typing PUBLISH.
+Meta wants a verified business and healthy messaging quality, and publishing is
+close enough to one-way that it stays a human act. That is the right design.
+
+What was wrong is what happened in between.
+
+### The one failure the ladder cannot route around
+
+A DRAFT is delivered **only** to a WhatsApp number belonging to a Meta account
+holding a role on the app. Every other recipient gets an accepted API response,
+a message id, and silence.
+
+`offer()` had four refusals — `not_enabled`, `not_provisioned`, `no_dishes`, the
+deployment switch — and every one of them falls through to a surface that works.
+**There was no refusal for "we know this is a draft."** So for a restaurant that
+went live yesterday:
+
+```
+diner scans the table QR
+  → offer() builds the form     (id is set, dishes exist — nothing declines)
+  → mode: draft stamped          (§226, correctly)
+  → Meta accepts, returns a message id
+  → diner is not a role-holder
+  → nothing renders
+```
+
+They get *"You're at Table 7. Here's the menu"* and a card that does nothing.
+**A send that succeeds is the single outcome §103's ladder cannot route around**
+— the fallback never runs, because nothing failed.
+
+⚠️ **AND §226 MADE IT QUIETER RATHER THAN WORSE.** Before it, the global flag
+said published, Meta refused with `#131009`, and the diner got the same nothing
+with an error in the log. Both states were broken; one was findable.
+
+### `known_draft` is three-valued, and the middle value is the point
+
+`published_flow` collapses the question to a bool because a send must stamp
+`mode: draft` or not. The decision to send **at all** needs the third state:
+
+| recorded | action |
+|---|---|
+| `PUBLISHED` | send it |
+| anything else | **decline** — the ladder's next rung works |
+| nothing recorded | do *not* decline — fall back to the deployment flag |
+
+⚠️ **SILENCE IS NOT A DRAFT.** Every account predates `flow_status`, so
+declining on "we have not looked" would have switched off the live tenant's
+working forms. Restaurant 15's flows are all unrecorded and all of them work.
+
+### Applied to every rung, not just the one that was asked about
+
+- **table flow** → the conversational menu
+- **checkout v3**, **browse v3** → v2, then `menu_picker`
+- **checkout v2** → the static flow
+- **static cart** → the button cart
+- **customize** → the button picker
+- **tracker** → the message goes without a tracker button. ⚠️ Not hypothetical:
+  §224 demoted restaurant 15's tracker to DRAFT, and `tracking_flow.offer`
+  hardcodes `draft=False`, so Meta refuses it outright and the whole send
+  fails. This is the one that was already broken in production.
+
+Each decline is counted through `_flow_skipped` under its own reason, `draft`,
+distinct from `not_provisioned` — §68's rule, because falling back is correct
+and falling back for a reason nobody can name is not.
+
+### What this means for onboarding
+
+A restaurant onboarded tomorrow takes orders **conversationally from the first
+scan**, and upgrades to forms the moment somebody publishes them — instead of
+showing its diners a card that does nothing until an engineer notices. The
+provisioning step and the publishing step no longer have to happen together for
+the product to work.
+
+### Deliberately left alone
+
+- **Still no automatic publishing.** It needs a verified business and healthy
+  messaging quality that this code cannot assert, and it is close to one-way.
+  §227's `flows publish` is the route, and it works now.
+- **`dine_in_running_tab`** is still a deployment-wide boolean for a
+  per-restaurant commercial term (§226).
+- **Endpoint repair still covers only the tracker** (§226). v3 and the table
+  flow keep whatever `endpoint_uri` they were born with.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/chat/flow_publish.py:known_draft` — three-valued, and silence is not a draft |
+| Fixed | `table_flow`, `order_flow_v3` (both entries), `order_flow_v2`, `CartFlow`, `CustomizeFlow`, `tracking_flow` — decline a known draft |
+| Pinned | a newly onboarded restaurant falls back instead of sending a dead form, and the reason is counted |
+| Pinned | a published flow is still sent, and an unrecorded one is still sent |

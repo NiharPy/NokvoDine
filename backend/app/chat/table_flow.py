@@ -56,7 +56,7 @@ import logging
 import secrets
 
 from app.channels import payloads
-from app.chat.flow_publish import published_flow
+from app.chat.flow_publish import known_draft, published_flow
 from app.core.config import settings
 from app.core.money import rupees
 from app.models.order import FulfilmentMode
@@ -622,6 +622,16 @@ async def offer(db, account, restaurant, diner: str, table_label: str):
         return None
     if not getattr(account, "table_flow_id", None):
         _flow_skipped("table_flow", "not_provisioned", restaurant.id)
+        return None
+    # ⚠️ **A DRAFT RENDERS FOR NOBODY, SO DECLINE AND LET THE LADDER RUN
+    # (§228).** `activate()` provisions every flow and `ensure_order_flow` never
+    # publishes, so a newly onboarded restaurant has seven DRAFTS. Sending one
+    # anyway succeeds — accepted response, message id — and shows the diner a
+    # form that does nothing, which is the one failure §103's ladder cannot
+    # route around. Silence here is NOT a draft: an unrecorded status declines
+    # nothing, because every account predates the column.
+    if known_draft(account, "table_flow_id"):
+        _flow_skipped("table_flow", "draft", restaurant.id)
         return None
 
     sections = await sections_for(db, restaurant.id)

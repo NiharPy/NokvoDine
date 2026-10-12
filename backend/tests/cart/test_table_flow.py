@@ -760,34 +760,32 @@ async def test_a_replayed_submission_places_nothing_twice(
 # ------------------------------------------- publish status, per tenant (§226)
 
 
-async def test_a_draft_flow_is_sent_as_a_draft_whatever_the_deployment_says(
+async def test_an_unpublished_deployment_stamps_mode_draft(
     db, restaurant, menu, seated, monkeypatch
 ):
-    """⚠️ **THE BUG THAT WOULD HAVE BROKEN RESTAURANT 16 ON DAY ONE.**
+    """`mode: draft` on the one path that still reaches a send.
 
-    `ordering_table_flow_published` is a deployment-wide boolean and it decided
-    `mode: draft` for every send. A Flow belongs to one WABA and
-    `ensure_order_flow` creates every one as a DRAFT, so with the flag true — as
-    it is in production — a newly onboarded tenant's form is sent as published
-    while the object is a draft. Meta's answer: "(#131009) Sending a flow in a
-    draft state requires setting the mode to 'draft'". The send fails, the diner
-    gets the covering text and no form, which is the symptom §223 started from.
+    ⚠️ **THIS TEST USED A RECORDED DRAFT UNTIL §228, WHICH NOW DECLINES.** §226
+    pinned that a flow recorded as DRAFT is SENT with `mode: draft`, because the
+    deployment-wide flag was getting it wrong for new tenants. §228 went
+    further: a draft renders for nobody whatever mode it carries, so `offer`
+    refuses and the chat path runs — see `test_draft_flows_decline.py`.
+
+    What is left for the flag to answer is the UNRECORDED case, which is every
+    account that predates `flow_status`. A deployment that has not published
+    stamps the mode; one that has does not.
     """
     from app.core.config import settings
 
-    monkeypatch.setattr(settings, "ordering_table_flow_published", True)
+    monkeypatch.setattr(settings, "ordering_table_flow_published", False)
     account = SimpleNamespace(
-        table_flow_id="flow-1",
-        restaurant_id=restaurant.id,
-        flow_status={"table_flow_id": "DRAFT"},
+        table_flow_id="flow-1", restaurant_id=restaurant.id, flow_status=None,
     )
 
     sent = await table_flow.offer(db, account, restaurant, ALICE, "7")
 
-    assert sent is not None
-    assert sent["interactive"]["action"]["parameters"]["mode"] == "draft", (
-        "a DRAFT flow sent without mode=draft is refused at the wire"
-    )
+    assert sent is not None, "an unrecorded flow is still sent"
+    assert sent["interactive"]["action"]["parameters"]["mode"] == "draft"
 
 
 async def test_a_published_flow_is_not_sent_as_a_draft(
