@@ -90,14 +90,71 @@ def _tracking_endpoint(account: WhatsAppAccount) -> str | None:
     return f"{base}/api/webhooks/flows/{account.flow_endpoint_token}"
 
 
-#: Every flow column, for the periodic publish sweep. ⚠️ FROM
-#: `app/onboarding/flows.py`, not retyped — that table exists because this list
-#: drifted from the model four times, and the fourth was a report that lied
-#: about which flow was live (README §223).
-def _flow_columns():
-    from app.onboarding.flows import FLOWS
+#: The flows a restaurant is provisioned with, and why each one earns its place.
+#:
+#: ⚠️ **FOUR, NOT SEVEN, AND THE OTHER THREE ARE RETIRED (§233).** Seven flows
+#: per WABA is how §223–§232 happened: seven objects to drift, publish, point at
+#: an endpoint and keep in step with the code, for a product with three
+#: fulfilment modes. Worse, when §232 left a fresh tenant without its
+#: endpoint-backed flows, the three that DID publish were all legacy rungs — so
+#: restaurant 16's diners got an eight-dropdown page and a two-screen cart
+#: instead of the designed form, which is what prompted this.
+#:
+#:   `checkout_v3`  delivery (ADDRESS) and takeaway (COLLECT), and the menu:
+#:                  SECTIONS -> ITEMS -> CART -> OPTIONS -> ADDRESS/COLLECT
+#:                  -> CONFIRM. The whole order in one form.
+#:   `table`        dine-in. Its own SECTIONS -> ITEMS -> CART, because a table
+#:                  builds a shared cart rather than pricing one built in chat.
+#:   `tracking`     after the order: "where is my food", inside WhatsApp.
+#:   `customize`    a dish's questions on the CHAT path. v3 asks them on its
+#:                  own OPTIONS screen, so this is only reached when v3 cannot
+#:                  be sent and the diner taps a dish from the category list.
+#:
+#: ⚠️ **RETIRED MEANS UNPROVISIONED, NOT DELETED.** `cart_flow_id` (the static
+#: two-screen cart), `cart_flow_v2_id` (the previous checkout) and
+#: `menu_flow_id` (eight dropdowns a page) keep their columns, their send paths
+#: and their tests. The columns simply stay NULL, every reader already treats
+#: that as "use the surface below" and counts it — so the ladder degrades to
+#: fast checkout and the button cart, which `app/api/webhooks.py` argues is the
+#: better fallback anyway: "the static flow cannot [show the saved address], so
+#: it would ask a returning diner to type an address they have already given
+#: us". Putting a name back in this tuple is the whole of undoing it.
+#:
+#: ⚠️ AND `flows.FLOWS` STILL LISTS ALL SEVEN. That is the vocabulary `flows
+#: status` reports in and `flows publish` acts on — an operator must still be
+#: able to SEE a legacy id and publish one deliberately. This tuple is about
+#: what gets created automatically; that one is about what can be talked about.
+PROVISIONED: tuple[tuple[str, str], ...] = (
+    ("key", "flow_key_uploaded_at"),
+    ("customize", "customize_flow_id"),
+    ("tracking", "tracking_flow_id"),
+    ("checkout_v3", "cart_flow_v3_id"),
+    ("table", "table_flow_id"),
+)
 
-    return FLOWS
+
+def _ensure_flow_endpoint_token(account) -> None:
+    """Give this account its own Flow endpoint path if it has none.
+
+    ⚠️ **THIS WAS INLINE IN `repair_flows` AND `activate()` DID NOT HAVE IT,
+    WHICH COST A LIVE ONBOARDING ITS FOUR ENDPOINT-BACKED FLOWS (§232).**
+    `_tracking_endpoint` returns None without this token, and every provisioner
+    that passes an `endpoint_uri` skips when it does — so restaurant 16 went
+    live on 2026-10-13 with the three STATIC flows published and `tracking`,
+    `checkout_v2`, `checkout_v3` and `table` all NULL.
+
+    ⚠️ **AND THE COMMENT THAT USED TO SIT HERE PREDICTED IT EXACTLY**: "an
+    account without one is simply given one — and `_tracking_endpoint` returns
+    None until it has, which would otherwise skip the tracker forever". It was
+    written about the repair path, in the repair path, while the onboarding path
+    kept the bug. Being a shared function is the whole fix: a prerequisite that
+    each caller has to remember is one a caller will forget.
+
+    Needs no network call and nothing can refuse it, so there is no failure mode
+    to report — an account either had one or now does.
+    """
+    if not account.flow_endpoint_token:
+        account.flow_endpoint_token = secrets.token_urlsafe(24)
 
 
 async def _flow_named(
@@ -556,17 +613,23 @@ class OnboardingService:
 
         account.last_error = None
         account.went_live_at = _now()
+        # ⚠️ **THE ENDPOINT TOKEN BEFORE ANYTHING, AND ITS ABSENCE HERE COST A
+        # LIVE ONBOARDING FOUR FLOWS (§232).** Four of the seven below pass an
+        # `endpoint_uri` and skip without one, so a fresh tenant went live with
+        # only the three static forms. `repair_flows` had always done this; this
+        # path never had, and the hourly reconciler was quietly covering for it.
+        _ensure_flow_endpoint_token(account)
         # ⚠️ THE KEY FIRST. The tracker is registered against an endpoint that
         # cannot answer until the number holds a public key — see
         # `_provision_flow_key`.
         await self._provision_flow_key(account, meta, token)
-        await self._provision_order_flow(account, meta, token)
+        # §233: four flows, for three fulfilment modes plus the tracker. The
+        # static cart, checkout v2 and the dropdown menu are retired — see
+        # `PROVISIONED`, which is the one place that decides this.
         await self._provision_customize_flow(account, meta, token)
         await self._provision_tracking_flow(account, meta, token)
-        await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
         await self._provision_table_flow(account, meta, token)
-        await self._provision_menu_flow(account, meta, token)
         await self._provision_marketing_templates(account, meta, token)
         await self._transition(
             account,
@@ -635,38 +698,18 @@ class OnboardingService:
         and one WABA that cannot hold flows must not stop the next tenant being
         repaired.
         """
-        # ⚠️ THE ENDPOINT TOKEN IS MINTED HERE, NOT PROVISIONED. It needs no
-        # network call and nothing can refuse it, so an account without one is
-        # simply given one — and `_tracking_endpoint` returns None until it
-        # has, which would otherwise skip the tracker forever.
-        if not account.flow_endpoint_token:
-            account.flow_endpoint_token = secrets.token_urlsafe(24)
+        # ⚠️ THE ENDPOINT TOKEN BEFORE ANY FLOW THAT NEEDS ONE. Shared with
+        # `activate()` since §232, which is where NOT sharing it was measured.
+        _ensure_flow_endpoint_token(account)
 
+        # ⚠️ **FROM `PROVISIONED`, NOT RETYPED (§233).** This list was written
+        # out by hand and the cost is the whole of §223's opening: three
+        # separate occurrences of the flow set drifting, each silent because
+        # the id was stored. One tuple decides what a restaurant gets; this
+        # reads it, and narrowing the set is a one-line edit there.
         missing = [
             name
-            for name, attr in (
-                ("cart", "cart_flow_id"),
-                ("customize", "customize_flow_id"),
-                ("tracking", "tracking_flow_id"),
-                # ⚠️ WITHOUT THIS ENTRY THE REPAIR IS UNREACHABLE FOR EVERY
-                # ACCOUNT THAT ALREADY HAS ITS FLOWS — which is all of them in
-                # production, and precisely the ones missing a key. The same
-                # mistake §68 made when the repair sat behind an early return
-                # for "nothing is mid-onboarding".
-                ("key", "flow_key_uploaded_at"),
-                # Its own entry, so a tenant that has everything else still
-                # gets it — the mistake §98's postscript records.
-                ("checkout_v2", "cart_flow_v2_id"),
-                ("checkout_v3", "cart_flow_v3_id"),
-                # Its own entry for `checkout_v2`'s reason: a tenant that has
-                # everything else still has to get this one.
-                ("table", "table_flow_id"),
-                # ⚠️ **ADDED IN §231, AND ITS ABSENCE WAS NOT A STALE ID BUT A
-                # MISSING PROVISIONER.** `menu_picker` returns None without
-                # this column and nothing ever set it, so the rung had never
-                # worked on any tenant.
-                ("menu", "menu_flow_id"),
-            )
+            for name, attr in PROVISIONED
             if not getattr(account, attr, None)
         ]
 
@@ -718,16 +761,14 @@ class OnboardingService:
         # flow and then report that it had fixed nothing — which is precisely
         # how an operator concludes a deploy did not take. The `strict=True` on
         # the zip catches a LENGTH mismatch; it cannot catch a missing pair.
-        before = (
-            account.cart_flow_id,
-            account.customize_flow_id,
-            account.tracking_flow_id,
-            account.flow_key_uploaded_at,
-            account.cart_flow_v2_id,
-            account.cart_flow_v3_id,
-            account.table_flow_id,
-            account.menu_flow_id,
-        )
+        # ⚠️ **ONE COMPREHENSION EACH INSTEAD OF THREE PARALLEL TUPLES
+        # (§233).** `before`, `after` and the name list had to stay the same
+        # length and the same order, and the comment that used to sit here
+        # recorded what that cost: adding a flow and forgetting one of them made
+        # `repair_flows` provision it and then report that it had fixed nothing.
+        # `strict=True` caught a length mismatch and could never catch a missing
+        # PAIR. Read from `PROVISIONED` and there are no pairs to mismatch.
+        before = tuple(getattr(account, attr, None) for _, attr in PROVISIONED)
         # ⚠️ THE KEY BEFORE THE TRACKER, whatever order `missing` was built in.
         # A tracker registered against an endpoint whose number holds no key is
         # a flow that exists and cannot be opened.
@@ -735,18 +776,12 @@ class OnboardingService:
             try:
                 if name == "key":
                     await self._provision_flow_key(account, meta, token)
-                elif name == "cart":
-                    await self._provision_order_flow(account, meta, token)
                 elif name == "customize":
                     await self._provision_customize_flow(account, meta, token)
-                elif name == "checkout_v2":
-                    await self._provision_order_flow_v2(account, meta, token)
                 elif name == "checkout_v3":
                     await self._provision_order_flow_v3(account, meta, token)
                 elif name == "table":
                     await self._provision_table_flow(account, meta, token)
-                elif name == "menu":
-                    await self._provision_menu_flow(account, meta, token)
                 else:
                     await self._provision_tracking_flow(account, meta, token)
             except Exception:  # noqa: BLE001
@@ -767,7 +802,6 @@ class OnboardingService:
         # have been merged, deployed, and never reached a single diner. The
         # guard inside each provisioner is what decides; this is what lets it
         # be asked at all.
-        await self._provision_order_flow_v2(account, meta, token)
         await self._provision_order_flow_v3(account, meta, token)
         # ⚠️ **THE TWO STATIC FLOWS WERE NEVER IN THIS PASS, AND ONE OF THEM IS
         # THE LEAST GATED FLOW IN THE PRODUCT (§226).** `cart_flow_id` is
@@ -782,7 +816,6 @@ class OnboardingService:
         # Each provisioner is guarded by `_flow_named`, which compares the JSON
         # now, so the cost of being here is one Graph read per flow per hour and
         # the benefit is that drift stops being permanent.
-        await self._provision_order_flow(account, meta, token)
         await self._provision_customize_flow(account, meta, token)
         # ⚠️ **AND THE TRACKER, WHICH WAS THE LAST FLOW NOT IN THIS PASS
         # (§229).** It was reached only when its column was NULL — the exact
@@ -807,35 +840,21 @@ class OnboardingService:
         # DRAFT, §228 declines a DRAFT, and the ladder runs. And it cannot touch
         # a flow nobody has looked at — `flow_status` is only written by a
         # provisioner or by `_flow_named`, both of which have just run.
-        # ⚠️ BEFORE THE SWEEP, like every other provisioner. A flow created or
-        # re-minted on this tick must be publishable on this tick.
-        await self._provision_menu_flow(account, meta, token)
-
         if settings.flows_autopublish:
-            for _, attr in _flow_columns():
+            # §233: what we provision, not every column `flows.FLOWS` can
+            # name. A retired flow records no status, so this was already inert
+            # for them — scoping it says so rather than relying on it.
+            for _, attr in PROVISIONED:
                 flow_id = getattr(account, attr, None)
                 recorded = (account.flow_status or {}).get(attr)
                 if flow_id and recorded is not None and recorded != "PUBLISHED":
                     await self._autopublish(account, meta, token, attr, flow_id)
 
-        after = (
-            account.cart_flow_id,
-            account.customize_flow_id,
-            account.tracking_flow_id,
-            account.flow_key_uploaded_at,
-            account.cart_flow_v2_id,
-            account.cart_flow_v3_id,
-            account.table_flow_id,
-            account.menu_flow_id,
-        )
+        after = tuple(getattr(account, attr, None) for _, attr in PROVISIONED)
         fixed = [
             name
-            for name, was, now in zip(
-                (
-                    "cart", "customize", "tracking", "key",
-                    "checkout_v2", "checkout_v3", "table", "menu",
-                ),
-                before, after, strict=True
+            for (name, _), was, now in zip(
+                PROVISIONED, before, after, strict=True
             )
             # ⚠️ `now != was`, NOT `not was`. A flow whose id was REPLACED —
             # the version-bump path — went from one object to another, and

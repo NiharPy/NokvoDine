@@ -132,21 +132,18 @@ async def test_a_live_account_missing_every_flow_is_repaired(
     meta = FakeMeta()
     fixed = await _service(db, meta).repair_flows(account)
 
-    assert set(fixed) == {
-        "cart", "customize", "tracking", "key", "checkout_v2", "checkout_v3",
-        # §191's dine-in form. Named here rather than left out, because
-        # `repair_flows` reporting a flow it did not provision — or provisioning
-        # one it does not report — is the drift this assertion exists to catch.
-        "table",
-        # ⚠️ **§231, AND ITS ABSENCE WAS NOT A STALE ID.** `menu_picker` returns
-        # None without `menu_flow_id` and NOTHING EVER SET IT — there was no
-        # provisioner at all — so the middle rung of the menu ladder had never
-        # worked on any tenant that has ever existed.
-        "menu",
-    }
-    assert account.menu_flow_id is not None
+    # ⚠️ **FOUR FLOWS PLUS THE KEY SINCE §233, NOT SEVEN.** The static cart,
+    # checkout v2 and the dropdown menu are retired — unprovisioned, not
+    # deleted — because a product with three fulfilment modes does not need
+    # seven forms per WABA, and §232 proved what the extras cost: the three
+    # that published on a fresh tenant were all legacy rungs, so its diners got
+    # eight dropdowns and a two-screen cart instead of the designed form.
+    assert set(fixed) == {"key", "customize", "tracking", "checkout_v3", "table"}
+    assert account.cart_flow_id is None, "the static cart is retired (§233)"
+    assert account.cart_flow_v2_id is None, "checkout v2 is retired (§233)"
+    assert account.menu_flow_id is None, "the dropdown menu is retired (§233)"
     assert account.table_flow_id is not None
-    assert account.cart_flow_id is not None
+    assert account.cart_flow_v3_id is not None
     assert account.customize_flow_id is not None
     assert account.tracking_flow_id is not None
 
@@ -167,9 +164,7 @@ async def test_repair_only_touches_what_is_missing(
 
     # "key" too: the account has flows but has never had an encryption key,
     # which is exactly the production state this feature was written for.
-    assert set(fixed) == {
-        "tracking", "key", "checkout_v2", "checkout_v3", "table", "menu",
-    }
+    assert set(fixed) == {"tracking", "key", "checkout_v3", "table"}
     assert account.cart_flow_id == "already-here", "must not be repointed"
     # ⚠️ THE CONSTANTS, NOT THE STRINGS. A flow's NAME IS ITS VERSION — bumping
     # it is how a published flow gets replaced, because Meta cannot update one —
@@ -182,9 +177,9 @@ async def test_repair_only_touches_what_is_missing(
 
     from app.chat import menu_picker
 
+    # §233: v2 and the dropdown menu are retired, so neither is asked for.
     assert meta.calls == [
-        "NOKVO Dine tracking", v2.NAME, v3.NAME, table_flow.NAME,
-        menu_picker.NAME,
+        "NOKVO Dine tracking", v3.NAME, table_flow.NAME,
     ], "only the ones that were missing"
 
 
@@ -326,7 +321,8 @@ async def test_a_missing_endpoint_skips_only_the_tracker(
     # label baked into the send payload — so a deployment with no
     # `PUBLIC_BASE_URL` still gets a quantity form, where before it got a plain
     # category list.
-    assert set(fixed) == {"cart", "customize", "key", "menu"}
+    # §233: of the four provisioned flows, only `customize` needs no endpoint.
+    assert set(fixed) == {"customize", "key"}
     assert account.tracking_flow_id is None
 
 
@@ -357,7 +353,7 @@ async def test_the_reconciler_repairs_a_live_account_on_its_own(
 
     await db.refresh(account)
     assert repaired >= 1
-    assert account.cart_flow_id is not None, "the loop fixed it unprompted"
+    assert account.cart_flow_v3_id is not None, "the loop fixed it unprompted"
 
 
 async def test_the_reconciler_backs_off_rather_than_hammering_meta(
@@ -852,8 +848,7 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
 
     from app.chat import table_flow
 
-    assert set(fixed) >= {"checkout_v2", "checkout_v3", "table"}
-    assert account.menu_flow_id is not None
+    assert set(fixed) >= {"checkout_v3", "table"}
     # ⚠️ **CART AND CUSTOMIZE JOINED THIS PASS IN §226.** They were absent for
     # the reason the pass exists to defeat — the id is set, therefore not
     # missing, therefore never looked at — and `cart_flow_id` is the least
@@ -871,11 +866,13 @@ async def test_a_renamed_checkout_flow_is_re_provisioned(
     # and unrecorded after §224 demoted it. The ORDER is `repair_flows`' own.
     from app.chat import menu_picker
 
+    # §233: the four provisioned flows, in `repair_flows`' own order.
     assert meta.calls == [
-        v2.NAME, v3.NAME, ORDER_FLOW_NAME, CUSTOMIZE_FLOW_NAME,
-        TRACKING_FLOW_NAME, table_flow.NAME, menu_picker.NAME,
+        v3.NAME, CUSTOMIZE_FLOW_NAME, TRACKING_FLOW_NAME, table_flow.NAME,
     ]
-    assert account.cart_flow_v2_id != "old-v2-object"
+    # §233: v2 is retired, so a stale id on it is simply left alone — nothing
+    # re-mints a flow nobody provisions.
+    assert account.cart_flow_v2_id == "old-v2-object"
     assert account.cart_flow_v3_id != "old-v3-object"
     assert account.table_flow_id != "old-table-object"
 
@@ -1034,13 +1031,15 @@ async def test_published_flows_with_null_columns_are_recovered(
     fixed = await _service(db, meta).repair_flows(account)
 
     assert set(fixed) >= {
-        "cart", "customize", "tracking", "checkout_v2", "checkout_v3", "table",
+        "customize", "tracking", "checkout_v3", "table",
     }, f"every live flow must be recovered, got {fixed}"
     # The ids are Meta's own, not newly minted objects abandoning live ones.
-    assert account.cart_flow_id == meta.live[ORDER_FLOW_NAME]
+    # §233: `cart_flow_id` is retired, so its live object stays unadopted —
+    # recovery is for flows we still provision.
+    assert account.cart_flow_id is None
     assert account.customize_flow_id == meta.live[CUSTOMIZE_FLOW_NAME]
     assert account.tracking_flow_id == meta.live[TRACKING_FLOW_NAME]
-    assert account.cart_flow_v2_id == meta.live[v2.NAME]
+    assert account.cart_flow_v2_id is None, "retired, so not adopted either"
     assert account.cart_flow_v3_id == meta.live[v3.NAME]
     assert account.table_flow_id == meta.live[table_flow.NAME]
 
@@ -1103,7 +1102,9 @@ async def test_a_name_with_no_published_flow_is_still_created(
 
     await _service(db, meta).repair_flows(account)
 
-    assert account.cart_flow_id == meta.live[ORDER_FLOW_NAME], "adopted"
+    # §233: the retired static cart is not adopted even though it is live on
+    # the WABA; `customize` is the provisioned flow this asserts adoption for.
+    assert account.cart_flow_id is None
     assert account.table_flow_id == "newly-created", "created"
     assert any(
         method == "POST" and path.endswith("/flows") for method, path in meta.writes
@@ -1236,7 +1237,7 @@ async def test_provisioning_records_what_meta_said_the_status_is(
     # it, which is what makes "onboarded" mean "working". The DRAFT case is
     # pinned by the two tests below, where publishing is off or refused.
     assert account.flow_status.get("table_flow_id") == "PUBLISHED"
-    assert account.flow_status.get("cart_flow_id") == "PUBLISHED"
+    assert account.flow_status.get("cart_flow_v3_id") == "PUBLISHED"
     assert account.table_flow_id in meta.published
 
 
@@ -1428,3 +1429,130 @@ async def test_the_sweep_never_touches_a_flow_nobody_has_looked_at(
     await _service(db, meta).repair_flows(account)
 
     assert meta.published == [], "published a flow on no evidence"
+
+
+# --------------------------------- onboarding must prepare what it provisions
+
+
+def test_both_provisioning_paths_mint_the_endpoint_token():
+    """⚠️ **THE BUG A LIVE ONBOARDING FOUND, AND THE SHAPE OF IT (§232).**
+
+    Four of the seven flows pass an `endpoint_uri`, and `_tracking_endpoint`
+    returns None unless the account holds a `flow_endpoint_token` — so those
+    four SKIP without one. `repair_flows` minted it inline; `activate()` never
+    did. Restaurant 16 went live on 2026-10-13 with the three static flows
+    published and `tracking`, `checkout_v2`, `checkout_v3` and `table` all NULL.
+
+    The hourly reconciler covered for it, which is why tests passed and nothing
+    looked wrong: `repair_flows` mints the token, then provisions the four. The
+    cost was a delay nobody could see rather than a permanent gap — and on the
+    one path a human watches, the onboarding, it looked like a failure.
+
+    ⚠️ THIS READS THE SOURCE because the alternative is driving the whole
+    `activate()` path — Meta probe, registration, subscription read-back — for a
+    single assignment. What matters is that neither path open-codes it, since an
+    inline copy is what drifted: the comment explaining why the token must come
+    first was written INSIDE the repair path, about the repair path, while the
+    onboarding path kept the bug.
+    """
+    import inspect
+
+    from app.onboarding import service as service_mod
+
+    source = inspect.getsource(service_mod)
+    assert source.count("flow_endpoint_token = secrets.token_urlsafe") == 1, (
+        "the mint must have exactly one definition"
+    )
+
+    activate = inspect.getsource(service_mod.OnboardingService.activate)
+    repair = inspect.getsource(service_mod.OnboardingService.repair_flows)
+    for name, body in (("activate", activate), ("repair_flows", repair)):
+        assert "_ensure_flow_endpoint_token(account)" in body, (
+            f"{name} provisions endpoint-backed flows without preparing the token"
+        )
+
+
+async def test_an_account_with_no_token_still_gets_the_endpoint_backed_flows(
+    db, restaurant, make_account
+):
+    """The behaviour the §232 fix exists for, through the path that can be run.
+
+    ⚠️ A NULL `flow_endpoint_token` IS THE STATE EVERY FRESH ACCOUNT IS IN.
+    Nothing creates one at insert, so "no token" is not an edge case — it is
+    what a restaurant looks like the moment it is connected.
+    """
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.flow_endpoint_token = None
+    await db.commit()
+
+    fixed = await _service(db, FakeMeta()).repair_flows(account)
+
+    assert account.flow_endpoint_token, "nothing minted the token"
+    assert account.tracking_flow_id is not None
+    assert account.cart_flow_v3_id is not None
+    assert account.table_flow_id is not None
+    assert {"tracking", "checkout_v3", "table"} <= set(fixed)
+
+
+# ------------------------------------- what a restaurant is given, and why (§233)
+
+
+def test_a_restaurant_is_given_four_flows_and_the_retired_three_are_named():
+    """⚠️ **SEVEN FLOWS FOR THREE FULFILMENT MODES IS HOW §223–§232 HAPPENED.**
+
+    Seven objects per WABA to drift, publish, point at an endpoint and keep in
+    step with the code. §232 measured what the extras cost: a fresh tenant
+    without its endpoint token got the three flows that need no endpoint — and
+    all three were LEGACY rungs, so restaurant 16's diners were shown eight
+    dropdowns and a two-screen cart instead of the designed form.
+
+    What a restaurant is given now maps onto what it sells:
+
+      checkout_v3  delivery (ADDRESS) and takeaway (COLLECT), and the menu
+      table        dine-in
+      tracking     "where is my food", after the order
+      customize    a dish's questions on the chat path
+
+    ⚠️ RETIRED IS UNPROVISIONED, NOT DELETED. The three keep their columns,
+    their send paths and their tests; the columns stay NULL and every reader
+    already treats that as "use the surface below". Putting a name back in
+    `PROVISIONED` is the whole of undoing it.
+    """
+    from app.onboarding.service import PROVISIONED
+
+    assert [name for name, _ in PROVISIONED] == [
+        "key", "customize", "tracking", "checkout_v3", "table",
+    ]
+    attrs = {attr for _, attr in PROVISIONED}
+    for retired in ("cart_flow_id", "cart_flow_v2_id", "menu_flow_id"):
+        assert retired not in attrs, f"{retired} is retired (§233)"
+
+
+def test_activate_provisions_exactly_the_set_it_should():
+    """⚠️ **`activate()` NAMES ITS PROVISIONERS INSTEAD OF WALKING THE LIST, AND
+    THAT IS WHY §232 HAPPENED.** It is a hand-written sequence, so it can fall
+    out of step with `PROVISIONED` — which is exactly how a fresh onboarding
+    came to skip four flows while the repair path provisioned them.
+
+    ⚠️ `repair_flows` NEEDS NO SUCH CHECK: it walks `PROVISIONED` and
+    `test_a_live_account_missing_every_flow_is_repaired` asserts the full set it
+    reports, which proves every name is dispatched. Reading its `elif` chain
+    here would only pin the shape of the chain — `tracking` is its `else`, so a
+    naive source check fails on a correct implementation.
+    """
+    import inspect
+
+    from app.onboarding.service import OnboardingService
+
+    activate = inspect.getsource(OnboardingService.activate)
+    for method in (
+        "_provision_flow_key", "_provision_customize_flow",
+        "_provision_tracking_flow", "_provision_order_flow_v3",
+        "_provision_table_flow",
+    ):
+        assert method in activate, f"activate() never calls {method}"
+    for retired in (
+        "_provision_order_flow(", "_provision_order_flow_v2",
+        "_provision_menu_flow",
+    ):
+        assert retired not in activate, f"activate() still calls {retired} (§233)"

@@ -28086,3 +28086,127 @@ correction §227 made for `dine_in_enabled` and §230 for the running tab.
 | Added | `flow_publish.no_flow_key`, and a `no_key` decline on all four endpoint-backed flows |
 | Pinned | a number with no key declines instead of sending, counted apart from `draft` |
 | Pinned | the menu flow is provisioned, published, and needs no endpoint |
+
+## 232. A fresh onboarding skipped every endpoint-backed flow (2026-10-13)
+
+> okay im gonna do it now, start watching
+
+The first live onboarding, watched. Restaurant 16 went live and got **three of
+seven** flows:
+
+```
+cart_flow_id       1092354516924220  [PUBLISHED]
+customize_flow_id  1543223961198615  [PUBLISHED]
+menu_flow_id       2205962203290875  [PUBLISHED]
+tracking_flow_id   NULL
+cart_flow_v2_id    NULL
+cart_flow_v3_id    NULL
+table_flow_id      NULL
+⚠️ tracking flow cannot provision: PUBLIC_BASE_URL is unset, or this
+  account has no flow_endpoint_token
+```
+
+The four NULLs are **exactly the four endpoint-backed flows**.
+`PUBLIC_BASE_URL` is set in production, so it was the other half:
+`flow_endpoint_token`. `_tracking_endpoint` returns None without it and every
+provisioner that passes an `endpoint_uri` skips when it does.
+
+### The comment predicted it, in the wrong function
+
+The token was minted in exactly one place — inside `repair_flows`:
+
+> ⚠️ THE ENDPOINT TOKEN IS MINTED HERE, NOT PROVISIONED. … an account without
+> one is simply given one — and `_tracking_endpoint` returns None until it has,
+> **which would otherwise skip the tracker forever.**
+
+Written about the repair path, in the repair path, while `activate()` kept the
+bug. The hourly reconciler then covered for it: it mints the token and
+provisions the four, so the gap was a delay nobody could see — except on the one
+path a human actually watches, where it looked like a failure.
+
+`_ensure_flow_endpoint_token` has one definition and both callers use it. **A
+prerequisite each caller has to remember is one a caller will forget.**
+
+### What the live test proved on the way
+
+- **Autopublish works on a brand-new WABA** — the one thing §229 could not
+  prove in advance. Three for three, published automatically.
+- **`menu_flow_id` provisioned for the first time in the product's history**
+  (§231), which is also how we found out it should not be provisioned at all —
+  see §233.
+
+---
+
+## 233. Four flows, not seven (2026-10-13)
+
+> make sure only the relevant flows are published, for delivery, takeaway and
+> table(dine-in)
+>
+> the last thing was v3.5 ig, not just v3
+
+§232's three published flows were **all legacy rungs**. A diner on restaurant 16
+would have been shown `menu_picker` — eight dropdowns on one page — and the
+static two-screen cart, instead of the form that was designed and tested:
+`SECTIONS → ITEMS → CART → OPTIONS → ADDRESS/COLLECT → CONFIRM`.
+
+That is `order_flow_v3`, and the correction about its name matters: the designed
+thing is **v3.5**, now carried as **v3.6**. §230's bump changed one line — the
+`NAME` string — and not a screen, an edge or a data key, so v3.6 *is* v3.5's
+design. The bump only mints a new object, because the published v3.5 object had
+drifted from the code: an earlier edit shipped without a bump, so what a diner
+opened was **older than the design**.
+
+### What a restaurant is given
+
+| | |
+|---|---|
+| `checkout_v3` | delivery (→ADDRESS) and takeaway (→COLLECT), and the menu |
+| `table` | dine-in — its own SECTIONS → ITEMS → CART |
+| `tracking` | "where is my food", after the order |
+| `customize` | a dish's questions on the chat path |
+
+Retired: `cart_flow_id` (static two-screen cart), `cart_flow_v2_id` (previous
+checkout), `menu_flow_id` (eight dropdowns a page).
+
+⚠️ **RETIRED MEANS UNPROVISIONED, NOT DELETED.** The three keep their columns,
+their send paths and their tests. The columns stay NULL, every reader already
+treats that as "use the surface below" and counts it, so the ladder degrades to
+fast checkout and the button cart — which `api/webhooks.py` argues is the better
+fallback anyway: *"the static flow cannot [show the saved address], so it would
+ask a returning diner to type an address they have already given us."* Putting a
+name back in `PROVISIONED` is the whole of undoing it.
+
+`flows.FLOWS` still lists all seven: that is the vocabulary `flows status`
+reports in and `flows publish` acts on, and an operator must still be able to
+see a legacy id and publish one deliberately. `PROVISIONED` is about what gets
+created automatically; `FLOWS` is about what can be talked about.
+
+### The three parallel tuples are gone with it
+
+`repair_flows` kept `missing`, `before`, `after` and a name list by hand, and
+the comment there recorded the cost: adding a flow and forgetting one of them
+made it provision the flow and then report that it had fixed nothing.
+`strict=True` caught a length mismatch and could never catch a missing **pair**.
+All four now read `PROVISIONED`, so there are no pairs to mismatch — and
+`_flow_columns`, which existed only for the publish sweep, is deleted rather
+than left as a second authority.
+
+### Deliberately left alone
+
+- **`activate()` still names its provisioners** rather than walking the list,
+  which is what let §232 happen. A test pins the set against it, because the
+  sequence has an order that matters — the key before the tracker — and a loop
+  would hide that.
+- **The retired objects stay on each WABA**, published and superseded.
+  `flow-published` lists them as such, which is the honest state.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `_ensure_flow_endpoint_token` — one definition, both `activate()` and `repair_flows` (§232) |
+| Added | `PROVISIONED` — the one place that decides what a restaurant gets |
+| Changed | `activate()` and `repair_flows` provision four flows, not seven |
+| Changed | `missing`/`before`/`after`/names all read `PROVISIONED`; `_flow_columns` deleted |
+| Pinned | both paths mint the endpoint token, and a dropped provisioner in `activate()` fails |
+| Pinned | the four-flow set, and that the retired three are neither provisioned nor adopted |
