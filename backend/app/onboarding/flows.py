@@ -195,7 +195,19 @@ async def _meta_status(account) -> dict[str, str]:
                     params={"fields": "status"},
                     headers={"Authorization": f"Bearer {token}"},
                 )
-                out[attr] = (r.json() or {}).get("status") or f"HTTP {r.status_code}"
+                # ⚠️ **"UNREADABLE" IS NOT A STATUS, AND PUTTING IT IN THE
+                # STATUS SLOT MADE THE REPORT ACCUSE ITSELF (§238).** This wrote
+                # `HTTP 400` where a status belongs, and §226's mismatch check
+                # then compared it against our recorded `PUBLISHED` and
+                # announced that Meta and our record disagree. Seen at 13:10 on
+                # 2026-10-14 while restaurant 17 was being torn down: four
+                # flows, every one reported as a disagreement, when the truth
+                # was that the token had lost access mid-read. §235 fixed the
+                # same conflation in `flow-published`; this is the third tool.
+                if r.status_code != 200:
+                    out[attr] = f"UNREADABLE (HTTP {r.status_code})"
+                else:
+                    out[attr] = (r.json() or {}).get("status") or "no status field"
             except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
                 out[attr] = f"unreachable ({type(exc).__name__})"
     return out
@@ -245,6 +257,10 @@ async def _status() -> int:
                     if recorded is None:
                         suffix += "  (status not recorded; the send falls back "
                         suffix += "to the deployment flag)"
+                    elif state.startswith("UNREADABLE"):
+                        # §238: nothing to compare against. Our record stands
+                        # on its own and saying so is the honest line.
+                        suffix += f"  (we recorded {recorded})"
                     elif str(recorded).upper() != state:
                         suffix += f"  ⚠️ we recorded {recorded}"
                 print(f"  {label:<18}{value or 'NULL'}{suffix}")

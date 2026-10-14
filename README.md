@@ -28483,3 +28483,70 @@ on a real onboarding.
 | Fixed | `ensure_order_flow` adopts on name + JSON in any state, not only PUBLISHED |
 | Pinned | a second tenant on the same WABA adopts and attempts no `/assets` write |
 | Pinned | a drifted DRAFT is still updated; a drifted PUBLISHED one is still refused |
+
+## 238. Diner payments on, and a config change that needed no commit (2026-10-14)
+
+> after i confirm the order why is it not sending the payment link?
+>
+> it was delivery, flip it to true, for dine-in it shouldnt ask until restaurant
+> sends.
+
+Not a bug — `payments.enabled()` returns False on its first line, because §227
+set `DINER_PAYMENTS_ENABLED=false`. That was deliberate and chosen: when the
+pilot cohort was deleted, `diner_payments_enabled` was **already true**, and
+payments were off for the live tenant only because the cohort excluded it. So
+removing the cohort without flipping the switch would have turned payments on
+for a trading restaurant — every order parked in `pending_payment`, invisible to
+the kitchen. The switch went false to keep behaviour unchanged.
+
+It is **true** now. `diner_payments_split_enabled` stays false, so no Cashfree
+vendor id is required and the second gate is skipped.
+
+### Dine-in is already what was asked for
+
+A dine-in round is born `new` and sends **no** payment link, whatever that
+switch says, because `dine_in_running_tab` is true: the money is collected once,
+when staff settle the table. That is §205's design and §220 says "once per
+sitting" explicitly — so "it shouldn't ask until the restaurant sends" is the
+behaviour that already exists, not a change. Nothing to do.
+
+### The deploy could not be asked to run
+
+`scripts/sync-secrets.sh` runs **inside** the deploy, and the deploy only
+triggered on `workflow_run` after CI. So applying a changed Key Vault value
+required pushing a commit — and the tempting shortcut is a commit that changes
+nothing in order to move a secret, which is a deploy whose diff lies about why it
+happened.
+
+`workflow_dispatch` is added, and the job re-checks `github.ref` so a dispatch
+cannot deploy a non-`main` ref. That guard matters more here than on the push
+path, which the file's own comment already argues: a filter too narrow means a
+deploy that does not happen and somebody notices within the hour; too wide means
+`dev` reached production and nobody notices at all. A dispatch has no CI run
+behind it, so it gets the same check and no more trust.
+
+### And `flows status` was accusing itself
+
+```
+customize_flow_id 1118371440643705 [HTTP 400] ⚠️ we recorded PUBLISHED
+```
+
+`_meta_status` wrote `HTTP 400` into the **status** slot, and §226's mismatch
+check then compared it against our record and reported a disagreement. Seen at
+13:10 while restaurant 17 was being torn down: four flows, every one flagged as
+Meta and our record disagreeing, when the truth was that the token had lost
+access mid-read.
+
+It reports `UNREADABLE (HTTP 400)` now, and the mismatch warning does not fire
+on a status nobody could read — it says `(we recorded PUBLISHED)` without the
+accusation. §235 fixed this conflation in `flow-published`; this was the third
+tool to have it.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | Key Vault `diner-payments-enabled` → `true` |
+| Added | `deploy.yml` takes `workflow_dispatch`, `main` only, re-checked in the job |
+| Fixed | `_meta_status` reports an unreadable status as unreadable |
+| Pinned | the dispatch path exists and cannot deploy a non-main ref |

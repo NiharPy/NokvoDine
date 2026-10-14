@@ -188,3 +188,34 @@ def test_publish_flows_still_demands_the_typed_confirmation():
         if "PUBLISH" in step.get("run", "") and "exit 1" in step.get("run", "")
     ]
     assert refusals, "nothing refuses a mistyped confirmation"
+
+
+def test_a_config_change_can_be_deployed_without_a_code_commit():
+    """⚠️ **`sync-secrets` RUNS INSIDE THE DEPLOY, AND THE DEPLOY NEEDED A PUSH
+    (§238).** So pulling a changed Key Vault value onto the droplet meant
+    committing something — and the tempting shortcut is a commit that changes
+    nothing in order to move a secret, which is a deploy whose diff lies about
+    why it happened. Flipping `DINER_PAYMENTS_ENABLED` is exactly that case.
+
+    ⚠️ **AND IT IS STILL `main` ONLY.** A dispatch can name any branch and has
+    no CI run behind it, so the job re-checks the ref — the same belt-and-braces
+    the `workflow_run` path already uses, and for the sharper version of its
+    reason: a filter too wide means `dev` reached production and nobody notices.
+    """
+    doc = _load("deploy.yml")
+    triggers = {str(k) for k in doc[True]}
+
+    assert "workflow_dispatch" in triggers, "a config change cannot be applied"
+    assert "workflow_run" in triggers, "the push path must survive"
+
+    condition = " ".join(doc["jobs"]["deploy"]["if"].split())
+    assert "github.event_name == 'workflow_dispatch'" in condition
+    assert "github.ref == 'refs/heads/main'" in condition, (
+        "a dispatch must not be able to deploy a non-main ref"
+    )
+    assert "head_branch == 'main'" in condition, "the push path keeps its check"
+
+    # The checkout has to work on both paths: CI's tested sha, or the ref the
+    # dispatch names.
+    ref = doc["jobs"]["deploy"]["steps"][0]["with"]["ref"]
+    assert "workflow_run.head_sha" in ref and "github.sha" in ref

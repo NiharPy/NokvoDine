@@ -29,6 +29,18 @@ on:
     branches: [main]
     types: [completed]
 
+  # ⚠️ **SO A CONFIG CHANGE DOES NOT NEED A CODE COMMIT (§238).** `sync-secrets`
+  # runs inside this workflow, and this workflow only ran after CI — so pulling
+  # a changed Key Vault value onto the droplet required pushing a commit, and
+  # the tempting shortcut is a commit that changes nothing in order to move a
+  # secret. That is a deploy whose diff lies about why it happened.
+  #
+  # ⚠️ IT IS STILL `main` ONLY. The job's `if:` re-checks the ref, because a
+  # dispatch can name any branch and the whole dev/prod boundary is that it
+  # cannot reach production — the asymmetry the comment above describes applies
+  # here with more force, since a dispatch has no CI run behind it at all.
+  workflow_dispatch:
+
 concurrency:
   # ⚠️ NEVER TWO AT ONCE, AND NOT cancel-in-progress. Two `alembic upgrade head`
   # runs against one database is how a half-applied schema happens; cancelling
@@ -44,15 +56,20 @@ jobs:
     # does not happen and somebody notices within the hour, and one that is too
     # WIDE means `dev` reached production and nobody notices at all.
     if: >-
-      github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.head_branch == 'main'
+      (github.event_name == 'workflow_dispatch'
+        && github.ref == 'refs/heads/main')
+      || (github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.head_branch == 'main')
     runs-on: [self-hosted, production]
     environment: production
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          # ⚠️ THE CI RUN'S COMMIT, OR THE DISPATCHED REF. `workflow_run`
+          # carries the sha CI actually tested; a dispatch has none, and the
+          # `if:` above has already restricted it to `main`.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Ship the code
         # ⚠️ `.env*` IS EXCLUDED IN BOTH DIRECTIONS, so no checkout can push an
