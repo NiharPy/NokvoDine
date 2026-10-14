@@ -100,13 +100,23 @@ async def test_no_endpoint_contract_is_attached(provider, monkeypatch):
 
 
 async def test_an_existing_draft_is_updated_as_multipart_not_recreated(
-    provider, monkeypatch
+    provider, monkeypatch, cdn
 ):
     """Idempotent by NAME. Matching on a stored id would create a second flow
     called the same thing every time a WABA was replaced.
+
+    ⚠️ **THE DRAFT HAS TO DIFFER NOW (§237).** This passed a draft whose JSON
+    was identical to what the code builds, and such a flow is ADOPTED rather
+    than overwritten — nothing needs replacing. The update path is for a draft
+    whose JSON has genuinely moved on, which is what this now sets up. What the
+    test is really about survives unchanged: when an update does happen it is
+    multipart form-data against `/<id>/assets`, because that is the only
+    documented way to replace a flow's JSON.
     """
+    listing = cdn({"version": "7.0", "screens": [{"id": "OLD"}]})
     graph = _Graph(
         {"data": [{"id": "9001", "name": NAME, "status": "DRAFT"}]},
+        listing,
         {"success": True, "validation_errors": []},
     )
     monkeypatch.setattr(provider, "_request", graph)
@@ -114,9 +124,9 @@ async def test_an_existing_draft_is_updated_as_multipart_not_recreated(
     result = await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
 
     assert result["id"] == "9001"
-    assert len(graph.calls) == 2  # listed, updated — never created
-
-    updated = graph.calls[1]
+    updated = next(
+        c for c in graph.calls if c["method"] == "POST" and "assets" in c["path"]
+    )
     assert updated["path"] == "9001/assets"
     # Meta's words: "the file must be attached as form-data".
     assert updated["data"] == {"name": "flow.json", "asset_type": "FLOW_JSON"}
@@ -366,3 +376,82 @@ async def test_unreadable_published_json_is_adopted_and_said_so(
 
     assert result["id"] == "9001"
     assert "UNREADABLE" in caplog.text
+
+
+async def test_a_second_tenant_on_the_same_waba_adopts_instead_of_updating(
+    provider, monkeypatch, cdn
+):
+    """⚠️ **THE SECOND RESTAURANT ON AN EXISTING WABA HAD NEVER WORKED (§237).**
+
+    Adoption was gated on `status == "PUBLISHED"` and everything else fell
+    through to `POST /<id>/assets`. A WABA that already holds our flows — the
+    normal case for a re-onboarding, and for any business that already has them
+    — therefore took the update path, and Meta refused:
+
+        POST 1664840652026418/assets failed HTTP 400: Updating attempt failed
+
+    Restaurant 18 on 2026-10-14 got all seven columns NULL that way, on the same
+    number and so the same WABA as the two tenants before it.
+
+    The right question is the one this repository's own rule answers: the NAME
+    IS THE VERSION, so a flow bearing our current name has by construction the
+    JSON we build. Nothing needs updating and the publish status is beside the
+    point — so a DRAFT bearing our name and our JSON is adopted too, and no
+    `/assets` write is attempted.
+    """
+    listing = cdn(FLOW)
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "DRAFT"}]}, listing
+    )
+    monkeypatch.setattr(provider, "_request", graph)
+
+    result = await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    assert result["id"] == "9001", "the existing object is ours; take its id"
+    # ⚠️ THE METHOD, NOT THE PATH. `published_flow_json` GETs `/<id>/assets`
+    # to find the JSON's download url, so the path appears either way — only a
+    # POST to it is an overwrite.
+    assert not any(
+        c["method"] == "POST" and "assets" in c["path"] for c in graph.calls
+    ), "it tried to overwrite a flow that already holds the right JSON"
+
+
+async def test_a_drifted_draft_is_still_updated_in_place(
+    provider, monkeypatch, cdn
+):
+    """⚠️ **§237 WIDENED WHICH STATES MAY BE ADOPTED, NOT WHETHER A DRIFTED FLOW
+    MAY BE.** A DRAFT whose JSON disagrees with the code is the one case the
+    update path exists for — it can be corrected in place, costs no new object,
+    and nothing is live to disturb."""
+    listing = cdn({"version": "7.0", "screens": [{"id": "SOMETHING_ELSE"}]})
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "DRAFT"}]},
+        listing,
+        {"id": "9001"},
+    )
+    monkeypatch.setattr(provider, "_request", graph)
+
+    result = await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    assert result["id"] == "9001"
+    assert any("assets" in c["path"] for c in graph.calls), (
+        "a drifted draft is exactly what the update path is for"
+    )
+
+
+async def test_a_drifted_published_flow_is_still_refused(
+    provider, monkeypatch, cdn
+):
+    """§225's rule survives §237: a PUBLISHED object whose JSON is not what this
+    code builds cannot be corrected in place — the edit that would fix it
+    demotes it — so it is refused and the remedy is a new object."""
+    listing = cdn({"version": "7.0", "screens": [{"id": "SOMETHING_ELSE"}]})
+    graph = _Graph(
+        {"data": [{"id": "9001", "name": NAME, "status": "PUBLISHED"}]}, listing
+    )
+    monkeypatch.setattr(provider, "_request", graph)
+
+    with pytest.raises(OnboardingError) as caught:
+        await provider.ensure_order_flow(WABA, TOKEN, NAME, FLOW)
+
+    assert "bump NAME" in str(caught.value)

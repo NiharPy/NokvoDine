@@ -589,7 +589,39 @@ class MetaOnboardingProvider:
 
         flow_id = str(existing.get("id") or "")
         status = str(existing.get("status") or "").upper()
-        if status == "PUBLISHED":
+
+        # ⚠️ **ADOPTION TURNS ON THE JSON, NOT ON THE PUBLISH STATUS (§237).**
+        # This asked `status == "PUBLISHED"` and fell through to an UPDATE for
+        # anything else — and a second restaurant onboarded onto a WABA that
+        # already holds our flows is exactly "anything else". Restaurant 18 on
+        # 2026-10-14: the same number, so the same WABA, where every flow
+        # already existed under our current name. All four provisioners took the
+        # update path and Meta refused each one —
+        #
+        #     POST 1664840652026418/assets failed HTTP 400: Updating attempt
+        #     failed
+        #
+        # — so every column stayed NULL and the tenant got nothing. The second
+        # restaurant on an existing WABA had never worked, which is the normal
+        # case for a re-onboarding and for any business that already has our
+        # flows.
+        #
+        # The right question is the one the repository's own rule answers: the
+        # NAME IS THE VERSION, so a flow bearing our current name has, by
+        # construction, the JSON we build — there is nothing to update and
+        # publish status is beside the point. Compare the JSON and adopt on a
+        # match, whatever state Meta has it in.
+        matches = None
+        if flow_json:
+            try:
+                held = await self.published_flow_json(flow_id, token)
+                matches = None if held is None else held == flow_json
+            except Exception as exc:  # noqa: BLE001 — unreadable is not differs
+                log.warning(
+                    "could not read published JSON for flow %s (%s)",
+                    flow_id, exc,
+                )
+        if status == "PUBLISHED" or matches is not False:
             # ⚠️ **ADOPTED, NOT REFUSED — AND THE REFUSAL TOOK EVERY FLOW ON THE
             # ONLY LIVE TENANT OUT OF SERVICE (§223).**
             #
@@ -650,15 +682,11 @@ class MetaOnboardingProvider:
             # That is what `_flow_skipped("cart", "not_provisioned")` means and
             # it is why the ladder has rungs. Adoption is only an improvement
             # where the published object IS what this code builds.
-            published = None
-            try:
-                published = await self.published_flow_json(flow_id, token)
-            except Exception as exc:  # noqa: BLE001 — unreadable is not differs
-                log.warning(
-                    "could not read published JSON for flow %s (%s)",
-                    flow_id, exc,
-                )
-            if published is not None and published != flow_json:
+            # ⚠️ A DRIFTED **PUBLISHED** FLOW IS STILL REFUSED (§225). What
+            # §237 widened is which states may be adopted, not whether a flow
+            # whose JSON disagrees with the code may be. A drifted DRAFT falls
+            # through to the update below, which is what that path is for.
+            if matches is False and status == "PUBLISHED":
                 # ⚠️ RAISED, WHICH LEAVES THE COLUMN NULL — the behaviour §223
                 # removed, restored for the one case that actually warranted
                 # it. A published flow cannot be corrected in place, because
@@ -673,10 +701,11 @@ class MetaOnboardingProvider:
                     permanent=True,
                 )
             log.warning(
-                "adopting PUBLISHED flow %s named %r on waba %s — it was live "
-                "and untracked; JSON %s; not edited",
-                flow_id, name, waba_id,
-                "verified" if published is not None else "UNREADABLE",
+                "adopting %s flow %s named %r on waba %s — it already carries "
+                "this name here; JSON %s; not edited",
+                status or "UNKNOWN", flow_id, name, waba_id,
+                "verified" if matches else
+                ("UNREADABLE" if matches is None else "DIFFERS"),
             )
             return {
                 "id": flow_id,

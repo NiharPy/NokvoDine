@@ -28397,3 +28397,89 @@ with nobody touching anything.
 | Pinned | the hourly sweep skips a fresh account and the new pass catches it |
 | Pinned | the pass makes no Graph call when everything is published |
 | Pinned | a refused read is reported, never printed as an empty flow |
+
+## 237. A second restaurant on the same WABA could not be provisioned (2026-10-14)
+
+Three onboardings in twenty minutes, all watched. The second one failed in a way
+nothing had ever exercised.
+
+### Restaurant 18: all seven columns NULL
+
+Not the endpoint-backed four of §232 — **everything**, including `customize`,
+which had published instantly the run before. `activate()` writes `live` after
+its provisioners, so they ran and every one of them failed. The repair log said
+why:
+
+```
+WABA 4399441257052944                  ← the SAME WABA as restaurants 15 and 17
+POST 1376573964626580/assets  HTTP 400: Updating attempt failed  (customize)
+POST 1536258854490942/assets  HTTP 400: Updating attempt failed  (tracking)
+POST 1859406445218132/assets  HTTP 400: Updating attempt failed  (checkout v3)
+POST 1664840652026418/assets  HTTP 400: Updating attempt failed  (table)
+```
+
+Those are the flow objects from the earlier tenants. Testing with one phone
+number means every re-onboarding lands on the same WABA, where a flow bearing
+each of our names already exists.
+
+### Adoption was asking the wrong question
+
+`ensure_order_flow` adopted only when `status == "PUBLISHED"` and fell through to
+`POST /<id>/assets` for everything else — and "a WABA that already holds our
+flows" is everything else. So it tried to **overwrite** objects it should have
+recognised as its own, and Meta refused each one.
+
+The right question is the one this repository's own rule answers. **The name IS
+the version**, so a flow bearing our current name has by construction the JSON we
+build: there is nothing to update, and publish status is beside the point.
+Adoption now turns on **name + JSON**, in any state.
+
+What that widens is *which states may be adopted*, not *whether a drifted flow
+may be*:
+
+| found by name | JSON | action |
+|---|---|---|
+| any state | matches | **adopt** — it is ours already |
+| any state | unreadable | **adopt** — §225's rule, unreadable is not differs |
+| DRAFT | differs | update in place — what `/assets` is for |
+| PUBLISHED | differs | refused, "bump NAME" — §225 intact |
+
+⚠️ **AND THIS HAD NEVER WORKED.** The second restaurant on an existing WABA is
+not an exotic case: it is every re-onboarding, and every business that already
+has NOKVO flows. It took a live test on one phone number to find it.
+
+### Restaurant 19, and §236 measured end to end
+
+19 landed on a different WABA, so the collision did not recur — and it answered
+the question §236 was built for:
+
+```
+13:32:23   tracking / checkout_v3 / table   [DRAFT]
+13:37:19   tracking / checkout_v3 / table   [PUBLISHED]
+```
+
+**Five minutes, with nobody intervening.** `customize` was published from the
+first second, the three endpoint-backed ones waited for Meta's health check, and
+the retry pass took them. That is §232, §233, §234 and §236 all holding at once
+on a real onboarding.
+
+### Deliberately left alone
+
+- **`_meta_status` still conflates "absent" with "unreadable".** `flows status`
+  puts `HTTP 400` into the status slot, and §226's mismatch check then reports
+  that Meta and our record disagree — which is what it said at 13:10 while
+  restaurant 17 was being torn down. The same bug §235 fixed in
+  `flow-published`, in the third tool. Real but cosmetic; it misleads a reader
+  rather than a diner.
+- **The monitor's own heuristics cried wolf twice** — "§232 regressed" on a
+  `pending` account, and on restaurant 18 where the cause was something else
+  entirely. Watching scripts are not shipped code, but the lesson is the same
+  one: a check that cannot tell two causes apart will name the wrong one.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `ensure_order_flow` adopts on name + JSON in any state, not only PUBLISHED |
+| Pinned | a second tenant on the same WABA adopts and attempts no `/assets` write |
+| Pinned | a drifted DRAFT is still updated; a drifted PUBLISHED one is still refused |
