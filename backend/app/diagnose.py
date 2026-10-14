@@ -773,14 +773,22 @@ async def _flow_published() -> int:
 async def _flow_inventory(http, graph_version, token, account) -> None:
     """Every flow object on this WABA, and whether we still point at it."""
     try:
-        listed = (await http.get(
+        answer = await http.get(
             f"https://graph.facebook.com/{graph_version}/{account.waba_id}/flows",
             params={"fields": "id,name,status"},
             headers={"Authorization": f"Bearer {token}"},
-        )).json() or {}
+        )
     except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
         print(f"  cannot list this WABA's flows ({type(exc).__name__})")
         return
+    # §235: the same unchecked `.json()` as the per-flow read. An error body
+    # yielded no rows, so the inventory printed its heading and nothing under
+    # it — indistinguishable from a WABA that holds no flows at all.
+    if answer.status_code != 200:
+        print(f"  cannot list this WABA's flows (HTTP {answer.status_code}) — "
+              f"{answer.text[:300]}")
+        return
+    listed = answer.json() or {}
 
     # ⚠️ **FROM `flows.FLOWS`, NOT RETYPED — AND THE RETYPED VERSION LIED ABOUT
     # THE ONE FLOW THAT MATTERED (§223).** This tuple omitted `table_flow_id`,
@@ -816,8 +824,14 @@ async def _diff_one_flow(
 ) -> None:
     """One flow: what Meta holds, and where it differs from `module.flow_json()`."""
     auth = {"Authorization": f"Bearer {token}"}
+    # ⚠️ **TWO CALLS, BECAUSE ONE UNAVAILABLE FIELD LOST ALL THE OTHERS (§235).**
+    # `preview.invalidate(false)` is an expansion Graph may refuse on a client's
+    # WABA, and asking for it alongside `name,status,endpoint_uri` made the
+    # whole request fail — so every field printed `None` while `flows-status`
+    # read the same flow's status correctly seconds earlier. The useful fields
+    # come first and the preview is asked for separately.
     try:
-        meta = (await http.get(
+        response = await http.get(
             f"https://graph.facebook.com/{graph_version}/{flow_id}",
             # ⚠️ `preview` IS A TEST THAT NEEDS NO HANDSET. It renders the
             # flow in a browser and, for a data_exchange flow, drives the real
@@ -826,15 +840,24 @@ async def _diff_one_flow(
             # every other check in this file sits on the wrong side of.
             # `invalidate(false)` reuses the existing link rather than minting
             # a new one on every diagnostic run.
-            params={
-                "fields": "name,status,endpoint_uri,validation_errors,"
-                          "preview.invalidate(false)"
-            },
+            params={"fields": "name,status,endpoint_uri,validation_errors"},
             headers=auth,
-        )).json() or {}
+        )
     except Exception as exc:  # noqa: BLE001 — a probe must not crash the report
         print(f"  {label} {flow_id}: unreachable ({type(exc).__name__})")
         return
+    # ⚠️ **THE STATUS CODE, WHICH NOTHING CHECKED (§235).** `.json() or {}` read
+    # a Graph ERROR as an empty dict, so a refused request printed `name None`,
+    # `status None` and "Meta lists no FLOW_JSON asset" — a report that looks
+    # like a broken flow and means "I could not read it". Worse, §230's
+    # inverse-endpoint warning then fired on the absence, announcing that an
+    # endpoint-backed flow had none registered when the truth was that nobody
+    # had asked successfully. An unreadable answer must say so.
+    if response.status_code != 200:
+        print(f"  {label} {flow_id}: Meta refused the read "
+              f"(HTTP {response.status_code}) — {response.text[:300]}")
+        return
+    meta = response.json() or {}
 
     print(f"  {label} {flow_id}")
     print(f"    name        {meta.get('name')}")
@@ -864,16 +887,36 @@ async def _diff_one_flow(
     print(f"    endpoint    {endpoint or 'none (static flow)'}")
     if endpoint and endpoint != want_endpoint:
         print(f"                ⚠️ this tenant's endpoint is {want_endpoint}")
-    elif not endpoint and want_endpoint and module.__name__.endswith(
-        ("order_flow_v2", "order_flow_v3", "table_flow", "tracking_flow")
+    elif not endpoint and meta.get("status") and want_endpoint and (
+        module.__name__.endswith(
+            ("order_flow_v2", "order_flow_v3", "table_flow", "tracking_flow")
+        )
     ):
         # The inverse is a real fault: an endpoint-backed flow with no endpoint
         # registered opens and nothing on our side is ever called.
         print(f"                ⚠️ this flow is endpoint-backed and Meta has "
               f"none registered; it should be {want_endpoint}")
-    preview = (meta.get("preview") or {}).get("preview_url")
+    # Its own call now, so being refused costs only the preview line.
+    try:
+        shown = await http.get(
+            f"https://graph.facebook.com/{graph_version}/{flow_id}",
+            params={"fields": "preview.invalidate(false)"},
+            headers=auth,
+        )
+        preview = (
+            ((shown.json() or {}).get("preview") or {}).get("preview_url")
+            if shown.status_code == 200 else None
+        )
+    except Exception:  # noqa: BLE001 — a probe must not crash the report
+        preview = None
     if preview:
+        # ⚠️ IT DRIVES THE REAL ENDPOINT. For a data_exchange flow this renders
+        # in a browser against our own exchange, which is the only check that
+        # separates "the form and our endpoint work" from "this account cannot
+        # open a flow" — and it needs no handset.
         print(f"    preview     {preview}")
+    else:
+        print("    preview     not available on this WABA")
     for error in meta.get("validation_errors") or []:
         print(f"    ⚠️ validation: {error}")
 

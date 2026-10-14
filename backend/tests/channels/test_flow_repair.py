@@ -1651,3 +1651,104 @@ async def test_the_refusal_carries_metas_own_words():
     source = inspect.getsource(MetaOnboardingProvider.publish_flow)
     assert "raise OnboardingError" in source, "a bool cannot carry a reason"
     assert "did not publish flow" in source
+
+
+# --------------------------- the five-minute publish retry (§236)
+
+
+async def test_a_fresh_account_is_skipped_by_the_hourly_repair(
+    db, restaurant, make_account
+):
+    """⚠️ **THE BACKOFF SKIPS EXACTLY THE ACCOUNT THAT NEEDS IT.**
+
+    `_repair_flows` is gated on `polled_at` an hour back, and a freshly promoted
+    account has `polled_at` stamped seconds ago by its own `activate()`. So the
+    tenant whose three endpoint-backed flows are still drafts is the one the
+    sweep is guaranteed to pass over — which is why restaurant 17 stayed in
+    drafts until somebody ran the repair by hand.
+    """
+    from datetime import timedelta
+
+    from app.onboarding.reconciler import REPAIR_INTERVAL, OnboardingReconciler
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.polled_at = datetime.now(UTC)
+    await db.commit()
+
+    loop = OnboardingReconciler(lambda: None, provider=None)
+    cutoff = datetime.now(UTC) - REPAIR_INTERVAL
+    looked_at = await loop._repair_flows(  # noqa: SLF001
+        db, _service(db, FakeMeta()), cutoff
+    )
+
+    assert looked_at == 0, "a just-polled account is inside the hourly backoff"
+    assert REPAIR_INTERVAL == timedelta(hours=1)
+
+
+async def test_the_publish_pass_retries_a_draft_the_hourly_sweep_cannot_reach(
+    db, restaurant, make_account, monkeypatch
+):
+    """⚠️ **THE POINT OF §236.** Same freshly-polled account, so the hourly
+    repair skips it — and the publish pass picks it up anyway, because it runs
+    on its own clock rather than on `polled_at`."""
+    from app.onboarding import service as service_mod
+    from app.onboarding.reconciler import OnboardingReconciler
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.polled_at = datetime.now(UTC)
+    account.cart_flow_v3_id = "a-draft"
+    account.customize_flow_id = "c"
+    account.tracking_flow_id = "t"
+    account.table_flow_id = "tb"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.flow_status = {"cart_flow_v3_id": "DRAFT"}
+    await db.commit()
+
+    async def _named(acct, name, flow_id, flow_json=None, attr=None):
+        return True
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+
+    meta = FakeMeta()
+    loop = OnboardingReconciler(lambda: None, provider=None)
+    looked_at = await loop._publish_drafts(db, _service(db, meta))  # noqa: SLF001
+
+    assert looked_at == 1, "the waiting account was not picked up"
+    assert "a-draft" in meta.published
+    assert account.flow_status.get("cart_flow_v3_id") == "PUBLISHED"
+
+
+async def test_the_publish_pass_does_nothing_when_everything_is_published(
+    db, restaurant, make_account
+):
+    """⚠️ IT HAS TO COST NOTHING IN THE STEADY STATE, which is every tenant
+    most of the time. The set it works on empties itself — each success removes
+    a row — so a healthy deployment pays one indexed query and no Graph call."""
+    from app.onboarding.reconciler import OnboardingReconciler
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.flow_status = {
+        "cart_flow_v3_id": "PUBLISHED", "table_flow_id": "PUBLISHED",
+    }
+    await db.commit()
+
+    meta = FakeMeta()
+    loop = OnboardingReconciler(lambda: None, provider=None)
+    looked_at = await loop._publish_drafts(db, _service(db, meta))  # noqa: SLF001
+
+    assert looked_at == 0
+    assert meta.published == [], "it called Meta about nothing"
+    assert meta.calls == []
+
+
+def test_the_retry_is_five_minutes_and_not_the_repair_backoff():
+    """⚠️ TWO DIFFERENT QUESTIONS, TWO DIFFERENT NUMBERS. The hour protects Meta
+    from a WABA that cannot hold flows, where failure is the steady state. Five
+    minutes serves a publish that §234 measured as expected, short-lived and
+    known to clear — the case where a long backoff is simply a delay."""
+    from datetime import timedelta
+
+    from app.onboarding.reconciler import PUBLISH_RETRY_INTERVAL, REPAIR_INTERVAL
+
+    assert PUBLISH_RETRY_INTERVAL == timedelta(minutes=5)
+    assert PUBLISH_RETRY_INTERVAL < REPAIR_INTERVAL

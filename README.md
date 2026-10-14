@@ -28303,3 +28303,97 @@ reads `PROVISIONED`.
 | Changed | a first refusal on an endpoint-backed flow is INFO, naming the retry |
 | Fixed | `flows.py`'s fourth copy of the flow list reads `PROVISIONED` |
 | Pinned | the level split both ways, and that a refusal carries a reason |
+
+## 235. A diagnostic that could not tell "absent" from "unreadable" (2026-10-14)
+
+Asked to verify restaurant 17's four flows, `diagnose flow-published` answered:
+
+```
+  checkout v3 1425297132275784
+    name        None
+    status      None
+    endpoint    none (static flow)
+                ⚠️ this flow is endpoint-backed and Meta has none registered
+    ⚠️ Meta lists no FLOW_JSON asset for this flow
+```
+
+Every field null, a missing endpoint, no JSON — a report that reads as a broken
+flow. All of it false: `flows-status` had read those same flows as `PUBLISHED`
+minutes earlier, and Meta had just health-checked that endpoint in order to
+publish them.
+
+**`(await http.get(...)).json() or {}` never checked the status code.** A Graph
+error became an empty dict, so every field printed `None`. The repository's own
+rule is "READ THE WRITE BACK — Meta answers 200 and puts the problem in the
+body"; this is the inverse, a non-200 whose body is never looked at.
+
+⚠️ **AND §230's INVERSE-ENDPOINT WARNING THEN FIRED ON THE SILENCE**, announcing
+that an endpoint-backed flow had no endpoint registered. A warning I added two
+days ago, inventing a fault out of a failed read. An instrument that cannot
+distinguish "absent" from "unreadable" is worse than one that stays quiet.
+
+It reports `Meta refused the read (HTTP 400) — <Meta's words>` now, and that
+warning only fires when the read actually succeeded.
+
+**And the preview is its own call.** `preview.invalidate(false)` is an expansion
+Graph may refuse on a client's WABA, and asking for it alongside
+`name,status,endpoint_uri` took the whole request down with it — which is
+probably what happened here. Now a refused preview costs only the preview line.
+
+---
+
+## 236. The hourly backoff skipped exactly the account that needed it (2026-10-14)
+
+> can we make the three get published in intervals of 5 minutes each?
+
+Not staggered — **together, every five minutes.** The three endpoint-backed
+flows share ONE endpoint (`/api/webhooks/flows/<flow_endpoint_token>`, one token
+per account), so a single health check unblocks all three. Restaurant 17's three
+published in the same run, seconds apart; spacing them would make the last wait
+fifteen minutes for nothing.
+
+### Why it needed a new pass rather than a smaller number
+
+`_repair_flows` is gated on `polled_at` an hour back, and a freshly promoted
+account has `polled_at` stamped **seconds ago by its own `activate()`**. So the
+tenant whose flows are still drafts is the one the sweep is guaranteed to skip.
+That is why restaurant 17 sat in drafts until the repair was run by hand.
+
+Shortening `REPAIR_INTERVAL` would have been one constant and the wrong fix. The
+hour is there for a reason the code states — *"a WABA that genuinely cannot hold
+flows would otherwise be retried against Meta on every tick, forever — turning a
+repair into a rate-limit"* — and that argument is about **provisioning**, where
+failure is the steady state. Publishing a draft we already hold an id for is the
+opposite: §234 measured it as expected, short-lived and known to clear. Two
+different questions deserve two different numbers.
+
+`_publish_drafts` runs on its own in-memory clock rather than on `polled_at`,
+because it paces a **pass** rather than an account — a restart costs one early
+retry, which is the harmless direction.
+
+⚠️ **AND IT COSTS NOTHING IN THE STEADY STATE.** It only looks at accounts whose
+`flow_status` records a flow as not PUBLISHED, and that set empties itself:
+every success removes a row. A tenant with everything published pays one indexed
+query and no Graph call.
+
+A restaurant onboarded at 10:00 now has all four flows published by ~10:05,
+with nobody touching anything.
+
+### Deliberately left alone
+
+- **The filter is applied in Python, not SQL.** "Any value in this JSON map is
+  not PUBLISHED" is expressible in Postgres and not in SQLite, and this loop is
+  tested against both. One row per tenant, so the cost is the query.
+- **`REPAIR_INTERVAL` stays an hour.** Nothing above argues it should move.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `_diff_one_flow` and `_flow_inventory` check the status code and print Meta's words |
+| Fixed | §230's inverse-endpoint warning only fires on a successful read |
+| Changed | the flow preview is its own request, so a refusal costs one line |
+| Added | `_publish_drafts` and `PUBLISH_RETRY_INTERVAL` — five minutes, its own clock |
+| Pinned | the hourly sweep skips a fresh account and the new pass catches it |
+| Pinned | the pass makes no Graph call when everything is published |
+| Pinned | a refused read is reported, never printed as an empty flow |

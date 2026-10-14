@@ -148,13 +148,17 @@ async def test_the_inventory_never_calls_a_flow_we_send_superseded():
 
     class _Listing:
         async def get(self, url, **kwargs):
+            # §235: the inventory checks the status code now, so a fake that
+            # answers only `json()` is no longer a faithful Graph response.
             return SimpleNamespace(
+                status_code=200,
+                text="",
                 json=lambda: {
                     "data": [
                         {"id": flow_id, "name": attr, "status": "PUBLISHED"}
                         for attr, flow_id in held.items()
                     ]
-                }
+                },
             )
 
     # Captured through the module's own printing, which is what an operator
@@ -310,3 +314,53 @@ async def test_status_reports_every_account_and_not_only_the_first(
 async def _none() -> dict[str, str]:
     """`_meta_status`'s answer when it cannot ask. Awaited, so it is a coroutine."""
     return {}
+
+
+async def test_a_refused_read_is_reported_rather_than_printed_as_nothing():
+    """⚠️ **`.json() or {}` READ A GRAPH ERROR AS AN EMPTY FLOW (§235).**
+
+    `diagnose flow-published` never checked the status code, so a refused
+    request printed `name None`, `status None` and "Meta lists no FLOW_JSON
+    asset for this flow" — a report that reads as a broken flow and means "I
+    could not read it". Measured on restaurant 17: those lines appeared minutes
+    after `flows-status` had read the same flows as PUBLISHED.
+
+    ⚠️ **AND §230's INVERSE WARNING THEN FIRED ON THE ABSENCE**, announcing that
+    an endpoint-backed flow had no endpoint registered — about a flow whose
+    endpoint Meta had just health-checked in order to publish it. An instrument
+    that cannot tell "absent" from "unreadable" invents faults, which is worse
+    than one that stays quiet.
+    """
+    import app.diagnose as diagnose
+
+    class _Refused:
+        status_code = 400
+        text = '{"error":{"message":"Unsupported get request","code":100}}'
+
+        def json(self):
+            return {"error": {"message": "Unsupported get request"}}
+
+    class _Http:
+        async def get(self, url, **kwargs):
+            return _Refused()
+
+    import contextlib
+    import io
+
+    from app.chat import table_flow
+
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        await diagnose._diff_one_flow(
+            _Http(), "v23.0", "tok", "table", "999", table_flow,
+            "https://dine.example/api/webhooks/flows/tok", __import__("json"),
+        )
+    out = buffer.getvalue()
+
+    assert "Meta refused the read" in out, "a failed read must say so"
+    assert "HTTP 400" in out
+    assert "Unsupported get request" in out, "Meta's own words, not a guess"
+    assert "name        None" not in out, "it must not report a flow it never read"
+    assert "has none registered" not in out, (
+        "§230's warning must not fire on a read that failed"
+    )

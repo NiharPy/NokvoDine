@@ -76,6 +76,27 @@ MIN_INTERVAL = timedelta(seconds=20)
 # `nokvo_flows_missing` is what surfaces one that is not transient.
 REPAIR_INTERVAL = timedelta(hours=1)
 
+#: How often a flow we hold an id for but have not got PUBLISHED is retried.
+#:
+#: ⚠️ **FIVE MINUTES, AND IT IS A DIFFERENT QUESTION FROM `REPAIR_INTERVAL`
+#: (§236).** That hour exists for a reason the code states: "a WABA that
+#: genuinely cannot hold flows would otherwise be retried against Meta on every
+#: tick, forever — turning a repair into a rate-limit." That argument is about
+#: PROVISIONING against a broken WABA, where failure is the steady state.
+#:
+#: Publishing a draft we already hold an id for is the opposite case: §234
+#: measured that Meta refuses it only because it has not yet health-checked the
+#: endpoint, and that the same publish succeeds minutes later with no change. So
+#: the failure is expected, short-lived, and known to clear — which is exactly
+#: when a short retry is right and an hour is not. A restaurant onboarded at
+#: 10:00 had no forms until 11:00; it has them by 10:05.
+#:
+#: ⚠️ **AND IT IS BOUNDED BY HOW LITTLE THERE IS TO DO.** The pass only looks at
+#: accounts whose `flow_status` records a flow as not PUBLISHED, which is a set
+#: that empties itself: every success removes a row from it. A tenant whose
+#: flows are all published costs one indexed query and no Graph call at all.
+PUBLISH_RETRY_INTERVAL = timedelta(minutes=5)
+
 
 #: How long an unpaid, unconnected restaurant is left alone before it is
 #: deleted. ⚠️ LONG ENOUGH TO SURVIVE A LUNCH BREAK AND A FAILED CARD. A rep
@@ -106,6 +127,8 @@ class OnboardingReconciler:
         self._stopping = asyncio.Event()
         self.polled_count = 0
         self.promoted_count = 0
+        #: When the publish-retry pass last ran. See `PUBLISH_RETRY_INTERVAL`.
+        self._published_at: datetime | None = None
 
     # ------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -339,9 +362,90 @@ class OnboardingReconciler:
                 db, service, datetime.now(UTC) - REPAIR_INTERVAL
             )
 
+            # ⚠️ **ITS OWN CLOCK, NOT `polled_at` (§236).** The backoff that
+            # gates the repair above is written on the account, and a freshly
+            # promoted one has it stamped seconds ago — so reusing it would skip
+            # exactly the tenant whose drafts are waiting. Held in memory
+            # because it paces a PASS rather than an account: a restart costs
+            # one early retry, which is the harmless direction.
+            now = datetime.now(UTC)
+            if (
+                self._published_at is None
+                or now - self._published_at >= PUBLISH_RETRY_INTERVAL
+            ):
+                self._published_at = now
+                polled += await self._publish_drafts(db, service)
+
             polled += await self._reap_abandoned(db)
 
             return polled
+
+    async def _publish_drafts(self, db, service) -> int:
+        """Publish any flow we hold an id for and have not got PUBLISHED yet.
+
+        ⚠️ **THIS EXISTS BECAUSE THE HOURLY BACKOFF WAS ANSWERING THE WRONG
+        QUESTION (§236).** `_repair_flows` is gated on `polled_at` a whole hour
+        back, and a freshly onboarded account has `polled_at` stamped seconds
+        ago by its own promotion — so the account that most needs its flows
+        published is the one the sweep is guaranteed to skip. Restaurant 17 went
+        live with three drafts and stayed that way until somebody ran the repair
+        by hand.
+
+        ⚠️ **IT RETRIES ALL THREE TOGETHER RATHER THAN STAGGERING THEM**, because
+        they share ONE endpoint — `/api/webhooks/flows/<flow_endpoint_token>`,
+        one token per account — so a single health check unblocks every
+        data-exchange flow on that tenant. Restaurant 17's three published in
+        the same run, seconds apart. Spacing them out would make the last wait
+        for nothing.
+
+        Returns how many accounts it looked at, for the tick's own count.
+        """
+        accounts = (
+            (
+                await db.execute(
+                    select(WhatsAppAccount)
+                    .where(
+                        # ⚠️ `ACTIVE`, THE SAME SET THE OTHER PASSES USE — live
+                        # AND migrating. A tenant mid-migration still has
+                        # diners, so its drafts matter just as much.
+                        WhatsAppAccount.status.in_(ACTIVE),
+                        WhatsAppAccount.flow_status.isnot(None),
+                    )
+                    .limit(self._batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        # ⚠️ FILTERED IN PYTHON, NOT SQL. `flow_status` is a JSON map keyed by
+        # column name and the predicate is "any value is not PUBLISHED" — which
+        # Postgres can express and SQLite cannot, and this loop runs against
+        # both. The row count is one per tenant, so the cost is the query, not
+        # the scan.
+        waiting = [
+            a for a in accounts
+            if any(
+                str(v).upper() != "PUBLISHED"
+                for v in (a.flow_status or {}).values()
+            )
+        ]
+        if not waiting:
+            return 0
+
+        for account in waiting:
+            try:
+                # ⚠️ THE SAME CALL THE HOURLY SWEEP MAKES. `repair_flows` is
+                # idempotent and its publish sweep only retries flows that
+                # predate the call (§234), so this is the retry that case was
+                # written for — not a second implementation of it.
+                await service.repair_flows(account)
+                await db.commit()
+            except Exception:  # noqa: BLE001 — one tenant must not stop the next
+                log.exception(
+                    "restaurant %s: publishing its drafts failed",
+                    account.restaurant_id,
+                )
+        return len(waiting)
 
     async def _reap_abandoned(self, db) -> int:
         """Delete restaurants that were created, never paid and never connected.
