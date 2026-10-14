@@ -28210,3 +28210,96 @@ than left as a second authority.
 | Changed | `missing`/`before`/`after`/names all read `PROVISIONED`; `_flow_columns` deleted |
 | Pinned | both paths mint the endpoint token, and a dropped provisioner in `activate()` fails |
 | Pinned | the four-flow set, and that the retired three are neither provisioned nor adopted |
+
+## 234. The first onboarding that worked, and the three things it still got wrong (2026-10-14)
+
+> okay start monitoring, ill start a onboarding flow
+
+Restaurant 17, watched live. **§232 and §233 both held:**
+
+```
+cart_flow_id       NULL                        ✓ retired
+cart_flow_v2_id    NULL                        ✓ retired
+menu_flow_id       NULL                        ✓ retired
+customize_flow_id  1118371440643705  PUBLISHED ✓
+tracking_flow_id   1440039194740059  DRAFT     ← and then published on retry
+cart_flow_v3_id    1425297132275784  DRAFT     ←
+table_flow_id      2010965539602664  DRAFT     ←
+```
+
+The endpoint token was minted, so nothing skipped; the three legacy rungs stayed
+NULL, so no diner was shown the eight-dropdown page. Three of four were DRAFT.
+
+### Meta will not publish a data-exchange flow it has not health-checked
+
+The distinguishing fact: **the three refusals were exactly the three
+endpoint-backed flows.** The key was already `VALID` a minute earlier and
+`api/flows.py:146` answers Meta's `ping` with `{"data": {"status": "active"}}`,
+so the endpoint is correct. Republishing the same three fifteen minutes later,
+**with no code change, succeeded.**
+
+So Meta health-checks the endpoint asynchronously and refuses to publish until
+it has. A static flow has none to check, which is why `customize` published
+first time. §229's inline publish will therefore *always* fail for those three
+on a fresh onboarding, and the sweep will *always* fix them on a later tick.
+
+⚠️ **AND THAT ANSWER SHOULD HAVE BEEN READ, NOT DEDUCED.** `publish_flow`
+returned a bare `bool`, so §229 could only say "Meta refused to publish" —
+true, unactionable, and identical for every cause. It raises with Meta's own
+words now. Working out a cause by experiment when the API already told us is
+the mistake this repository keeps writing down.
+
+### Three expected ERRORs per onboarding is how a real one hides
+
+Since the first refusal is now known to be routine, logging it at ERROR made
+every onboarding cry wolf. `first_attempt` splits it: a first attempt on an
+endpoint-backed flow says, at INFO, that Meta health-checks the endpoint and
+the next tick retries. ERROR is kept for a flow with no excuse — one with no
+endpoint, or one still refused after the sweep has had its turn.
+
+⚠️ **TWO BUGS OF MY OWN CAME OUT OF WRITING THAT.**
+
+**A falsy return read as success.** Making `publish_flow` raise left
+`_autopublish` catching only exceptions, so a `False` — still its declared
+return type — counted as published. A fake returning `False` is what caught it;
+both shapes now land in the same place.
+
+**The sweep retried what the provisioners had just tried.** It runs in the same
+call, so a flow minted on this tick was immediately re-attempted and, not being
+a "first attempt", logged as a real fault. It now only retries flows that
+existed when the call started — Meta's health check needs longer than the
+microseconds between two function calls.
+
+### And `flows repair` called a retired flow missing, forever
+
+```
+restaurant 17: repaired nothing; still missing ['cart']
+```
+
+`app/onboarding/flows.py` had its **own** list of flow columns — a fourth copy,
+naming the three that existed when it was written — so after §233 retired the
+static cart it reported a deliberately-absent flow as missing and **exited
+non-zero every time**, which breaks its use in a check. The same drift that
+file's own `FLOWS` table was created to end, in that file, below that table. It
+reads `PROVISIONED`.
+
+### Deliberately left alone
+
+- **A new restaurant's forms still wait for a tick.** The inline publish cannot
+  succeed, so the three endpoint-backed flows are drafts until the reconciler
+  runs — §228 declines a draft, so diners get the conversational path meanwhile
+  rather than a dead form. `Repair → flows` forces it immediately, which is
+  what was done for restaurant 17.
+- **Why Meta's health check takes minutes is not established.** The measurement
+  is that it does; the mechanism is Meta's.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | `publish_flow` raises with Meta's words instead of returning a bare bool |
+| Fixed | `_autopublish` treats a falsy return as a refusal, not a success |
+| Fixed | the publish sweep only retries flows that predate the call |
+| Changed | a first refusal on an endpoint-backed flow is INFO, naming the retry |
+| Fixed | `flows.py`'s fourth copy of the flow list reads `PROVISIONED` |
+| Pinned | the level split both ways, and that a refusal carries a reason |

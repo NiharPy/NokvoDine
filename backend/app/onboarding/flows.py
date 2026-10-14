@@ -304,13 +304,19 @@ async def _repair(restaurant_id: int | None) -> int:
         for account in rows:
             fixed = await service.repair_flows(account)
             await db.commit()
+            # ⚠️ **FROM `PROVISIONED`, AND THIS LIST WAS A FOURTH COPY (§234).**
+            # It named `cart`, `customize` and `tracking` — the three flows that
+            # existed when it was written — so after §233 retired the static
+            # cart it reported a deliberately-absent flow as missing and exited
+            # NON-ZERO every time. Measured on restaurant 17's first repair:
+            # "repaired nothing; still missing ['cart']", about a flow nothing
+            # provisions by design. The same drift this file's own `FLOWS` table
+            # was created to end, in this file, below that table.
+            from app.onboarding.service import PROVISIONED
+
             missing = [
                 name
-                for name, attr in (
-                    ("cart", "cart_flow_id"),
-                    ("customize", "customize_flow_id"),
-                    ("tracking", "tracking_flow_id"),
-                )
+                for name, attr in PROVISIONED
                 if not getattr(account, attr, None)
             ]
             print(

@@ -844,11 +844,30 @@ class OnboardingService:
             # §233: what we provision, not every column `flows.FLOWS` can
             # name. A retired flow records no status, so this was already inert
             # for them — scoping it says so rather than relying on it.
+            #
+            # ⚠️ **AND ONLY FLOWS THAT EXISTED WHEN THIS CALL STARTED (§234).**
+            # The sweep runs in the same call as the provisioners, so without
+            # this it re-attempted whatever they had just failed to publish —
+            # one tick, two attempts, and the second logged as a real fault
+            # because it is not a "first attempt". A flow minted on this tick
+            # has had its one try; Meta's endpoint health check needs longer
+            # than the microseconds between the two calls.
+            started_with = {
+                attr: value for (_, attr), value in zip(PROVISIONED, before)
+            }
             for _, attr in PROVISIONED:
                 flow_id = getattr(account, attr, None)
                 recorded = (account.flow_status or {}).get(attr)
-                if flow_id and recorded is not None and recorded != "PUBLISHED":
-                    await self._autopublish(account, meta, token, attr, flow_id)
+                if not (flow_id and recorded is not None and recorded != "PUBLISHED"):
+                    continue
+                if flow_id != started_with.get(attr):
+                    continue  # minted on this tick; its provisioner just tried
+                # ⚠️ NOT A FIRST ATTEMPT. This flow was recorded as a draft on
+                # an earlier tick, so Meta has had time to health-check its
+                # endpoint — a refusal here has no excuse and says so.
+                await self._autopublish(
+                    account, meta, token, attr, flow_id, first_attempt=False,
+                )
 
         after = tuple(getattr(account, attr, None) for _, attr in PROVISIONED)
         fixed = [
@@ -870,7 +889,14 @@ class OnboardingService:
         return fixed
 
     async def _autopublish(
-        self, account, meta, token: str, attr: str, flow_id: str | None
+        self,
+        account,
+        meta,
+        token: str,
+        attr: str,
+        flow_id: str | None,
+        *,
+        first_attempt: bool = True,
     ) -> None:
         """Publish a flow we just provisioned, if it validated clean (§229).
 
@@ -905,22 +931,46 @@ class OnboardingService:
             return
         if (account.flow_status or {}).get(attr) == PUBLISHED:
             return
+        # ⚠️ **THE FIRST REFUSAL ON AN ENDPOINT-BACKED FLOW IS EXPECTED, AND
+        # LOGGING IT AT ERROR MADE EVERY ONBOARDING CRY WOLF (§234).** Meta
+        # health-checks a data-exchange endpoint asynchronously and will not
+        # publish until it has, so a flow created seconds ago is refused as a
+        # matter of course — measured on restaurant 17, where the same three
+        # published on a retry fifteen minutes later with no code change. A
+        # static flow has no endpoint to check and publishes first time.
+        #
+        # So three ERRORs on every onboarding, all of them expected, which is
+        # exactly how a real refusal becomes invisible. The periodic sweep
+        # publishes them on the next tick; this says so at INFO instead, and
+        # keeps ERROR for a flow that has no excuse — one with no endpoint, or
+        # one still refused after the sweep has had its turn.
+        expected = first_attempt and attr in self.ENDPOINT_BACKED
         try:
-            ok = await meta.publish_flow(flow_id, token)
+            # ⚠️ **A FALSY RETURN IS A REFUSAL TOO, AND DROPPING THAT CHECK MADE
+            # THIS REPORT SUCCESS ON FAILURE.** `publish_flow` raises with
+            # Meta's words now (§234) and is still typed `-> bool`, so a caller
+            # that only catches exceptions treats `False` as published. Both
+            # shapes mean the same thing and both have to land in the same
+            # place; the test with a fake that returns False is what caught it.
+            if not await meta.publish_flow(flow_id, token):
+                raise OnboardingError(
+                    f"Meta did not publish flow {flow_id} and gave no reason",
+                    permanent=False,
+                )
         except Exception as exc:  # noqa: BLE001 — never fails an onboarding
-            log.error(
-                "restaurant %s: %s %s could not be published (%s) — it stays a "
-                "DRAFT, so the send path will decline it and the ladder runs",
-                account.restaurant_id, attr, flow_id, exc,
-            )
-            return
-        if not ok:
-            log.error(
-                "restaurant %s: Meta refused to publish %s %s — it stays a "
-                "DRAFT. A verified business and healthy messaging quality are "
-                "required; `diagnose platform` reads the second.",
-                account.restaurant_id, attr, flow_id,
-            )
+            if expected:
+                log.info(
+                    "restaurant %s: %s %s not published yet (%s) — Meta "
+                    "health-checks the endpoint first; the next tick retries",
+                    account.restaurant_id, attr, flow_id, exc,
+                )
+            else:
+                log.error(
+                    "restaurant %s: %s %s could not be published (%s) — it "
+                    "stays a DRAFT, so the send path declines it (§228) and the "
+                    "ladder runs. Meta's own words are above.",
+                    account.restaurant_id, attr, flow_id, exc,
+                )
             return
         record_flow_status(account, attr, PUBLISHED)
         log.info(

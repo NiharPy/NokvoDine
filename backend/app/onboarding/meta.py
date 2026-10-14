@@ -710,9 +710,30 @@ class MetaOnboardingProvider:
         Separate from provisioning on purpose. A draft flow reaches only people
         holding a role on the app, which is exactly what you want while it is
         being tested, and publishing is the irreversible step that ends that.
+
+        ⚠️ **IT USED TO RETURN A BARE BOOL AND THE REASON WAS THROWN AWAY
+        (§234).** Restaurant 17's three endpoint-backed flows came back DRAFT on
+        2026-10-14 and the only record was §229's "Meta refused to publish" —
+        true, unactionable, and identical for every cause. Working out WHY took
+        an experiment: publish the same three again fifteen minutes later, with
+        no code change, and they succeed. Meta health-checks a data-exchange
+        endpoint asynchronously and will not publish until it has; a static flow
+        has no endpoint and publishes first time.
+        #
+        That answer should have been readable, not deduced. `_request` raises
+        `OnboardingError` carrying Meta's own words for a 4xx, so the caller now
+        sees them — and a 200 that simply is not `success` gets the body, which
+        is the shape §2 warns about and this endpoint may yet use.
         """
         result = await self._request("POST", f"{flow_id}/publish", token=token)
-        return bool(result.get("success"))
+        if result.get("success"):
+            return True
+        # ⚠️ RAISED, NOT RETURNED FALSE. The caller logs the message; a bool
+        # cannot carry one, and that is the whole defect being fixed.
+        raise OnboardingError(
+            f"Meta did not publish flow {flow_id}: {result or 'no success flag'}",
+            permanent=False,
+        )
 
     async def set_flow_endpoint(
         self, flow_id: str, token: str, endpoint_uri: str

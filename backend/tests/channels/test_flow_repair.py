@@ -1335,7 +1335,7 @@ async def test_a_refused_publish_leaves_a_draft_and_does_not_raise(
     meta = FakeMeta()
     meta.publishes = False
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.INFO):
         fixed = await _service(db, meta).repair_flows(account)
 
     assert fixed, "the onboarding still completed"
@@ -1347,8 +1347,13 @@ async def test_a_refused_publish_leaves_a_draft_and_does_not_raise(
     assert known_draft(account, "table_flow_id") is True, (
         "a refused publish must be visible to the send path, which declines it"
     )
-    assert "Meta refused to publish" in caplog.text
-    assert "verified business" in caplog.text, "the refusal names the cause"
+    # ⚠️ **THE LEVEL AND THE WORDING MOVED IN §234.** This pinned "Meta refused
+    # to publish" at ERROR, and a first refusal on an endpoint-backed flow turns
+    # out to be the NORMAL case — Meta health-checks the endpoint first. What
+    # must survive is that the refusal is recorded and the flow stays a draft,
+    # which is what the assertions above check.
+    assert "not published yet" in caplog.text
+    assert "the next tick retries" in caplog.text
 
 
 async def test_an_existing_draft_is_published_on_a_later_tick(
@@ -1556,3 +1561,93 @@ def test_activate_provisions_exactly_the_set_it_should():
         "_provision_menu_flow",
     ):
         assert retired not in activate, f"activate() still calls {retired} (§233)"
+
+
+# ------------------------------- what a refusal says, and who it blames (§234)
+
+
+async def test_a_first_refusal_on_an_endpoint_backed_flow_is_not_an_error(
+    db, restaurant, make_account, caplog
+):
+    """⚠️ **EVERY ONBOARDING LOGGED THREE EXPECTED ERRORS, WHICH IS HOW A REAL
+    ONE BECOMES INVISIBLE.**
+
+    Meta health-checks a data-exchange endpoint asynchronously and will not
+    publish until it has, so a flow created seconds ago is refused as a matter
+    of course. Measured on restaurant 17 on 2026-10-14: `tracking`,
+    `checkout_v3` and `table` all came back DRAFT, and the same three published
+    on a retry fifteen minutes later with no code change. `customize` published
+    first time, because a static flow has no endpoint to check.
+
+    The sweep retries them on the next tick, so this is a wait rather than a
+    fault — and a log level is how that gets said.
+    """
+    import logging
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    meta = FakeMeta()
+    meta.publishes = False
+
+    with caplog.at_level(logging.INFO):
+        await _service(db, meta).repair_flows(account)
+
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    blamed = [r.getMessage() for r in errors if "table_flow_id" in r.getMessage()]
+    assert not blamed, f"an expected first refusal was logged as an error: {blamed}"
+    assert "health-checks the endpoint first" in caplog.text, (
+        "and the wait must be said out loud, or it reads as silence"
+    )
+
+
+async def test_a_refusal_on_the_sweeps_retry_is_an_error(
+    db, restaurant, make_account, monkeypatch, caplog
+):
+    """⚠️ THE OTHER HALF: BY THE SWEEP'S TURN THERE IS NO EXCUSE. The flow was
+    recorded as a draft on an earlier tick, so Meta has had time for its health
+    check. A refusal then is a real fault and must not be filed under "waiting"
+    — that is the noise the level split exists to avoid in both directions."""
+    import logging
+
+    from app.onboarding import service as service_mod
+
+    account = await make_account(restaurant, status=ConnectionStatus.live)
+    account.cart_flow_v3_id = "an-older-draft"
+    account.customize_flow_id = "c"
+    account.tracking_flow_id = "t"
+    account.table_flow_id = "tb"
+    account.flow_key_uploaded_at = datetime.now(UTC)
+    account.flow_status = {"cart_flow_v3_id": "DRAFT"}
+    await db.commit()
+
+    async def _named(acct, name, flow_id, flow_json=None, attr=None):
+        return True  # every stored id still carries its name
+
+    monkeypatch.setattr(service_mod, "_flow_named", _named)
+
+    meta = FakeMeta()
+    meta.publishes = False
+
+    with caplog.at_level(logging.INFO):
+        await _service(db, meta).repair_flows(account)
+
+    assert any(
+        r.levelno >= logging.ERROR and "cart_flow_v3_id" in r.getMessage()
+        for r in caplog.records
+    ), "a refusal on the retry was not raised to ERROR"
+
+
+async def test_the_refusal_carries_metas_own_words():
+    """⚠️ **`publish_flow` RETURNED A BARE BOOL AND THE REASON WAS DISCARDED.**
+
+    §229 could only say "Meta refused to publish" — true, unactionable, and
+    identical for every cause. Working out why restaurant 17's flows were
+    refused took an experiment rather than a read, which is the thing this
+    repository keeps writing down as the expensive mistake.
+    """
+    import inspect
+
+    from app.onboarding.meta import MetaOnboardingProvider
+
+    source = inspect.getsource(MetaOnboardingProvider.publish_flow)
+    assert "raise OnboardingError" in source, "a bool cannot carry a reason"
+    assert "did not publish flow" in source
