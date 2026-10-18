@@ -28668,6 +28668,32 @@ the only two answers anybody wants. A reason without a date is ambiguous, so
 the report now prints a `DAY BY DAY` line beside the totals. Added the same
 hour it was needed, which is the only reason it is worth recording.
 
+### The dated re-run, and the answer
+
+```
+DAY BY DAY
+  2026-10-11  arrived 3, refused 2      <- both not_enabled
+  2026-10-16  arrived 1, refused 0      <- transcribed
+```
+
+**Both refusals are 2026-10-11.** The deploys on 10-12, 10-13 and 10-14 each
+sync Key Vault onto the droplet, and the one voice note since — 10-16 —
+transcribed. So the `not_enabled` refusals are HISTORICAL: the container's
+`.env.prod` was corrected by a deploy before this investigation began, and the
+reported symptom is from before that.
+
+⚠️ **CHECKING KEY VAULT IS NOT CHECKING PRODUCTION, AND THAT IS THE LESSON
+WORTH KEEPING.** `voice-ordering-enabled` has read `true` in the vault since
+2026-09-14. It was false in the running process on 10-11 anyway. The vault is
+the intended state; `/opt/nokvo/.env.prod` is the actual one, and only
+something running inside the api container can tell them apart — which is
+exactly what this task now does, and what the first hour of this investigation
+could not do.
+
+⚠️ **ALSO: THE LIVE TENANT IS RESTAURANT 19 "nokvo", NOT 15.** Restaurant 15
+(TSK Kokapet) was the only tenant on 10-13 and restaurant 17 was torn down on
+10-11 (§237). The tenant id is not stable; read it rather than assume it.
+
 ⚠️ **ONE ROW IS PARKED IN `needs_review`.** Claimed, so it will never be
 retried: a diner who sent something and was never answered. §126 left the
 parking lot visible and un-alerted, and it is still un-alerted.
@@ -28758,9 +28784,63 @@ docstring says so rather than resting on a gate that no longer exists.
 | Added | a real Ogg Opus fixture, and a pin on `audio is not None` |
 | Added | `DAY BY DAY`, because a refusal count with no date cannot say "already fixed" |
 | Found | the production refusals were `not_enabled` — the switch was false in the container, not in Key Vault |
+| Found | both refusals are dated 2026-10-11 and a later deploy's Key Vault sync already corrected them; the 10-16 note transcribed |
+| Found | the live tenant is restaurant 19 "nokvo", not 15 |
+| Open | one row parked in `needs_review` — a diner never answered, still un-alerted (§126) |
 | Added | `python -m app.diagnose voice`, and the task in `diagnose.yml` |
 | Added | `inbound_messages` to the channels suite's tables |
 | Fixed | `batch.enabled` no longer cites the cohort §227 deleted |
 | Pinned | a paused conversation is neither ticked nor transcribed |
 | Pinned | an empty queue is not reported as a healthy worker |
 | Open | whether the refusals are `unclear_audio`, and the Indic code-switching provider if they are |
+
+---
+
+## 240. Two deploys eight minutes apart exhausted the database's connections (2026-10-18)
+
+Not a code failure, and worth recording because the trigger was a deploy
+cadence rather than a change. The §239 work was dispatched, then dispatched
+again eight minutes later to ship a follow-up. The second one failed in
+**Restart and verify**:
+
+```
+asyncpg.exceptions.TooManyConnectionsError: remaining connection slots are
+reserved for roles with the SUPERUSER attribute
+```
+
+⚠️ **THE DEPLOY'S OWN `concurrency` GROUP DOES NOT PREVENT THIS.**
+`deploy-production` with `cancel-in-progress: false` stops two deploys running
+*at once*, for the reason it states — two `alembic upgrade head` runs against
+one database is how a half-applied schema happens. It says nothing about two
+deploys in quick SUCCESSION, and the old containers' pooled connections are
+still held by DigitalOcean's managed Postgres when the new ones ask for theirs.
+
+What it cost, from `/ready` rather than from a guess:
+
+* `database: ok` within a minute — the exhaustion was transient.
+* **`campaign-sender` went stale for ~11 minutes** and `/ready` answered 503
+  the whole time. Polled three times: 577s, 613s, 638s, then `ok` — the loop
+  recovered on its own. §161 is the version of this that cost ten hours of
+  unsent campaigns, so a stale sender is not a cosmetic reading.
+* The schema was NOT reverted, which the rollback step says plainly, and the
+  failed deploy was re-shipping the commit already live — so nothing was
+  half-applied.
+
+**How to avoid it:** let CI gate the deploy instead of dispatching. The
+`workflow_run` path waits for CI, which spaces deploys by minutes on its own,
+and it deploys the sha CI actually tested. The dispatch path exists for a Key
+Vault change that needs no commit (§238) — it is not the path for shipping
+code, and using it twice in a row is what this cost.
+
+⚠️ **AND NOTHING ALERTED.** `/ready` was 503 for eleven minutes on a live
+tenant and the only reason anybody knew is that somebody was watching a deploy.
+`deploy/prometheus/alerts.yml` has `BackgroundLoopStalled`; whether it is
+wired to anything that reaches a person is the open question §126 and §161 both
+left open, now with a third incident behind it.
+
+### Changed
+
+| | |
+|---|---|
+| Recorded | back-to-back deploys exhaust the connection pool; use the CI-gated path |
+| Open | `BackgroundLoopStalled` reaching a person, three incidents in |
