@@ -28822,6 +28822,24 @@ What it cost, from `/ready` rather than from a guess:
   the whole time. Polled three times: 577s, 613s, 638s, then `ok` — the loop
   recovered on its own. §161 is the version of this that cost ten hours of
   unsent campaigns, so a stale sender is not a cosmetic reading.
+* **It recurred after the next restart** — 186s, then `ok` on four consecutive
+  polls. Both windows begin at a container restart and both self-resolve.
+
+⚠️ **AND IT IS NOT AN INTERVAL MISMATCH, WHICH WAS THE FIRST GUESS.**
+`register_loop("campaign-sender", 60.0)` makes the stale window 180s, and
+`idle_seconds` defaults to **5.0** with `main.py:198` taking the default — so
+the loop beats every ~5s when idle and the worst gap a bounded tick can
+produce is ~95s. A reading of 186s, let alone 638s, is therefore a real stall
+and not a loop whose sleep outruns its own threshold.
+
+⚠️ **WHETHER THE 90s TICK BUDGET FIRED IS NOT VISIBLE FROM OUTSIDE, AND THAT
+IS THE GAP.** `TICK_BUDGET_SECONDS` exists precisely so a hang becomes a
+logged error and a retry (§161), and a 638s staleness is ~7× it. Either the
+budget did fire repeatedly and each retry also hung on a cold, connection
+starved pool, or it did not fire at all — and the line that distinguishes them,
+*"campaign sender tick exceeded 90s and was abandoned"*, is in the container
+log with no `diagnose` task that reads it. Not concluded here; both readings
+fit the data, and guessing between them is what §235 is about.
 * The schema was NOT reverted, which the rollback step says plainly, and the
   failed deploy was re-shipping the commit already live — so nothing was
   half-applied.
