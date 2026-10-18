@@ -2411,6 +2411,34 @@ async def _voice() -> int:
                 print(f"  {int(count):>4}  {reason}{_VOICE_REASONS.get(str(reason), '')}")
             print()
 
+        # ⚠️ **AND WHEN, BECAUSE A REASON WITHOUT A DATE IS AMBIGUOUS.** The
+        # first run of this report said `2 not_enabled` against a switch that
+        # read `true` — correct about both, and unable to say whether the
+        # refusals came before the deploy that fixed it or after. A count alone
+        # cannot distinguish "already fixed" from "still broken", which are the
+        # only two answers anybody wants.
+        if int(received):
+            print("DAY BY DAY")
+            for day, arrived, failed in (
+                await db.execute(
+                    select(
+                        func.date(InboundMessage.created_at).label("day"),
+                        func.count(InboundMessage.id),
+                        func.count(InboundMessage.id).filter(
+                            InboundMessage.error.is_not(None)
+                        ),
+                    )
+                    .where(audio, window)
+                    # `func.date`, not `date_trunc`, so this answers identically
+                    # on SQLite under test — §126's rule.
+                    .group_by("day")
+                    .order_by("day")
+                )
+            ).all():
+                print(f"  {str(day)[:10]}  arrived {int(arrived)}, "
+                      f"refused {int(failed)}")
+            print()
+
         # --------------------------------------------------- 5. the lag
         #
         # ⚠️ `drain_once` WALKS PARTITIONS SERIALLY, so one slow transcription

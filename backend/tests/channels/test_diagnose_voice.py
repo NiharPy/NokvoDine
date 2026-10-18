@@ -244,3 +244,34 @@ async def test_each_kitchen_shows_which_language_is_tried_first(
     await db.commit()
     await _voice()
     assert "te" in capsys.readouterr().out
+
+
+async def test_the_refusals_are_dated_not_only_counted(db, capsys):
+    """⚠️ A REASON WITHOUT A DATE CANNOT SAY "ALREADY FIXED" FROM "STILL BROKEN".
+
+    The first production run of this report said `2 not_enabled` against a
+    switch reading `true` — right about both, and unable to resolve the only
+    question that mattered: whether those refusals predated the deploy that
+    corrected the switch.
+    """
+    await _note(
+        db,
+        "old-refusal",
+        error="not_enabled",
+        created_at=datetime.now(UTC) - timedelta(days=3),
+        completed_at=datetime.now(UTC) - timedelta(days=3),
+    )
+    await _note(db, "worked-today")
+
+    await _voice()
+    out = capsys.readouterr().out
+    day = f"{datetime.now(UTC):%Y-%m-%d}"
+    assert "DAY BY DAY" in out
+    assert f"{day}  arrived 1, refused 0" in out
+    old = f"{datetime.now(UTC) - timedelta(days=3):%Y-%m-%d}"
+    assert f"{old}  arrived 1, refused 1" in out
+
+
+async def test_no_day_breakdown_when_nothing_arrived(db, capsys):
+    await _voice()
+    assert "DAY BY DAY" not in capsys.readouterr().out

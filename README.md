@@ -28638,7 +28638,41 @@ Refusal reasons print with a translation beside the count, because
 `unclear_audio` is a `VoiceError` identifier rather than something useful at
 1am. The `unclear_audio` line names the real suspect below.
 
-### ⚠️ THE LEADING SUSPECT IS TENGLISH, AND IT IS NOT A BUG WE CAN FLIP OFF
+### What the first production run actually said
+
+Run 2026-10-18, immediately after the deploy that shipped it:
+
+```
+INBOUND_QUEUE_ENABLED   true      DEEPGRAM_API_KEY   set (40 chars)
+VOICE_ORDERING_ENABLED  true      DEEPGRAM_LANGUAGE  multi
+
+arrived 4 · transcribed 2 · refused 2 · in flight 0 · 0.1 min billed
+
+WHY THEY WERE REFUSED
+     2  not_enabled
+
+QUEUE LAG   median 0.3s   slowest 6.3s
+THE QUEUE   needs_review 1   pending/processing 0
+```
+
+**`not_enabled` is raised in exactly two places**, both of them
+`if not settings.voice_ordering_enabled` in `messaging/inbox.py`. So the
+running container had that switch **false** while Key Vault has read `true`
+since 2026-09-14 — the config drift §125 warned about in a new place, and a
+refusal no code change could have fixed.
+
+⚠️ **AND THE REPORT COULD NOT SAY WHETHER THAT WAS STILL TRUE.** Two of the
+four transcribed, so the switch changed state inside the window, and a COUNT
+cannot distinguish "the deploy already fixed this" from "it is broken now" —
+the only two answers anybody wants. A reason without a date is ambiguous, so
+the report now prints a `DAY BY DAY` line beside the totals. Added the same
+hour it was needed, which is the only reason it is worth recording.
+
+⚠️ **ONE ROW IS PARKED IN `needs_review`.** Claimed, so it will never be
+retried: a diner who sent something and was never answered. §126 left the
+parking lot visible and un-alerted, and it is still un-alerted.
+
+### ⚠️ THE OTHER SUSPECT IS TENGLISH, AND IT IS NOT A BUG WE CAN FLIP OFF
 
 `DEEPGRAM_LANGUAGE=multi` in production, and §125 recorded what that costs:
 Nova-3's multilingual set carries Hindi and **not Telugu**; `te` carries Telugu
@@ -28722,6 +28756,8 @@ docstring says so rather than resting on a gate that no longer exists.
 | Fixed | the read receipt goes out before the transcription, not after it |
 | Fixed | a redirect on the media URL is followed, re-validated per hop, instead of refusing the note |
 | Added | a real Ogg Opus fixture, and a pin on `audio is not None` |
+| Added | `DAY BY DAY`, because a refusal count with no date cannot say "already fixed" |
+| Found | the production refusals were `not_enabled` — the switch was false in the container, not in Key Vault |
 | Added | `python -m app.diagnose voice`, and the task in `diagnose.yml` |
 | Added | `inbound_messages` to the channels suite's tables |
 | Fixed | `batch.enabled` no longer cites the cohort §227 deleted |
