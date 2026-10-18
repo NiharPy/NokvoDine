@@ -28862,3 +28862,119 @@ left open, now with a third incident behind it.
 |---|---|
 | Recorded | back-to-back deploys exhaust the connection pool; use the CI-gated path |
 | Open | `BackgroundLoopStalled` reaching a person, three incidents in |
+
+---
+
+## 241. Ten restaurants is a capacity question, and the quota was never checked (2026-10-18)
+
+> are we ready to test using 10 restaurants?
+
+Asked of production, not of the code. **The multi-tenant machinery is ready; the
+Azure quota is not**, and the number this repository has been quoting for it is
+wrong.
+
+### The live quota, read rather than assumed
+
+`az cognitiveservices account deployment list` against `nokvoprod`:
+
+| deployment | units | serves |
+|---|---|---|
+| `mistral-small-2503` | **20** | the `simple` tier — most ordering traffic |
+| `DeepSeek-V4-Flash` | **20** | the `normal` tier |
+| `gpt-5.4-nano` | **850** | the classifier, and the front door (§157) |
+| `text-embedding-3-small` | 120 | the embedding cache |
+
+⚠️ **`nano` HAS 850 UNITS, NOT 5000.** `routing.json`'s own comment says *"nano
+has 5000 units of quota vs 20, so it can carry every message"*, and §17's model
+notes repeat it. 850 is still 42× the answering tiers and every decision that
+rested on the comparison holds — but the figure is wrong by ~6× and was never
+read from Azure. §2's third trap is the same mistake in the same subsystem:
+*"Quota is a rate limit, not a budget, and the cost was never checked."*
+
+### ⚠️ THE CEILING IS ~8 DINER MESSAGES A MINUTE FOR THE WHOLE PLATFORM
+
+§157 did this arithmetic and it is confirmed: 20 units is 20K TPM, Azure's
+limiter charges `prompt + max_completion_tokens` whether they are used or not
+(§21), and a composed prompt plus an 800-token reservation is roughly **eight
+messages a minute across every restaurant on the deployment**.
+
+One tenant never meets that. Ten tenants at a dinner rush meet it immediately: a
+diner building a cart sends five to ten messages, so the ceiling is roughly ONE
+concurrent ordering conversation.
+
+### ⚠️ AND THE HEADROOM IS UNREACHABLE FROM THE TIER THAT WILL SATURATE FIRST
+
+`Dispatcher.stream` escalates **one rung up the capability ladder** on a 429,
+and the bound is deliberate — *"walking the whole ladder on repeated 429s would
+turn a quota problem into a bill problem."* The ranks are
+`mistral-small(0) < deepseek-flash(1) < nano(2)`.
+
+So a message on the `simple` tier that 429s escalates to `deepseek-flash` —
+which holds the **same 20 units** and is being saturated by the same surge — and
+stops there. **nano's 850 units cannot be reached from the simple tier**, and
+`intent_routing` puts the bulk of real ordering traffic on it: greeting, hours,
+menu lookup, item price, availability, order status, `simple_cart_add`.
+
+Two ways out, and they are different trades:
+
+* **Raise the capacity on `mistral-small-2503` and `DeepSeek-V4-Flash`.** A
+  config change in Azure, no code. The honest fix.
+* **Let a 429 on the simple tier reach nano.** Two rungs, which is exactly what
+  the one-step bound exists to forbid. Only defensible as a per-429 exception
+  rather than a general loosening, and it spends nano tokens on cheap messages.
+
+The first one. The second is the bill problem the bound was written to prevent.
+
+### The other thing ten tenants changes: `prompt_cache_key` is one fixed value
+
+`routing.json` ships `prompt_cache_key: "nokvo-intent-router"` — a single
+string for the whole platform. §2 recorded the limit when it was set, with the
+remedy: past roughly **15 requests a minute on the same prefix+key combination
+Azure starts missing the cache deliberately**, and the documented fix is to
+spread traffic across several keys. *"Partition it (by restaurant, say) before
+volume gets there, or it will start causing misses."*
+
+The classifier prompt is 6,760 tokens at a measured 95–98% hit rate, and §2 also
+records that it *"is most of the bill"*. Ten restaurants is where that stops
+being a note and starts being an invoice.
+
+### What ten tenants does NOT break
+
+Checked, because the fear is usually here and the evidence says it is fine:
+
+* **Meta onboarding throughput is not the constraint.** Partner overview reads
+  `0 out of 200 — Customers onboarded this week`; ten is nothing.
+* **No tenant cohort to maintain (§227).** Every restaurant gets every feature.
+* **Two restaurants can share a WABA (§237)**, fixed 2026-10-14.
+* **Per-tenant flows, per-tenant endpoint tokens, and the cross-tenant lookup
+  §136 closed** — the isolation that actually matters.
+* **Per-restaurant subscription price** (₹2,500–₹7,500, rep-set, §174).
+
+### ⚠️ Two operational facts that scale badly, both already named
+
+* **A fresh onboarding always lands three DRAFT flows (§234).** Meta
+  health-checks an endpoint-backed flow asynchronously and refuses to publish
+  until it has, so §229's inline publish *always* fails for `cart_flow_v3`,
+  `tracking` and `table`, and the five-minute sweep (§230) *always* fixes them
+  on a later tick — observed at fifteen minutes. §228 means a draft renders for
+  nobody and the ladder degrades to buttons, so it is graceful. But onboard ten
+  and demo immediately and the first ones will behave differently from the last.
+* **`drain_once` walks conversations serially (§125, still open).** One voice
+  note holds `asyncio.timeout(50)` and delays the next message in every other
+  conversation — **across tenants**. A nuisance at one restaurant; cross-tenant
+  latency coupling at ten.
+
+And the one that stops being survivable: **nothing alerts.** `needs_review > 0`
+is a number on a page somebody opens (§126), `BackgroundLoopStalled` has never
+reached a person (§240, three incidents), and Deepgram still has no spend
+ceiling. One tenant is covered by watching. Ten is not.
+
+### Changed
+
+| | |
+|---|---|
+| Found | `nano` has 850 units, not the 5000 `routing.json` and §17 claim |
+| Found | the simple tier's 429 fallback cannot reach nano's headroom — one-step bound, same-size tier above |
+| Open | raise `mistral-small-2503` and `DeepSeek-V4-Flash` capacity before a ten-tenant test |
+| Open | partition `prompt_cache_key` by restaurant |
+| Open | one alert that reaches a person |
