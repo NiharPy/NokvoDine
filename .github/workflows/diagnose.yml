@@ -43,6 +43,7 @@ on:
           - pidge          # what Pidge has actually told us: callbacks, and whether its orders carry a rider position
           - courier        # could a courier order be quoted and booked right now - read from STATE, not logs
           - fulfilment     # why a diner is not offered Delivery and Takeaway on the greeting
+          - voice          # what happened to every voice note: the switches, the queue, and why they were refused
           - gated          # was the bot told to stay quiet, and when - the pause, from the log
 
 permissions:
@@ -120,6 +121,14 @@ jobs:
             # answer, and suppresses the question for its whole life. This was
             # guessed at twice from a laptop that cannot reach the database.
             fulfilment)   CMD="python -m app.diagnose fulfilment" ;;
+            # ⚠️ FOUR CAUSES THAT LOOK IDENTICAL FROM A DINER'S PHONE: a
+            # switch off, no Deepgram key, a language pair that cannot hear
+            # them, or a dead inbox worker answering nobody at all. Each one
+            # is either silence or the same apology, and the evidence is in
+            # `inbound_messages` — which is why it was guessed at rather than
+            # read. No transcript has ever been stored, so there is nothing
+            # here to print: every column it reads is metadata.
+            voice)        CMD="python -m app.diagnose voice" ;;
             flow-message) CMD="python -m app.diagnose flow-message" ;;
             flow-published) CMD="python -m app.diagnose flow-published" ;;
             # ⚠️ NOT `exec` — this reads the CONTAINER LOG rather than running

@@ -28550,3 +28550,124 @@ tool to have it.
 | Added | `deploy.yml` takes `workflow_dispatch`, `main` only, re-checked in the job |
 | Fixed | `_meta_status` reports an unreadable status as unreadable |
 | Pinned | the dispatch path exists and cannot deploy a non-main ref |
+
+---
+
+## 239. A voice note went unticked for as long as it took to hear (2026-10-18)
+
+Reported as "voice notes are not working properly during ordering". The
+switches are not the cause — this is the first thing that was checked, and
+Key Vault has `INBOUND_QUEUE_ENABLED=true`, `VOICE_ORDERING_ENABLED=true`,
+`ORDERING_BATCH_ENABLED=true`, `DEEPGRAM_LANGUAGE=multi` and a
+production-tagged `deepgram-api-key`. Voice is on, configured, and the local
+suite is green on every path it has. So this closes the one defect that is
+visible from the code, and builds the thing that can tell us which of the
+remaining causes it actually is.
+
+### The defect: the tick arrived after the wait, not before it
+
+`app/api/webhooks.py` sends the read receipt as its first act under the gate,
+which for a typed message is immediate. A voice note does not reach that line
+until `messaging/inbox.py:_process` has finished with it — a media download
+and up to **two** Deepgram requests, inside `asyncio.timeout(50)`.
+
+So the one surface that tells a diner they were heard stayed blank for exactly
+as long as the product was working hardest, and §125 named it:
+
+> *"`mark_read` only fires after transcription, so for those seconds there is
+> not even a tick."*
+
+A diner who speaks their order and sees nothing re-sends it. The second note
+lands in the same conversation partition, `drain_once` processes that partition
+strictly in id order, and they wait for both transcriptions to pay for one
+order — which is how an unticked message becomes a slow one.
+
+`_tick` now sends the receipt immediately before `transcribe`, in both the
+restaurant branch and the platform-number branch.
+
+⚠️ **UNDER THE GATE, NOT ABOVE IT.** `webhooks.py` withholds the receipt from
+a gated conversation deliberately — *"silence means silence, and on a
+Coexistence number the owner's own app ticks the message when they read it"* —
+so an early tick above that check would have the platform narrating over an
+owner who has taken the conversation back (§72). Both call sites sit inside the
+existing `allowed` branch, and `test_a_paused_conversation_is_not_ticked` pins
+it by making `transcribe` fail the test if it is ever reached.
+
+Marking one id read twice — here, and again inside `handle_inbound` — is
+idempotent on both providers. `Channel.mark_read` already swallows its own
+`SendError`; `_tick` swallows everything else, because a courtesy must never
+cost somebody their order.
+
+### `python -m app.diagnose voice`, because four causes look identical
+
+"Voice is not working" has four unrelated causes and a diner experiences all
+of them as the same silence or the same apology:
+
+| cause | what the diner gets |
+|---|---|
+| `VOICE_ORDERING_ENABLED` false | "I couldn't process that voice note" |
+| no Deepgram key | the same sentence, from `not_configured` |
+| neither language heard them | "I couldn't hear the order clearly" |
+| the inbox worker is dead | nothing, ever, typed or spoken |
+
+The UltraAdmin Voice tab (§126) reads the same rows, behind a staff sign-in and
+an MFA prompt. This answers from the droplet and adds the two things that tab
+cannot: each kitchen's `voice_language` against the deployment default, and
+whether anything is draining the queue.
+
+⚠️ **THE HEARTBEAT IS ASKED OF THE DATA, BECAUSE `stale_loops()` CANNOT WORK
+HERE.** The obvious implementation is the broken one: the beat lives in the API
+process's memory and this task runs in a *separate* process under `docker
+compose exec`, so `_BEATS` is always empty and every run would report a healthy
+loop. That is §235's fault exactly — a diagnostic that cannot tell "absent"
+from "fine" and says "fine". The age of the oldest `pending`/`processing` row
+asks the same question of state that survives a restart, which is the argument
+`courier` already makes against `pidge`.
+
+⚠️ **AND IT REFUSES TO CLAIM THE WORKER IS HEALTHY WHEN THE QUEUE IS EMPTY.**
+No backlog is not evidence of a working loop, it is the absence of evidence
+either way. It says so, and asks for a message to be sent.
+
+The lag is **subtracted in Python, not in SQL**: `completed_at - created_at`
+is an interval on Postgres and a bare number on SQLite, and SQLAlchemy types
+the expression as `DateTime` either way — so the suite cannot execute it at
+all. §126 made the same call for its median, for the same reason: a number
+computed only in production is a number nobody can test.
+
+Refusal reasons print with a translation beside the count, because
+`unclear_audio` is a `VoiceError` identifier rather than something useful at
+1am. The `unclear_audio` line names the real suspect below.
+
+### ⚠️ THE LEADING SUSPECT IS TENGLISH, AND IT IS NOT A BUG WE CAN FLIP OFF
+
+`DEEPGRAM_LANGUAGE=multi` in production, and §125 recorded what that costs:
+Nova-3's multilingual set carries Hindi and **not Telugu**; `te` carries Telugu
+and does not code-switch with English. `transcribe` tries the second when the
+first is unsure, so a pure-Telugu note and a pure-Hindi note are both heard.
+
+**A diner mixing Telugu and English fails both attempts**, comes back
+`unclear_audio`, and reads it as "the bot cannot hear me" — in Hyderabad, on a
+number whose diners speak exactly that way. No setting fixes it; it is a
+provider limit, and the fix is a second transcription provider for Indic
+code-switching. Not started, and not to be started until the diagnostic says
+`unclear_audio` is where the refusals actually are.
+
+### Also corrected
+
+`app/cart/batch.py:enabled` still claimed *"`messaging/inbox.py` already
+refuses to transcribe for a restaurant outside the pilot, so a voice message
+cannot reach this line without having passed the same check."* §227 deleted the
+cohort. The check is real but it is now `voice_ordering_enabled` alone, and the
+docstring says so rather than resting on a gate that no longer exists.
+
+### Changed
+
+| | |
+|---|---|
+| Fixed | the read receipt goes out before the transcription, not after it |
+| Added | `python -m app.diagnose voice`, and the task in `diagnose.yml` |
+| Added | `inbound_messages` to the channels suite's tables |
+| Fixed | `batch.enabled` no longer cites the cohort §227 deleted |
+| Pinned | a paused conversation is neither ticked nor transcribed |
+| Pinned | an empty queue is not reported as a healthy worker |
+| Open | whether the refusals are `unclear_audio`, and the Indic code-switching provider if they are |

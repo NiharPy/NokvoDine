@@ -5,6 +5,7 @@
     python -m app.diagnose platform    can NOKVO's own number send
     python -m app.diagnose login       why did an owner get no sign-in code
     python -m app.diagnose fulfilment  why a diner is not offered takeaway
+    python -m app.diagnose voice       what happened to every voice note
 
 ⚠️ THIS EXISTS BECAUSE THE ANSWER LIVES SOMEWHERE THE PERSON ASKING CANNOT
 REACH. Production Postgres admits a short list of IPs and SSH admits one; a
@@ -2215,9 +2216,282 @@ async def _fulfilment() -> int:
         return 1
 
 
+async def _voice() -> int:
+    """What happened to every voice note, and whether voice could work at all.
+
+    ⚠️ **THIS EXISTS BECAUSE "VOICE IS NOT WORKING" HAS FOUR UNRELATED CAUSES
+    AND NO WAY TO TELL THEM APART.** A switch is off; the key is missing; the
+    language pair cannot hear the diner; or the worker that drains the queue is
+    dead and nothing at all is being answered. Every one of those presents to a
+    diner as the same silence or the same apology, and the evidence for which
+    is in production Postgres — which the person asking cannot reach (§176).
+
+    The UltraAdmin Voice tab (§126) reads the same rows behind a staff sign-in
+    and an MFA prompt. This answers from the droplet, in the order the causes
+    actually gate each other, and it prints the two things that tab cannot: the
+    deployment's language setting against each kitchen's own, and whether the
+    inbox loop is beating.
+
+    Read-only. No transcript has ever been stored, so there is nothing here to
+    leak: `payload_encrypted` is erased when a row finishes and every column
+    this reads is metadata — a type, a duration, a timestamp, a reason.
+    """
+    # ⚠️ IMPORTED HERE, NOT AT MODULE SCOPE, AND THE TESTS DEPEND ON IT.
+    # `test_diagnose_login` records the rule: every task in this file re-reads
+    # these at call time, so a suite can patch `app.core.db.SessionLocal` and
+    # have the task see it. A module-level binding would silently open the real
+    # `DATABASE_URL` instead, without failing.
+    from app.core.config import settings
+    from app.core.db import SessionLocal
+    from app.models.inbound import InboundMessage
+
+    ended = ("done", "needs_review")
+    now = datetime.now(UTC)
+    since = now - timedelta(days=7)
+
+    # ---------------------------------------------------- 1. could it work
+    #
+    # ⚠️ FIRST, BECAUSE EVERY NUMBER BELOW IS MEANINGLESS WITHOUT IT. Zero
+    # voice notes reads as a quiet week or as a dead feature depending entirely
+    # on these four lines, and §126 made the same argument for putting them on
+    # the tab beside the counts.
+    print("COULD A VOICE NOTE WORK AT ALL")
+    queue = settings.inbound_queue_enabled
+    voice_on = settings.voice_ordering_enabled
+    keyed = bool(settings.deepgram_api_key)
+    print(f"  INBOUND_QUEUE_ENABLED   {'true' if queue else 'FALSE'}")
+    print(f"  VOICE_ORDERING_ENABLED  {'true' if voice_on else 'FALSE'}")
+    # Presence and length only, never the value — the rule the rest of this
+    # file follows for every credential.
+    print(f"  DEEPGRAM_API_KEY        "
+          f"{'set' if keyed else 'UNSET'} ({len(settings.deepgram_api_key)} chars)")
+    print(f"  DEEPGRAM_LANGUAGE       {settings.deepgram_language}")
+    print()
+
+    blocked = []
+    if not voice_on:
+        blocked.append("VOICE_ORDERING_ENABLED is false — every voice note is "
+                       "refused with 'I couldn't process that voice note'")
+    if not queue:
+        blocked.append("INBOUND_QUEUE_ENABLED is false — nothing drains the "
+                       "queue, so NO message of any kind is answered")
+    if not keyed:
+        blocked.append("DEEPGRAM_API_KEY is unset — `transcribe` raises "
+                       "not_configured before any request is made")
+    for line in blocked:
+        print(f"  ⛔ {line}")
+    if blocked:
+        print()
+
+    # ------------------------------------------------- 2. is anyone draining
+    #
+    # ⚠️ THE CAUSE THAT LOOKS LIKE EVERY OTHER CAUSE. If the inbox loop is
+    # dead, webhooks still answer 200, rows still land in `inbound_messages`,
+    # and nobody is ever replied to — the failure `app/messaging/inbox.py:LOOP`
+    # calls this architecture's worst. It is also the only one of the four that
+    # voice does not own: it takes every typed message down with it.
+    #
+    # ⚠️ **ASKED OF THE DATA, NOT OF `stale_loops()`.** The obvious
+    # implementation is the one that cannot work: the heartbeat lives in the
+    # API process's own memory and this command runs in a SEPARATE process via
+    # `docker compose exec`, so `_BEATS` is empty here and every run would
+    # report a healthy loop — §235's fault exactly, a diagnostic that cannot
+    # tell "absent" from "fine" and says "fine". The age of the oldest row
+    # nobody has finished is the same question asked of state that survives a
+    # restart, which is the argument `courier` already makes against `pidge`.
+    async with SessionLocal() as db:
+        oldest = await db.scalar(
+            select(func.min(InboundMessage.created_at)).where(
+                InboundMessage.status.in_(("pending", "processing"))
+            )
+        )
+        print("IS ANYTHING DRAINING THE QUEUE")
+        if oldest is None:
+            print("  nothing waiting — the loop has no backlog to prove itself")
+            print("  on. Send a message and run this again if you suspect it.")
+        else:
+            waited = (now - as_utc(oldest)).total_seconds()
+            print(f"  oldest unfinished row   {_span(timedelta(seconds=int(waited)))} old")
+            if waited > 120:
+                print("   ⛔ NOTHING IS DRAINING. `drain_once` runs every 0.5s;")
+                print("      a row waiting minutes means the worker is dead or")
+                print("      wedged, and NO diner is being answered — typed or")
+                print("      spoken. Check `docker compose logs api` for")
+                print("      'inbound drain failed' and for the boot warning")
+                print("      'inbound queue disabled'.")
+        print()
+
+        # -------------------------------------------- 3. the language pair
+        #
+        # ⚠️ **`multi` AND `te` ARE EXCLUSIVE AND NEITHER COVERS TENGLISH.**
+        # Nova-3's multilingual set carries Hindi and NOT Telugu; `te` carries
+        # Telugu and does not code-switch with English. `transcribe` tries the
+        # second when the first is unsure, so a pure-Telugu or pure-Hindi note
+        # is heard either way — but a diner mixing Telugu AND English fails
+        # BOTH attempts and gets `unclear_audio`, which reads to them as "the
+        # bot cannot hear me". That is a provider limit, not a setting, and it
+        # is the one cause no flag above can fix.
+        print("WHICH LANGUAGE IS TRIED FIRST, PER KITCHEN")
+        kitchens = (
+            await db.execute(
+                select(Restaurant.id, Restaurant.name, Restaurant.voice_language)
+                .order_by(Restaurant.id)
+            )
+        ).all()
+        if not kitchens:
+            print("  No restaurants.")
+        for identifier, name, language in kitchens:
+            first = language or settings.deepgram_language
+            note = "  (follows DEEPGRAM_LANGUAGE)" if language is None else ""
+            print(f"  {identifier:>4}  {str(name)[:34]:<34} {first}{note}")
+        print()
+
+        # ------------------------------------------------ 4. what happened
+        #
+        # ⚠️ `kind = 'audio'`, NOT `kind != 'text'`. Every row enqueued before
+        # migration `f2a7c41d9b06` has a null kind, so a window reaching past
+        # that deploy UNDER-counts, which is honest; treating null as text
+        # would read as a confident number and be wrong (§126).
+        audio = InboundMessage.kind == "audio"
+        window = InboundMessage.created_at >= since
+        received, heard, refused, in_flight, seconds = (
+            await db.execute(
+                select(
+                    func.count(InboundMessage.id),
+                    func.count(InboundMessage.id).filter(
+                        InboundMessage.status.in_(ended),
+                        InboundMessage.error.is_(None),
+                    ),
+                    func.count(InboundMessage.id).filter(
+                        InboundMessage.status.in_(ended),
+                        InboundMessage.error.is_not(None),
+                    ),
+                    func.count(InboundMessage.id).filter(
+                        InboundMessage.status.not_in(ended)
+                    ),
+                    func.coalesce(func.sum(InboundMessage.audio_seconds), 0.0),
+                ).where(audio, window)
+            )
+        ).one()
+
+        print(f"VOICE NOTES IN THE LAST 7 DAYS (since {since:%Y-%m-%d})")
+        print(f"  arrived               {int(received)}")
+        print(f"  transcribed           {int(heard)}")
+        print(f"  refused               {int(refused)}")
+        print(f"  still in flight       {int(in_flight)}")
+        print(f"  audio billed          {float(seconds or 0) / 60:.1f} min")
+        print()
+
+        if int(received) == 0:
+            # ⚠️ ZERO HAS TWO MEANINGS AND THE REPORT HAS TO SAY WHICH, which
+            # is §126's rule for the same number on the tab.
+            if blocked:
+                print("  Zero because voice cannot run — see the gates above.")
+            else:
+                print("  Zero, and every gate above is open: no diner has sent")
+                print("  one in 7 days. Send one yourself before changing")
+                print("  anything — this report cannot distinguish an unused")
+                print("  feature from a broken one with no rows to read.")
+            print()
+
+        # ⚠️ A REFUSAL IS A NON-NULL `error` ON A FINISHED ROW, and `_process`
+        # clears it on success precisely so a retried-then-successful note does
+        # not read as a failure (§126).
+        reasons = (
+            await db.execute(
+                select(InboundMessage.error, func.count(InboundMessage.id))
+                .where(audio, window, InboundMessage.error.is_not(None))
+                .group_by(InboundMessage.error)
+                .order_by(func.count(InboundMessage.id).desc())
+            )
+        ).all()
+        if reasons:
+            print("WHY THEY WERE REFUSED")
+            for reason, count in reasons:
+                print(f"  {int(count):>4}  {reason}{_VOICE_REASONS.get(str(reason), '')}")
+            print()
+
+        # --------------------------------------------------- 5. the lag
+        #
+        # ⚠️ `drain_once` WALKS PARTITIONS SERIALLY, so one slow transcription
+        # delays the next message in every OTHER conversation. That is why the
+        # lag is reported for every kind and not only for audio — the cost of
+        # voice is paid by diners who never sent one (§125, still open).
+        # ⚠️ SUBTRACTED IN PYTHON, NOT IN SQL, FOR §126's REASON. `completed_at
+        # - created_at` is an interval on Postgres and a bare number on SQLite,
+        # and SQLAlchemy types the expression as DateTime either way — so the
+        # suite cannot run it at all and a lag computed only in production is a
+        # number nobody can test. Bounded by the window and by a stamped row.
+        lags = (
+            await db.execute(
+                select(InboundMessage.created_at, InboundMessage.completed_at)
+                .where(window, InboundMessage.completed_at.is_not(None))
+            )
+        ).all()
+        spans = sorted(
+            (as_utc(done) - as_utc(began)).total_seconds()
+            for began, done in lags
+        )
+        if spans:
+            worst = spans[-1]
+            print("QUEUE LAG, EVERY MESSAGE KIND")
+            print(f"  median                {spans[len(spans) // 2]:.1f}s")
+            print(f"  slowest               {worst:.1f}s")
+            if worst > 20:
+                print("   ⚠️ a transcription holds the whole loop while it runs")
+            print()
+
+        # ------------------------------------------- 6. the parking lot
+        #
+        # ⚠️ NOT WINDOWED, FOR §126's REASON: a row parked three weeks ago is
+        # still parked, and hiding it because the reader picked 7 days is how
+        # it stayed invisible in the first place.
+        parked, waiting = (
+            await db.execute(
+                select(
+                    func.count(InboundMessage.id).filter(
+                        InboundMessage.status == "needs_review"
+                    ),
+                    func.count(InboundMessage.id).filter(
+                        InboundMessage.status.in_(("pending", "processing"))
+                    ),
+                )
+            )
+        ).one()
+        print("THE QUEUE, ALL TIME")
+        print(f"  needs_review          {int(parked)}")
+        print(f"  pending/processing    {int(waiting)}")
+        if int(parked):
+            print("   ⚠️ parked rows are claimed and will never be retried.")
+            print("      Each one is a diner who was never answered.")
+        print()
+
+    return 1 if blocked else 0
+
+
+#: What each refusal reason actually means to the diner who hit it. Printed
+#: beside the count because the reason strings are `VoiceError` identifiers —
+#: accurate, and not what somebody reading a report at 1am needs.
+_VOICE_REASONS = {
+    "unclear_audio": "   <- heard in NEITHER language. Tenglish fails here.",
+    "not_enabled": "      <- VOICE_ORDERING_ENABLED was false",
+    "not_configured": "    <- no Deepgram key, or no platform credentials",
+    "too_long": "          <- over VOICE_MAX_SECONDS",
+    "too_large": "         <- over VOICE_MAX_BYTES",
+    "invalid_audio": "     <- mutagen could not parse what the provider sent",
+    "provider_mismatch": " <- the account's provider is not the row's",
+    "provider_unavailable": " <- Deepgram or the media download failed",
+    "untrusted_media_url": "  <- Meta returned a URL off its own CDN",
+    "invalid_provider_response": " <- Deepgram's JSON did not have a transcript",
+    "processing_error": "  <- the pipeline raised AFTER a good transcript",
+}
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[1] == "fulfilment":
         return asyncio.run(_fulfilment())
+    if len(argv) >= 2 and argv[1] == "voice":
+        return asyncio.run(_voice())
     if len(argv) >= 2 and argv[1] == "settings":
         return _settings_report()
     if len(argv) >= 2 and argv[1] == "courier":

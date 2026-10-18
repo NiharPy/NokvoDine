@@ -327,3 +327,87 @@ async def test_a_retryable_failure_that_later_succeeds_is_not_a_refusal(
     row = (await db.execute(select(InboundMessage).execution_options(
         populate_existing=True))).scalar_one()
     assert (row.status, row.error) == ("done", None)
+
+
+async def test_the_voice_note_is_ticked_before_the_transcription_not_after(
+    chat, sessions, db, monkeypatch
+):
+    """⚠️ THE ONLY THING THAT TELLS A DINER THEY WERE HEARD, AND IT CAME LAST.
+
+    `app/api/webhooks.py` marks a message read as its first act under the gate,
+    which is immediate for a typed message. A voice note reaches that line only
+    after `transcribe` returns — up to two Deepgram requests behind a 50-second
+    timeout — so the tick arrived after the whole wait instead of before it, and
+    somebody who has just spoken their order and sees nothing re-sends it.
+
+    Asserted as an ORDER rather than as a call count, because a receipt that
+    goes out after the transcript is the bug this is about and would satisfy any
+    weaker assertion.
+    """
+    await enqueue(
+        db,
+        envelope("flow-phone", message("ticked", audio=True)),
+        ChannelProvider.gupshup,
+    )
+
+    order = []
+
+    async def mark_read(message_id):
+        order.append(("read", message_id))
+
+    monkeypatch.setattr(chat.recorder, "mark_read", mark_read)
+
+    async def transcribe(*args, **kwargs):
+        order.append(("transcribed", None))
+        return voice.Transcript("two butter naan", 4.0)
+
+    async def handle(*args):
+        return None
+
+    monkeypatch.setattr(voice, "transcribe", transcribe)
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+
+    await InboxWorker(sessions).drain_once()
+
+    assert order[0] == ("read", "ticked")
+    assert ("transcribed", None) in order
+
+
+async def test_a_paused_conversation_is_not_ticked(chat, sessions, db, monkeypatch):
+    """⚠️ SILENCE MEANS SILENCE, AND A TICK IS NOT SILENT.
+
+    `app/api/webhooks.py` withholds the read receipt from a gated conversation
+    on purpose: on a Coexistence number the owner's own app ticks the message
+    when THEY read it, and a tick from the platform would be narrating over
+    them. The early receipt sits under the same gate, so an owner who has taken
+    the conversation back is not contradicted by it — and nothing is sent to
+    Deepgram for a conversation nobody is answering.
+    """
+    from app.messaging import gate
+
+    await enqueue(
+        db,
+        envelope("flow-phone", message("paused", audio=True)),
+        ChannelProvider.gupshup,
+    )
+    await gate.pause(db, chat.account.restaurant_id, DINER)
+    await db.commit()
+
+    touched = []
+
+    async def mark_read(message_id):
+        touched.append(message_id)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("a paused conversation must not reach Deepgram")
+
+    async def handle(*args):
+        return None
+
+    monkeypatch.setattr(chat.recorder, "mark_read", mark_read)
+    monkeypatch.setattr(voice, "transcribe", forbidden)
+    monkeypatch.setattr(webhooks, "handle_inbound", handle)
+
+    await InboxWorker(sessions).drain_once()
+
+    assert touched == []

@@ -106,6 +106,45 @@ def _finish(row, status: str) -> None:
     row.completed_at = datetime.now(UTC)
 
 
+async def _tick(db, restaurant_id: int | None, message_id: str) -> None:
+    """Send the read receipt BEFORE transcribing, not after it.
+
+    ⚠️ **THE DINER WATCHES AN UNTICKED MESSAGE FOR THE WHOLE TRANSCRIPTION.**
+    `app/api/webhooks.py` marks a message read as its first act under the gate,
+    and for a typed message that is immediate. A voice note only reaches that
+    line AFTER `transcribe` returns — up to two Deepgram requests behind a
+    50-second timeout — so the one surface that tells a diner they were heard
+    at all stays blank for exactly as long as the product is working hardest.
+    Someone who has just spoken their order and sees nothing re-sends it, and
+    §125 named this and left it open.
+
+    Best-effort in the strongest sense. `Channel.mark_read` already swallows
+    its own `SendError`; this swallows everything else, because a courtesy must
+    never cost somebody their order. Marking one id read twice — here, and
+    again inside `handle_inbound` — is idempotent on both providers.
+
+    ⚠️ CALLED ONLY WHERE A TRANSCRIPTION IS ABOUT TO HAPPEN, which is what
+    keeps it on the right side of the gate. `app/api/webhooks.py` withholds the
+    receipt from a paused conversation on purpose — "silence means silence, and
+    on a Coexistence number the owner's own app ticks the message when they
+    read it" — and both call sites below sit under that same check.
+    """
+    if not message_id:
+        return
+    try:
+        channel = (
+            registry.platform_channel()
+            if restaurant_id is None
+            else await registry.provider_for(db, restaurant_id)
+        )
+        if channel is not None:
+            await channel.mark_read(message_id)
+    except Exception:  # noqa: BLE001 — a read receipt is never worth a failure
+        log.debug(
+            "could not mark %s read before transcribing", message_id, exc_info=True
+        )
+
+
 class InboxWorker:
     def __init__(self, sessions):
         self.sessions = sessions
@@ -281,6 +320,7 @@ class InboxWorker:
                         # Telugu/Hindi pair works on this number for the same
                         # reason it works at every restaurant: the fallback,
                         # not the configuration.
+                        await _tick(db, None, row.provider_message_id)
                         transcript = await transcribe(
                             sender,
                             str((message.get("audio") or {}).get("id", "")),
@@ -317,6 +357,7 @@ class InboxWorker:
                         voice_language = await db.scalar(select(
                             Restaurant.voice_language
                         ).where(Restaurant.id == restaurant_id))
+                        await _tick(db, restaurant_id, row.provider_message_id)
                         transcript = await transcribe(
                             account,
                             str((message.get("audio") or {}).get("id", "")),

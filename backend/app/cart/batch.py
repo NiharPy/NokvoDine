@@ -44,9 +44,14 @@ def enabled(restaurant_id, *, voice: bool = False):
     one. It takes the first item it can resolve and DROPS the rest silently,
     which the diner discovers at the cart or not at all.
 
-    The pilot gate still applies, and costs nothing here: `messaging/inbox.py`
-    already refuses to transcribe for a restaurant outside the pilot, so a voice
-    message cannot reach this line without having passed the same check.
+    ⚠️ **THE GATE THIS USED TO NAME IS GONE (§227).** It said the pilot cohort
+    still applied and cost nothing here, because `messaging/inbox.py` refused
+    to transcribe for a restaurant outside it. There is no cohort any more, so
+    the only thing standing between a spoken order and this line is
+    `voice_ordering_enabled` — which `messaging/inbox.py` checks before it
+    spends a Deepgram request. That is still a real check, and it is now the
+    whole of one: `voice=True` reaching here means a transcription already
+    happened.
     """
     if not (settings.ordering_batch_enabled or voice):
         return False

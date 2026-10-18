@@ -107,6 +107,10 @@ _TABLES = [
         # before it does anything else, so the table is a dependency of the
         # handler rather than only of its own tests.
         "login_codes",
+        # The durable inbound queue. `python -m app.diagnose voice` reads it to
+        # answer what happened to every voice note, which is the only way to
+        # see that from off the droplet — see `test_diagnose_voice`.
+        "inbound_messages",
     )
 ]
 
