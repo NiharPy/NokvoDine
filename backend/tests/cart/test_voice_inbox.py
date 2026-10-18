@@ -1,4 +1,5 @@
 import io
+import struct
 import wave
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -39,6 +40,66 @@ def recording(seconds=1):
         audio.setframerate(8000)
         audio.writeframes(b"\0\0" * int(8000 * seconds))
     return buffer.getvalue()
+
+
+#: Ogg's CRC32: polynomial 0x04c11db7, no reflection, no final xor.
+_OGG_CRC = []
+for _byte in range(256):
+    _crc = _byte << 24
+    for _ in range(8):
+        _crc = (
+            ((_crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            if _crc & 0x80000000
+            else (_crc << 1) & 0xFFFFFFFF
+        )
+    _OGG_CRC.append(_crc)
+
+
+def _ogg_page(packet: bytes, *, granule: int, sequence: int, flags: int) -> bytes:
+    segments = [255] * (len(packet) // 255) + [len(packet) % 255]
+    body = (
+        b"OggS"
+        + bytes([0, flags])
+        + struct.pack("<q", granule)
+        + struct.pack("<I", 0xC0FFEE)
+        + struct.pack("<I", sequence)
+        + b"\0\0\0\0"
+        + bytes([len(segments)])
+        + bytes(segments)
+        + packet
+    )
+    crc = 0
+    for byte in body:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC[((crc >> 24) & 0xFF) ^ byte]
+    return body[:22] + struct.pack("<I", crc) + body[26:]
+
+
+def _ogg_opus(seconds: float) -> bytes:
+    """A real `audio/ogg; codecs=opus` stream — what WhatsApp actually sends.
+
+    mutagen reads the duration as `(last granule - pre-skip) / 48000` without
+    decoding, so one frame of silence is enough to make it measurable.
+    """
+    pre_skip = 312
+    head = (
+        b"OpusHead"
+        + bytes([1, 1])
+        + struct.pack("<H", pre_skip)
+        + struct.pack("<I", 48000)
+        + struct.pack("<h", 0)
+        + bytes([0])
+    )
+    tags = b"OpusTags" + struct.pack("<I", 0) + struct.pack("<I", 0)
+    return (
+        _ogg_page(head, granule=0, sequence=0, flags=0x02)
+        + _ogg_page(tags, granule=0, sequence=1, flags=0x00)
+        + _ogg_page(
+            b"\xfc\xff\xfe",
+            granule=int(seconds * 48000) + pre_skip,
+            sequence=2,
+            flags=0x04,
+        )
+    )
 
 
 def message(identifier, *, audio=False):
@@ -411,3 +472,124 @@ async def test_a_paused_conversation_is_not_ticked(chat, sessions, db, monkeypat
     await InboxWorker(sessions).drain_once()
 
     assert touched == []
+
+
+def _account():
+    return SimpleNamespace(
+        provider=ChannelProvider.meta_cloud,
+        phone_number_id="phone",
+        credentials_encrypted=crypto.encrypt_json({"access_token": "meta-token"}),
+    )
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_a_redirected_media_url_is_followed_not_refused(status):
+    """⚠️ A 3xx WAS AN OUTAGE, AND IT REACHED THE DINER AS ONE.
+
+    `_check` turns any non-2xx into `provider_unavailable`, and at `retryable
+    =False` for a 3xx — so a redirect produced "I couldn't process that voice
+    note" for every note, deterministically, with no retry and nothing in the
+    logs that named a redirect. §125 ran this path once with the media download
+    STUBBED, so no test and no live call had ever put a real media URL through
+    these lines.
+    """
+    audio = recording()
+
+    def transport(request):
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(
+                200,
+                json={"url": "https://lookaside.fbsbx.com/media", "file_size": len(audio)},
+            )
+        if request.url.path == "/media":
+            return httpx.Response(
+                status, headers={"location": "https://scontent.xx.fbcdn.net/real"}
+            )
+        assert request.url.host == "scontent.xx.fbcdn.net"
+        # ⚠️ THE TOKEN FOLLOWED THE HOP, AND IT IS ONLY SAFE BECAUSE THE HOP
+        # WAS CHECKED FIRST. Meta requires the bearer on the CDN fetch.
+        assert request.headers["Authorization"] == "Bearer meta-token"
+        return httpx.Response(200, content=audio)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        assert await voice.download(_account(), "123", client) == audio
+
+
+async def test_a_redirect_off_a_meta_host_is_still_refused():
+    """⚠️ THE ALLOW-LIST IS RE-APPLIED AT EVERY HOP, OR IT IS DECORATION.
+
+    `follow_redirects=True` would have carried the Authorization header to
+    wherever the response pointed, which is the diner-supplied-media-id-to-
+    arbitrary-request hole `download` exists to close. Following by hand is
+    what keeps the guard on the second request as well as the first.
+    """
+    def transport(request):
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(200, json={"url": "https://lookaside.fbsbx.com/media"})
+        if request.url.host == "lookaside.fbsbx.com":
+            return httpx.Response(302, headers={"location": "https://169.254.169.254/latest"})
+        pytest.fail("the token must never leave a Meta host")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(voice.VoiceError, match="untrusted_media_url"):
+            await voice.download(_account(), "123", client)
+
+
+async def test_a_redirect_loop_cannot_hold_the_budget_open():
+    """Three hops, then stop — a loop must not spend the 50-second timeout."""
+    def transport(request):
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(200, json={"url": "https://lookaside.fbsbx.com/a"})
+        return httpx.Response(302, headers={"location": "https://lookaside.fbsbx.com/b"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(voice.VoiceError, match="too_many_redirects"):
+            await voice.download(_account(), "123", client)
+
+
+async def test_a_redirect_with_no_location_is_retryable():
+    """A truncated redirect is a provider having a bad moment, not a bad URL."""
+    def transport(request):
+        if request.url.host == "graph.facebook.com":
+            return httpx.Response(200, json={"url": "https://lookaside.fbsbx.com/a"})
+        return httpx.Response(302)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(voice.VoiceError) as caught:
+            await voice.download(_account(), "123", client)
+    assert caught.value.reason == "provider_unavailable" and caught.value.retryable
+
+
+async def test_the_refused_host_is_logged_and_the_url_is_not(caplog):
+    """⚠️ THE HOST, NEVER THE URL. A Meta media URL carries an access token in
+    its query string on some paths, and this log line is the only thing that
+    tells the next person WHICH host was refused."""
+    def transport(request):
+        return httpx.Response(
+            200, json={"url": "https://evil.test/a?access_token=super-secret"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(voice.VoiceError, match="untrusted_media_url"):
+            await voice.download(_account(), "123", client)
+    assert "evil.test" in caplog.text
+    assert "super-secret" not in caplog.text
+
+
+async def test_a_real_ogg_opus_note_is_accepted():
+    """⚠️ EVERY OTHER FIXTURE IN THIS FILE IS A WAV, AND WHATSAPP SENDS NEITHER.
+
+    §125 found that `validate_audio` had never once seen the format the product
+    actually receives — `audio/ogg; codecs=opus` — and verified it by hand
+    against a stream built for the occasion. By hand is not a test, so this
+    builds the same stream: three Ogg pages, an OpusHead, OpusTags, and a
+    granule position, with a real Ogg CRC32 over each page.
+
+    ⚠️ IT ALSO PINS `audio is not None` RATHER THAN `if audio`. A tagless
+    `OggOpus` is FALSY — mutagen's `FileType` takes its truthiness from the tag
+    dict — so the obvious tidy-up of that line would make every WhatsApp voice
+    note measure zero seconds and come back `invalid_audio`.
+    """
+    assert voice.validate_audio(_ogg_opus(2.0)) == pytest.approx(2.0, abs=0.01)
+    with pytest.raises(voice.VoiceError, match="invalid_audio"):
+        voice.validate_audio(_ogg_opus(2.0)[:20])

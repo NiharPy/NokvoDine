@@ -28652,6 +28652,61 @@ provider limit, and the fix is a second transcription provider for Indic
 code-switching. Not started, and not to be started until the diagnostic says
 `unclear_audio` is where the refusals actually are.
 
+### The second defect: a redirect was being treated as an outage
+
+Found by asking what else produces *"I couldn't process that voice note"* —
+which is the CATCH-ALL wording in `_REFUSALS`, reached by every reason except
+`too_long`, `too_large` and `unclear_audio`. Those three have their own
+sentences, so the reported symptom rules them out and the language gap above is
+**not** what is being reported.
+
+`chat/voice.py:download` fetched the Meta media URL with
+`follow_redirects=False` and no handling, so `_check` turned any 3xx into
+`provider_unavailable` — and at `retryable=False`, because that flag is only
+set for 429 and 5xx. One redirect therefore becomes the catch-all refusal for
+every voice note, with no retry and no log line naming a redirect.
+
+⚠️ **AND §125 RAN THIS PATH EXACTLY ONCE WITH THE MEDIA DOWNLOAD STUBBED.** Its
+own words: *"a synthesised utterance … through `voice.transcribe` with only the
+WhatsApp media download stubbed"*. So the one thing between a diner's voice note
+and Deepgram is the one thing no test and no live call has ever exercised. A
+media CDN is entitled to redirect; a client that reads a 302 as an outage is
+wrong whether or not Meta sends one today.
+
+⚠️ **FOLLOWED BY HAND, NOT WITH `follow_redirects=True`.** httpx would carry the
+Authorization header to wherever the response pointed, and the host allow-list
+would become decoration — the diner-supplied-media-id-to-arbitrary-request hole
+this function exists to close. `_trusted` is now a function, and every hop goes
+through it BEFORE the bearer token is sent, so the token cannot leave a Meta
+host. Three hops, then `too_many_redirects`, so a loop cannot hold the
+50-second budget open.
+
+⚠️ **THE ALLOW-LIST IS NOT WIDENED.** The tempting fix is to add
+`mmg.whatsapp.net` on the theory that Meta might use it. §222 is what widening
+an allow-list on a hunch looks like. A hop that lands off the list is refused
+and the HOST is logged — never the URL, which carries an access token in its
+query string on some Meta paths — so the next person gets a hostname instead of
+a theory.
+
+Nine tests, each of which fails against the previous code: five redirect codes
+followed, a hop off a Meta host still refused, a loop bounded, a `Location`-less
+302 treated as retryable, and the log line asserted to carry the host and not
+the token.
+
+### And the format the product receives now has a test
+
+§125 verified that `validate_audio` accepts `audio/ogg; codecs=opus` **by
+hand**, because every fixture in `test_voice_inbox.py` is a WAV built with
+`wave.open` and WhatsApp sends neither. By hand is not a test. The suite now
+builds a real three-page Ogg Opus stream — OpusHead, OpusTags, a granule
+position, a real Ogg CRC32 per page — and `validate_audio` returns 2.0s for it.
+
+⚠️ It also pins `audio is not None` rather than `if audio`. **A tagless
+`OggOpus` object is FALSY** — mutagen's `FileType` takes its truthiness from the
+tag dictionary — so the obvious tidy-up of that line would make every real
+voice note measure zero seconds and come back `invalid_audio`. Verified here,
+not assumed.
+
 ### Also corrected
 
 `app/cart/batch.py:enabled` still claimed *"`messaging/inbox.py` already
@@ -28665,6 +28720,8 @@ docstring says so rather than resting on a gate that no longer exists.
 | | |
 |---|---|
 | Fixed | the read receipt goes out before the transcription, not after it |
+| Fixed | a redirect on the media URL is followed, re-validated per hop, instead of refusing the note |
+| Added | a real Ogg Opus fixture, and a pin on `audio is not None` |
 | Added | `python -m app.diagnose voice`, and the task in `diagnose.yml` |
 | Added | `inbound_messages` to the channels suite's tables |
 | Fixed | `batch.enabled` no longer cites the cohort §227 deleted |

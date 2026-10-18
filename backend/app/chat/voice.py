@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import math
 import re
 from typing import NamedTuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import mutagen
@@ -16,6 +17,8 @@ from app.channels.meta import GRAPH_VERSION
 from app.core import crypto
 from app.core.config import settings
 from app.models.whatsapp import ChannelProvider
+
+log = logging.getLogger("nokvo.voice")
 
 
 class VoiceError(Exception):
@@ -102,6 +105,39 @@ def _credentials(account) -> dict:
     return crypto.decrypt_json(account.credentials_encrypted)
 
 
+#: Hosts Meta serves WhatsApp media from. NOT widened on suspicion: a hop that
+#: lands elsewhere is refused and logged, so the next person has the hostname
+#: rather than a theory.
+_MEDIA_HOSTS = (".fbsbx.com", ".fbcdn.net")
+
+#: Redirects to follow before giving up. Three is past anything a CDN does and
+#: short enough that a redirect loop cannot hold the 50-second budget open.
+_MAX_HOPS = 3
+
+
+def _trusted(url: str) -> str:
+    """The URL back, or `untrusted_media_url` — never a request to anywhere else.
+
+    ⚠️ EVERY HOP GOES THROUGH HERE, not just the one Graph handed us. The
+    bearer token is sent to whatever this returns, so a host that has not been
+    checked must never be reachable with it.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if (
+        parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+        or not any(host.endswith(suffix) for suffix in _MEDIA_HOSTS)
+    ):
+        # The HOST, never the URL: a media URL carries an access token in its
+        # query string on some Meta paths.
+        log.warning("refusing media host %r — not a Meta media host", host)
+        raise VoiceError("untrusted_media_url")
+    return url
+
+
 async def download(account, media_id: str, client: httpx.AsyncClient) -> bytes:
     # Never fetch a URL supplied in the webhook or by a diner.
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", media_id):
@@ -117,13 +153,7 @@ async def download(account, media_id: str, client: httpx.AsyncClient) -> bytes:
         info = response.json()
         if int(info.get("file_size", 0)) > settings.voice_max_bytes:
             raise VoiceError("too_large")
-        url = str(info.get("url", ""))
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443) or not (
-            host.endswith(".fbsbx.com") or host.endswith(".fbcdn.net")
-        ):
-            raise VoiceError("untrusted_media_url")
+        url = _trusted(str(info.get("url", "")))
     else:
         if not settings.voice_gupshup_enabled:
             raise VoiceError("provider_not_enabled")
@@ -133,17 +163,50 @@ async def download(account, media_id: str, client: httpx.AsyncClient) -> bytes:
         url = f"https://partner.gupshup.io/partner/app/{app_id}/media/{media_id}/"
         headers = {"token": credentials["app_token"]}
 
+    meta = account.provider is ChannelProvider.meta_cloud
     chunks, size = [], 0
-    async with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
-        _check(response)
-        for_size = response.headers.get("content-length")
-        if for_size and int(for_size) > settings.voice_max_bytes:
-            raise VoiceError("too_large")
-        async for chunk in response.aiter_bytes():
-            size += len(chunk)
-            if size > settings.voice_max_bytes:
+    # ⚠️ **A 3xx IS NOT AN OUTAGE, AND IT USED TO BE TREATED AS ONE.** With
+    # `follow_redirects=False` and no handling, `_check` turns any redirect
+    # into `provider_unavailable` with `retryable=False` — which reaches the
+    # diner as "I couldn't process that voice note", deterministically, for
+    # every note. A media CDN is entitled to redirect, and §125 ran this whole
+    # path exactly once with THE MEDIA DOWNLOAD STUBBED, so no test and no live
+    # call has ever put a real Meta media URL through these lines.
+    #
+    # ⚠️ FOLLOWED BY HAND RATHER THAN BY `follow_redirects=True`, BECAUSE THE
+    # ALLOW-LIST IS THE WHOLE GUARD. httpx would carry the Authorization header
+    # to wherever the response pointed, and the host check above would become
+    # decoration — the diner-supplied-media-id-to-arbitrary-request hole this
+    # function exists to close. Every hop is re-validated against the SAME
+    # allow-list BEFORE the bearer token is sent to it, so the token can only
+    # ever reach a Meta host.
+    #
+    # ⚠️ AND THE LIST IS NOT WIDENED HERE. If a hop lands somewhere not on it,
+    # that is `untrusted_media_url` with the host LOGGED — diagnosable, rather
+    # than a guess about which CDN Meta is using this week. §222 widened an
+    # allow-list on exactly this kind of hunch.
+    for _ in range(_MAX_HOPS):
+        async with client.stream(
+            "GET", url, headers=headers, follow_redirects=False
+        ) as response:
+            if meta and response.is_redirect:
+                target = str(response.headers.get("location", ""))
+                if not target:
+                    raise VoiceError("provider_unavailable", retryable=True)
+                url = _trusted(urljoin(url, target))
+                continue
+            _check(response)
+            for_size = response.headers.get("content-length")
+            if for_size and int(for_size) > settings.voice_max_bytes:
                 raise VoiceError("too_large")
-            chunks.append(chunk)
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > settings.voice_max_bytes:
+                    raise VoiceError("too_large")
+                chunks.append(chunk)
+            break
+    else:
+        raise VoiceError("too_many_redirects")
     return b"".join(chunks)
 
 
