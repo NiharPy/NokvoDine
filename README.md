@@ -28873,16 +28873,42 @@ Asked of production, not of the code. **The multi-tenant machinery is ready; the
 Azure quota is not**, and the number this repository has been quoting for it is
 wrong.
 
-### The live quota, read rather than assumed
+### ⚠️ THERE ARE TWO QUOTA NUMBERS AND READING ONLY ONE GETS IT WRONG
 
-`az cognitiveservices account deployment list` against `nokvoprod`:
+This section first reported that the answering tiers were at 20 units and
+concluded the quota had never been raised. **That was wrong, and the reason is
+worth keeping**, because it is a mistake anybody reading Azure will make once.
 
-| deployment | units | serves |
-|---|---|---|
-| `mistral-small-2503` | **20** | the `simple` tier — most ordering traffic |
-| `DeepSeek-V4-Flash` | **20** | the `normal` tier |
-| `gpt-5.4-nano` | **850** | the classifier, and the front door (§157) |
-| `text-embedding-3-small` | 120 | the embedding cache |
+* **The POOL** — `az cognitiveservices usage list --location southindia` — is
+  what the subscription is ALLOWED for a model in a region.
+* **The DEPLOYMENT'S `sku.capacity`** — `az cognitiveservices account deployment
+  list` — is what one deployment CLAIMS out of that pool.
+
+**The deployment's capacity is what rate-limits requests**, and raising the pool
+does not change an existing deployment. So a granted quota increase is invisible
+in the deployment list and an unchanged deployment is invisible in the pool. Read
+both or conclude nothing.
+
+State on 2026-10-18, both numbers:
+
+| model | pool limit | pool used | deployment claims | serves |
+|---|---|---|---|---|
+| `mistral-small-2503` | **20** | 20 | 20 | the `simple` tier — most ordering traffic |
+| `DeepSeek-V4-Flash` | **500** | 500 | **500** | the `normal` tier |
+| `gpt-5.4-nano` | 46000 | 850 | 850 | the classifier, and the front door (§157) |
+| `text-embedding-3-small` | 4000 | 120 | 120 | the embedding cache |
+
+DeepSeek's pool had already been raised 20 → 500; its deployment was still
+claiming 20, so 480 units sat unclaimed. Raised to 500 here with a targeted
+`az resource update --set sku.capacity=500` — `provisioningState: Succeeded`,
+`/ready` ok afterwards. GlobalStandard capacity is a rate limit and not a
+reservation, so the claim changes throughput and not the price.
+
+⚠️ **`mistral-small-2503` IS AT 20/20 AND NO DEPLOYMENT EDIT CAN FIX IT.** The
+POOL is at the model's default, fully consumed. It needs a quota increase
+request for that model in southindia — the one piece of this that is not a
+command. It is also the `simple` tier, which `intent_routing` gives the bulk of
+real ordering traffic.
 
 ⚠️ **`nano` HAS 850 UNITS, NOT 5000.** `routing.json`'s own comment says *"nano
 has 5000 units of quota vs 20, so it can carry every message"*, and §17's model
@@ -28902,28 +28928,30 @@ One tenant never meets that. Ten tenants at a dinner rush meet it immediately: a
 diner building a cart sends five to ten messages, so the ceiling is roughly ONE
 concurrent ordering conversation.
 
-### ⚠️ AND THE HEADROOM IS UNREACHABLE FROM THE TIER THAT WILL SATURATE FIRST
+⚠️ **AND THE CEILING IS NOW mistral's ALONE.** With DeepSeek at 500 the
+`normal` tier is no longer the binding constraint; `simple` is, at 20 units.
+
+### The one-step escalation stopped being a trap, by accident of the same fix
 
 `Dispatcher.stream` escalates **one rung up the capability ladder** on a 429,
 and the bound is deliberate — *"walking the whole ladder on repeated 429s would
 turn a quota problem into a bill problem."* The ranks are
 `mistral-small(0) < deepseek-flash(1) < nano(2)`.
 
-So a message on the `simple` tier that 429s escalates to `deepseek-flash` —
-which holds the **same 20 units** and is being saturated by the same surge — and
-stops there. **nano's 850 units cannot be reached from the simple tier**, and
-`intent_routing` puts the bulk of real ordering traffic on it: greeting, hours,
-menu lookup, item price, availability, order status, `simple_cart_add`.
+While DeepSeek held 20, a `simple`-tier message that 429ed escalated into a tier
+with **the same 20 units**, saturated by the same surge, and stopped there —
+nano's headroom being two rungs away and therefore unreachable. The bound was
+correct and the ladder behind it was useless.
 
-Two ways out, and they are different trades:
+**At 500 that spill lands somewhere with real headroom**, so the existing
+one-step fallback now does the job it was written to do and the bound needs no
+loosening. That was worth noticing before touching it: the tempting change was
+to let the simple tier jump two rungs, which is exactly the bill problem the
+bound exists to prevent, and it would have been the wrong fix for a quota the
+deployment had simply never claimed.
 
-* **Raise the capacity on `mistral-small-2503` and `DeepSeek-V4-Flash`.** A
-  config change in Azure, no code. The honest fix.
-* **Let a 429 on the simple tier reach nano.** Two rungs, which is exactly what
-  the one-step bound exists to forbid. Only defensible as a per-429 exception
-  rather than a general loosening, and it spends nano tokens on cheap messages.
-
-The first one. The second is the bill problem the bound was written to prevent.
+What remains is the pool request on `mistral-small-2503`, which is a page in the
+Azure portal and not a line of code.
 
 ### The other thing ten tenants changes: `prompt_cache_key` is one fixed value
 
@@ -28973,8 +29001,10 @@ ceiling. One tenant is covered by watching. Ten is not.
 
 | | |
 |---|---|
-| Found | `nano` has 850 units, not the 5000 `routing.json` and §17 claim |
-| Found | the simple tier's 429 fallback cannot reach nano's headroom — one-step bound, same-size tier above |
-| Open | raise `mistral-small-2503` and `DeepSeek-V4-Flash` capacity before a ten-tenant test |
+| Found | pool and deployment capacity are different numbers; this section got it wrong by reading one |
+| Found | `nano` claims 850 units, not the 5000 `routing.json` and §17 claim — against a 46000 pool |
+| Changed | `deepseek-v4-flash` deployment claims its already-granted 500, up from 20 |
+| Fixed | the one-step 429 spill now reaches real headroom, so the bound needs no loosening |
+| Open | a POOL increase request for `mistral-small-2503` in southindia — 20/20, and the `simple` tier |
 | Open | partition `prompt_cache_key` by restaurant |
 | Open | one alert that reaches a person |
