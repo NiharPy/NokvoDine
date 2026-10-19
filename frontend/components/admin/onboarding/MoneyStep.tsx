@@ -77,11 +77,11 @@ export default function MoneyStep({
           className="mt-1"
         />
         <span className="text-sm">
-          <span className="font-medium">Start with a one-month free trial</span>
+          <span className="font-medium">Start with a free trial until 1 January 2027</span>
           <span className="mt-1 block text-neutral-600 dark:text-neutral-400">
             No plan, no price and no payment today. The restaurant opens on the
             1-month plan&rsquo;s features — Nokvo Dine access, taking orders
-            over WhatsApp. After one month new orders stop until a plan is
+            over WhatsApp. After 1 January 2027 new orders stop until a plan is
             agreed and the first month is paid, which is done from the
             restaurant&rsquo;s own page.{" "}
             <strong>One trial per restaurant, ever.</strong>

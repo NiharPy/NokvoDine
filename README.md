@@ -876,7 +876,8 @@ refusing preflight, not a flag day).
 | 2026-09-21 | **No row is an answer, and it is the opposite of the obvious one.** A request that reaches the route writes a row BEFORE it sends anything, so an empty table does not mean sending is broken — it means nothing was ever asked to send, i.e. the number typed matched no `owner_phone`. |
 | 2026-09-21 | **Phone numbers are printed as their last four digits.** A diagnose report is read in a workflow log by anyone who can dispatch one, and an owner's mobile is the credential the whole sign-in rests on — the same care `send-errors` takes with a diner's message body. |
 | 2026-09-21 | **A task that opens a database must import `SessionLocal` INSIDE the function.** The module-level binding is resolved at import time, so the documented test patch on `app.core.db` cannot reach it — and it fails silently rather than loudly, opening the real `DATABASE_URL`, which on a laptop is a months-old sqlite file. Caught by a test failing on a column that has existed for weeks. |
-| 2026-10-19 | **The free trial is one month, expressed as 30 days.** Was 7. A calendar month would hand two restaurants told "one month" in the same week different windows, and `days_left` counts days — so the difference would show on the owner's screen. See [§242](#242-the-free-trial-becomes-one-month-2026-10-19). |
+| 2026-10-20 | **The trial is a DEADLINE, not a duration: every trial ends 2027-01-01T00:00Z, whenever it started.** A launch offer — seventy days in October, four after Christmas, and `start_trial` refuses everybody once the date passes. Midnight **UTC** on purpose: midnight IST is `2026-12-31T18:30Z`, which would close every trialling kitchen during New Year's Eve dinner service. See [§243](#243-the-trial-becomes-a-deadline-not-a-duration-2026-10-20). |
+| 2026-10-19 | **The free trial is one month, expressed as 30 days.** Was 7. ⚠️ Superseded by §243 the next day — it is a fixed date now, not a duration. See [§242](#242-the-free-trial-becomes-one-month-2026-10-19). |
 | 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). ⚠️ Both numbers have moved: one month since §242, the 1-month plan since §214. |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
 | 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
@@ -29020,6 +29021,12 @@ ceiling. One tenant is covered by watching. Ten is not.
 
 ## 242. The free trial becomes one month (2026-10-19)
 
+⚠️ **SUPERSEDED THE NEXT DAY BY [§243](#243-the-trial-becomes-a-deadline-not-a-duration-2026-10-20).**
+The trial is no longer a duration at all — every trial now ends on 1 January
+2027 whenever it started. The reasoning below about 30-vs-calendar-month is
+therefore moot; what survives is the list of nine places that state the term to
+a person, which §243 had to walk again.
+
 > Can you change free trial tenure from 7 days to 1 month?
 
 `TRIAL_DAYS = 7` became `TRIAL_DAYS = 30`. One constant decides the behaviour;
@@ -29119,3 +29126,124 @@ those are the three that drive a trial end to end.
 | Added | `test_a_trial_runs_one_month` — the term itself, which nothing asserted |
 | Pinned | an in-flight trial keeps the length it started with; there is nothing to migrate |
 | Open | no legal document mentions the trial at all — a terms version, deliberately not smuggled in here |
+
+---
+
+## 243. The trial becomes a deadline, not a duration (2026-10-20)
+
+> dont make the trial free for one month, anyone who onboards before 1st
+> January, 2027, they can use trial until 1st january, 2027
+
+The trial stops being a per-restaurant window and becomes a **launch offer with
+a shared deadline**. `TRIAL_DAYS` is gone; `TRIAL_ENDS_AT` is
+`2027-01-01T00:00:00Z`, and every trial ends there whenever it began.
+
+This reverses §242 one day later, and the shape change is the point rather than
+the number: a restaurant onboarded in October gets seventy-odd days, one
+onboarded on 28 December gets four, and after the date **nobody gets one at
+all**.
+
+### ⚠️ MIDNIGHT UTC, BECAUSE MIDNIGHT IST WOULD CLOSE KITCHENS MID-SERVICE
+
+The instruction says "until 1st January, 2027" and does not say in which
+timezone, and the gap is 5h30m with a real consequence on either side:
+
+| reading | instant | what happens |
+|---|---|---|
+| midnight IST, 1 Jan | `2026-12-31T18:30Z` | **every trialling kitchen stops taking orders at 18:30 IST on New Year's Eve** — peak dinner on the busiest night of the year |
+| **midnight UTC, 1 Jan** | **`2027-01-01T00:00:00Z`** | 05:30 IST on 1 January: that night finishes, and the kitchen closes before breakfast |
+| end of 1 Jan IST | `2027-01-01T18:30Z` | a further free day nobody asked for |
+
+The middle one, and it is also the literal reading in the only timezone this
+codebase stores — `app/core/db.py` is UTC throughout and nothing in
+`app/billing/` has ever handled IST. It hands a restaurant 5h30m more than the
+IST reading and never less, so the error is in the restaurant's favour, which
+is the same tie-break §146 applied to delivery distance.
+
+`test_midnight_utc_so_a_new_years_eve_dinner_finishes` asserts the instant is
+past `2026-12-31T18:30Z`, so this is a decision the suite holds rather than a
+constant somebody can quietly re-interpret.
+
+### A fourth refusal, which fires with no deploy and nobody changing anything
+
+`start_trial` had three refusals, all about the restaurant's own record. The new
+one is about the calendar, so it is **checked first and before any query**:
+
+```python
+if _now() >= TRIAL_ENDS_AT:
+    raise TrialRefused("The free trial offer closed on 1 January 2027. …")
+```
+
+⚠️ **AND THE WORDING IS LOAD-BEARING.** After the date, the record-specific
+refusals are all still *false* for a brand-new restaurant — so without this,
+the rep would be told *"this restaurant has already used its free trial"* about
+a restaurant created five minutes ago, and would go looking for a bug in the
+row. The message says the offer closed and that nothing is wrong with the
+restaurant.
+
+⚠️ **THE FEATURE SWITCHES ITSELF OFF, AND LAPSING LOOKS IDENTICAL TO
+DECIDING.** No flag, no deploy: on 1 January every caller starts being refused.
+Extending the offer is an edit to one constant; ending it deliberately is
+deleting the trial. From outside, a date nobody revisited is indistinguishable
+from a date somebody chose. Whoever is here in December should pick one.
+
+### ⚠️ IT DOES NOT MOVE A TRIAL THAT HAS ALREADY STARTED, AND THAT NOW CUTS BOTH WAYS
+
+`trial_ends_at` is copied at `start_trial` and never re-read — the frozen-window
+rule `models/subscription.py` states, so that nobody mid-trial gains or loses
+days because a constant was edited.
+
+Under a duration that rule only ever protected people. Under a deadline it
+produces an oddity: **a restaurant that started a 30-day trial yesterday ends
+in November, while one onboarded tomorrow runs to January.** The earlier
+customer gets less.
+
+Left as-is, deliberately:
+
+* **Nobody is affected.** Production has one tenant (restaurant 19) and no
+  trial is running, checked before making the change.
+* Moving live trials would mean a backfill that rewrites a window a restaurant
+  was already told the length of — the exact thing the frozen-window rule
+  exists to forbid, and not something to smuggle into a constant change.
+
+If a trial does start before this ships somewhere, extending it is a one-row
+update and a deliberate act. It is not automatic and should not be.
+
+### The copy could not stay a duration
+
+§242 walked nine surfaces to change "7" to "one month". Every one of them had to
+change again, and **this time the sentence shape changes, not just the number**:
+"a one-month free trial" is a mis-sale in December, when the honest offer is
+four days. They all name the date now.
+
+The two on `(kitchens)/page.tsx` matter most — it is the public restaurant-facing
+page (§84, §85), so it is a term offered to somebody who has not signed:
+
+> *"Onboard before 1 January 2027 and the trial is free until then — however
+> early you join."*
+
+⚠️ **AND THAT PAGE NOW CARRIES AN EXPIRY DATE IN PROSE.** On 2 January it is
+false copy on a public page, with nothing that fails when it goes stale. The
+same hazard the constant has, on a surface no test reads — `RUNBOOK.md` was two
+decisions stale for exactly this reason (§242).
+
+### Verified
+
+Full backend suite exit 0, `npx tsc --noEmit` clean, `tests/billing` +
+`test_admin_onboard` + `test_cashfree_checkout` run first. Four new tests: the
+shared date across two restaurants started at different moments, the UTC
+instant, the self-closing refusal and its wording, and a trial started before
+the deadline surviving it.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `TRIAL_DAYS` deleted; `TRIAL_ENDS_AT = 2027-01-01T00:00:00Z` |
+| Added | a fourth refusal — the offer closed — checked before any query, worded so it does not read as a fault in the row |
+| Changed | nine surfaces again, from a duration to a date; the two public ones state 1 January 2027 |
+| Added | four tests, including the instant itself and the New Year's Eve reasoning |
+| Pinned | a trial already started is untouched by the deadline |
+| Open | the deadline cuts the other way for anyone who started under §242 — nobody today, and a backfill if ever |
+| Open | public copy carries a date that goes stale on 2 January with nothing to catch it |
+| Open | still no legal document mentions the trial at all (§242) |

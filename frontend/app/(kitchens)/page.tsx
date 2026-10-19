@@ -165,7 +165,7 @@ const FAQ: readonly Faq[] = [
   },
   {
     q: "Can I try Dine before paying for a plan?",
-    a: "Ask our team about the one-month free trial during onboarding. It is available once per restaurant. When the trial ends, new orders pause until a paid plan is activated.",
+    a: "Onboard before 1 January 2027 and the trial is free until then — however early you join. Ask our team during onboarding. It is available once per restaurant, and when it ends new orders pause until a paid plan is activated.",
   },
   {
     q: "Can I send offers and reminders?",
@@ -428,7 +428,7 @@ export default function KitchensPage() {
             </p>
             <p className="mt-4 text-sm text-kitchen-ink-3">
               Delivery, applicable taxes, payment processing and paid campaigns
-              are separate. Ask about a one-month free trial during onboarding.
+              are separate. Onboard before 1 January 2027 and ask about a free trial until then.
             </p>
           </div>
         </Section>

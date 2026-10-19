@@ -250,28 +250,96 @@ async def test_paying_after_expiry_reopens_through_the_ordinary_gate(
     assert restaurant.accepts_orders is True
 
 
-async def test_a_trial_runs_one_month(db, restaurant):
-    """⚠️ THE LENGTH ITSELF, NOT JUST THAT `days_left` AGREES WITH IT.
+async def test_every_trial_ends_on_the_same_date(db, restaurant):
+    """⚠️ THE DEADLINE ITSELF, AND THAT IT IS NOT A DURATION (§243).
 
-    `test_the_countdown_never_reads_zero_while_open` asserts
-    `days_left() == TRIAL_DAYS`, which holds for ANY value of the constant —
-    useful for the rounding rule it is about, and no check on the commercial
-    term at all. The trial was seven days until 2026-10-19 and is one month
-    now (§242), and nothing in the suite would have noticed either way.
+    `test_the_countdown_never_reads_zero_while_open` only ever asserted that
+    `days_left` agreed with the configured window, which held for any value and
+    said nothing about the commercial term. The term has now changed shape
+    twice — 7 days, then 30, now a shared date — and before this test nothing
+    in the suite would have noticed any of it.
 
-    Asserted against the constant AND against 30, because the point is the
-    promise made to a restaurant, not the arithmetic: a reader who changes the
-    constant has to come here and change the number a rep says out loud.
+    Two restaurants, started at different moments, must land on ONE instant.
+    That is the whole difference between a launch offer and a per-restaurant
+    window, and it is the property a reader reaching for `started + something`
+    would break.
+    """
+    from app.models.restaurant import Restaurant
+
+    await _subscription(db, restaurant)
+    first = await trial.start_trial(db, restaurant)
+    await db.commit()
+
+    later = Restaurant(slug="rest_test_002", name="Second Kitchen", tax_rate=0.05)
+    db.add(later)
+    await db.commit()
+    await db.refresh(later)
+    await _subscription(db, later)
+    second = await trial.start_trial(db, later)
+
+    assert trial.TRIAL_ENDS_AT == datetime(2027, 1, 1, tzinfo=UTC)
+    assert trial._aware(first.trial_ends_at) == trial.TRIAL_ENDS_AT
+    assert trial._aware(second.trial_ends_at) == trial.TRIAL_ENDS_AT
+    # Started apart, ending together — so the window lengths actually differ.
+    assert first.trial_started_at != second.trial_started_at
+
+
+async def test_midnight_utc_so_a_new_years_eve_dinner_finishes(db, restaurant):
+    """⚠️ THE 5h30m THAT DECIDES WHETHER KITCHENS CLOSE MID-SERVICE.
+
+    Midnight IST on 1 January is `2026-12-31T18:30Z` — peak dinner on the
+    busiest night of the year, when every trialling kitchen would stop taking
+    orders mid-rush. Midnight UTC is 05:30 IST on 1 January, after that night
+    has finished. The instant is a commercial decision, not a formatting
+    detail, so it is asserted rather than left to whoever edits the constant.
+    """
+    assert trial.TRIAL_ENDS_AT.tzinfo is UTC
+    assert trial.TRIAL_ENDS_AT > datetime(2026, 12, 31, 18, 30, tzinfo=UTC)
+
+
+async def test_the_offer_closes_itself_and_says_so(db, restaurant, monkeypatch):
+    """⚠️ IT WILL START REFUSING WITH NO DEPLOY AND NOBODY CHANGING ANYTHING.
+
+    Once the date passes, every caller is refused for a reason that has nothing
+    to do with the restaurant in front of the rep. Checked FIRST, and worded so
+    it cannot be mistaken for a fault in the row — a rep told "this restaurant
+    has already used its free trial" about a brand-new restaurant goes looking
+    for a bug that is not there.
     """
     await _subscription(db, restaurant)
-    before = datetime.now(UTC)
-    subscription = await trial.start_trial(db, restaurant)
+    monkeypatch.setattr(
+        trial, "_now", lambda: datetime(2027, 1, 1, 0, 0, 1, tzinfo=UTC)
+    )
 
-    assert trial.TRIAL_DAYS == 30
-    window = subscription.trial_ends_at - subscription.trial_started_at
-    assert window == timedelta(days=30)
-    # Frozen at start, so it is anchored to when the trial began and not to now.
-    assert subscription.trial_started_at >= before
+    with pytest.raises(trial.TrialRefused) as refused:
+        await trial.start_trial(db, restaurant)
+
+    message = str(refused.value)
+    assert "1 January 2027" in message
+    assert "Nothing is wrong with this restaurant" in message
+    # And it is the OFFER that closed, not any of the record-specific refusals.
+    assert "already used" not in message
+
+
+async def test_a_trial_started_before_the_deadline_is_untouched_by_it(
+    db, restaurant, monkeypatch
+):
+    """⚠️ THE DATE PASSING DOES NOT RETROACTIVELY SHORTEN A LIVE TRIAL.
+
+    `trial_ends_at` is copied at `start_trial` and never re-read, so a
+    restaurant that got in before the deadline keeps exactly the window it was
+    given. `expire_due` is what closes it, on its own clock.
+    """
+    await _subscription(db, restaurant)
+    subscription = await trial.start_trial(db, restaurant)
+    assert trial._aware(subscription.trial_ends_at) == trial.TRIAL_ENDS_AT
+
+    monkeypatch.setattr(
+        trial, "_now", lambda: datetime(2026, 12, 25, tzinfo=UTC)
+    )
+    # A week to go on Christmas Day, and still trialling.
+    assert subscription.trialling is True
+    assert trial.days_left(subscription) == 7
 
 
 async def test_the_countdown_never_reads_zero_while_open(db, restaurant):
@@ -279,8 +347,6 @@ async def test_the_countdown_never_reads_zero_while_open(db, restaurant):
     nobody believes the next time it says something."""
     await _subscription(db, restaurant)
     subscription = await trial.start_trial(db, restaurant)
-
-    assert trial.days_left(subscription) == trial.TRIAL_DAYS
 
     subscription.trial_ends_at = datetime.now(UTC) + timedelta(minutes=5)
     assert trial.days_left(subscription) == 1

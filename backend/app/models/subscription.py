@@ -68,7 +68,7 @@ class SubscriptionStatus(str, enum.Enum):
     #: for the decision this reverses.
     pending_mandate = "pending_mandate"
 
-    #: A month of a plan's features, paid for by nobody.
+    #: A plan's features, paid for by nobody, until `trial.TRIAL_ENDS_AT`.
     #:
     #: ⚠️ **THIS REVERSES §124's RULE FOR A WEEK, DELIBERATELY.** That rule is
     #: "nothing trades before the money has moved once", and `golive.paid()`
@@ -234,7 +234,7 @@ class Subscription(Base):
     trial_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True)
     )
-    #: ⚠️ FROZEN AT START, NEVER RECOMPUTED AS "started + TRIAL_DAYS". A window that
+    #: ⚠️ COPIED FROM `trial.TRIAL_ENDS_AT` AT START AND NEVER RE-READ. A window that
     #: is derived on every read moves when the constant does, and a restaurant
     #: mid-trial would silently gain or lose days because somebody edited a
     #: number. The same reason `payouts.amount_paise` is frozen.

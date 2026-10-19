@@ -1,7 +1,20 @@
-"""A month of a plan, paid for by nobody.
+"""A plan paid for by nobody, until a date in the calendar.
 
-⚠️ **THIS REVERSES §124's RULE FOR A MONTH, AND THAT IS THE POINT RATHER THAN
-A SIDE EFFECT.** The rule is "nothing trades before the money has moved once", and
+⚠️ **THE TRIAL IS A DEADLINE, NOT A DURATION, AND THAT IS THE WHOLE SHAPE OF
+THIS MODULE SINCE §243.** Every trial ends at `TRIAL_ENDS_AT` — the same
+instant for everybody — so what a restaurant gets depends on when it onboards:
+seventy days in October, four days after Christmas, and nothing at all once the
+date passes. It was a fixed 7 days until 2026-10-19 and a fixed 30 until
+2026-10-20.
+
+⚠️ **SO `start_trial` CAN REFUSE FOR A REASON THAT HAS NOTHING TO DO WITH THE
+RESTAURANT.** The fourth refusal below is "the offer has closed", and it will
+begin firing for every caller on its own, with no deploy and nobody having
+changed anything. That is intended; what must not happen is it reading as a
+fault in the restaurant's record. See the message.
+
+⚠️ **THIS REVERSES §124's RULE UNTIL THAT DATE, AND THAT IS THE POINT RATHER
+THAN A SIDE EFFECT.** The rule is "nothing trades before the money has moved once", and
 `golive.paid()` still enforces it word for word — untouched. What changed is
 that `ready_to_open` asks `entitled()`, which is `paid() OR trialling()`. A
 reader who instead widens `paid()` has erased the distinction: everything that
@@ -36,14 +49,14 @@ WHAT EXPIRY ACTUALLY DOES
 `pending_mandate` is where a newly onboarded restaurant already sits, so
 converting afterwards needs no bespoke path: the owner completes checkout, the
 first charge lands, and `open_if_ready` reopens the kitchen through the ordinary
-gate. The trial is a one-month detour that rejoins the normal road.
+gate. The trial is a detour that rejoins the normal road.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,20 +67,30 @@ from app.models.subscription import Subscription, SubscriptionStatus
 
 log = logging.getLogger("nokvo.billing.trial")
 
-#: How long a trial runs. ⚠️ CHANGING THIS DOES NOT MOVE AN EXISTING TRIAL —
-#: `trial_ends_at` is frozen at start precisely so a restaurant mid-trial cannot
-#: gain or lose days because somebody edited a number. It was 7 until
-#: 2026-10-19.
+#: When every trial ends, whenever it started. A launch offer with a deadline,
+#: not a per-restaurant window.
 #:
-#: ⚠️ **ONE MONTH IS 30 DAYS HERE, NOT A CALENDAR MONTH, AND THAT IS A CHOICE.**
-#: A calendar month would make the trial 28, 29, 30 or 31 days depending on when
-#: a rep happened to onboard, so two restaurants told "one month" in the same
-#: week would get different windows — and `days_left` counts days, so the
-#: difference would be on the owner's screen. It would also need month
-#: arithmetic (`relativedelta`, a dependency this backend does not have) for a
-#: commercial term that nobody states to the day. A fixed 30 is the same promise
-#: to everybody.
-TRIAL_DAYS = 30
+#: ⚠️ **MIDNIGHT UTC, WHICH IS 05:30 IST ON 1 JANUARY — AND THE ALTERNATIVE
+#: WOULD CLOSE KITCHENS DURING NEW YEAR'S EVE DINNER.** Midnight IST on 1
+#: January is `2026-12-31T18:30Z`, which is peak dinner service on the busiest
+#: night of the year: every trialling kitchen would stop taking orders mid-rush.
+#: This instant is both the literal reading of "1 January 2027" in the only
+#: timezone this codebase stores (`app/core/db.py` is UTC throughout, and
+#: nothing in `app/billing/` has ever handled IST) and the one that lets that
+#: night finish. It hands diners 5h30m more than an IST reading, never less.
+#:
+#: ⚠️ **CHANGING THIS DOES NOT MOVE A TRIAL THAT HAS ALREADY STARTED.**
+#: `trial_ends_at` is copied from here at `start_trial` and never recomputed —
+#: `models/subscription.py` has the reason. So moving the date forward does not
+#: extend anybody already on a trial, and moving it back does not cut them off.
+#: Both would need a deliberate backfill, which is its own change.
+#:
+#: ⚠️ **AND WHEN THIS DATE PASSES THE FEATURE TURNS ITSELF OFF.** No deploy, no
+#: flag: `start_trial` simply refuses everybody. Extending the offer is an edit
+#: here; ending it deliberately is deleting the trial, and letting it lapse by
+#: accident looks identical to both from the outside. Whoever is here in
+#: December should decide which one they mean.
+TRIAL_ENDS_AT = datetime(2027, 1, 1, tzinfo=UTC)
 
 #: What a trial unlocks. **The 1-month plan** — `Nokvo Dine access`, which in
 #: machine terms is every feature flag FALSE: no marketing, no analytics, no
@@ -119,10 +142,16 @@ def days_left(subscription: Subscription | None) -> int | None:
 async def start_trial(db: AsyncSession, restaurant: Restaurant) -> Subscription:
     """Put this restaurant on a free trial. Once, ever.
 
-    ⚠️ **THREE REFUSALS, AND EACH IS A DIFFERENT KIND OF "NO".** They are
+    ⚠️ **FOUR REFUSALS, AND EACH IS A DIFFERENT KIND OF "NO".** They are
     separate messages rather than one because the remedies differ completely:
-    one is "you have had yours", one is "you already have a plan", and one is
-    "there is nothing to attach this to".
+    one is "the offer has closed", one is "you have had yours", one is "you
+    already have a plan", and one is "there is nothing to attach this to".
+
+    ⚠️ **THE FIRST ONE IS NOT ABOUT THIS RESTAURANT AT ALL**, and it is checked
+    first for that reason: after `TRIAL_ENDS_AT` the answer is the same for
+    every caller and none of the record-specific refusals below is the truth. A
+    rep who read "this restaurant has already used its free trial" about a
+    brand-new restaurant would go looking for a bug in the row.
 
     ⚠️ IT DOES NOT REQUIRE THE TERMS TO BE ACCEPTED FIRST, and that is not an
     omission. `open_if_ready` is written so acceptance and entitlement can land
@@ -141,6 +170,16 @@ async def start_trial(db: AsyncSession, restaurant: Restaurant) -> Subscription:
     # only truthful if its SELECT can see the caller's work, and a second caller
     # would otherwise walk into the same trap. Flushing cannot commit anything —
     # the transaction is still the caller's to commit or roll back.
+    # ⚠️ BEFORE THE FLUSH AND BEFORE ANY QUERY. It needs nothing from the
+    # database, and asking the database first would make an expired offer look
+    # like whatever the row happens to say.
+    if _now() >= TRIAL_ENDS_AT:
+        raise TrialRefused(
+            f"The free trial offer closed on "
+            f"{TRIAL_ENDS_AT:%-d %B %Y}. Nothing is wrong with this "
+            f"restaurant — the trial ran until that date for everybody who "
+            f"onboarded before it, and a plan has to be agreed instead."
+        )
     await db.flush()
     subscription = await db.scalar(
         select(Subscription).where(Subscription.restaurant_id == restaurant.id)
@@ -192,7 +231,10 @@ async def start_trial(db: AsyncSession, restaurant: Restaurant) -> Subscription:
     subscription.term_months = plan.months
     subscription.status = SubscriptionStatus.trialing
     subscription.trial_started_at = started
-    subscription.trial_ends_at = started + timedelta(days=TRIAL_DAYS)
+    # ⚠️ THE SHARED DEADLINE, NOT `started + something`. Two restaurants
+    # onboarded two months apart end on the same day, which is what makes this
+    # a launch offer rather than a per-restaurant window.
+    subscription.trial_ends_at = TRIAL_ENDS_AT
 
     log.warning(
         "restaurant %s started its free trial: %s features until %s",

@@ -74,9 +74,11 @@ single-use and must not be spent on a restaurant that cannot then be opened.
 Entering the pay step is also where the restaurant **stops being a draft** and is
 created server-side, because a payment needs something to be paid for.
 
-The trial (README §141, §242) is **one month (30 days)**, once ever, and
-unlocks the **1-month** plan's features — narrowed from the 6-month plan's in
-§214, which this line had not caught up with. `golive.entitled()` is `paid() OR trialling()`. ⚠️ **Do not widen
+The trial (README §141, §242, §243) runs to a **fixed shared deadline — 1
+January 2027 (`trial.TRIAL_ENDS_AT`, midnight UTC)** — rather than for a set
+number of days, so what a restaurant gets depends on when it onboards and
+`start_trial` refuses everybody once the date passes. Once ever, and it unlocks
+the **1-month** plan's features (narrowed in §214). `golive.entitled()` is `paid() OR trialling()`. ⚠️ **Do not widen
 `paid()` to include a trial** — `why_not`, the reports and anything added later
 would start answering yes for a restaurant that has paid nothing.
 
