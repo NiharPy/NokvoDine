@@ -1,7 +1,7 @@
-"""Seven days of a plan, paid for by nobody.
+"""A month of a plan, paid for by nobody.
 
-⚠️ **THIS REVERSES §124's RULE FOR A WEEK, AND THAT IS THE POINT RATHER THAN A
-SIDE EFFECT.** The rule is "nothing trades before the money has moved once", and
+⚠️ **THIS REVERSES §124's RULE FOR A MONTH, AND THAT IS THE POINT RATHER THAN
+A SIDE EFFECT.** The rule is "nothing trades before the money has moved once", and
 `golive.paid()` still enforces it word for word — untouched. What changed is
 that `ready_to_open` asks `entitled()`, which is `paid() OR trialling()`. A
 reader who instead widens `paid()` has erased the distinction: everything that
@@ -36,7 +36,7 @@ WHAT EXPIRY ACTUALLY DOES
 `pending_mandate` is where a newly onboarded restaurant already sits, so
 converting afterwards needs no bespoke path: the owner completes checkout, the
 first charge lands, and `open_if_ready` reopens the kitchen through the ordinary
-gate. The trial is a seven-day detour that rejoins the normal road.
+gate. The trial is a one-month detour that rejoins the normal road.
 """
 
 from __future__ import annotations
@@ -56,15 +56,25 @@ log = logging.getLogger("nokvo.billing.trial")
 
 #: How long a trial runs. ⚠️ CHANGING THIS DOES NOT MOVE AN EXISTING TRIAL —
 #: `trial_ends_at` is frozen at start precisely so a restaurant mid-trial cannot
-#: gain or lose days because somebody edited a number.
-TRIAL_DAYS = 7
+#: gain or lose days because somebody edited a number. It was 7 until
+#: 2026-10-19.
+#:
+#: ⚠️ **ONE MONTH IS 30 DAYS HERE, NOT A CALENDAR MONTH, AND THAT IS A CHOICE.**
+#: A calendar month would make the trial 28, 29, 30 or 31 days depending on when
+#: a rep happened to onboard, so two restaurants told "one month" in the same
+#: week would get different windows — and `days_left` counts days, so the
+#: difference would be on the owner's screen. It would also need month
+#: arithmetic (`relativedelta`, a dependency this backend does not have) for a
+#: commercial term that nobody states to the day. A fixed 30 is the same promise
+#: to everybody.
+TRIAL_DAYS = 30
 
 #: What a trial unlocks. **The 1-month plan** — `Nokvo Dine access`, which in
 #: machine terms is every feature flag FALSE: no marketing, no analytics, no
 #: priority.
 #:
 #: ⚠️ **IT WAS `reminders_6` AND NARROWING IT IS THE POINT, NOT A TYPO.** A
-#: trial is a way in, not a sample of the expensive plans: seven free days that
+#: trial is a way in, not a sample of the expensive plans: free days that
 #: carried twice-weekly marketing and the analytics pages gave away the exact
 #: things the 3-, 6-, 9- and 12-month plans are sold ON, to somebody who may
 #: never pay. What a trial is for is proving the kitchen can take orders over

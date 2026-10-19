@@ -876,7 +876,8 @@ refusing preflight, not a flag day).
 | 2026-09-21 | **No row is an answer, and it is the opposite of the obvious one.** A request that reaches the route writes a row BEFORE it sends anything, so an empty table does not mean sending is broken — it means nothing was ever asked to send, i.e. the number typed matched no `owner_phone`. |
 | 2026-09-21 | **Phone numbers are printed as their last four digits.** A diagnose report is read in a workflow log by anyone who can dispatch one, and an owner's mobile is the credential the whole sign-in rests on — the same care `send-errors` takes with a diner's message body. |
 | 2026-09-21 | **A task that opens a database must import `SessionLocal` INSIDE the function.** The module-level binding is resolved at import time, so the documented test patch on `app.core.db` cannot reach it — and it fails silently rather than loudly, opening the real `DATABASE_URL`, which on a laptop is a months-old sqlite file. Caught by a test failing on a column that has existed for weeks. |
-| 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). |
+| 2026-10-19 | **The free trial is one month, expressed as 30 days.** Was 7. A calendar month would hand two restaurants told "one month" in the same week different windows, and `days_left` counts days — so the difference would show on the owner's screen. See [§242](#242-the-free-trial-becomes-one-month-2026-10-19). |
+| 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). ⚠️ Both numbers have moved: one month since §242, the 1-month plan since §214. |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
 | 2026-09-17 | **Trial expiry is the first thing in `app/billing/` that closes a kitchen**, which `golive.py` otherwise forbids to protect §71.6. The exception is a restaurant that never paid at the end of a known window — not a failed charge on a paying one — and must stay that narrow. |
 | 2026-09-17 | **A trial grants marketing and never `priority`.** §64's fairness rules constrain paid placement, and a free trial buying promoted ranking would rank an unpaid restaurant above paying ones. |
@@ -17257,6 +17258,12 @@ Full suite: 3774 passed, 21 skipped. Frontend builds and type-checks.
 
 ## 141. Seven days of a plan, paid for by nobody (2026-09-17)
 
+⚠️ **TWO NUMBERS IN THIS SECTION HAVE SINCE MOVED, AND THE SECTION IS LEFT AS
+IT WAS WRITTEN.** The trial is **one month** since [§242](#242-the-free-trial-becomes-one-month-2026-10-19),
+not seven days, and it grants the **1-month** plan's features since §214, not
+the 6-month plan's. Everything else below still holds — the two reversals, the
+narrowness of each, and why `paid()` must not be widened.
+
 A restaurant may be onboarded onto a **7-day free trial** instead of a first
 payment. It unlocks the 6-month plan's features, it closes on day 7, and a
 restaurant may do it **once, ever**.
@@ -29008,3 +29015,107 @@ ceiling. One tenant is covered by watching. Ten is not.
 | Open | a POOL increase request for `mistral-small-2503` in southindia — 20/20, and the `simple` tier |
 | Open | partition `prompt_cache_key` by restaurant |
 | Open | one alert that reaches a person |
+
+---
+
+## 242. The free trial becomes one month (2026-10-19)
+
+> Can you change free trial tenure from 7 days to 1 month?
+
+`TRIAL_DAYS = 7` became `TRIAL_DAYS = 30`. One constant decides the behaviour;
+the rest of this change is the **nine other places that stated the number to a
+person**, which is the part a one-line diff would have left lying.
+
+### ⚠️ ONE MONTH IS 30 DAYS, NOT A CALENDAR MONTH, AND THAT IS A DECISION
+
+A calendar month would make the trial 28, 29, 30 or 31 days depending on the day
+a rep happened to onboard — so two restaurants told "one month" in the same week
+would get different windows, and because `days_left` counts DAYS the difference
+would be on the owner's own screen. It would also need month arithmetic
+(`relativedelta`, a dependency this backend does not carry) for a commercial
+term nobody states to the day.
+
+A fixed 30 is the same promise to everybody. Recorded here so it is not
+re-litigated as an oversight.
+
+### ⚠️ IT MOVES NO TRIAL THAT HAS ALREADY STARTED, BY EXISTING DESIGN
+
+`trial_ends_at` is frozen at `start_trial` and never recomputed —
+`models/subscription.py` says why in capitals: *"a window that a restaurant is
+mid-trial inside would silently gain or lose days because somebody edited a
+number."* So every trial running today keeps its seven days and only trials
+started from now on get thirty. That is the correct behaviour and it is not a
+migration: there is nothing to backfill, and backfilling would be the bug.
+
+Live state at the time of the change: the only tenant is restaurant 19 and no
+trial was running, so nothing is split across the two lengths in practice.
+
+### Where the number was written down
+
+| | |
+|---|---|
+| `billing/trial.py` | the constant, and the module docstring's "Seven days" / "seven-day detour" |
+| `models/subscription.py` | `trial_ends_at`'s comment, which hard-coded "started + 7 days" — now names the constant instead |
+| `schemas/admin.py` | `free_trial`'s description |
+| `lib/api.ts` | two doc comments on the client |
+| `MoneyStep.tsx` | "Start with a 7-day free trial", and "After seven days new orders stop" |
+| `PayStep.tsx` | the created-confirmation, and the same "after seven days" sentence |
+| `admin/restaurants/new` | the no-payment summary line |
+| `(kitchens)/page.tsx` | the public FAQ answer and the pricing note — **the only two a restaurant reads before signing** |
+| `RUNBOOK.md` | and it was also still claiming the 6-month plan's features (see below) |
+
+⚠️ **THE TWO PUBLIC ONES ARE THE ONES THAT MATTER.** `(kitchens)/page.tsx` is
+the restaurant-facing landing page (§84, §85): a stale "seven-day free trial"
+there is a term offered to somebody who has not signed yet, which is a different
+kind of wrong from a stale developer comment.
+
+### No legal document needed a new version, and that is worth knowing
+
+§175 and §186 both establish that the agreement has to state what was agreed, so
+the first question was which terms version describes the trial. **None of them
+do** — `grep -ri trial app/legal/` is empty across customer-terms v1–v6 and
+restaurant terms v1–v8.
+
+So no v9, and no re-acceptance. But the reason is that the trial has never been
+in the terms at all, which is a real gap rather than a convenience: §215 already
+records that *"a trial is sold with no plan, no price and no payment"*, and the
+document a restaurant accepts is silent about a month of free service and what
+happens at the end of it. **Not fixed here** — a terms version is its own change
+with its own re-acceptance, and smuggling one into a constant change is how
+nobody notices it happened.
+
+### `RUNBOOK.md` was two decisions stale
+
+It read *"The trial (README §141) is 7 days, once ever, and unlocks the 6-month
+plan's features."* The second half had been false since **§214** narrowed the
+grant to `basic_1` a week earlier, and nothing caught it because the runbook is
+prose that no test reads. Both halves are corrected.
+
+### A test that pins the term, because none did
+
+`test_the_countdown_never_reads_zero_while_open` asserted
+`days_left() == TRIAL_DAYS` — which holds for *any* value of the constant. It is
+the right assertion for the rounding rule it is about and **no check on the
+commercial term whatsoever**: the trial could have been changed to a day or a
+year and the suite would have stayed green.
+
+`test_a_trial_runs_one_month` asserts the window is `timedelta(days=30)` **and**
+that `TRIAL_DAYS == 30`, deliberately duplicating the constant. The point is the
+promise made to a restaurant, not the arithmetic — so a reader who edits the
+constant has to come and change the number a rep says out loud.
+
+### Verified
+
+Full backend suite green (exit 0). `npx tsc --noEmit` clean. `tests/billing`,
+`test_admin_onboard` and `test_cashfree_checkout` run separately first, because
+those are the three that drive a trial end to end.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `TRIAL_DAYS` 7 → 30, and nine surfaces that stated it |
+| Fixed | `RUNBOOK.md` still claimed the 6-month plan's features, false since §214 |
+| Added | `test_a_trial_runs_one_month` — the term itself, which nothing asserted |
+| Pinned | an in-flight trial keeps the length it started with; there is nothing to migrate |
+| Open | no legal document mentions the trial at all — a terms version, deliberately not smuggled in here |

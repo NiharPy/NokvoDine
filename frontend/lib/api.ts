@@ -2611,7 +2611,7 @@ export type CreateRestaurantInput = {
    *  opinion about a price. It DOES refuse a number outside the range. */
   monthly_paise?: number;
   business_type: BusinessType;
-  /** Start a 7-day free trial instead of collecting a first payment.
+  /** Start a one-month free trial instead of collecting a first payment.
    *
    *  ⚠️ **A TRIAL IS SOLD WITH NO PLAN AND NO PRICE (§215), AND THE API
    *  REFUSES BOTH.** This used to require `plan_code` on the grounds that it
@@ -2829,7 +2829,7 @@ export type SubscriptionView = {
   plan_label: string;
   status:
     | "pending_mandate"
-    /** Seven days of the 1-month plan's features (§214), paid for by nobody,
+    /** One month of the 1-month plan's features (§214), paid for by nobody,
      *  with no plan or price agreed at all (§215). Serves
      *  like `active`; reverts to `pending_mandate` when the window closes. */
     | "trialing"

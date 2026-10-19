@@ -1,7 +1,7 @@
-"""Seven days of a plan, paid for by nobody.
+"""A month of a plan, paid for by nobody.
 
-⚠️ **THIS FEATURE REVERSES §124 FOR A WEEK**, and these tests exist to hold the
-reversal to exactly that. §124's rule is "nothing trades before the money has
+⚠️ **THIS FEATURE REVERSES §124 FOR A MONTH**, and these tests exist to hold
+the reversal to exactly that. §124's rule is "nothing trades before the money has
 moved once"; `golive.paid()` still means precisely that and is untouched, and
 what a trial changes is `entitled()` — `paid() OR trialling()`. The first test
 below asserts `paid()` did not quietly widen, because a change there would make
@@ -248,6 +248,30 @@ async def test_paying_after_expiry_reopens_through_the_ordinary_gate(
         db, restaurant, accepted=True, subscription=subscription
     ) is True
     assert restaurant.accepts_orders is True
+
+
+async def test_a_trial_runs_one_month(db, restaurant):
+    """⚠️ THE LENGTH ITSELF, NOT JUST THAT `days_left` AGREES WITH IT.
+
+    `test_the_countdown_never_reads_zero_while_open` asserts
+    `days_left() == TRIAL_DAYS`, which holds for ANY value of the constant —
+    useful for the rounding rule it is about, and no check on the commercial
+    term at all. The trial was seven days until 2026-10-19 and is one month
+    now (§242), and nothing in the suite would have noticed either way.
+
+    Asserted against the constant AND against 30, because the point is the
+    promise made to a restaurant, not the arithmetic: a reader who changes the
+    constant has to come here and change the number a rep says out loud.
+    """
+    await _subscription(db, restaurant)
+    before = datetime.now(UTC)
+    subscription = await trial.start_trial(db, restaurant)
+
+    assert trial.TRIAL_DAYS == 30
+    window = subscription.trial_ends_at - subscription.trial_started_at
+    assert window == timedelta(days=30)
+    # Frozen at start, so it is anchored to when the trial began and not to now.
+    assert subscription.trial_started_at >= before
 
 
 async def test_the_countdown_never_reads_zero_while_open(db, restaurant):

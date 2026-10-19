@@ -735,7 +735,7 @@ class RestaurantCreateIn(BaseModel):
             )
         return value
 
-    #: Start a 7-day free trial instead of collecting a first payment.
+    #: Start a one-month free trial instead of collecting a first payment.
     #:
     #: ⚠️ **AND A TRIAL IS SOLD WITHOUT A PLAN OR A PRICE SINCE §215.** This
     #: field used to insist on `plan_code` precisely because it was "the only

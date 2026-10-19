@@ -561,7 +561,7 @@ export default function NewRestaurantPage() {
           step={step}
           subtitle={
             trial
-              ? "No payment and no plan today. The restaurant is created and opens on a 7-day trial; a plan is agreed when it converts."
+              ? "No payment and no plan today. The restaurant is created and opens on a one-month trial; a plan is agreed when it converts."
               : "The first month, collected now. The owner enters their own card or UPI ID."
           }
           problem={problem}

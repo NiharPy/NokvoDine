@@ -127,7 +127,7 @@ export default function PayStep({
         )}
         <div className="rounded-lg border border-sky-500/40 bg-sky-500/5 px-4 py-3">
           <p className="text-sm font-medium">
-            {created.restaurant.name} is created, on a 7-day free trial.
+            {created.restaurant.name} is created, on a one-month free trial.
           </p>
           <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
             Nothing has been charged and no plan has been agreed — that happens
@@ -137,7 +137,7 @@ export default function PayStep({
           </p>
         </div>
         <p className="mt-4 text-sm text-neutral-600 dark:text-neutral-400">
-          After seven days new orders stop until a plan is agreed and the first
+          After one month new orders stop until a plan is agreed and the first
           month is paid.
         </p>
       </div>
