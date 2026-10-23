@@ -113,3 +113,61 @@ async def test_it_prints_only_the_last_four_digits_of_a_number(
     await _fulfilment()
 
     assert DINER not in capsys.readouterr().out
+
+
+async def test_it_says_no_link_is_sent_when_diner_payments_are_off(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ **THE SECOND QUESTION THIS REPORT IS ASKED, AND IT USED TO ANSWER
+    ONLY THE FIRST.** "Why is there no payment link after ordering" was raised
+    twice and read out of the code both times, because `payments.enabled`
+    returns False on its FIRST line when the deployment switch is off — a
+    behaviour indistinguishable, from a diner's phone, from a broken Cashfree.
+    """
+    monkeypatch.setattr("app.core.config.settings.diner_payments_enabled", False)
+
+    await _fulfilment()
+
+    out = capsys.readouterr().out
+    assert "WHAT HAPPENS TO THE MONEY" in out
+    assert "DINER_PAYMENTS_ENABLED is false" in out
+    assert "straight to the kitchen" in out
+
+
+async def test_it_says_the_link_is_sent_when_diner_payments_are_on(
+    db, restaurant, capsys, monkeypatch
+):
+    """And that the kitchen is blind until it is paid — the half that makes an
+    unpaid order look like a quiet day rather than an error."""
+    monkeypatch.setattr("app.core.config.settings.diner_payments_enabled", True)
+
+    await _fulfilment()
+
+    out = capsys.readouterr().out
+    assert "link sent on placing" in out
+    assert "nothing until it is paid" in out
+
+
+async def test_a_row_with_no_vendor_under_splitting_is_unpaid_not_unordered(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ **THE WORDING IS THE TEST.** `payments.enabled` returning False
+    because a row has no `cashfree_vendor_id` is the GUARD WORKING: the order
+    is born `new` and the kitchen cooks it. The docstring on `payments.enabled`
+    describes the disaster that guard prevents — every order parked in
+    `pending_payment`, invisible — and a report that borrowed that sentence
+    would send somebody hunting for missing orders that were never missing.
+    """
+    monkeypatch.setattr("app.core.config.settings.diner_payments_enabled", True)
+    monkeypatch.setattr(
+        "app.core.config.settings.diner_payments_split_enabled", True
+    )
+    restaurant.cashfree_vendor_id = None
+    await db.commit()
+
+    await _fulfilment()
+
+    out = capsys.readouterr().out
+    assert "no cashfree_vendor_id" in out
+    assert "reaches the kitchen unpaid" in out
+    assert "no orders" not in out.lower(), "the guard works; orders still flow"

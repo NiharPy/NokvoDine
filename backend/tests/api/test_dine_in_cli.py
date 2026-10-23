@@ -596,3 +596,84 @@ async def test_status_says_how_each_kitchen_charges(
     round_row = next(l for l in out.splitlines() if "Charges Per Round" in l)
     assert "tab" in tab_row
     assert "per round" in round_row
+
+
+async def test_status_names_the_payment_switch_whatever_the_flow_switch_says(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ **ON BOTH BRANCHES OF `_setting_note`, WHICH IS WHY THIS ASSERTS
+    TWICE.** `ordering_table_flow_enabled` false returns early — but a scan
+    then falls back to §190's chat path, where a sitting still opens and rounds
+    are still placed, so the money answer is unchanged. Dropping the paragraph
+    on the early return would hide it in exactly the configuration somebody is
+    most likely to be reading this report under.
+    """
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", False
+    )
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.diner_payments_enabled", True
+    )
+
+    assert await status(db) == 0
+    assert "DINER_PAYMENTS_ENABLED is true" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.ordering_table_flow_enabled", True
+    )
+
+    assert await status(db) == 0
+    assert "DINER_PAYMENTS_ENABLED is true" in capsys.readouterr().out
+
+
+async def test_status_says_a_tab_is_billed_once_rather_than_per_round(
+    db, restaurant, capsys
+):
+    """The `tab` on a row is a word, and the word is the whole answer to "does
+    dine-in send a payment link after each round". Said in full once, in the
+    header, rather than left to be inferred from a three-letter column."""
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "billed ONCE, when staff settle the table" in out
+    assert "app/dine_in/settle.py" in out
+
+
+async def test_a_per_round_kitchen_with_payments_off_is_flagged_on_its_row(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ **THE ONE COMBINATION THAT READS AS CONFIGURED AND SENDS NOTHING.**
+    §230 made `dine_in_running_tab` a column, so a kitchen can be set to charge
+    per round while `diner_payments_enabled` is false — and then every round is
+    born `new`, the kitchen cooks it, and no diner is ever asked for money. The
+    row said `per round` and nothing contradicted it.
+    """
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.diner_payments_enabled", False
+    )
+    restaurant.dine_in_running_tab = False
+    await db.commit()
+
+    assert await status(db) == 0
+
+    out = capsys.readouterr().out
+    assert "per round" in out
+    assert "NO LINK is sent" in out
+
+
+async def test_a_tab_kitchen_is_not_flagged_for_the_payment_switch(
+    db, restaurant, capsys, monkeypatch
+):
+    """⚠️ AND THE FLAG MUST NOT FIRE ON A `tab` ROW, WHICH IS THE COMMON CASE.
+    A tab ignores the switch by design — the money is collected at settle — so
+    a warning there would be noise on every row of the report, and a report
+    that warns about every row is one nobody reads.
+    """
+    monkeypatch.setattr(
+        "app.dine_in.enable.settings.diner_payments_enabled", False
+    )
+    assert restaurant.dine_in_running_tab is True, "the default, stated"
+
+    assert await status(db) == 0
+
+    assert "NO LINK is sent" not in capsys.readouterr().out

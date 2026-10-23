@@ -1115,6 +1115,14 @@ def _settings_report() -> int:
     deployment it is meant to protect. This reports the same verdict from
     inside the running container, so the answer is known before anything
     depends on it.
+
+    ⚠️ **AND IT NOW PRINTS ONE SETTING THE GUARD DOES NOT READ.** Everything
+    above `diner payments` is something `_unsafe` can refuse a boot over; that
+    one is a commercial switch and no boot ever turned on it. It is here
+    because it is the setting most often asked about from outside the
+    container and the only one whose effect is invisible from every other
+    report — `payments.enabled` returns False on its FIRST line when it is
+    off, and the symptom is a diner who is never sent a payment link.
     """
     from app.core.config import settings
     from app.core.deployment import _unsafe
@@ -1128,6 +1136,33 @@ def _settings_report() -> int:
           f" ({len(settings.secret_key)} chars)")
     print(f"whatsapp_app_secret  "
           f"{'set' if settings.whatsapp_app_secret else 'UNSET'}")
+
+    # ⚠️ **WHETHER AN ORDER IS BORN PAYABLE AT ALL.** With this false,
+    # `place_order` births every delivery and collection order `new`, the
+    # kitchen sees it immediately and NO payment link is ever sent — which is
+    # correct behaviour and indistinguishable, from a phone, from a broken
+    # Cashfree. §227 set it false when the pilot cohort was deleted, so that
+    # removing the cohort could not turn payments on for a trading restaurant;
+    # §238 set it true once that was deliberate. Asked twice from outside the
+    # container, answered both times by reading the code.
+    print(f"diner payments       {settings.diner_payments_enabled}")
+    # ⚠️ THE SECOND GATE, AND FALSE MEANS IT IS SKIPPED ENTIRELY. Where
+    # splitting is on, `payments.enabled` ALSO requires a `cashfree_vendor_id`
+    # on the restaurant row, and a row without one simply gets no link — the
+    # order is born `new` and the kitchen cooks it, with the money collected
+    # against the ledger. That is the guard WORKING: what it prevents is the
+    # order parked in `pending_payment` where nobody can see it, which is the
+    # disaster `payments.enabled`'s own docstring describes. False in
+    # production throughout (§166), so no vendor id is needed today.
+    print(f"  split (vendor ids) {settings.diner_payments_split_enabled}")
+    # ⚠️ **DINE-IN IS NOT ANSWERED BY EITHER LINE ABOVE AND MUST NOT LOOK LIKE
+    # IT IS.** A round ignores the switch while `restaurants.dine_in_running_tab`
+    # is true: the table is billed once, when staff settle it. §230 made that a
+    # COLUMN per kitchen, so there is no deployment-wide answer to print here —
+    # stating one would be the mistake §223 recorded, describing a per-tenant
+    # fact as configuration.
+    print("  dine-in            per restaurant — "
+          "`python -m app.dine_in.enable status`")
     print()
 
     problems = _unsafe(settings)
@@ -2152,6 +2187,48 @@ async def _fulfilment() -> int:
             print(f"  {row.id:>4}  {row.name[:38]:<38} {modes.value}{note}")
             if modes is FulfilmentModes.both:
                 asks.append(row)
+        print()
+
+        # ⚠️ **WHAT EACH OFFER DOES TO THE MONEY, WHICH IS A SECOND QUESTION
+        # WITH A SECOND ANSWER AND WAS ASKED AS THOUGH IT WERE THIS ONE.** The
+        # block above says what a diner may CHOOSE. This says what happens when
+        # they have chosen: delivery and collection take the same path —
+        # `place_order` births both `pending_payment` where `payments.enabled`,
+        # and `navigation._ask_for_payment` sends the Cashfree link INSTEAD of
+        # the "with the kitchen" confirmation — so one line answers for both.
+        #
+        # ⚠️ DINE-IN IS NOT HERE, AND THAT IS NOT AN OMISSION. A round ignores
+        # all of this while `dine_in_running_tab` is true; `app.dine_in.enable
+        # status` prints that column per row and is the only report that should.
+        #
+        # ⚠️ AND IT CALLS THE PREDICATE RATHER THAN RE-READING THE SWITCH.
+        # `payments.enabled` is three conditions; a report that checked only the
+        # first would be right until splitting is turned on and then wrong per
+        # restaurant, which is the kind of near-miss §223 is about.
+        from app.core.config import settings
+        from app.orders import payments
+
+        print("WHAT HAPPENS TO THE MONEY ON DELIVERY AND COLLECTION")
+        for row in restaurants:
+            if payments.enabled(row):
+                verdict = (
+                    "link sent on placing; kitchen sees nothing until it is paid"
+                )
+            elif not settings.diner_payments_enabled:
+                verdict = (
+                    "NO LINK — DINER_PAYMENTS_ENABLED is false, so the order "
+                    "goes straight to the kitchen"
+                )
+            else:
+                # ⚠️ NOT "no orders". `payments.enabled` returning False here is
+                # the GUARD working: the order is born `new` and the kitchen
+                # cooks it. What is missing is the money, collected against the
+                # ledger by `app/orders/settlements.py` instead.
+                verdict = (
+                    "NO LINK — splitting is on and this row has no "
+                    "cashfree_vendor_id; it reaches the kitchen unpaid"
+                )
+            print(f"  {row.id:>4}  {row.name[:30]:<30} {verdict}")
         print()
 
         if not asks:

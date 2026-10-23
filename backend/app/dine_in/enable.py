@@ -134,10 +134,18 @@ def _setting_note() -> str:
     check that does not happen. Deployment switch, then the column, and the
     column is the per-restaurant answer.
     """
+    # ⚠️ **SAID ON BOTH BRANCHES, BECAUSE A ROUND STILL HAPPENS WITHOUT THE
+    # FLOW.** `ordering_table_flow_enabled` false sends a table scan to §190's
+    # chat path, where a sitting opens and rounds are placed exactly as
+    # normal — so the money question has the same answer and dropping this
+    # paragraph on the early return would hide it in the one configuration
+    # where someone is most likely to be reading this report.
+    money = _money_note()
     if not settings.ordering_table_flow_enabled:
         return (
             "ordering_table_flow_enabled is FALSE for this deployment — no table "
             "scan reaches the Flow\n  anywhere, whatever the column below says."
+            f"\n{money}"
         )
     where = "every restaurant whose dine-in column below is on"
     # ⚠️ **A FALLBACK NOW, NOT THE ANSWER (§226).** This flag used to decide
@@ -149,28 +157,61 @@ def _setting_note() -> str:
     published = (
         "published" if settings.ordering_table_flow_published else "DRAFT mode"
     )
-    # ⚠️ **THE FOURTH GATE, ADDED LATE AND REPORTED HERE FOR §197's REASON.**
-    # §205 made how a table PAYS a deployment setting and this report did not
-    # grow with it — which is exactly the drift §197 wrote a test about. It
-    # decides what a diner is told after every round: with it off they are asked
-    # for money per round, and the round confirmation and "Order more" button
-    # §209 added are never reached.
-    # ⚠️ **PER RESTAURANT SINCE §230, SO IT MOVED OUT OF THIS HEADER.** It was
-    # a deployment-wide boolean and this line stated it once at the top. It is a
-    # commercial term now — a column each kitchen answers for itself — so a
-    # single sentence here would be the same mistake the pilot list made:
-    # describing a per-tenant fact as deployment configuration. Each row says
-    # which it is.
-    tab = "per restaurant — see the `tab`/`per round` on each row below"
     return (
         f"ordering_table_flow_enabled is true for {where}, sending in "
         f"{published} where a tenant's flow status is unrecorded.\n"
-        f"  Money: {tab}."
+        f"{money}"
+    )
+
+
+def _money_note() -> str:
+    """When a table is asked for money, and whether anything can ask.
+
+    ⚠️ **TWO FACTS OF DIFFERENT KINDS, WHICH IS WHY THIS IS THREE LINES AND
+    NOT ONE.** `dine_in_running_tab` is a COLUMN — a commercial term each
+    kitchen answers for itself since §230 — so this names it and sends the
+    reader to the rows. `diner_payments_enabled` is DEPLOYMENT configuration,
+    so this states it outright. Collapsing them would repeat §223's mistake in
+    whichever direction it collapsed.
+
+    ⚠️ **AND THE PAIR IS WHAT ANSWERS "DOES DINE-IN SEND A PAYMENT LINK".** It
+    has been asked twice and read out of the code both times, because the
+    column alone cannot answer it: a `per round` kitchen under a false switch
+    bills per round in name only — the round is born `new`, the kitchen cooks
+    it, and no diner is ever asked for anything.
+    """
+    # ⚠️ **THE FOURTH GATE, ADDED LATE AND REPORTED AT ALL FOR §197's REASON.**
+    # §205 made how a table PAYS a deployment setting and this report did not
+    # grow with it — which is exactly the drift §197 wrote a test about. It
+    # decides what a diner is told after every round: charged per round, the
+    # round confirmation and "Order more" button §209 added are never reached.
+    #
+    # ⚠️ **PER RESTAURANT SINCE §230, SO IT IS NOT STATED HERE.** It was a
+    # deployment-wide boolean and this paragraph stated it once at the top. It
+    # is a commercial term now — a column each kitchen answers for itself — so
+    # a single sentence would be the same mistake the pilot list made:
+    # describing a per-tenant fact as deployment configuration. Each row says
+    # which it is; this says where to look.
+    tab = "per restaurant — see the `tab`/`per round` on each row below"
+    paying = (
+        "true" if settings.diner_payments_enabled
+        else "FALSE — no round can be sent a payment link, whatever its column says"
+    )
+    return (
+        f"  Money: {tab}.\n"
+        "  A `tab` is billed ONCE, when staff settle the table "
+        "(`app/dine_in/settle.py`),\n"
+        "  not per round.\n"
+        f"  DINER_PAYMENTS_ENABLED is {paying}."
     )
 
 
 async def status(db) -> int:
     """Every restaurant's dine-in readiness. Changes nothing."""
+    # Local, like `_menu`'s models: the money question is a neighbour's and
+    # importing it at module scope would put `app.orders` behind every `set`.
+    from app.orders import payments
+
     print(_setting_note())
     print()
 
@@ -237,6 +278,19 @@ async def status(db) -> int:
                 f"{photos - thumbs} photo(s) without a thumbnail "
                 "— run Repair / thumbnails"
             )
+        # ⚠️ **ONLY WHERE THE COLUMN AND THE SWITCH DISAGREE.** `per round` is
+        # already on the row below and a `tab` needs nothing said — it is
+        # billed at settle, which the header states. This is the one
+        # combination that reads as configured and sends nothing: a kitchen
+        # charging per round with payments off, where every round reaches the
+        # kitchen unpaid and no diner is ever asked for money.
+        #
+        # ⚠️ `payments.enabled` RATHER THAN THE SWITCH ALONE, because splitting
+        # adds a condition this row can fail on its own — and a note that
+        # cleared while the link was still not being sent would be worse than
+        # no note at all.
+        if not r.dine_in_running_tab and not payments.enabled(r):
+            notes.append("per round but NO LINK is sent — see the header")
 
         if not gaps:
             note = ""
@@ -259,7 +313,7 @@ async def status(db) -> int:
         sitting = f"  {open_sittings} open" if open_sittings else ""
 
         print(
-            f"  {r.id:>4}  {r.name[:36]:<36} dine-in {state}  {phone:<13}"
+            f"  {r.id:>4}  {r.name[:36]:<36} dine-in {state}  {phone:<14}"
             f"{money:<10}{tables} table(s){sitting}{note}"
         )
     return 0

@@ -877,6 +877,7 @@ refusing preflight, not a flag day).
 | 2026-09-21 | **Phone numbers are printed as their last four digits.** A diagnose report is read in a workflow log by anyone who can dispatch one, and an owner's mobile is the credential the whole sign-in rests on — the same care `send-errors` takes with a diner's message body. |
 | 2026-09-21 | **A task that opens a database must import `SessionLocal` INSIDE the function.** The module-level binding is resolved at import time, so the documented test patch on `app.core.db` cannot reach it — and it fails silently rather than loudly, opening the real `DATABASE_URL`, which on a laptop is a months-old sqlite file. Caught by a test failing on a column that has existed for weeks. |
 | 2026-10-20 | **The trial is a DEADLINE, not a duration: every trial ends 2027-01-01T00:00Z, whenever it started.** A launch offer — seventy days in October, four after Christmas, and `start_trial` refuses everybody once the date passes. Midnight **UTC** on purpose: midnight IST is `2026-12-31T18:30Z`, which would close every trialling kitchen during New Year's Eve dinner service. See [§243](#243-the-trial-becomes-a-deadline-not-a-duration-2026-10-20). |
+| 2026-10-23 | **"Does ordering send a payment link?" is three questions and three reports answer one each.** `diner_payments_enabled` is deployment configuration (`diagnose settings`); what it does to a delivery or collection order is per kitchen (`diagnose fulfilment`); `dine_in_running_tab` is a commercial term per kitchen (`app.dine_in.enable status`), and a `tab` ignores the switch entirely — billed once, at settle. See [§244](#244-the-payment-link-question-asked-a-third-time-and-now-answerable-2026-10-23). |
 | 2026-10-19 | **The free trial is one month, expressed as 30 days.** Was 7. ⚠️ Superseded by §243 the next day — it is a fixed date now, not a duration. See [§242](#242-the-free-trial-becomes-one-month-2026-10-19). |
 | 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). ⚠️ Both numbers have moved: one month since §242, the 1-month plan since §214. |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
@@ -29247,3 +29248,91 @@ the deadline surviving it.
 | Open | the deadline cuts the other way for anyone who started under §242 — nobody today, and a backfill if ever |
 | Open | public copy carries a date that goes stale on 2 January with nothing to catch it |
 | Open | still no legal document mentions the trial at all (§242) |
+
+---
+
+## 244. The payment-link question, asked a third time and now answerable (2026-10-23)
+
+> is the payment link coming after ordering on takeaway and dine-in?
+
+The answer is **yes for takeaway, no for dine-in**, and neither half could be
+read from a report — which is why this is the third time it has been asked and
+the third time it was answered by reading the code.
+
+- **Takeaway and delivery** take the same path. `place_order` births the order
+  `pending_payment` wherever `payments.enabled`, and `navigation._ask_for_payment`
+  sends the Cashfree link **instead of** the "with the kitchen" confirmation.
+  Collection reaches it through `order_flow_v2.submitted` →
+  `nav._cart.place(restaurant, diner, None)`, so there is no second path that
+  could miss it.
+- **Dine-in** ignores the switch while `dine_in_running_tab` is true: the round
+  is born `new`, the kitchen cooks it, and the table is billed **once**, when
+  staff settle it (`app/dine_in/settle.py`). That is §205's design, made a
+  per-kitchen column by §230.
+
+### What was actually missing
+
+Not the behaviour — the visibility. `dine_in_running_tab` was already on every
+row of `app.dine_in.enable status` as `tab`/`per round` (§230). The two gaps:
+
+1. **`diner_payments_enabled` appeared in no diagnostic at all.** It is the
+   first line of `payments.enabled` and therefore the first cause of "no link",
+   and §227 and §238 both turned on it. The only way to know its value was to
+   read Key Vault.
+2. **`per round` did not say whether a link is sent.** A kitchen set to charge
+   per round under a false switch bills per round in name only — every round
+   born `new`, cooked, and nobody ever asked for money — and the row said
+   `per round` with nothing contradicting it.
+
+### Three reports, one fact each
+
+The division is the point. `diner_payments_enabled` is deployment
+configuration and is stated; `dine_in_running_tab` is a commercial term per
+kitchen and is pointed at. Stating a per-tenant fact as configuration is §223's
+mistake, and this change had two chances to repeat it.
+
+| report | gained |
+|---|---|
+| `diagnose settings` | `diner payments` and its split gate, plus a line saying dine-in is **not** answered here |
+| `diagnose fulfilment` | a per-kitchen verdict on delivery and collection: link sent, no link, or no link for want of a vendor id |
+| `app.dine_in.enable status` | `DINER_PAYMENTS_ENABLED` in the header on **both** branches, what a `tab` means in full, and a row-level flag where `per round` and the switch disagree |
+
+⚠️ **`diagnose settings` NOW PRINTS ONE SETTING `_unsafe` DOES NOT READ.** Its
+docstring asks "would `check_settings` let this process start", and a
+commercial switch has no bearing on that. It is there anyway, labelled, because
+it is the setting most asked about from outside the container — the alternative
+was a fourth report, for one boolean.
+
+⚠️ **AND THE NO-VENDOR WORDING IS A TEST, NOT A SENTENCE.** `payments.enabled`
+returning False because a row has no `cashfree_vendor_id` is **the guard
+working**: the order is born `new` and the kitchen cooks it. The docstring on
+that function describes the disaster the guard prevents — every order parked in
+`pending_payment`, invisible — and a report that borrowed that sentence would
+send somebody hunting for orders that were never missing. `test_a_row_with_no_
+vendor_under_splitting_is_unpaid_not_unordered` pins it.
+
+### A note that would never have printed
+
+The row-level flag was first appended to `notes` **after** `note` had already
+been assembled from it, so it was dead on arrival and every test still passed —
+the report simply said nothing. Caught by reading the output rather than the
+diff, which is the only thing that catches it.
+
+### Verified
+
+`tests/cart`, `tests/api` and `tests/deployment` exit 0. Seven new tests. The
+reports were run under both switch positions and both column values and the
+output read line by line — which is how the dead `notes.append` and a
+pre-existing `phone MISSING` colliding with the money column were both found.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `diagnose settings` prints `diner_payments_enabled` and `diner_payments_split_enabled` |
+| Added | `diagnose fulfilment` prints what happens to the money per kitchen on delivery and collection |
+| Added | `app.dine_in.enable status` names the payment switch on both header branches and flags `per round` where no link can be sent |
+| Fixed | the row-level flag was appended after the line was built, so it would never have printed |
+| Fixed | `phone MISSING` is exactly 13 characters and `:<13` printed it flush against the money column |
+| Pinned | a `tab` row is NOT flagged — the switch does not apply to it, and a warning on every row is a report nobody reads |
+| Pinned | "no vendor id" reports an unpaid order, never a missing one |
