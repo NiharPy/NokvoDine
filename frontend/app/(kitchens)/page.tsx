@@ -145,7 +145,7 @@ const FAQ: readonly Faq[] = [
   },
   {
     q: "What does NOKVO Dine cost?",
-    a: "Every plan costs ₹7,500 per month, with no Dine commission on food orders. The first month is charged when payment is set up, followed by monthly billing. Plan length changes the commitment and included features, not the monthly price. Delivery, applicable taxes, payment processing and paid campaigns are separate from the subscription.",
+    a: "Nothing until 1 January 2027: onboard before that date and you pay no subscription until then, however early you join. After that every plan costs ₹7,500 per month, with no Dine commission on food orders, and plan length changes the commitment and included features rather than the monthly price. Delivery, applicable taxes, payment processing and paid campaigns are separate from the subscription and are not covered by the free period.",
   },
   {
     q: "How do orders reach my kitchen?",
@@ -165,7 +165,7 @@ const FAQ: readonly Faq[] = [
   },
   {
     q: "Can I try Dine before paying for a plan?",
-    a: "Onboard before 1 January 2027 and the trial is free until then — however early you join. Ask our team during onboarding. It is available once per restaurant, and when it ends new orders pause until a paid plan is activated.",
+    a: "Yes — the price is ₹0 until 1 January 2027. Onboard before that date and you pay nothing until then, however early you join, with no card and no payment setup to start. It is available once per restaurant, and on 1 January 2027 new orders pause until a paid plan is activated.",
   },
   {
     q: "Can I send offers and reminders?",
@@ -254,7 +254,8 @@ export default function KitchensPage() {
                 </a>
               </div>
               <p data-reveal className="mt-5 text-sm text-kitchen-ink-3">
-                ₹7,500/month · Restaurant onboarding in Hyderabad
+                Free until 1 January 2027, then ₹7,500/month · Restaurant
+                onboarding in Hyderabad
               </p>
             </div>
 
@@ -418,17 +419,23 @@ export default function KitchensPage() {
         <Section label="Pricing" className="py-[clamp(4rem,9vh,6rem)]">
           <div data-reveal className="max-w-[52ch]">
             <h2 className="kitchen-display text-3xl leading-tight sm:text-4xl">
-              ₹7,500 a month. No Dine order commission.
+              Free until 1 January 2027. Then ₹7,500 a month, with no Dine
+              order commission.
             </h2>
             <p className="mt-5 font-light text-kitchen-ink-2">
-              Choose a term from one to twelve months. Every plan has the same
-              monthly price; longer commitments add marketing, reminders or
-              visibility benefits. The first month is collected at payment
-              setup, with monthly billing after that.
+              Onboard any time before 1 January 2027 and you pay nothing until
+              that date — however early you join. No card and no payment setup
+              to start. It is available once per restaurant.
+            </p>
+            <p className="mt-5 font-light text-kitchen-ink-2">
+              After that, choose a term from one to twelve months. Every plan
+              has the same monthly price; longer commitments add marketing,
+              reminders or visibility benefits.
             </p>
             <p className="mt-4 text-sm text-kitchen-ink-3">
               Delivery, applicable taxes, payment processing and paid campaigns
-              are separate. Onboard before 1 January 2027 and ask about a free trial until then.
+              are separate from the subscription, and are not covered by the
+              free period.
             </p>
           </div>
         </Section>

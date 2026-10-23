@@ -878,6 +878,7 @@ refusing preflight, not a flag day).
 | 2026-09-21 | **A task that opens a database must import `SessionLocal` INSIDE the function.** The module-level binding is resolved at import time, so the documented test patch on `app.core.db` cannot reach it — and it fails silently rather than loudly, opening the real `DATABASE_URL`, which on a laptop is a months-old sqlite file. Caught by a test failing on a column that has existed for weeks. |
 | 2026-10-20 | **The trial is a DEADLINE, not a duration: every trial ends 2027-01-01T00:00Z, whenever it started.** A launch offer — seventy days in October, four after Christmas, and `start_trial` refuses everybody once the date passes. Midnight **UTC** on purpose: midnight IST is `2026-12-31T18:30Z`, which would close every trialling kitchen during New Year's Eve dinner service. See [§243](#243-the-trial-becomes-a-deadline-not-a-duration-2026-10-20). |
 | 2026-10-23 | **"Does ordering send a payment link?" is three questions and three reports answer one each.** `diner_payments_enabled` is deployment configuration (`diagnose settings`); what it does to a delivery or collection order is per kitchen (`diagnose fulfilment`); `dine_in_running_tab` is a commercial term per kitchen (`app.dine_in.enable status`), and a `tab` ignores the switch entirely — billed once, at settle. See [§244](#244-the-payment-link-question-asked-a-third-time-and-now-answerable-2026-10-23). |
+| 2026-10-23 | **The public page leads with FREE UNTIL 1 JANUARY 2027 and names ₹7,500 as what follows.** §243's deadline was a grey line saying "ask about a free trial"; it is the headline price now. The free period covers the SUBSCRIPTION only — delivery, taxes, payment processing and paid campaigns are named as excluded. See [§245](#245-the-trial-stops-being-a-footnote-and-becomes-the-price-2026-10-23). |
 | 2026-10-19 | **The free trial is one month, expressed as 30 days.** Was 7. ⚠️ Superseded by §243 the next day — it is a fixed date now, not a duration. See [§242](#242-the-free-trial-becomes-one-month-2026-10-19). |
 | 2026-09-17 | **A restaurant may be onboarded onto a 7-day free trial, once ever.** It grants the 6-month plan's features and takes no mandate. See [§141](#141-seven-days-of-a-plan-paid-for-by-nobody-2026-09-17). ⚠️ Both numbers have moved: one month since §242, the 1-month plan since §214. |
 | 2026-09-17 | **§124's "nothing trades before the money has moved once" is reversed for that week, in ONE place.** `golive.paid()` is untouched; `ready_to_open` asks `entitled()` = `paid() OR trialling()`. Widening `paid()` would make every "have they paid" question in the system answer yes for a restaurant that has paid nothing. |
@@ -29336,3 +29337,68 @@ pre-existing `phone MISSING` colliding with the money column were both found.
 | Fixed | `phone MISSING` is exactly 13 characters and `:<13` printed it flush against the money column |
 | Pinned | a `tab` row is NOT flagged — the switch does not apply to it, and a warning on every row is a report nobody reads |
 | Pinned | "no vendor id" reports an unpaid order, never a missing one |
+
+---
+
+## 245. The trial stops being a footnote and becomes the price (2026-10-23)
+
+> just update the landing page with the information that the price is 0 for
+> restaurants until january 1st 2027
+
+§243 put the deadline on the public page as something to **ask about**:
+*"Onboard before 1 January 2027 and ask about a free trial until then"*, in the
+small grey line under a ₹7,500 heading. It is the headline offer now. The page
+leads with free and names ₹7,500 as what follows.
+
+Four places, because four of them carried a price:
+
+| surface | now |
+|---|---|
+| hero subtitle | Free until 1 January 2027, then ₹7,500/month |
+| pricing heading | Free until 1 January 2027. Then ₹7,500 a month, no Dine order commission |
+| pricing body | pay nothing until that date however early you join; no card, no payment setup; once per restaurant |
+| "What does Dine cost?" | nothing until the date, then ₹7,500 |
+| "Can I try before paying?" | the price is ₹0 until 1 January 2027 |
+
+⚠️ **THE COST FAQ HAD TO CHANGE TOO, AND NOT FOR SYMMETRY.** That array is
+rendered twice — the visible list and `faqPage()`'s JSON-LD — and the file
+already warns that Google hands out a manual action for `FAQPage` text a
+visitor cannot see. Leaving ₹7,500 as the unqualified answer there would have
+published a price to Google that the page itself contradicts, which is the
+drift the one-array rule exists to stop, arrived at from the pricing side.
+
+⚠️ **AND THE FREE PERIOD IS SCOPED, IN WRITING.** Delivery, taxes, payment
+processing and paid campaigns are named as NOT covered. "The price is 0" is
+true of the subscription and of nothing else: a diner still pays for delivery,
+Cashfree still takes its cut, and a campaign is still quoted before it sends —
+§129's rule that a quote below Meta's landed cost is refused rather than
+discounted does not bend for a free month.
+
+### ⚠️ What this makes worse, deliberately
+
+§243 recorded that the public page "now carries an expiry date in prose, with
+nothing that fails when it goes stale". That hazard is now attached to the
+**headline price** rather than a footnote: on 2 January 2027 the first thing a
+restaurant reads is a price that is wrong, on the surface where being wrong
+costs the most. `TRIAL_ENDS_AT` is the backend's single source and this copy is
+nine hand-written mentions away from it, across two files.
+
+Still copy rather than a constant, for §243's own reason: the sentence shape
+differs per surface and a shared string would read wrong in most of them. The
+real fix is a build-time assertion on the date, which nothing here has.
+
+### Verified
+
+`npx tsc --noEmit` clean. The remaining ₹7,500 mentions in the frontend are all
+in the admin wizard (`PlanPicker`, `SubscriptionCard`, the new-restaurant form),
+which is internal, is about what a rep may agree between ₹2,500 and ₹7,500, and
+is unaffected.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/(kitchens)/page.tsx` — four price statements lead with free until 1 January 2027 |
+| Changed | the cost FAQ, so the JSON-LD does not publish a price the page contradicts |
+| Added | the free period explicitly excludes delivery, taxes, payment processing and campaigns |
+| Open | the headline price goes stale on 2 January 2027 with nothing that fails (§243, worsened) |
