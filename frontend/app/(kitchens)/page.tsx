@@ -123,8 +123,16 @@ const INCLUDED = [
  * manual action for it, so the two must not be separate copies that drift —
  * hence one array, mapped twice.
  *
- * Prices and plan eligibility follow `models/plan.py`; payment timing follows
- * the current onboarding checkout. Delivery is restaurant-run.
+ * ⚠️ NO MONTHLY FIGURE APPEARS ON THIS PAGE, AND REMOVING IT FIXED A
+ * CORRECTNESS BUG RATHER THAN SOFTENING A PITCH (§248). "₹7,500 a month" was
+ * already false for every negotiated deal: a rep may agree anything from
+ * ₹2,500 to ₹7,500 (`app/api/admin.py`), which is the same discovery that
+ * made terms v4 a per-restaurant template instead of a page — v3's "All plans
+ * are ₹7,500 per month" was a sentence the contract could not keep. The page
+ * now says the price is agreed during onboarding, which is what happens.
+ *
+ * Plan eligibility still follows `models/plan.py`; payment timing follows the
+ * current onboarding checkout. Delivery is restaurant-run.
  */
 const FAQ: readonly Faq[] = [
   {
@@ -145,7 +153,11 @@ const FAQ: readonly Faq[] = [
   },
   {
     q: "What does NOKVO Dine cost?",
-    a: "Nothing until 1 January 2027: onboard before that date and you pay no subscription until then, however early you join. After that every plan costs ₹7,500 per month, with no Dine commission on food orders, and plan length changes the commitment and included features rather than the monthly price. Delivery, applicable taxes, payment processing and paid campaigns are separate from the subscription and are not covered by the free period.",
+    a: "Nothing until 1 January 2027: onboard before that date and you pay no subscription until then, however early you join. After that it is a monthly subscription with no Dine commission on food orders. We agree your plan and its price with you during onboarding, and the term you choose changes the commitment and the included features rather than the monthly rate. Delivery, applicable taxes, payment processing and paid campaigns are separate from the subscription and are not covered by the free period.",
+  },
+  {
+    q: "Is my customer charged a platform fee?",
+    a: "NOKVO charges a flat platform fee per order — ₹7.50 when the order is delivered and ₹5 when the diner collects it themselves. It is a flat amount per order, not per item and not a percentage. By default it is added to the diner's total and shown to them on its own line before they confirm, every time. You can choose to pay it yourself instead, and then it is not added to their total and never shown to them — it comes out of your share. An order placed from a table in your restaurant is never charged a platform fee to the diner; that one is always yours, once per sitting rather than per order.",
   },
   {
     q: "How do orders reach my kitchen?",
@@ -206,27 +218,32 @@ export default function KitchensPage() {
 
       <main>
         {/* ------------------------------------------------------------ hero */}
-        <section className="px-[var(--kitchen-gut)] pt-[clamp(8.5rem,19vh,13rem)] pb-[clamp(5.5rem,12vh,9rem)]">
+        <section className="px-[var(--kitchen-gut)] pt-[clamp(9.5rem,22vh,15rem)] pb-[clamp(7rem,15vh,11rem)]">
           <div className="mx-auto grid max-w-[1200px] grid-cols-1 items-center gap-x-[clamp(2.5rem,6vw,5.5rem)] gap-y-14 lg:grid-cols-[1.02fr_0.86fr]">
             <div>
               <p
                 data-reveal
-                className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
+                className="text-[0.64rem] font-medium tracking-[0.26em] text-kitchen-ink-3 uppercase"
               >
-                Restaurant discovery + WhatsApp ordering
+                NOKVO Dine — restaurant discovery + WhatsApp ordering
               </p>
+              {/* ⚠️ THE WORDMARK IS THE SMALL THING NOW AND THE PROMISE IS THE
+                  BIG ONE. With one face left, two display lines at similar
+                  sizes would read as one stuttering block — so the brand sets
+                  at body-adjacent size above a promise that gets the full
+                  display treatment. It also means the largest text on the page
+                  says what Dine does rather than what it is called. */}
               <h1
                 data-reveal
-                className="kitchen-display mt-6 text-5xl leading-[1.1] text-kitchen-ink sm:text-6xl lg:text-7xl"
+                className="kitchen-display mt-7 text-[clamp(2.1rem,4vw,3.3rem)] leading-[1.08] text-kitchen-ink"
               >
-                NOKVO Dine
+                Get discovered.
+                <br />
+                Take orders on WhatsApp.
               </h1>
-              <p data-reveal className="mt-6 max-w-[24ch] text-2xl leading-snug text-kitchen-ink sm:text-3xl">
-                Get discovered. Take orders on WhatsApp.
-              </p>
               <p
                 data-reveal
-                className="mt-8 max-w-[34ch] text-[clamp(1.03rem,1.35vw,1.22rem)] leading-relaxed font-light text-kitchen-ink-2"
+                className="mt-9 max-w-[36ch] text-[clamp(1rem,1.3vw,1.14rem)] leading-[1.75] font-light text-kitchen-ink-2"
               >
                 Help new diners find your food on Dine. Let regulars order on
                 your own WhatsApp number, with an AI assistant that knows your
@@ -236,7 +253,7 @@ export default function KitchensPage() {
               <div data-reveal className="mt-10 flex flex-wrap items-center gap-6">
                 <a
                   href="#apply"
-                  className="kitchen-focus group inline-flex items-center gap-2.5 rounded-[3px] border border-kitchen-ink bg-kitchen-ink px-6 py-3 text-[0.86rem] font-medium tracking-wide text-kitchen-paper transition-opacity duration-300 hover:opacity-80"
+                  className="kitchen-focus group inline-flex items-center gap-2.5 rounded-full bg-kitchen-invert-bg px-7 py-3.5 text-[0.84rem] font-medium tracking-wide text-kitchen-invert-ink transition-colors duration-300 hover:bg-kitchen-invert-hover"
                 >
                   Get started
                   <span
@@ -248,14 +265,14 @@ export default function KitchensPage() {
                 </a>
                 <a
                   href="#night"
-                  className="kitchen-focus inline-flex items-center rounded-[3px] border border-kitchen-hairline-2 px-6 py-3 text-[0.86rem] font-medium tracking-wide text-kitchen-ink-2 transition-colors duration-300 hover:border-kitchen-ink hover:text-kitchen-ink"
+                  className="kitchen-focus inline-flex items-center rounded-full border border-kitchen-hairline-2 px-7 py-3.5 text-[0.84rem] font-medium tracking-wide text-kitchen-ink-2 transition-colors duration-300 hover:border-kitchen-ink hover:text-kitchen-ink"
                 >
                   How Dine works
                 </a>
               </div>
               <p data-reveal className="mt-5 text-sm text-kitchen-ink-3">
-                Free until 1 January 2027, then ₹7,500/month · Restaurant
-                onboarding in Hyderabad
+                Free until 1 January 2027 · Restaurant onboarding in
+                Hyderabad
               </p>
             </div>
 
@@ -269,18 +286,18 @@ export default function KitchensPage() {
         <Section
           id="night"
           label="How Dine works"
-          className="py-[clamp(6rem,14.5vh,10.5rem)]"
+          className="py-[clamp(7rem,17vh,12.5rem)]"
         >
           <div className="max-w-[40ch]">
             <p
               data-reveal
-              className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
+              className="text-[0.64rem] font-medium tracking-[0.26em] text-kitchen-ink-3 uppercase"
             >
               From first discovery to the next order
             </p>
             <h2
               data-reveal
-              className="kitchen-display mt-4 text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
+              className="kitchen-display mt-5 text-[clamp(1.95rem,3.7vw,3.05rem)] leading-[1.14]"
             >
               A new diner today.
               <br />
@@ -325,17 +342,17 @@ export default function KitchensPage() {
         </Section>
 
         {/* --------------------------------------------------------- what you get */}
-        <Section label="What you get" className="py-[clamp(6rem,14.5vh,10.5rem)]">
+        <Section label="What you get" className="py-[clamp(7rem,17vh,12.5rem)]">
           <div className="max-w-[40ch]">
             <p
               data-reveal
-              className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
+              className="text-[0.64rem] font-medium tracking-[0.26em] text-kitchen-ink-3 uppercase"
             >
               Built for your restaurant
             </p>
             <h2
               data-reveal
-              className="kitchen-display mt-4 text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
+              className="kitchen-display mt-5 text-[clamp(1.95rem,3.7vw,3.05rem)] leading-[1.14]"
             >
               Get found. Take orders. Keep in touch.
             </h2>
@@ -368,35 +385,42 @@ export default function KitchensPage() {
         </Section>
 
         {/* ------------------------------------------------------------- the band */}
-        {/* The one hard value break in the page, and now the way through to
-            `/dine`.
+        {/* The way through to `/dine`, and the page's widest piece of quiet.
 
-            ⚠️ IT USED TO LIST FACTS — "Built in Hyderabad", "By NOKVO AI LLP" —
-            and both were already in the footer three screens below, so the band
-            was spending the page's only full-bleed black on a duplicate. The
+            ⚠️ IT USED TO BE SOLID BLACK, FULL BLEED — "the one hard value
+            break the composition is built on", and the only full-bleed black
+            in the product. It is white now (§247), because a white page with
+            a black band three screens down is not a white page; it is two
+            pages stacked. What replaced the value break is SPACE: the tallest
+            section on the page, hairline rules top and bottom, and the largest
+            display line outside the hero. The black that band was spending
+            moved to the primary button, which is the one place it still has to
+            win an argument.
+
+            ⚠️ IT USED TO LIST FACTS — "Built in Hyderabad", "By NOKVO AI LLP"
+            — and both were already in the footer three screens below. The
             marketplace is the most persuasive object we have for this reader:
-            it is where a guest who has never heard of them finds them, and it
-            is the one claim on this page they can go and check for themselves.
-            That earns the black.
+            it is where a guest who has never heard of them finds them, and the
+            one claim on this page they can go and check for themselves.
 
-            The whole band is the link, not a button inside it — a target this
-            size should not ask anyone to aim. */}
-        <section className="bg-kitchen-invert-bg text-kitchen-invert-ink">
+            The whole section is the link, not a button inside it — a target
+            this size should not ask anyone to aim. */}
+        <section className="border-y border-kitchen-hairline">
           <Link
             href="/dine"
-            className="kitchen-focus group block transition-colors duration-500 hover:bg-kitchen-invert-hover"
+            className="kitchen-focus group block transition-colors duration-500 hover:bg-kitchen-paper-2"
           >
-            <div className="mx-auto grid max-w-[1200px] grid-cols-1 items-end gap-x-12 gap-y-8 px-[var(--kitchen-gut)] py-[clamp(3.5rem,9vh,6rem)] md:grid-cols-[minmax(0,1fr)_auto]">
+            <div className="mx-auto grid max-w-[1200px] grid-cols-1 items-end gap-x-12 gap-y-10 px-[var(--kitchen-gut)] py-[clamp(6rem,16vh,11rem)] md:grid-cols-[minmax(0,1fr)_auto]">
               <div data-reveal>
-                <p className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-invert-ink-2 uppercase">
+                <p className="text-[0.64rem] font-medium tracking-[0.26em] text-kitchen-ink-3 uppercase">
                   Discovery is part of Dine
                 </p>
-                <h2 className="kitchen-display mt-4 text-[clamp(1.9rem,3.6vw,3rem)] leading-tight">
+                <h2 className="kitchen-display mt-5 text-[clamp(2.1rem,4.2vw,3.5rem)] leading-[1.1]">
                   Your next customer
                   <br />
                   could find you here.
                 </h2>
-                <p className="mt-6 max-w-[46ch] font-light text-kitchen-invert-ink-2">
+                <p className="mt-7 max-w-[46ch] leading-[1.75] font-light text-kitchen-ink-2">
                   A WhatsApp number helps people who already know you order.
                   Dine also gives people who do not know you a place to find
                   your food. Explore the marketplace from a diner&apos;s side.
@@ -405,10 +429,10 @@ export default function KitchensPage() {
 
               <span
                 data-reveal
-                className="flex items-center gap-4 text-[0.86rem] font-medium tracking-wide md:justify-self-end"
+                className="flex items-center gap-4 text-[0.84rem] font-medium tracking-wide md:justify-self-end"
               >
                 Explore Dine
-                <span className="grid size-11 place-items-center rounded-full border border-kitchen-invert-hair text-base transition-transform duration-500 ease-out group-hover:translate-x-1">
+                <span className="grid size-12 place-items-center rounded-full border border-kitchen-hairline-2 text-base transition-transform duration-500 ease-out group-hover:translate-x-1">
                   →
                 </span>
               </span>
@@ -416,10 +440,10 @@ export default function KitchensPage() {
           </Link>
         </section>
 
-        <Section label="Pricing" className="py-[clamp(4rem,9vh,6rem)]">
+        <Section label="Pricing" className="py-[clamp(5.5rem,13vh,9rem)]">
           <div data-reveal className="max-w-[52ch]">
-            <h2 className="kitchen-display text-3xl leading-tight sm:text-4xl">
-              Free until 1 January 2027. Then ₹7,500 a month, with no Dine
+            <h2 className="kitchen-display text-[clamp(1.95rem,3.7vw,3.05rem)] leading-[1.14]">
+              Free until 1 January 2027. Then a monthly plan, with no Dine
               order commission.
             </h2>
             <p className="mt-5 font-light text-kitchen-ink-2">
@@ -428,9 +452,10 @@ export default function KitchensPage() {
               to start. It is available once per restaurant.
             </p>
             <p className="mt-5 font-light text-kitchen-ink-2">
-              After that, choose a term from one to twelve months. Every plan
-              has the same monthly price; longer commitments add marketing,
-              reminders or visibility benefits.
+              After that, choose a term from one to twelve months. We agree
+              your monthly price with you during onboarding; the term you
+              choose does not change it, it adds marketing, reminders or
+              visibility benefits.
             </p>
             <p className="mt-4 text-sm text-kitchen-ink-3">
               Delivery, applicable taxes, payment processing and paid campaigns
@@ -449,13 +474,13 @@ export default function KitchensPage() {
           <div className="max-w-[40ch]">
             <p
               data-reveal
-              className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase"
+              className="text-[0.64rem] font-medium tracking-[0.26em] text-kitchen-ink-3 uppercase"
             >
               For restaurants in Hyderabad
             </p>
             <h2
               data-reveal
-              className="kitchen-display mt-4 text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
+              className="kitchen-display mt-5 text-[clamp(1.95rem,3.7vw,3.05rem)] leading-[1.14]"
             >
               Put your restaurant on Dine.
             </h2>
@@ -469,7 +494,7 @@ export default function KitchensPage() {
 
           <div
             data-reveal
-            className="kitchen-glass mt-[clamp(2.75rem,5.5vh,4rem)] max-w-[44rem] rounded-[14px] p-[clamp(1.75rem,4.2vw,3.25rem)]"
+            className="kitchen-card mt-[clamp(3rem,6vh,4.5rem)] max-w-[44rem] rounded-2xl p-[clamp(1.75rem,4.2vw,3.25rem)]"
           >
             <JoinForm />
           </div>
@@ -487,7 +512,7 @@ export default function KitchensPage() {
         >
           <h2
             data-reveal
-            className="kitchen-display max-w-[22ch] text-[clamp(1.7rem,3.1vw,2.5rem)] leading-tight"
+            className="kitchen-display max-w-[22ch] text-[clamp(1.95rem,3.7vw,3.05rem)] leading-[1.14]"
           >
             The questions owners ask first.
           </h2>
@@ -548,7 +573,7 @@ export default function KitchensPage() {
               },
             ].map((column) => (
               <nav key={column.heading} className="flex flex-col gap-3">
-                <span className="text-[0.665rem] font-medium tracking-[0.22em] text-kitchen-ink-3 uppercase">
+                <span className="text-[0.64rem] font-medium tracking-[0.26em] text-kitchen-ink-3 uppercase">
                   {column.heading}
                 </span>
                 {column.links.map((link) => (

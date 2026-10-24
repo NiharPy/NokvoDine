@@ -176,22 +176,30 @@ function Conversation() {
 
   return (
     <div
-      className="overflow-hidden rounded-lg border border-black/10 bg-[#efeae2] font-[Arial,Helvetica,sans-serif] text-[#111b21] shadow-[0_16px_48px_-16px_rgba(0,0,0,0.3)] [color-scheme:light] [letter-spacing:0]"
+      /* ⚠️ MUTED TO GREYSCALE ON PURPOSE (§247), AND IT IS NO LONGER TRYING
+         TO BE A SCREENSHOT. This was WhatsApp's own palette — #075e54 header,
+         #efeae2 field, #d9fdd3 bubbles, Arial — which made it the loudest
+         object on the page by a wide margin and the only saturated thing on a
+         monochrome surface. It now reads as a DRAWING of a conversation: the
+         page's own face, hairlines instead of shadows, and exactly one colour
+         left (the diner's message), because the diner ordering in their own
+         words is the single thing this mock exists to show. */
+      className="overflow-hidden rounded-2xl border border-kitchen-hairline-2 bg-kitchen-paper text-kitchen-ink [color-scheme:light]"
       role="region"
       aria-label="Example WhatsApp conversation with Spice Route Kitchen"
     >
-        <div className="flex h-[4.5rem] items-center gap-2 bg-[#075e54] px-3 text-white sm:gap-3 sm:px-4">
-          <ArrowLeft size={20} className="shrink-0" aria-hidden="true" />
-          <span className="grid size-10 shrink-0 place-items-center rounded-full bg-[#d9f0e5] text-[#075e54]" aria-hidden="true">
+        <div className="flex h-[4.5rem] items-center gap-2 border-b border-kitchen-hairline px-4 sm:gap-3 sm:px-5">
+          <ArrowLeft size={20} className="shrink-0 text-kitchen-ink-3" aria-hidden="true" />
+          <span className="grid size-10 shrink-0 place-items-center rounded-full bg-kitchen-paper-2 text-kitchen-ink-2" aria-hidden="true">
             <Store size={23} strokeWidth={1.7} />
           </span>
           <div className="min-w-0 flex-1">
             <p className="truncate text-[14px] leading-5 font-semibold sm:text-[15px]">Spice Route Kitchen</p>
-            <p className="text-[11px] leading-4 text-white/85">
+            <p className="text-[11px] leading-4 text-kitchen-ink-3">
               {typing && !reduced ? "typing..." : "Business account"}
             </p>
           </div>
-          <div className="flex shrink-0 items-center gap-4" aria-hidden="true">
+          <div className="flex shrink-0 items-center gap-4 text-kitchen-ink-3" aria-hidden="true">
             <Video size={20} className="hidden min-[380px]:block" />
             <Phone size={17} className="hidden sm:block" />
             <MoreVertical size={20} />
@@ -201,19 +209,19 @@ function Conversation() {
         {/* Keep the hero stable while preserving scroll access to earlier messages. */}
         <div
           ref={frame}
-          className="h-[25rem] overflow-y-auto overscroll-contain px-3 py-4 [scrollbar-width:thin] [scrollbar-color:#c5c9c4_transparent] sm:px-4"
+          className="h-[25rem] overflow-y-auto overscroll-contain px-4 py-5 [scrollbar-width:thin] [scrollbar-color:#d4d4d4_transparent] sm:px-5"
           tabIndex={0}
           aria-label="Conversation messages"
         >
           <div className="flex min-h-full flex-col gap-2">
-            <span className="mb-2 self-center rounded-md bg-white/90 px-3 py-1.5 text-[10px] font-medium text-[#54656f] shadow-sm">
+            <span className="mb-2 self-center rounded-full bg-kitchen-paper-2 px-3 py-1.5 text-[10px] font-medium tracking-[0.12em] text-kitchen-ink-3">
               TODAY
             </span>
           {CONVERSATION.slice(0, shown).map((bubble, index) =>
             bubble.kind === "card" ? (
               <div
                 key={index}
-                className="kitchen-arrive w-[90%] shrink-0 self-start rounded-lg rounded-tl-none bg-white px-3 pt-3 pb-1.5 shadow-[0_1px_1px_rgba(0,0,0,0.13)]"
+                className="kitchen-arrive w-[90%] shrink-0 self-start rounded-xl rounded-tl-sm border border-kitchen-hairline-2 bg-kitchen-paper px-3.5 pt-3 pb-2"
               >
                 <p className="mb-2 text-[13px] font-semibold">Your order</p>
                 {bubble.lines.map((line) => (
@@ -225,12 +233,12 @@ function Conversation() {
                     <span className="shrink-0 tabular-nums">{line.amount}</span>
                   </div>
                 ))}
-                <div className="my-2.5 h-px bg-[#e9edef]" />
+                <div className="my-2.5 h-px bg-kitchen-hairline" />
                 <div className="flex justify-between gap-3 text-[13px] font-semibold">
                   <span>{bubble.total.label}</span>
                   <span className="tabular-nums">{bubble.total.amount}</span>
                 </div>
-                <p className="mt-2 text-[10px] leading-[15px] text-[#667781]">
+                <p className="mt-2 text-[10px] leading-[15px] text-kitchen-ink-3">
                   {bubble.note}
                 </p>
                 <MessageTime />
@@ -240,8 +248,9 @@ function Conversation() {
                 key={index}
                 className={
                   bubble.kind === "guest"
-                    ? "kitchen-arrive relative max-w-[87%] shrink-0 self-end rounded-lg rounded-tr-none bg-[#d9fdd3] px-2.5 pt-2 pb-1 shadow-[0_1px_1px_rgba(0,0,0,0.13)] after:absolute after:top-0 after:-right-[6px] after:border-t-[7px] after:border-t-[#d9fdd3] after:border-r-[7px] after:border-r-transparent"
-                    : "kitchen-arrive relative max-w-[87%] shrink-0 self-start rounded-lg rounded-tl-none bg-white px-2.5 pt-2 pb-1 shadow-[0_1px_1px_rgba(0,0,0,0.13)] before:absolute before:top-0 before:-left-[6px] before:border-t-[7px] before:border-t-white before:border-l-[7px] before:border-l-transparent"
+                    ? // The one colour on the whole page.
+                      "kitchen-arrive relative max-w-[87%] shrink-0 self-end rounded-xl rounded-tr-sm border border-kitchen-green-edge bg-kitchen-green px-3 pt-2 pb-1"
+                    : "kitchen-arrive relative max-w-[87%] shrink-0 self-start rounded-xl rounded-tl-sm border border-kitchen-hairline-2 bg-kitchen-paper px-3 pt-2 pb-1"
                 }
               >
                 <p className="text-[13px] leading-[18px]">{bubble.text}</p>
@@ -252,24 +261,26 @@ function Conversation() {
 
           {typing && !reduced ? (
             <div
-              className="flex h-8 w-12 shrink-0 items-center justify-center gap-1 self-start rounded-lg rounded-tl-none bg-white shadow-sm"
+              className="flex h-8 w-12 shrink-0 items-center justify-center gap-1 self-start rounded-xl rounded-tl-sm border border-kitchen-hairline-2 bg-kitchen-paper"
               aria-hidden="true"
             >
-              <i className="kitchen-tap size-1.5 rounded-full bg-[#667781]" />
-              <i className="kitchen-tap size-1.5 rounded-full bg-[#667781] [animation-delay:160ms]" />
-              <i className="kitchen-tap size-1.5 rounded-full bg-[#667781] [animation-delay:320ms]" />
+              <i className="kitchen-tap size-1.5 rounded-full bg-kitchen-ink-3" />
+              <i className="kitchen-tap size-1.5 rounded-full bg-kitchen-ink-3 [animation-delay:160ms]" />
+              <i className="kitchen-tap size-1.5 rounded-full bg-kitchen-ink-3 [animation-delay:320ms]" />
             </div>
           ) : null}
           </div>
         </div>
-        <div className="flex h-16 items-center gap-2 px-2 pb-2" aria-hidden="true">
-          <div className="flex h-11 min-w-0 flex-1 items-center gap-3 rounded-full bg-white px-3 text-[#667781] shadow-sm">
+        <div className="flex h-16 items-center gap-2 border-t border-kitchen-hairline px-3 pb-2 pt-2" aria-hidden="true">
+          <div className="flex h-11 min-w-0 flex-1 items-center gap-3 rounded-full border border-kitchen-hairline-2 px-3.5 text-kitchen-ink-3">
             <Smile size={22} className="shrink-0" />
             <span className="min-w-0 flex-1 text-[14px]">Message</span>
             <Paperclip size={20} className="shrink-0 -rotate-45" />
             <Camera size={21} className="shrink-0" />
           </div>
-          <span className="grid size-11 shrink-0 place-items-center rounded-full bg-[#008069] text-white">
+          {/* Outlined, not filled. A filled circle here would be a second
+              black object on a page that spends its black once. */}
+          <span className="grid size-11 shrink-0 place-items-center rounded-full border border-kitchen-hairline-2 text-kitchen-ink-2">
             <Mic size={22} />
           </span>
         </div>
@@ -279,9 +290,9 @@ function Conversation() {
 
 function MessageTime({ outgoing = false }: { outgoing?: boolean }) {
   return (
-    <span className="mt-0.5 flex h-3.5 items-center justify-end gap-1 text-[9px] leading-none text-[#667781]">
+    <span className="mt-0.5 flex h-3.5 items-center justify-end gap-1 text-[9px] leading-none text-kitchen-ink-3">
       <span>8:41 pm</span>
-      {outgoing ? <CheckCheck size={15} className="text-[#53bdeb]" aria-label="Read" /> : null}
+      {outgoing ? <CheckCheck size={15} aria-label="Read" /> : null}
     </span>
   );
 }

@@ -29402,3 +29402,421 @@ is unaffected.
 | Changed | the cost FAQ, so the JSON-LD does not publish a price the page contradicts |
 | Added | the free period explicitly excludes delivery, taxes, payment processing and campaigns |
 | Open | the headline price goes stale on 2 January 2027 with nothing that fails (§243, worsened) |
+
+## 246. The mark draws its own light, on every surface that waits (2026-10-24)
+
+> can you go through github and find repos, that help us redesign the landing
+> page into something beautiful
+
+> i also want a loading animation with company logo
+
+> yes wire it into /home and loading.tsx
+
+The repo survey is recorded for what it ruled OUT. `/` is already a built
+argument — oklch paper/ink with a dark set, Zen Old Mincho against Zen Kaku
+Gothic, grain, a sticky rail, four client islands — and the popular landing-page
+kits (Magic UI, HyperUI, Flowbite, Launch UI's beam CTA) all speak gradient-glow
+SaaS. Dropping one in would read as a page assembled from two unrelated
+templates. What survived the filter was motion and type craft, not sections:
+**motion** (34.5k) to replace the hand-rolled `Reveal`, **GSAP** (29.7k, now
+free *including* SplitText) for per-letter work on the Mincho display line,
+**Lenis** (16.8k) because it wraps native scroll so `md:sticky` keeps working,
+and **darkroomengineering/satus** (Next 16 + React 19 + Tailwind v4 + Lenis) as
+the closest-stack reference to read rather than adopt. None of it is installed
+yet; the loader below is hand-written and adds no dependency.
+
+⚠️ **THE ARTWORK IS A MASK, NOT AN `<Image>`, AND THAT IS THE WHOLE TRICK.**
+`components/Logo.tsx` renders the PNG and `.nokvo-art` corrects it with
+`filter: invert(1)` on a light ground. A filter inverts whatever is painted
+beneath it, so an animated sheen under that PNG would be inverted too — the
+highlight would read as a **shadow in exactly one of the two themes**, and the
+bug would only appear to half the readers. `mask-image` throws the PNG's colour
+away and keeps its alpha, so the shape takes a `--kitchen-ink` fill directly and
+is theme-correct with no filter in play. On paper the sweep reads as the mark
+inking in; on the dark field, as light crossing silver. Same rule, two readings.
+
+⚠️ **122° IS THE ARTWORK'S OWN ANGLE, NOT A GUESS.** The mark is 165×102 and its
+signature is the negative-space diagonal of the N, so 90° + atan(102/165) ≈ 122°
+puts the highlight travelling **along** that cut instead of across it. That is
+what makes the movement read as the logo's rather than as something done to it.
+
+⚠️ **THE CURTAIN DISMISSES ITSELF IN CSS; `BrandLoader` ONLY SHORTENS THAT.**
+`.kitchen-loader` carries an animation ending in `visibility: hidden` with a
+`both` fill, so a reader whose scripting never runs is let out on a timer rather
+than sealed behind an opaque panel — the same failure the `<noscript>` block
+above it already guards the reveals against, solved the same way. JS is an
+accelerator, never the only exit.
+
+⚠️ **AND THE MARKUP IS SERVER-RENDERED, IN THE LAYOUT, NOT MOUNTED BY THE
+ISLAND.** An overlay created on hydration arrives strictly *later* than the page
+it covers, so on a slow connection it flashes a curtain over content the reader
+had already started reading. Verified in the prerendered HTML: the loader is at
+byte 5054 and `kitchen-bar` at 11549, so it is painted first.
+
+**It waits on fonts, and only on fonts.** This page's argument is typographic
+and `preload: false` (§-the-layout) bought back 358 preload tags at the cost of
+"a brief flash of the fallback on the display face". That flash is the one
+loading artefact the page actually has, and covering exactly it is the only
+reason a curtain earns its place. Waiting on anything else would be theatre.
+`document.fonts.ready` is raced against a 2200ms ceiling because it hangs behind
+a font request that never returns — the case a reader is most stuck — and
+floored at `--kitchen-dur` (620ms) because on a warm cache it resolves instantly
+and a curtain gone in 30ms is a flicker, not a transition.
+
+⚠️ **REDUCED MOTION SHORTENS THE CURTAIN RATHER THAN STOPPING IT.** Setting
+`animation: none` the way the neighbouring rules do would strip the one
+animation that *ends* it and strand that reader behind the panel — the
+strictest reading of the preference, and the only one that breaks the page.
+
+Three things were wrong on first render and were fixed by looking at it: the
+sheen band at 280% background-size spent half the loop off the mark (a stutter,
+not a pulse) and is now 170%; the rule was 136px under a 100px mark, reading as
+a bar with a logo on it, and now shares the mark's clamp; and the loop ran on
+`--kitchen-ease`, a hard ease-out that decelerated the highlight to a near-stop
+and made the restart snap — `linear` is the one place on this page that wants
+the plain curve, because a loop has no arrival.
+
+⚠️ **AND `currentColor` IS WHAT LET IT LEAVE THE LANDING PAGE.** Wiring the
+same mark into `/home` and the console first looked like a free reuse: the
+`--kitchen-*` tokens are on a bare `:root`, so `.kitchen-mark` would have
+rendered anywhere. It would also have been wrong. The KITCHENS block says in
+writing that its chroma of 0.003 at hue 250 is "what stops the greys looking
+like the console's", so spending that grey ON the console undoes the one thing
+it was picked for. The mark and rule therefore moved OUT of KITCHENS into the
+shared brand section beside `.nokvo-art`, renamed `.nokvo-load-*`, and paint in
+`currentColor` via `color-mix`. They are kitchen ink on `/`, console foreground
+on `/orders`, and correct on a surface added later without being told. The
+fixed curtain stayed behind in KITCHENS, because a full-screen panel over the
+console is a different and worse idea — see below.
+
+**Three placements, three registers, one component.** `BrandSpinner` sets no
+colour and no size of its own; `--nokvo-load-size` keeps mark and rule aligned
+when a caller overrides it.
+
+| where | what it is | why it differs |
+|---|---|---|
+| `/` | fixed curtain, full clamp | waits on a typeface, once, on arrival |
+| `/home` | inline, 64px | a fork that resolves in one request |
+| `(console)` + `(admin)` `loading.tsx` | inline, 56px, `min-h-[50vh]` | a route transition that happens all shift |
+
+⚠️ **THE CONSOLE FALLBACK RENDERS INSIDE ITS LAYOUT, NOT OVER IT.** Next nests
+`loading.tsx` in the Suspense boundary around `page.tsx`, so `NavBar`,
+`NewOrderAlert` and `BotOffBanner` stay mounted and interactive while it shows
+— and those three are exactly what a kitchen must not lose mid-service. A
+curtain like the landing page's would hide an incoming order behind a logo,
+which is the failure §150 and §152 already cost real orders to.
+
+⚠️ **AND THERE IS NO ROOT `loading.tsx`, DELIBERATELY.** One at `app/` would
+cover `/` too, which already has its own curtain, and the reader would get two
+loading states for one arrival. `(console)` and `(admin)` are siblings with no
+common ancestor but the root, so two near-identical files is the correct shape
+rather than duplication to be factored out.
+
+**The label is the caller's, not the component's.** `BrandSpinner` is
+`aria-hidden` because a logo is decorative; what a screen reader needs is that
+the region is busy, so `role="status"` and an `sr-only` line sit on the wrapper
+at each site. The landing-page curtain carries neither — the page underneath is
+already fully read out, and announcing "loading" at it for 620ms is noise.
+
+### Verified
+
+`npx tsc --noEmit` and `npx eslint` clean, `next build` compiled. Live on
+`next start`: the curtain reaches `data-done="true"`, computed `visibility:
+hidden` / `opacity: 0`, the hero sits at opacity 1 underneath and `#apply` is
+present — so the reveals fired and nothing is trapped behind it. Both themes
+inspected by sampling six paused frames of one sweep side by side; the forced
+light-token pass confirms the ink-on-paper reading. After the `currentColor`
+move, `/`'s curtain is pixel-unchanged and the mark resolves to
+`lab(95.9 …)` — kitchen ink — while the console markup resolves to
+`oklch(0.708 0 0)`. Both `loading.tsx` files are registered: `min-h-[50vh]`
+appears in the RSC payloads for `/analytics`, `/menu`, `/tables`, `/marketing`
+and `/ultra`.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `components/kitchens/BrandLoader.tsx` — null-rendering island, lifts the curtain on `fonts.ready` |
+| Added | `components/BrandSpinner.tsx` — the mark and rule, `currentColor`, no size or colour of its own |
+| Added | `app/globals.css` "brand, loading" — `.nokvo-load-mark`, `.nokvo-load-rule`, two keyframes, own reduced-motion block |
+| Added | `app/globals.css` "the door" — `.kitchen-loader`, the landing page's curtain only |
+| Added | `app/(console)/loading.tsx` and `app/(admin)/loading.tsx` — inline, below the nav, nav stays live |
+| Changed | `app/(kitchens)/layout.tsx` — server-rendered overlay markup, `aria-hidden`, before `Ambient` |
+| Changed | `app/home/page.tsx` — the bare `<p>Loading…</p>` becomes the mark, with `role="status"` |
+| Changed | the KITCHENS reduced-motion block — the curtain only shortens, never stops |
+| Open | no animation library is installed; motion/GSAP/Lenis remain a recommendation, not a decision |
+
+## 247. The page goes white, and gives up three things to do it (2026-10-24)
+
+> Redesign the entire page, to a white minimalstic aesthetic
+
+Three decisions were put to the owner before any code, because each one
+changes what gets built rather than how it looks: **commit to white** (no dark
+variant), **mute the WhatsApp mock** to greyscale with one green, and **drop
+the display serif** for a single grotesk. All three were taken. The page lost
+more than it gained, and that is the point — what follows is mostly a record
+of deletions.
+
+### What was removed, and what it cost
+
+| gone | what it was doing | what replaced it |
+|---|---|---|
+| the dark token set | a complete second design on `prefers-color-scheme` | nothing — white for everyone |
+| Zen Old Mincho | the display face, and the page's one anti-template decision | the body grotesk at weight 300 |
+| `.kitchen-glass` | blurred panels with a specular `inset 0 1px 0` top edge | a hairline and the space inside it |
+| `.kitchen-field` + `Ambient.tsx` | three radial washes moving at 4.5% of scroll | an empty white ground |
+| `.kitchen-grain` | a fractal-noise overlay at 4.5% opacity | nothing |
+| the black band | "the one hard value break the composition is built on" | the same section in white, between hairlines |
+| WhatsApp's palette | `#075e54` header, `#efeae2` field, `#d9fdd3` bubbles, Arial | greyscale + `--kitchen-green`, the page's own face |
+
+⚠️ **THE DARK BLOCK IS DELETED, NOT COMMENTED OUT, AND THE PAGE NOW IGNORES A
+READER PREFERENCE IT USED TO HONOUR.** That is the trade the brief asked for:
+a white aesthetic that flips to near-black for every reader whose OS is in
+dark mode is not a white aesthetic, it is two designs and nobody chose the
+second. Two places notice, and both had to be handled explicitly or the page
+breaks for exactly those readers:
+
+- **`.nokvo-art` would have made the lockup invisible.** It keys off the
+  reader's theme — inverts the silver artwork on light, leaves it on dark —
+  and this page no longer has a reader-dependent ground. A dark-mode reader
+  would get the un-inverted near-white lockup on a white bar: a blank space
+  where the brand goes. `.kitchen-page .nokvo-art { filter: invert(1) }` forces
+  it, scoped so the console, `/dine` and the tracker keep the automatic
+  behaviour they still want.
+- **`color-scheme: light` on the route wrapper**, or the browser paints
+  `JoinForm`'s controls, autofill highlight and scrollbars in dark chrome on a
+  white page.
+
+⚠️ **ONE BLACK OBJECT, AND IT IS THE BUTTON.** The band's black did not
+evaporate, it moved. A full-bleed black band three screens down is not
+compatible with a white page — that is two pages stacked — so the band became
+white between hairlines, and the value it was spending went to the smallest
+element that still has to be unmissable. `--kitchen-invert-bg` appears exactly
+once in `page.tsx` now (the hero CTA) and once in `JoinForm` (the same button
+at the bottom). What carries the band instead is space: the tallest section on
+the page, and the largest display line outside the hero.
+
+⚠️ **A DISPLAY LINE LIGHTER THAN ITS OWN PARAGRAPH.** With the serif gone
+there is no face change left to mark a heading, so the whole hierarchy rests
+on weight and size. `.kitchen-display` is **300 against the body's 400** —
+counter-intuitive, and exactly what reads as composed rather than loud: at
+display sizes the letterforms already have presence, and adding weight only
+makes them shout. Tracking is `-0.022em` rather than the mincho's `-0.03em`,
+because a grotesk is tighter by drawing.
+
+⚠️ **THE HERO SWAPPED WHICH LINE IS BIG.** Two display lines at similar sizes
+in one face read as one stuttering block, so the wordmark dropped into the
+eyebrow and *"Get discovered. Take orders on WhatsApp."* took the display
+slot. The largest text on the page — and in the OG card, which mirrors it —
+now says what Dine does rather than what it is called.
+
+**The thread stopped pretending to be a screenshot.** It is a drawing of a
+conversation: the page's own face, hairlines instead of shadows, and one
+colour left on the whole page — the diner's own message — because a diner
+ordering in their own words is the single thing the mock exists to show. The
+composer's mic went from a filled green circle to an outline, since a filled
+circle would have been a second black object.
+
+### Two things that broke in passing
+
+**The `@theme inline` kitchen block was deleted with the dark block** — both
+sat inside the replaced range — which would have left every `bg-kitchen-*` and
+`text-kitchen-*` utility resolving to nothing, silently, with the build still
+green. Caught by grepping for `color-kitchen` and finding zero. Restored, minus
+`glass`/`sheen`/`lift`, which are not re-exported: a utility that resolves to
+nothing is how a deleted token survives as a dead class name.
+
+**The hero headline stranded "WhatsApp." on a third line** at
+`clamp(2.6rem,5.4vw,4.4rem)` — the left column is ~620px and the line needed
+~780px. Now `clamp(2.1rem,4vw,3.3rem)`, which holds two.
+
+`.kitchen-breathe` is dead CSS and was **already** dead before this change
+(`git grep` on HEAD confirms no component referenced it). Left alone as a
+separate cleanup rather than folded in here.
+
+### Verified
+
+`npx tsc --noEmit` and `npx eslint` clean, `next build` compiled. Inspected
+running on `next dev` with the OS in **dark** mode: the page is white
+throughout, the lockup renders dark-on-white, and the §246 curtain inverted
+itself to ink-on-paper with no change — `currentColor` doing exactly what it
+was introduced for. Hero, the four movements, the band, the form card, the FAQ
+and the footer all checked at 1470px.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/globals.css` KITCHENS — white chroma-0 tokens, dark block deleted, `@theme` restored |
+| Removed | `.kitchen-glass`, `.kitchen-field`, `.kitchen-grain` and the six material tokens |
+| Added | `.kitchen-card`, `.kitchen-page .nokvo-art` force, `--kitchen-green` |
+| Changed | `.kitchen-display` — grotesk at 300, `-0.022em` |
+| Removed | `components/kitchens/Ambient.tsx` (and one client island with it) |
+| Changed | `app/(kitchens)/layout.tsx` — one font, `color-scheme: light`, single `themeColor` |
+| Changed | `app/(kitchens)/page.tsx` — hero order, air, white band, pill buttons |
+| Changed | `components/kitchens/Thread.tsx` — greyscale, one green, hairlines |
+| Changed | `components/kitchens/JoinForm.tsx` — rounded fields, the one black button |
+| Changed | `app/(kitchens)/opengraph-image.tsx` — white, new hero order |
+| Open | the page ignores `prefers-color-scheme` by decision; revisit if dark-mode readers complain |
+| Open | `.kitchen-breathe` is unused CSS, pre-dating this change |
+
+## 248. The monthly figure leaves every public surface (2026-10-24)
+
+> also remove the fact that subscription is 7500 from all the websites and
+> also from SEO.
+
+§245 made ₹7,500 the headline three days ago. It is now absent from every
+public surface. The useful finding is that removing it **fixed a correctness
+bug rather than softening a pitch**: a rep may agree anything from ₹2,500 to
+₹7,500 (`app/api/admin.py`), so "every plan costs ₹7,500 per month" was false
+for every negotiated deal. It is the same discovery that made terms v4 a
+per-restaurant template — v3's "All plans are ₹7,500 per month" was a sentence
+the contract could not keep, and the landing page had been saying it anyway.
+
+### Four public strings, and the SEO came free
+
+| where | was | now |
+|---|---|---|
+| hero subtitle | Free until 1 January 2027, then ₹7,500/month | Free until 1 January 2027 |
+| pricing heading | Then ₹7,500 a month, with no Dine order commission | Then a monthly plan, with no Dine order commission |
+| pricing body | Every plan has the same monthly price | We agree your monthly price with you during onboarding |
+| "What does Dine cost?" | After that every plan costs ₹7,500 per month | a monthly subscription … price agreed during onboarding |
+
+⚠️ **THE JSON-LD NEEDED NO SEPARATE EDIT, AND THAT IS THE ONE-ARRAY RULE
+PAYING OFF.** `FAQ` is rendered as the visible list AND fed to `faqPage()`, so
+the structured data changed with the copy. Verified on the built HTML: one
+`ld+json` block, zero occurrences of the figure, and the `FAQPage` answer for
+"What does NOKVO Dine cost?" matches the visible text word for word — which is
+also what keeps Google from treating the markup as describing text a visitor
+cannot see.
+
+### The one that was not on the landing page
+
+⚠️ **`/terms` WAS STILL PUBLISHING THE CEILING, AND IT IS CRAWLABLE.** With no
+subscription in hand `_fill()` substituted `"between ₹2,500 and ₹7,500"` — the
+public, un-gated preview of the contract. `/terms` is not in `sitemap.ts`, but
+it is linked from the footer of `/` and is **not** in `robots.ts`'s `DISALLOW`
+(`/r/`, `/t/`, `/h/`, `/a/`), so a crawler reaches it. It now fills as "the
+amount agreed with you", which reads grammatically in both sentences that use
+it.
+
+⚠️ **ONLY THE PREVIEW BRANCH CHANGED; NO SIGNED AGREEMENT IS AFFECTED.** The
+`subscription is not None` path still fills real figures from the restaurant's
+own row, a past acceptance is still reproduced exactly from
+`TermsAcceptance.monthly_paise`, and **no `.md` under `legal/terms/` was
+touched** — v1–v3 still contain ₹7,500 and must, because editing a published
+version "would have changed what a past accepter agreed to, which is the one
+thing a versioned agreement exists to prevent".
+
+⚠️ **AND IT IS A REAL REDUCTION, NOT A FREE WIN.** A prospective restaurant
+reading the contract before signing now learns the SHAPE of the deal but not
+its size, and has to ask a rep. That follows the instruction; it is worth a
+second look from whoever owns the agreement.
+
+### Deliberately left alone
+
+| | why |
+|---|---|
+| `components/admin/PlanPicker.tsx`, `SubscriptionCard.tsx` | staff-only, behind `AdminGate`. The range is the rep's **input bound**, not copy — removing it lets a rep type any number |
+| `lib/api.ts` `MONTHLY_PAISE = 750_000` | the validation ceiling the two components above enforce |
+| `legal/terms/v1–v3.md` | signed, frozen. See above |
+| `models/subscription.py` `server_default=750000` | a column default; a schema change, not a copy change |
+| every `#`/`//` comment naming the ceiling | engineering documentation of a real constraint, on no public surface |
+
+### Verified
+
+`npx tsc --noEmit`, `npx eslint` clean, `next build` compiled; the backend file
+compiles and its now-unused `MIN_MONTHLY_PAISE, MONTHLY_PAISE` import was
+dropped. Grepped the built HTML for `/`, `/dine`, `/terms` and `/legal` — zero
+occurrences each. The v8 template was rendered with the new public values to
+confirm no placeholder is left unfilled, which `_fill()` would otherwise turn
+into a 503.
+
+### Changed
+
+| | |
+|---|---|
+| Changed | `app/(kitchens)/page.tsx` — hero, pricing heading, pricing body, the cost FAQ |
+| Changed | `backend/app/api/terms.py` — public fill says "the amount agreed with you"; unused import dropped |
+| Open | the public contract preview no longer indicates price at all — worth a legal read |
+| Open | ₹7,500 remains correct and in use as the admin price ceiling (`MONTHLY_PAISE`) |
+
+## 249. The platform fee is published, and `/dine` gets structured data at all (2026-10-24)
+
+> also add in SEO about the platform fee charged from the user.
+
+The figures are not invented here. They are read from `app/cart/service.py`
+and worded to match **customer-terms v6 §6**, which is the binding text and is
+already public at `/legal/customer-terms`:
+
+| how the order reaches the diner | fee | who pays |
+|---|---|---|
+| delivered | **₹7.50** | the diner by default; the restaurant may choose to absorb it |
+| collected by the diner | **₹5** | same |
+| ordered from a table (dine-in) | **₹5 once per sitting**, above a ₹50 subtotal | **always the restaurant** — a diner eating in is never charged or shown one |
+
+⚠️ **"CHARGED FROM THE USER" IS TRUE BY DEFAULT AND NOT ALWAYS.**
+`restaurant.fee_borne_by_restaurant` is a per-kitchen flag: false (the default)
+adds the fee to the diner's total and shows it on its own line before they
+confirm; true means it is not added and **never shown**, and NOKVO takes it out
+of the restaurant's share. Copy that said "diners pay a platform fee" flatly
+would be false for every kitchen that absorbs it, so both FAQ answers state the
+default, the exception, and how a diner can tell — "if no platform fee line
+appears on your order, you were not charged one", which is v6's own test.
+
+Added as one FAQ entry on each public page: *"Is my customer charged a platform
+fee?"* on `/` (restaurant-facing) and *"Is there a platform fee?"* on `/dine`
+(diner-facing). On `/` that reaches structured data for free — the array is
+rendered and marked up from one source. Verified in the built response:
+`FAQPage`, 13 questions, one naming the fee.
+
+### The mistake, and what it uncovered
+
+I asserted the note on `/dine`'s FAQ was stale — *"FAQs are revealed after the
+location choice; they are not advertised as structured FAQ content"* — and
+added `faqPage(FAQ)` on the strength of `MarketShell` rendering `{children}`
+unconditionally. **That was the wrong component.** `MarketShell` is itself
+inside `children`, and `DineShell` in the layout gates the whole subtree:
+
+```
+{location === null ? <LocationGate …/> : <>{children}…</>}
+```
+
+`location` starts `null`, so the server render contains `LocationGate` and
+nothing else. The note was correct; the markup was reverted.
+
+⚠️ **CHECKING IT PROPERLY FOUND A REAL BUG: `/dine` HAD NO STRUCTURED DATA IN
+ITS HTML AT ALL.** `<JsonLd>` was rendered by `page.tsx` — which is `children`
+— so the entire graph sat behind the same gate. `JsonLd`'s own comment
+promises that "a crawler that does not execute JavaScript … only ever sees what
+the server sent", and on this route that promise was not kept. Measured on the
+built response: `/` had `<script type="application/ld+json">` inline; `/dine`
+did not contain the tag at all. Not the FAQ — `Organization`, `WebSite`,
+`WebPage`, `Service` and the breadcrumbs, none of it reaching GPTBot, CCBot or
+ClaudeBot, all three of which `robots.ts` invites.
+
+The graph moved to `app/dine/layout.tsx` as a **sibling** of `DineShell`
+instead of a descendant. `/dine` now serves five nodes inline where it served
+none. The FAQ still cannot join them: its text remains inside the gated
+subtree, and marking up text the initial response does not contain is the
+manual-action risk `(kitchens)/page.tsx` already records.
+
+### Verified
+
+`npx tsc --noEmit`, `npx eslint` clean (two unused-constant warnings fixed by
+deleting `TITLE`/`DESCRIPTION` from `page.tsx`, which moved with the graph and
+the layout already declares), `next build` compiled. Parsed the inline JSON-LD
+from `next start` on both pages: `/` → Organization, WebSite, WebPage, Service,
+FAQPage with the fee question present; `/dine` → Organization, WebSite,
+WebPage, Service, BreadcrumbList.
+
+### Changed
+
+| | |
+|---|---|
+| Added | `app/(kitchens)/page.tsx` — "Is my customer charged a platform fee?", into `FAQPage` |
+| Added | `app/dine/page.tsx` — "Is there a platform fee?", visible copy only |
+| Changed | `app/dine/layout.tsx` — the graph moved here, outside `DineShell`'s gate |
+| Changed | `app/dine/page.tsx` — graph removed; the stale-looking note corrected to name `DineShell` |
+| Open | `/dine`'s FAQ is invisible to non-JS crawlers because the page gates on location before rendering anything — an SEO decision worth revisiting on its own terms |
+| Open | the fee is not expressed as a schema.org `Offer`/`PriceSpecification`, only as FAQ prose |

@@ -41,7 +41,6 @@ from app.core.ratelimit import SlidingWindow, client_key, limiter
 from app.models import Restaurant, TermsAcceptance
 from app.billing import golive
 from app.core.money import rupees
-from app.models.plan import MIN_MONTHLY_PAISE, MONTHLY_PAISE
 from app.models.subscription import Subscription
 from app.models.terms import CURRENT_VERSION
 from app.self_delivery import tokens
@@ -91,9 +90,24 @@ def _fill(markdown: str, subscription: "Subscription | None") -> str:
     ⚠️ **WITH NO SUBSCRIPTION IN HAND THE BLANKS ARE FILLED DESCRIPTIVELY, NOT
     LEFT OUT.** `GET /api/terms` is public on purpose — "a contract a restaurant
     is asked to sign should be readable before they are asked, and by their
-    lawyer, without a token" — and it has no restaurant. It gets the range and
-    the shape of the deal, which is what is true of the document in the
-    abstract. Both fills are the same template; there is no second document.
+    lawyer, without a token" — and it has no restaurant. It gets the shape of
+    the deal, which is what is true of the document in the abstract. Both fills
+    are the same template; there is no second document.
+
+    ⚠️ **THE PUBLIC FILL NO LONGER NAMES A FIGURE (§248), AND THAT IS A
+    DELIBERATE LOSS.** It used to read "between ₹2,500 and ₹7,500", which was
+    the only place on any public surface where the ceiling still appeared after
+    the landing page dropped it — `/terms` is linked from the footer of `/` and
+    is not in `DISALLOW`, so a crawler reaches it. A prospective restaurant
+    reading the contract before signing now learns the SHAPE of the deal but
+    not its size, and has to ask. That is the instruction, and it is worth
+    knowing it is a real reduction in what an unsigned reader can evaluate.
+
+    ⚠️ **ONLY THIS BRANCH CHANGED. NO SIGNED AGREEMENT IS AFFECTED.** The
+    `subscription is not None` path still fills real figures from the
+    restaurant's own row, and a past acceptance is still reproduced exactly
+    from `TermsAcceptance.monthly_paise`. The template file is untouched, so
+    the immutability rule above is kept rather than bent.
     """
     if subscription is not None:
         months = subscription.term_months or 1
@@ -104,7 +118,7 @@ def _fill(markdown: str, subscription: "Subscription | None") -> str:
         }
     else:
         values = {
-            "monthly": f"between {rupees(MIN_MONTHLY_PAISE)} and {rupees(MONTHLY_PAISE)}",
+            "monthly": "the amount agreed with you",
             "term": "the term you choose",
             "contract": "the full value of the term",
         }

@@ -18,7 +18,7 @@ import { ApiError, applyToJoin, joinOptions } from "@/lib/api";
 type Errors = Partial<Record<"restaurant_name" | "owner_name" | "phone" | "area", string>>;
 
 const FIELD =
-  "kitchen-focus w-full rounded-[3px] border border-kitchen-hairline bg-kitchen-field px-3.5 py-3 text-[0.92rem] leading-relaxed font-light text-kitchen-ink transition-colors duration-300 placeholder:text-kitchen-ink-3 hover:border-kitchen-hairline-2 aria-invalid:border-kitchen-ink-2 aria-invalid:bg-kitchen-paper-2";
+  "kitchen-focus w-full rounded-lg border border-kitchen-hairline-2 bg-kitchen-field px-4 py-3.5 text-[0.92rem] leading-relaxed font-light text-kitchen-ink transition-colors duration-300 placeholder:text-kitchen-ink-3 hover:border-kitchen-ink-3 aria-invalid:border-kitchen-ink-2 aria-invalid:bg-kitchen-paper-2";
 
 const LABEL =
   "text-[0.665rem] font-medium tracking-[0.15em] text-kitchen-ink-2 uppercase";
@@ -191,7 +191,7 @@ export default function JoinForm() {
         <button
           type="submit"
           disabled={sending}
-          className="kitchen-focus group inline-flex items-center gap-2.5 rounded-[3px] border border-kitchen-ink bg-kitchen-ink px-6 py-3 text-[0.86rem] font-medium tracking-wide text-kitchen-paper transition-opacity duration-300 hover:opacity-80 disabled:opacity-60"
+          className="kitchen-focus group inline-flex items-center gap-2.5 rounded-full bg-kitchen-invert-bg px-7 py-3.5 text-[0.84rem] font-medium tracking-wide text-kitchen-invert-ink transition-colors duration-300 hover:bg-kitchen-invert-hover disabled:opacity-60"
         >
           {sending ? "Sending…" : "Contact me about Dine"}
           <span

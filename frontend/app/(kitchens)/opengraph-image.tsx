@@ -36,39 +36,47 @@ export default function OpengraphImage() {
           display: "flex",
           flexDirection: "column",
           justifyContent: "space-between",
-          background: "#fbfbfc",
-          color: "#141517",
+          /* The page's tokens, resolved to hex because Satori has no custom
+             properties and no oklch: #ffffff is --kitchen-paper, #181818 is
+             --kitchen-ink, and the greys below are ink at 55% and 38% on
+             white. Keep them in step with globals.css by hand — nothing here
+             can read that file. */
+          background: "#ffffff",
+          color: "#181818",
           padding: "72px 80px",
           fontFamily: "sans-serif",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-          <div style={{ width: 34, height: 2, background: "#141517" }} />
+          <div style={{ width: 34, height: 2, background: "#181818" }} />
           <div
             style={{
               fontSize: 21,
               letterSpacing: 0,
               textTransform: "uppercase",
-              color: "#6b6d72",
+              color: "#a0a0a0",
             }}
           >
-            Restaurant discovery + WhatsApp ordering
+            NOKVO Dine — restaurant discovery + WhatsApp ordering
           </div>
         </div>
 
+        {/* The hero's own order since §247: the promise is the display line
+            and the name sits above it small, so the biggest text in a shared
+            link says what Dine does rather than what it is called. */}
         <div style={{ display: "flex", flexDirection: "column" }}>
-          <div style={{ fontSize: 82, lineHeight: 1.05, letterSpacing: 0 }}>
-            NOKVO Dine
+          <div style={{ fontSize: 76, lineHeight: 1.06, letterSpacing: -1.5 }}>
+            Get discovered.
           </div>
-          <div style={{ fontSize: 48, lineHeight: 1.2, letterSpacing: 0, marginTop: 18 }}>
-            Get discovered. Take orders on WhatsApp.
+          <div style={{ fontSize: 76, lineHeight: 1.06, letterSpacing: -1.5 }}>
+            Take orders on WhatsApp.
           </div>
           <div
             style={{
               marginTop: 28,
               fontSize: 29,
               lineHeight: 1.4,
-              color: "#55575c",
+              color: "#8a8a8a",
               maxWidth: 880,
             }}
           >
@@ -82,13 +90,13 @@ export default function OpengraphImage() {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            borderTop: "1px solid #dcdde0",
+            borderTop: "1px solid #e4e4e4",
             paddingTop: 26,
             fontSize: 23,
-            color: "#6b6d72",
+            color: "#a0a0a0",
           }}
         >
-          <div style={{ display: "flex", color: "#141517", letterSpacing: 1 }}>
+          <div style={{ display: "flex", color: "#181818", letterSpacing: 1 }}>
             NOKVO DINE
           </div>
           <div style={{ display: "flex" }}>dine.nokvo.org</div>

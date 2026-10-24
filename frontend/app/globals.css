@@ -49,6 +49,101 @@ body {
   }
 }
 
+/* ------------------------------------------------------- brand, loading */
+
+/* The mark drawing its own light, for any surface that has to wait.
+
+   ⚠️ A MASK, NOT THE `<Image>` ABOVE, AND THAT IS THE WHOLE TRICK. The
+   artwork is silver-on-transparent PNG that `nokvo-art` corrects with
+   `filter: invert(1)` on a light ground. A filter inverts whatever is painted
+   beneath it, so an animated sheen under that PNG would be inverted too — the
+   highlight would read as a SHADOW in exactly one of the two themes, a bug
+   visible to half the readers and to neither half's reviewer. Masking throws
+   the PNG's colour away and keeps only its alpha, so the shape takes a fill
+   directly and is theme-correct with no filter in play.
+
+   ⚠️ AND IT PAINTS IN `currentColor`, WHICH IS WHAT LETS IT LEAVE THE
+   LANDING PAGE. `--kitchen-ink` would have worked — those tokens are on a bare
+   `:root` — but the KITCHENS block says in writing that its chroma of 0.003 at
+   hue 250 is "what stops the greys looking like the console's", so spending
+   that grey ON the console would undo the one thing it was chosen for.
+   Inheriting instead means the mark is kitchen ink on `/`, console foreground
+   on `/orders`, and correct on any surface added later without being told.
+
+   Sized by width against the real 165:102 ratio, for the reason `BrandMark`
+   records: a square slot either crops the mark or leaves it swimming. */
+.nokvo-load-mark {
+  width: var(--nokvo-load-size, clamp(76px, 11vw, 104px));
+  aspect-ratio: 165 / 102;
+  -webkit-mask: url("/brand/nokvo-mark.png") center / contain no-repeat;
+  mask: url("/brand/nokvo-mark.png") center / contain no-repeat;
+  /* 122deg ≈ 90° + atan(102/165): the angle of the N's own cut through the
+     mark. The highlight therefore travels ALONG the diagonal the artwork is
+     built around instead of across it, which is what makes the movement read
+     as the logo's own rather than as something done to it. */
+  background:
+    linear-gradient(
+      122deg,
+      color-mix(in oklch, currentColor 34%, transparent) 0%,
+      color-mix(in oklch, currentColor 34%, transparent) 38%,
+      currentColor 50%,
+      color-mix(in oklch, currentColor 34%, transparent) 62%,
+      color-mix(in oklch, currentColor 34%, transparent) 100%
+    )
+    0 0 / 170% 170% no-repeat;
+  /* ⚠️ `linear`, AND IT IS THE ONE ANIMATION IN THIS PRODUCT THAT WANTS THE
+     PLAIN CURVE. Both house easings — `--kitchen-ease` and `--dine-ease` — are
+     hard ease-outs, correct for one-shot gestures that should arrive and
+     settle. A loop has no arrival: easing decelerates the highlight to a
+     near-stop at the top of the stroke and the restart then reads as a snap.
+     Steady travel is also the honest reading of "still loading", which is a
+     state rather than a gesture. */
+  animation: nokvo-load-sheen 1.45s linear infinite;
+}
+
+@keyframes nokvo-load-sheen {
+  from { background-position: 100% 100%; }
+  to   { background-position: 0% 0%; }
+}
+
+/* A rule that fills, not a percentage. Nothing here knows how much is left to
+   load, and a bar that claims a number it cannot know is a lie the reader
+   catches when it stalls at 90%. */
+.nokvo-load-rule {
+  width: var(--nokvo-load-size, clamp(76px, 11vw, 104px));
+  height: 1px;
+  background: color-mix(in oklch, currentColor 19%, transparent);
+  overflow: hidden;
+}
+
+.nokvo-load-rule::after {
+  content: "";
+  display: block;
+  height: 100%;
+  width: 45%;
+  background: color-mix(in oklch, currentColor 52%, transparent);
+  animation: nokvo-load-run 1.45s linear infinite;
+}
+
+@keyframes nokvo-load-run {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(322%); }
+}
+
+/* The sheen and the running rule are the two things here that MOVE, so they
+   stop. The mark keeps a flat fill rather than the gradient it sweeps,
+   because a frozen gradient leaves one corner looking unpainted. */
+@media (prefers-reduced-motion: reduce) {
+  .nokvo-load-mark {
+    animation: none;
+    background: color-mix(in oklch, currentColor 52%, transparent);
+  }
+  .nokvo-load-rule::after {
+    animation: none;
+    width: 100%;
+  }
+}
+
 /* ============================================================================
    DINE — the diner-facing discovery surface.
 
@@ -603,61 +698,57 @@ body {
    ============================================================================ */
 
 :root {
-  /* Achromatic, but not neutral by accident: a chroma of 0.003 at hue 250 is
-     a cool cast small enough to read as silver rather than as blue, and it is
-     what stops the greys looking like the console's. */
-  --kitchen-paper:      oklch(0.985 0.002 250);
-  --kitchen-paper-2:    oklch(0.955 0.002 250);
-  --kitchen-ink:        oklch(0.185 0.004 250);
-  --kitchen-ink-soft:   oklch(0.185 0.004 250 / 0.66);
-  --kitchen-ink-2:      oklch(0.185 0.004 250 / 0.52);
-  --kitchen-ink-3:      oklch(0.185 0.004 250 / 0.34);
-  --kitchen-hairline:   oklch(0.185 0.004 250 / 0.09);
-  --kitchen-hairline-2: oklch(0.185 0.004 250 / 0.19);
+  /* ⚠️ WHITE, AND ACTUALLY WHITE. The ground was `oklch(0.985 0.002 250)` — an
+     off-white with a cool cast, and the cast existed to stop these greys
+     "looking like the console's". A white page does not need separating by
+     tint; it is separated by having nothing on it. Every token below is
+     chroma 0, so there is no hue anywhere on this page to drift. */
+  --kitchen-paper:      oklch(1 0 0);
+  --kitchen-paper-2:    oklch(0.973 0 0);
+  --kitchen-ink:        oklch(0.17 0 0);
+  --kitchen-ink-soft:   oklch(0.17 0 0 / 0.70);
+  --kitchen-ink-2:      oklch(0.17 0 0 / 0.55);
+  --kitchen-ink-3:      oklch(0.17 0 0 / 0.38);
+  /* Lighter than they were. On an off-white ground a hairline needs weight to
+     register; on white it only needs to exist, and the old 0.09/0.19 pair
+     read as drawn lines rather than as edges. */
+  --kitchen-hairline:   oklch(0.17 0 0 / 0.07);
+  --kitchen-hairline-2: oklch(0.17 0 0 / 0.14);
 
-  /* The black third of the palette. On this page it is one full-bleed band,
-     used once — spending it twice would make it a stripe pattern rather than
-     the single hard value break the composition is built on. */
-  --kitchen-invert-bg:   oklch(0.185 0.004 250);
-  /* The band is a link, so it needs a hover state — a step up in lightness
-     rather than a tint, because there is no hue on this page to tint with. */
-  --kitchen-invert-hover: oklch(0.235 0.004 250);
-  --kitchen-invert-ink:  oklch(0.975 0.002 250);
-  --kitchen-invert-ink-2: oklch(0.975 0.002 250 / 0.52);
-  --kitchen-invert-hair: oklch(0.975 0.002 250 / 0.16);
+  /* ⚠️ THE BLACK IS SPENT ONCE, ON THE PRIMARY BUTTON, AND NOWHERE ELSE.
+     It used to be a full-bleed band three screens down — "the one hard value
+     break the composition is built on". A white page cannot afford a black
+     band and still be a white page, so the band became white (see the page)
+     and its black moved to the smallest element that still needs to be
+     unmissable. One black object, and it is the one you are meant to press. */
+  --kitchen-invert-bg:    oklch(0.17 0 0);
+  --kitchen-invert-hover: oklch(0.30 0 0);
+  --kitchen-invert-ink:   oklch(1 0 0);
+  --kitchen-invert-ink-2: oklch(1 0 0 / 0.62);
+  --kitchen-invert-hair:  oklch(1 0 0 / 0.22);
 
-  --kitchen-glass:      oklch(1 0 0 / 0.56);
-  --kitchen-glass-2:    oklch(1 0 0 / 0.34);
-  /* ⚠️ THE BAR IS A TINT OF THE PAGE, NOT A WHITE WASH LIKE THE PANELS. A
-     panel floats over a gradient and only has to look like glass; the header
-     has the whole page scrolling underneath it and has to stay READABLE while
-     that happens. At `--kitchen-glass`'s 5% white the section headings passed
-     straight through it and collided with the wordmark. */
-  --kitchen-bar:        oklch(from var(--kitchen-paper) l c h / 0.72);
-  --kitchen-bar-stuck:  oklch(from var(--kitchen-paper) l c h / 0.88);
-  --kitchen-edge:       oklch(0.185 0.004 250 / 0.075);
-  --kitchen-field:      oklch(1 0 0 / 0.5);
-  /* The specular edge and the sheen that falls off below it. */
-  --kitchen-sheen:      oklch(1 0 0 / 0.85);
-  --kitchen-sheen-soft: oklch(1 0 0 / 0.5);
+  /* ⚠️ NO GLASS, NO SHEEN, NO LIFT, NO GRAIN, NO WASH. Those six tokens were
+     the whole material argument of the old page — blurred panels with a
+     specular top edge over a tinted field. They are gone rather than tuned:
+     a surface that announces itself is the opposite of this brief, and on
+     white a blurred panel has nothing behind it to blur. What separates a
+     panel from the page now is a hairline and the space around it. */
+  --kitchen-bar:        oklch(1 0 0 / 0.82);
+  --kitchen-bar-stuck:  oklch(1 0 0 / 0.95);
+  --kitchen-edge:       oklch(0.17 0 0 / 0.08);
+  --kitchen-field:      oklch(1 0 0);
 
-  /* Two layers, two jobs — a 1px contact shadow so the panel sits ON the page,
-     and a wide ambient one so it sits ABOVE it. A single soft blur reads as a
-     glow, which is the thing that dates a glass surface. */
-  --kitchen-lift: 0 1px 2px oklch(0.185 0.004 250 / 0.05),
-                  0 30px 64px -32px oklch(0.185 0.004 250 / 0.24);
+  /* The one colour on the page, and it is the diner's own message in the
+     hero thread. Everything else in that mock is greyscale, so this is what
+     the eye lands on — which is correct, because the diner talking in their
+     own words IS the product. */
+  --kitchen-green:      oklch(0.935 0.050 152);
+  --kitchen-green-edge: oklch(0.885 0.055 152);
 
-  --kitchen-grain: 0.045;
-  --kitchen-wash: oklch(0.185 0.004 250 / 0.055);
-  --kitchen-wash-2: oklch(0.185 0.004 250 / 0.032);
-
-  /* Deceleration into stillness, and nothing that overshoots. An ease with a
-     bounce reads as playful; this page is composed. Durations are longer than
-     a console's on purpose — the whole register is unhurried. */
-  /* The page gutter, and the width of the rail the vertical labels sit in.
-     One token because the fixed header has to line its content up with a
-     section it does not contain. */
-  --kitchen-gut: clamp(1.25rem, 5vw, 4.5rem);
+  /* Wider than it was. The gutter is doing the work the removed material
+     used to do: on a page with no panels and no tint, the only thing that
+     frames content is the emptiness beside it. */
+  --kitchen-gut: clamp(1.25rem, 6vw, 6rem);
   --kitchen-rail: 4.25rem;
 
   --kitchen-ease: cubic-bezier(0.16, 1, 0.3, 1);
@@ -665,92 +756,28 @@ body {
   --kitchen-dur-slow: 850ms;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --kitchen-paper:      oklch(0.145 0.003 250);
-    --kitchen-paper-2:    oklch(0.185 0.003 250);
-    --kitchen-ink:        oklch(0.965 0.002 250);
-    --kitchen-ink-soft:   oklch(0.965 0.002 250 / 0.68);
-    --kitchen-ink-2:      oklch(0.965 0.002 250 / 0.54);
-    --kitchen-ink-3:      oklch(0.965 0.002 250 / 0.34);
-    --kitchen-hairline:   oklch(0.965 0.002 250 / 0.11);
-    --kitchen-hairline-2: oklch(0.965 0.002 250 / 0.23);
-
-    /* ⚠️ NOT INVERTED TO WHITE. On a near-black page the band's job is still
-       to be the one hard value break, and a white block would be a hole burnt
-       in the middle of the page rather than a section. A lifted charcoal does
-       the same compositional work at a legible intensity. */
-    --kitchen-invert-bg:    oklch(0.245 0.004 250);
-    --kitchen-invert-hover: oklch(0.295 0.004 250);
-    --kitchen-invert-ink:   oklch(0.975 0.002 250);
-    --kitchen-invert-ink-2: oklch(0.975 0.002 250 / 0.52);
-    --kitchen-invert-hair:  oklch(0.975 0.002 250 / 0.14);
-
-    --kitchen-glass:      oklch(1 0 0 / 0.05);
-    --kitchen-glass-2:    oklch(1 0 0 / 0.03);
-    --kitchen-bar:        oklch(from var(--kitchen-paper) l c h / 0.7);
-    --kitchen-bar-stuck:  oklch(from var(--kitchen-paper) l c h / 0.88);
-    --kitchen-edge:       oklch(0.965 0.002 250 / 0.1);
-    --kitchen-field:      oklch(1 0 0 / 0.04);
-    --kitchen-sheen:      oklch(1 0 0 / 0.12);
-    --kitchen-sheen-soft: oklch(1 0 0 / 0.045);
-
-    --kitchen-lift: 0 1px 2px oklch(0 0 0 / 0.4),
-                    0 36px 76px -36px oklch(0 0 0 / 0.8);
-
-    --kitchen-grain: 0.055;
-    --kitchen-wash: oklch(1 0 0 / 0.055);
-    --kitchen-wash-2: oklch(1 0 0 / 0.028);
-  }
-}
-
+/* The tokens above, handed to Tailwind so `bg-kitchen-paper` and friends
+   resolve. `glass`, `glass-2`, `sheen` and `lift` are NOT re-exported — they
+   no longer exist, and a utility that silently resolves to nothing is how a
+   deleted token survives as a dead class name. */
 @theme inline {
-  --color-kitchen-paper:      var(--kitchen-paper);
-  --color-kitchen-paper-2:    var(--kitchen-paper-2);
-  --color-kitchen-ink:        var(--kitchen-ink);
-  --color-kitchen-ink-soft:   var(--kitchen-ink-soft);
-  --color-kitchen-ink-2:      var(--kitchen-ink-2);
-  --color-kitchen-ink-3:      var(--kitchen-ink-3);
-  --color-kitchen-hairline:   var(--kitchen-hairline);
-  --color-kitchen-hairline-2: var(--kitchen-hairline-2);
-  --color-kitchen-invert-bg:  var(--kitchen-invert-bg);
+  --color-kitchen-paper:        var(--kitchen-paper);
+  --color-kitchen-paper-2:      var(--kitchen-paper-2);
+  --color-kitchen-ink:          var(--kitchen-ink);
+  --color-kitchen-ink-soft:     var(--kitchen-ink-soft);
+  --color-kitchen-ink-2:        var(--kitchen-ink-2);
+  --color-kitchen-ink-3:        var(--kitchen-ink-3);
+  --color-kitchen-hairline:     var(--kitchen-hairline);
+  --color-kitchen-hairline-2:   var(--kitchen-hairline-2);
+  --color-kitchen-invert-bg:    var(--kitchen-invert-bg);
   --color-kitchen-invert-hover: var(--kitchen-invert-hover);
-  --color-kitchen-invert-ink: var(--kitchen-invert-ink);
+  --color-kitchen-invert-ink:   var(--kitchen-invert-ink);
   --color-kitchen-invert-ink-2: var(--kitchen-invert-ink-2);
-  --color-kitchen-invert-hair: var(--kitchen-invert-hair);
-  --color-kitchen-glass:      var(--kitchen-glass);
-  --color-kitchen-glass-2:    var(--kitchen-glass-2);
-  --color-kitchen-edge:       var(--kitchen-edge);
-  --color-kitchen-field:      var(--kitchen-field);
-}
-
-/* ------------------------------------------------------------------- room */
-
-/* Grey clouds behind the glass, not colour. Fixed, because the light source
-   should not move when the page does — the parallax in `Ambient.tsx` moves it
-   by a fraction of the scroll, which is a different thing from scrolling away. */
-.kitchen-field {
-  position: fixed;
-  inset: -20vh -10vw;
-  z-index: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(52vw 46vw at 78% 6%, var(--kitchen-wash), transparent 62%),
-    radial-gradient(46vw 44vw at 8% 42%, var(--kitchen-wash-2), transparent 60%),
-    radial-gradient(58vw 50vw at 64% 88%, var(--kitchen-wash), transparent 62%);
-  filter: blur(34px);
-  will-change: transform;
-}
-
-/* Finer and fainter than the marketplace's: this surface is silver rather than
-   paper, and grain that reads as texture there reads as dirt here. */
-.kitchen-grain {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: var(--kitchen-grain);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --color-kitchen-invert-hair:  var(--kitchen-invert-hair);
+  --color-kitchen-edge:         var(--kitchen-edge);
+  --color-kitchen-field:        var(--kitchen-field);
+  --color-kitchen-green:        var(--kitchen-green);
+  --color-kitchen-green-edge:   var(--kitchen-green-edge);
 }
 
 /* ----------------------------------------------------------------- pieces */
@@ -760,11 +787,23 @@ body {
    declares its variable on the ROUTE WRAPPER, and a custom property that
    references it from `:root` resolves to nothing and is then inherited as
    nothing — every heading silently staying in Geist, with no error anywhere. */
+/* ⚠️ THE SAME FAMILY AS THE BODY NOW. This was Zen Old Mincho — a brush
+   serif, and the one typographic choice that kept the page from looking
+   templated. It is gone by decision, not by accident, and what replaces it
+   has to work harder: with no face change to mark a heading, the whole
+   hierarchy is carried by WEIGHT and SIZE alone.
+
+   300 against the body's 400 is the move. A display line lighter than its
+   own paragraph is counter-intuitive and is exactly what reads as composed
+   rather than loud — at these sizes the letterforms have enough presence
+   that adding weight only makes them shout. `-0.022em` closes the gap that
+   opens up at display sizes; it is lighter than the mincho's -0.03em because
+   a grotesk is already tighter by drawing. */
 .kitchen-display {
-  font-family: var(--font-zen-mincho), "Hiragino Mincho ProN", "Yu Mincho",
-               "Songti SC", Georgia, serif;
-  font-weight: 400;
-  letter-spacing: -0.03em;
+  font-family: var(--font-zen-gothic), "Hiragino Sans", ui-sans-serif,
+               system-ui, sans-serif;
+  font-weight: 300;
+  letter-spacing: -0.022em;
   text-wrap: balance;
 }
 
@@ -789,30 +828,30 @@ body {
   }
 }
 
-/* Glass, with the specular edge that is the whole tell in a monochrome page.
-   Without the blur these are flat grey rectangles, which is exactly what they
-   were until 2026-09-04 — see the warning below.
+/* A panel is a hairline and the space inside it. Nothing else.
 
-   ⚠️ WRITE `backdrop-filter` ALONE. NEVER ALONGSIDE `-webkit-backdrop-filter`.
-   Lightning CSS (Tailwind v4's compiler) generates vendor prefixes from the
-   browser targets itself, and when it finds a hand-written prefixed copy after
-   the standard property it collapses the pair and keeps ONLY the prefixed one.
-   Chrome wants the unprefixed name, so the delivered stylesheet had a
-   `backdrop-filter` that no browser on the targets list could see: every panel
-   on this page rendered as a tinted box with a border, no error anywhere, and
-   `CSS.supports('backdrop-filter', ...)` answering true the whole time. */
-.kitchen-glass {
-  background-color: var(--kitchen-glass);
-  background-image: linear-gradient(180deg, var(--kitchen-sheen-soft), transparent 36%);
-  border: 1px solid var(--kitchen-edge);
-  box-shadow: var(--kitchen-lift), inset 0 1px 0 var(--kitchen-sheen);
-  backdrop-filter: blur(20px) saturate(112%);
+   ⚠️ THIS REPLACED `.kitchen-glass`, AND THE `backdrop-filter` WARNING IT
+   CARRIED IS WORTH KEEPING EVEN THOUGH NOTHING HERE BLURS ANY MORE. If a
+   blur is ever reintroduced on this page: write `backdrop-filter` ALONE,
+   never alongside `-webkit-backdrop-filter`. Lightning CSS (Tailwind v4's
+   compiler) generates prefixes from the browser targets itself, and when it
+   finds a hand-written prefixed copy after the standard property it collapses
+   the pair and keeps only the prefixed one. Chrome wants the unprefixed name,
+   so the delivered stylesheet had a `backdrop-filter` no browser on the
+   targets list could see — every panel rendered as a tinted box, no error
+   anywhere, and `CSS.supports()` answering true the whole time. `.kitchen-bar`
+   below is the one place still at risk of it. */
+.kitchen-card {
+  background: var(--kitchen-paper);
+  border: 1px solid var(--kitchen-hairline-2);
 }
 
 /* The bar only draws its hairline once the page has moved under it. */
 .kitchen-bar {
   background: var(--kitchen-bar);
-  backdrop-filter: blur(16px) saturate(112%);
+  /* The saturate() is gone with the colour it had nothing to act on. The blur
+     stays: white-at-82% over moving text is a smear without it. */
+  backdrop-filter: blur(14px);
   border-bottom: 1px solid transparent;
   transition: border-color var(--kitchen-dur) var(--kitchen-ease),
               background-color var(--kitchen-dur) var(--kitchen-ease);
@@ -820,6 +859,18 @@ body {
 .kitchen-bar[data-stuck="true"] {
   background: var(--kitchen-bar-stuck);
   border-bottom-color: var(--kitchen-hairline);
+}
+
+/* ⚠️ THE LOCKUP HAS TO BE FORCED, AND FORGETTING THIS MAKES IT INVISIBLE.
+   `.nokvo-art` (top of this file) keys off the READER's `prefers-color-scheme`
+   — it inverts the silver artwork on light and leaves it alone on dark. This
+   page no longer has a reader-dependent ground: it is white for everybody. So
+   a reader whose OS is in dark mode would get the un-inverted, near-white
+   lockup on a white bar, which is a blank space where the brand should be.
+   Scoped to `.kitchen-page` so the console, `/dine` and the tracker keep the
+   automatic behaviour they still want. */
+.kitchen-page .nokvo-art {
+  filter: invert(1);
 }
 
 .kitchen-focus:focus-visible {
@@ -880,6 +931,51 @@ body {
 }
 .kitchen-tap { animation: kitchen-tap 1.25s var(--kitchen-ease) infinite; }
 
+/* --------------------------------------------------------------- the door */
+
+/* The mark, drawing its own light, over the page while the fonts arrive.
+
+   ⚠️ THE OVERLAY DISMISSES ITSELF IN CSS, AND `BrandLoader` ONLY SHORTENS
+   THAT. The animation below ends in `visibility: hidden` with a `both` fill,
+   so a reader whose scripting never runs is let through on a timer rather
+   than sealed behind a curtain forever — the same failure `<noscript>` in
+   `(kitchens)/layout.tsx` already guards the reveals against, solved the same
+   way. JS is an accelerator here, never the only exit.
+
+   ⚠️ AND THE MARKUP IS SERVER-RENDERED, not mounted by the island. An overlay
+   that appears on hydration arrives AFTER the page it is meant to cover, so on
+   a slow connection it would flash over content the reader was already
+   reading. In the initial HTML it is simply the first thing painted. */
+.kitchen-loader {
+  position: fixed;
+  inset: 0;
+  /* Above `TopBar`'s z-20 — the lockup must not show through the curtain. */
+  z-index: 60;
+  display: grid;
+  place-content: center;
+  /* The spacing between mark and rule belongs to `BrandSpinner`, which owns
+     it on every surface. This is only the ground it is centred on. */
+  background: var(--kitchen-paper);
+  animation: kitchen-loader-out 460ms var(--kitchen-ease) 1150ms both;
+}
+
+@keyframes kitchen-loader-out {
+  to { opacity: 0; visibility: hidden; }
+}
+
+/* The early exit: fonts reported ready, so stop waiting. `visibility` is
+   delayed by the whole fade rather than transitioned, because it does not
+   interpolate — transitioning it would hide the overlay on frame one and fade
+   out nothing. */
+.kitchen-loader[data-done="true"] {
+  animation: none;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 400ms var(--kitchen-ease),
+    visibility 0s linear 400ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-reveal] {
     opacity: 1;
@@ -891,7 +987,13 @@ body {
   .kitchen-tap {
     animation: none;
   }
-  .kitchen-field {
-    transform: none !important;
+  /* ⚠️ THE CURTAIN STILL LIFTS, JUST SOONER. Setting `animation: none` on the
+     overlay the way the rules above do would strip the one animation that
+     ENDS it and leave a reader who asked for less motion stranded behind an
+     opaque panel — the strictest possible reading of the preference, and the
+     only one that breaks the page. 220ms is long enough to not flash. */
+  .kitchen-loader {
+    animation-duration: 160ms;
+    animation-delay: 220ms;
   }
 }

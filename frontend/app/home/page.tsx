@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
+import BrandSpinner from "@/components/BrandSpinner";
 import { ApiError, isStaff, me } from "@/lib/api";
 
 /**
@@ -56,9 +57,19 @@ export default function Home() {
     };
   }, [router]);
 
+  // ⚠️ `role="status"` ON THE WRAPPER, NOT ON THE MARK. `BrandSpinner` is
+  // `aria-hidden` because a logo is decorative; what a screen reader needs is
+  // that this region is busy and will move on by itself, which the visible
+  // text below carries. It is `sr-only` rather than deleted: this page is a
+  // fork that resolves in one request, and a sighted reader who can see the
+  // mark sweeping does not also need to be told the word.
   return (
-    <main className="flex min-h-full flex-1 items-center justify-center px-4">
-      <p className="text-sm text-neutral-500">Loading…</p>
+    <main
+      role="status"
+      className="flex min-h-full flex-1 items-center justify-center px-4 text-neutral-500"
+    >
+      <BrandSpinner size={64} />
+      <span className="sr-only">Signing you in…</span>
     </main>
   );
 }

@@ -1,7 +1,8 @@
 import type { Metadata, Viewport } from "next";
-import { Zen_Kaku_Gothic_New, Zen_Old_Mincho } from "next/font/google";
+import { Zen_Kaku_Gothic_New } from "next/font/google";
 
-import Ambient from "@/components/kitchens/Ambient";
+import BrandSpinner from "@/components/BrandSpinner";
+import BrandLoader from "@/components/kitchens/BrandLoader";
 
 /**
  * The room the landing page sits in.
@@ -22,48 +23,37 @@ import Ambient from "@/components/kitchens/Ambient";
  */
 
 /**
- * Two faces from the same foundry, loaded only on this route.
+ * One face, loaded only on this route.
  *
- * A mincho is a Japanese serif and its stroke contrast comes from a brush, so
- * it carries the register the whole page is built on without being the
- * editorial serif every other landing page reaches for. Pairing it with Zen
- * Kaku Gothic New rather than with an unrelated grotesk means the display and
- * the body face were drawn to the same proportions — the pairing is a family
- * resemblance rather than a contrast that has to be managed.
+ * ⚠️ THIS USED TO BE TWO, AND LOSING THE SECOND ONE IS THE BIGGEST SINGLE
+ * CHANGE IN THE REDESIGN (§247). The display face was Zen Old Mincho — a
+ * Japanese brush serif, paired with this gothic because the two were drawn to
+ * the same proportions, so the pairing was a family resemblance rather than a
+ * contrast that had to be managed. It was also the one typographic decision
+ * that kept the page from looking like every other landing page.
  *
- * `subsets: ["latin"]` matters more here than usual: these are Japanese
- * families and the full character set is megabytes. next/font self-hosts the
- * latin subset alone, so nothing leaves for Google at request time and the
- * page is not paying for kana it never renders.
+ * It is gone by decision. With no face change available to mark a heading,
+ * `.kitchen-display` in `globals.css` now carries the whole hierarchy on
+ * weight and size — 300 against the body's 400, which is lighter than the
+ * text it heads and is the part that has to be got right.
+ *
+ * ⚠️ `preload: false` STAYS, AND THE REASON IS UNCHANGED AND STILL
+ * COUNTER-INTUITIVE. Measured on production: `/` shipped **363** font
+ * preloads in **150 KB** of HTML against 5 in 14 KB for `/dine`. Google
+ * serves these families as hundreds of numbered unicode-range slices — `[0]`,
+ * `[1]`, … — not as the named subsets `subsets: ["latin"]` filters on, so the
+ * filter matches nothing and next/font dutifully preloads every slice. 363
+ * preloads do not make fonts arrive sooner; they saturate the connection and
+ * push out the LCP resource, and LCP is a ranking input.
+ *
+ * Dropping the preload does not drop the font: `@font-face` still requests it
+ * the moment it is used and `display: "swap"` governs what shows meanwhile.
+ * That brief flash of the fallback is what the loading curtain covers (§246).
+ *
+ * Halving the families roughly halves that preload count, but the option is
+ * kept rather than reverted — 180 preloads is not better than 363 for a
+ * different reason, it is the same mistake at half scale.
  */
-/**
- * ⚠️ `preload: false`, AND IT REMOVED 358 `<link rel="preload">` TAGS FROM THIS
- * PAGE. Measured on production before the change: `/` shipped **363** font
- * preloads in **150 KB** of HTML, against 5 in 14 KB for `/dine`.
- *
- * The note above about `subsets: ["latin"]` is true about what is DOWNLOADED
- * and wrong about what is PRELOADED, which is the distinction that cost the
- * page its Core Web Vitals. Google serves these two families as hundreds of
- * numbered unicode-range slices — `[0]`, `[1]`, … — rather than as the named
- * subsets the option filters on, so the filter matches nothing and next/font
- * dutifully preloads every slice. 363 preloads do not make fonts arrive
- * sooner; they saturate the connection and push out the LCP resource, and LCP
- * is a ranking input.
- *
- * Dropping the preload does NOT drop the font. Both are still requested by
- * `@font-face` the moment they are used, and `display: "swap"` still governs
- * what shows meanwhile — the trade is a brief flash of the fallback on the
- * display face, against a page that stops fetching a third of a megabyte of
- * kana slices it will never render.
- */
-const displayMincho = Zen_Old_Mincho({
-  weight: ["400", "600"],
-  subsets: ["latin"],
-  display: "swap",
-  preload: false,
-  variable: "--font-zen-mincho",
-});
-
 const bodyGothic = Zen_Kaku_Gothic_New({
   weight: ["300", "400", "500"],
   subsets: ["latin"],
@@ -126,20 +116,25 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fbfbfc" },
-    { media: "(prefers-color-scheme: dark)", color: "#111214" },
-  ],
+  /* ⚠️ ONE COLOUR, NOT A MEDIA-KEYED PAIR. The page is white for every
+     reader now, so declaring a dark `themeColor` would paint the browser
+     chrome near-black above a white page on exactly the devices the dark
+     entry was meant to help. */
+  themeColor: "#ffffff",
 };
 
 export default function KitchensLayout({ children }: LayoutProps<"/">) {
   return (
     <div
-      className={`${displayMincho.variable} ${bodyGothic.variable} kitchen-sans relative flex min-h-dvh flex-col bg-kitchen-paper text-kitchen-ink`}
+      /* ⚠️ `color-scheme: light` IS LOAD-BEARING, NOT TIDINESS. Without it a
+         reader whose OS is dark gets browser-painted form controls — select
+         menus, the autofill highlight, scrollbars inside `JoinForm` — in dark
+         chrome on a white page. `.kitchen-page` is what `globals.css` hangs
+         the forced `.nokvo-art` inversion on; both exist because this page
+         opted out of the reader's theme. */
+      style={{ colorScheme: "light" }}
+      className={`${bodyGothic.variable} kitchen-page kitchen-sans relative flex min-h-dvh flex-col bg-kitchen-paper text-kitchen-ink`}
     >
-      {/* The light field and the grain are fixed, so they stay put while the
-          page scrolls past them. `Ambient` is the only client component that
-          touches them — it moves the field by a fraction of the scroll. */}
       {/* ⚠️ THE REVEALS ARE HIDDEN BY THE STYLESHEET AND UN-HIDDEN BY AN
           OBSERVER, SO A READER WITH SCRIPTING OFF WOULD OTHERWISE GET A BLANK
           PAGE. `<noscript>` is the only mechanism that resolves this before
@@ -148,7 +143,17 @@ export default function KitchensLayout({ children }: LayoutProps<"/">) {
       <noscript>
         <style>{`[data-reveal]{opacity:1!important;transform:none!important;filter:none!important}`}</style>
       </noscript>
-      <Ambient />
+      {/* ⚠️ SERVER-RENDERED, AND FIRST IN THE TREE, which is what makes it a
+          curtain rather than a flash. `BrandLoader` only lifts it — see that
+          file for why the markup cannot live inside the island, and
+          `globals.css` under "the door" for why the lifting also happens in
+          CSS. Hidden from the accessibility tree whole: a screen reader is not
+          waiting on a typeface, and announcing "loading" at it for 620ms is
+          noise on a page that is already fully read out underneath. */}
+      <div id="kitchen-loader" className="kitchen-loader" aria-hidden="true">
+        <BrandSpinner />
+      </div>
+      <BrandLoader />
       <div className="relative z-1 flex w-full flex-1 flex-col overflow-x-clip">
         {children}
       </div>

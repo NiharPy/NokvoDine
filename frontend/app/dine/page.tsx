@@ -1,21 +1,25 @@
-import JsonLd from "@/components/seo/JsonLd";
 import MarketShell from "@/components/dine/market/MarketShell";
-import {
-  breadcrumbs,
-  graph,
-  organization,
-  service,
-  webPage,
-  website,
-  type Faq,
-} from "@/lib/seo/schema";
+import { type Faq } from "@/lib/seo/schema";
 
-const TITLE = "Order food on WhatsApp in Hyderabad — NOKVO Dine";
-const DESCRIPTION =
-  "Find kitchens near you in Hyderabad and order on WhatsApp — no app to install. Delivery quoted before you pay, and a tracking link that knows where your rider is.";
-
-// FAQs are revealed after the location choice; they are not advertised as
-// structured FAQ content in the initial, location-gated response.
+/**
+ * ⚠️ NOT ADVERTISED AS `FAQPage`, AND THE REASON IS ONE LEVEL UP FROM WHERE IT
+ * LOOKS. The note this replaces said "FAQs are revealed after the location
+ * choice"; that is exactly right, and `MarketShell` is not where to check it.
+ * `MarketShell` renders `{children}` unconditionally — but MarketShell is
+ * itself inside `children`, and `DineShell` in `app/dine/layout.tsx` gates
+ * that whole subtree:
+ *
+ *     {location === null ? <LocationGate …/> : <>{children}…</>}
+ *
+ * `location` starts `null`, so the server render and the first paint contain
+ * `LocationGate` and nothing else. None of this section is in the initial
+ * response. Marking it up as `FAQPage` would be structured data describing
+ * text a visitor cannot see, which is the thing `(kitchens)/page.tsx` records
+ * earns a manual action.
+ *
+ * The answers are still worth writing well: an answer engine that executes
+ * JavaScript reads them, and so does every diner who gets past the gate.
+ */
 const FAQ: readonly Faq[] = [
   {
     q: "Do I need to install an app to order?",
@@ -36,6 +40,10 @@ const FAQ: readonly Faq[] = [
   {
     q: "Who delivers my order?",
     a: "The restaurant's own rider. No courier company is involved, so the kitchen that cooked your food is the one that brings it. Delivery is charged by distance — the kitchen sets a rate per kilometre — and the exact amount is shown once you share your address, before you pay.",
+  },
+  {
+    q: "Is there a platform fee?",
+    a: "Usually, yes — a flat ₹7.50 when your order is delivered, or ₹5 when you collect it yourself. It is a flat amount per order, not per item and not a percentage, and where you are charged it, it is shown on its own line before you confirm, every time. Some restaurants choose to pay it themselves instead; where one has, it is not added to your total and you will not see it at all. Ordering from a table inside the restaurant is never charged a platform fee.",
   },
   {
     q: "Can I track my order?",
@@ -69,24 +77,6 @@ const STEPS = [
 export default function DinePage() {
   return (
     <>
-      <JsonLd
-        schema={graph([
-          organization(),
-          website(),
-          webPage({ path: "/dine", name: TITLE, description: DESCRIPTION }),
-          service({
-            name: "Food ordering on WhatsApp",
-            description:
-              "Discover restaurants near you in Hyderabad and order from them on WhatsApp, with delivery quoted before payment and live order tracking.",
-            audience: "Diners",
-          }),
-          breadcrumbs([
-            { name: "NOKVO Dine", path: "/" },
-            { name: "Order food", path: "/dine" },
-          ]),
-        ])}
-      />
-
       <MarketShell>
         <section className="dine-container dine-information" aria-label="About ordering with NOKVO">
           <div className="dine-information-intro">
