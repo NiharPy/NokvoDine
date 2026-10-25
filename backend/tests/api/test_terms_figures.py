@@ -122,16 +122,34 @@ async def test_a_one_month_term_reads_as_one_month(db, restaurant, client):
     assert "1 months" not in markdown
 
 
-async def test_the_public_copy_states_the_range_instead(client: AsyncClient):
+async def test_the_public_copy_names_no_figure(client: AsyncClient):
     """⚠️ **PUBLIC ON PURPOSE AND WITH NO RESTAURANT IN HAND.** The route exists
     so a contract is readable "before they are asked, and by their lawyer,
     without a token" — so the blanks are filled descriptively rather than left,
-    and it is still the same template rather than a second document."""
+    and it is still the same template rather than a second document.
+
+    ⚠️ **IT USED TO ASSERT "between ₹2,500 and ₹7,500 per month", AND §248 TOOK
+    THAT OUT.** The instruction was to remove the monthly figure from every
+    public surface, and this preview was the last one carrying it — `/terms` is
+    linked from the footer of `/` and is not in `robots.ts`'s `DISALLOW`, so a
+    crawler reaches it. The descriptive fill survives; only the description
+    changed. What is asserted instead is the thing that was actually asked for,
+    so a figure cannot come back here unnoticed.
+
+    The SIGNED path is deliberately untested by this case and unchanged: with a
+    subscription in hand the real numbers are still filled, which is what the
+    cases above this one cover."""
     markdown = (await client.get("/api/terms")).json()["markdown"]
 
-    assert "between ₹2,500 and ₹7,500 per month" in markdown
+    assert "the amount agreed with you" in markdown
     assert "the term you choose" in markdown
     assert "{{" not in markdown
+
+    # The regression this exists for. Not "no ₹ anywhere" — the diner-facing
+    # platform fee is stated in figures elsewhere in the same document and
+    # should be; it is the SUBSCRIPTION price that may not appear.
+    assert "₹7,500" not in markdown
+    assert "₹2,500" not in markdown
 
 
 # --------------------------------------------- the record of what was signed
